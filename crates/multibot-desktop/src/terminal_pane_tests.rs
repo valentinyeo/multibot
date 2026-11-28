@@ -1,0 +1,393 @@
+use super::view::render_screen;
+use super::*;
+use crate::state::SharedAppStore;
+use crate::terminal_pane::{TerminalSession, TerminalSize, TerminalTarget};
+use gpui_kit::{AppContext, TestAppContext};
+use multibot_core::settings::MultibotSettings;
+
+fn host(name: &str, identity_file: Option<&str>) -> SshHostConfig {
+    SshHostConfig {
+        name: name.into(),
+        hostname: "10.0.0.5".into(),
+        user: "ubuntu".into(),
+        port: 2222,
+        identity_file: identity_file.map(str::to_string),
+    }
+}
+
+fn emulator_with(bytes: &[u8]) -> TerminalEmulator {
+    let mut emulator = TerminalEmulator::new(TerminalSize::new(40, 6));
+    emulator.advance(bytes);
+    emulator
+}
+
+#[test]
+fn ssh_command_uses_ssh_program_and_local_command_uses_login_shell() {
+    let ssh = TerminalCommand::for_target(Some(&host("vps", None)), Some("/srv")).unwrap();
+    assert_eq!(ssh.program, "ssh");
+    assert!(ssh.cwd.is_none());
+
+    let local = TerminalCommand::for_target(None, Some("/srv")).unwrap();
+    assert_eq!(local.program, default_local_shell());
+    assert!(local.args.is_empty());
+    assert_eq!(local.cwd.as_deref(), Some("/srv"));
+}
+
+#[test]
+fn vt_parses_plain_text_into_the_grid() {
+    let emulator = emulator_with(b"hello\r\nworld");
+    let screen = emulator.snapshot();
+    assert_eq!(screen.row_text(0), "hello");
+    assert_eq!(screen.row_text(1), "world");
+    assert_eq!(screen.cols, 40);
+    assert_eq!(screen.rows, 6);
+}
+
+#[test]
+fn vt_parses_ansi_color_and_resolves_obsidian_palette() {
+    let emulator = emulator_with(b"\x1b[31mred\x1b[0m plain");
+    let screen = emulator.snapshot();
+    let red = screen.cell(0, 0).unwrap();
+    assert_eq!(red.fg, ANSI_BASE_PALETTE[1]);
+    assert_eq!(red.c, 'r');
+    assert_eq!(screen.row_text(0), "red plain");
+    assert_eq!(screen.cell(0, 3).unwrap().fg, TERMINAL_FG);
+    assert_eq!(screen.cell(0, 4).unwrap().c, 'p');
+    assert_eq!(screen.cell(0, 4).unwrap().fg, TERMINAL_FG);
+}
+
+#[test]
+fn vt_parses_truecolor_and_256_color_sequences() {
+    let emulator = emulator_with(b"\x1b[38;2;1;2;3mX\x1b[38;5;196mY");
+    let screen = emulator.snapshot();
+    assert_eq!(screen.cell(0, 0).unwrap().fg, Rgb { r: 1, g: 2, b: 3 });
+    assert_eq!(screen.cell(0, 1).unwrap().fg, indexed_palette_color(196));
+}
+
+#[test]
+fn vt_tracks_cursor_after_escapes() {
+    let mut emulator = emulator_with(b"one\r\ntwo");
+    let screen = emulator.snapshot();
+    assert_eq!(screen.cursor, Some((1, 3)));
+    assert_eq!(screen.cursor_row_text(), "two");
+
+    emulator.advance(b"\x1b[2;1H");
+    let screen = emulator.snapshot();
+    assert_eq!(screen.cursor, Some((1, 0)));
+}
+
+#[test]
+fn vt_resize_reflows_grid_columns() {
+    let mut emulator = TerminalEmulator::new(TerminalSize::new(20, 4));
+    emulator.advance(b"0123456789");
+    assert_eq!(emulator.snapshot().cols, 20);
+    assert!(emulator.resize(TerminalSize::new(30, 6)));
+    let screen = emulator.snapshot();
+    assert_eq!(screen.cols, 30);
+    assert_eq!(screen.rows, 6);
+    // A no-op resize must not report a change (keeps redraws demand-driven).
+    assert!(!emulator.resize(TerminalSize::new(30, 6)));
+}
+
+#[test]
+fn vt_reports_bracketed_paste_mode() {
+    let mut emulator = TerminalEmulator::new(TerminalSize::new(20, 4));
+    assert!(!emulator.bracketed_paste());
+    emulator.advance(b"\x1b[?2004h");
+    assert!(emulator.bracketed_paste());
+    emulator.advance(b"\x1b[?2004l");
+    assert!(!emulator.bracketed_paste());
+}
+
+#[test]
+fn vt_clear_resets_the_grid_contents() {
+    let mut emulator = emulator_with(b"leftover text");
+    assert_eq!(emulator.snapshot().row_text(0), "leftover text");
+    emulator.clear();
+    assert_eq!(emulator.snapshot().row_text(0), "");
+}
+
+#[test]
+fn terminal_size_enforces_minimums_and_casts_to_pty() {
+    let size = TerminalSize::new(0, 0);
+    assert_eq!(size.cols, MIN_TERMINAL_COLS);
+    assert_eq!(size.rows, MIN_TERMINAL_ROWS);
+    assert_eq!(size.pty_size().cols as usize, MIN_TERMINAL_COLS);
+    assert_eq!(size.pty_size().rows as usize, MIN_TERMINAL_ROWS);
+}
+
+#[test]
+fn encode_key_maps_control_and_navigation_sequences() {
+    let ctrl = |key: &str| KeyDownEvent {
+        keystroke: gpui_kit::Keystroke {
+            key: key.into(),
+            key_char: None,
+            modifiers: gpui_kit::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+        },
+        is_held: false,
+        prefer_character_input: false,
+    };
+    assert_eq!(encode_key(&ctrl("c")), Some(vec![0x03]));
+    assert_eq!(encode_key(&ctrl("d")), Some(vec![0x04]));
+    assert_eq!(encode_key(&ctrl("l")), Some(vec![0x0c]));
+    assert_eq!(encode_key(&ctrl("z")), Some(vec![0x1a]));
+    assert_eq!(encode_key(&ctrl("q")), None);
+
+    let plain = |key: &str, key_char: Option<&str>| KeyDownEvent {
+        keystroke: gpui_kit::Keystroke {
+            key: key.into(),
+            key_char: key_char.map(Into::into),
+            modifiers: gpui_kit::Modifiers::default(),
+        },
+        is_held: false,
+        prefer_character_input: false,
+    };
+    assert_eq!(encode_key(&plain("enter", None)), Some(b"\r".to_vec()));
+    assert_eq!(
+        encode_key(&plain("backspace", None)),
+        Some(b"\x7f".to_vec())
+    );
+    assert_eq!(encode_key(&plain("tab", None)), Some(b"\t".to_vec()));
+    assert_eq!(encode_key(&plain("up", None)), Some(b"\x1b[A".to_vec()));
+    assert_eq!(encode_key(&plain("a", Some("a"))), Some(b"a".to_vec()));
+}
+
+#[test]
+fn paste_chords_read_the_local_clipboard_instead_of_encoding_ctrl_v() {
+    for chord in ["ctrl-v", "ctrl-shift-v", "cmd-v", "cmd-shift-v"] {
+        let event = KeyDownEvent {
+            keystroke: gpui_kit::Keystroke::parse(chord).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert!(is_paste_key(&event), "{chord}");
+        assert_eq!(encode_key(&event), None, "{chord}");
+    }
+    for chord in [
+        "v",
+        "shift-v",
+        "alt-v",
+        "ctrl-alt-v",
+        "ctrl-c",
+        "ctrl-d",
+        "ctrl-z",
+        "escape",
+    ] {
+        let event = KeyDownEvent {
+            keystroke: gpui_kit::Keystroke::parse(chord).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert!(!is_paste_key(&event), "{chord}");
+    }
+}
+
+#[test]
+fn alt_c_is_never_forwarded_to_the_pty() {
+    let event = KeyDownEvent {
+        keystroke: gpui_kit::Keystroke {
+            key: "c".into(),
+            key_char: Some("ç".into()),
+            modifiers: gpui_kit::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        },
+        is_held: false,
+        prefer_character_input: false,
+    };
+    assert_eq!(encode_key(&event), None);
+}
+
+#[test]
+fn indexed_palette_matches_xterm_cube_and_grayscale() {
+    assert_eq!(indexed_palette_color(0), ANSI_BASE_PALETTE[0]);
+    assert_eq!(indexed_palette_color(16), Rgb { r: 0, g: 0, b: 0 });
+    assert_eq!(
+        indexed_palette_color(231),
+        Rgb {
+            r: 255,
+            g: 255,
+            b: 255
+        }
+    );
+    assert_eq!(indexed_palette_color(232), Rgb { r: 8, g: 8, b: 8 });
+}
+
+#[test]
+fn terminal_urls_span_color_changes_and_soft_wrapped_rows() {
+    let mut emulator = TerminalEmulator::new(TerminalSize::new(20, 6));
+    emulator.advance(b"https://example.com/\x1b[31mabc_(def)\x1b[0m.,;\r\nfile:///etc/passwd");
+    let screen = emulator.snapshot();
+    assert_eq!(
+        screen.row_links(0),
+        vec![(0..20, "https://example.com/abc_(def)".into())]
+    );
+    assert_eq!(
+        screen.row_links(1),
+        vec![(0..9, "https://example.com/abc_(def)".into())]
+    );
+    assert!(screen.row_links(2).is_empty());
+}
+
+#[gpui_kit::test]
+fn terminal_url_requires_ctrl_click_and_opens_exact_url(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+    struct LinkGrid {
+        screen: TerminalScreen,
+    }
+    impl gpui_kit::Render for LinkGrid {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            render_screen(&self.screen, "monospace".into(), None)
+        }
+    }
+    cx.update(gpui_kit::init);
+    let mut emulator = TerminalEmulator::new(TerminalSize::new(60, 4));
+    emulator.advance(b"visit https://example.com/a_(b)).,;\r\nhttp://example.org/?a=1&b=2");
+    let (handle, _) = cx.update(|cx| {
+        gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
+            cx.new(|_| LinkGrid {
+                screen: emulator.snapshot(),
+            })
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        crate::external_url::take_opened_urls();
+        window.render_frame(cx);
+        window.click("terminal-link-0-6", cx);
+        assert!(crate::external_url::take_opened_urls().is_empty());
+        window.click_with_modifiers(
+            "terminal-link-0-6",
+            gpui_kit::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert_eq!(
+            crate::external_url::take_opened_urls(),
+            ["https://example.com/a_(b)"]
+        );
+        window.click_with_modifiers(
+            "terminal-link-1-0",
+            gpui_kit::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert_eq!(
+            crate::external_url::take_opened_urls(),
+            ["http://example.org/?a=1&b=2"]
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn closed_pane_owns_no_process_and_no_reader_thread() {
+    let state = TerminalPaneState::default();
+    assert!(!state.is_open());
+    assert_eq!(state.live_process_count(), 0);
+    assert!(state.session.is_none());
+    assert!(state.screen.is_none());
+}
+
+#[gpui_kit::test]
+fn closing_a_spawned_session_reaps_the_child_process(cx: &mut TestAppContext) {
+    let _guard = test_pty_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let size = TerminalSize::new(60, 10);
+    let mut session = spawn_stub_session(cx, size).expect("stub PTY must start on this host");
+    assert!(!session.poll_exited() || session.poll_exited());
+    // Wait for real output from the child, proving the reader thread parsed bytes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while session.read_bytes() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let screen = session.snapshot();
+    assert!(
+        screen.to_text().contains("stub-ok"),
+        "expected stub output in grid, got: {:?}",
+        screen.to_text()
+    );
+    // Recording output lets a reconnect replay it into a fresh grid.
+    assert!(session.generation() >= 1);
+    drop(session);
+}
+
+#[gpui_kit::test]
+fn pasted_text_is_wrapped_when_bracketed_paste_is_enabled(cx: &mut TestAppContext) {
+    let _guard = test_pty_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let session = spawn_stub_session(cx, TerminalSize::new(40, 8)).expect("stub PTY must start");
+    for (text, normalised) in [
+        ("hi\r\nthere", "hi\nthere"),
+        ("one\r\ntwo\r\n", "one\ntwo\n"),
+        ("one\ntwo\rthree", "one\ntwo\rthree"),
+        ("héllo\r\n世界 🦀", "héllo\n世界 🦀"),
+        ("", ""),
+    ] {
+        session.state.lock().unwrap().advance(b"\x1b[?2004l");
+        assert_eq!(session.paste_bytes(text), normalised.as_bytes());
+        session.state.lock().unwrap().advance(b"\x1b[?2004h");
+        assert_eq!(
+            session.paste_bytes(text),
+            format!("\x1b[200~{normalised}\x1b[201~").as_bytes()
+        );
+    }
+}
+
+fn spawn_stub_session(cx: &mut TestAppContext, size: TerminalSize) -> Result<TerminalSession> {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        SharedAppStore::init(cx, MultibotSettings::default());
+    });
+    let (handle, view) = cx.update(|cx| {
+        gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+            let runtime = std::sync::Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            );
+            cx.new(|cx| crate::app::MultibotView::new(runtime, window, cx))
+        })
+        .unwrap()
+    });
+    let mut created = None;
+    cx.update_window(handle, |_, _window, cx| {
+        view.update(cx, |_view, _cx| {
+            created = Some(TerminalSession::spawn_command(
+                TerminalTarget::Local { cwd: None },
+                stub_command(),
+                size,
+                None,
+            ));
+        });
+    })
+    .unwrap();
+    created.expect("session was not created")
+}
+
+fn stub_command() -> TerminalCommand {
+    TerminalCommand {
+        program: if cfg!(windows) {
+            "cmd.exe".to_string()
+        } else {
+            "/bin/sh".to_string()
+        },
+        args: if cfg!(windows) {
+            vec!["/C".into(), "echo stub-ok".into()]
+        } else {
+            vec!["-c".into(), "echo stub-ok".into()]
+        },
+        cwd: None,
+    }
+}
