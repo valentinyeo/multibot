@@ -7,6 +7,7 @@ This file is embedded in Multibot so Changelog works offline.
 
 ## Unreleased
 - Scroll the left sidebar and collapsed rail automatically by half a page to keep active session focus in view (MBRU-141).
+- Keep Done and Hibernated sessions searchable in Ctrl+K (excluding only Dissolved sessions) with Done and Hibernated labels (MBRU-142).
 - Widen Inbox, quiet row borders, hide repeated workspace badges, and show preview text without Markdown formatting (MBRU-143).
 - Format chat URLs, /skills, @bot mentions, inline code, and code blocks with clean, borderless tokens and clickable links (MBRU-126).
 - Unlock model, effort, and permission switching for Antigravity sessions and add GPT-6.1 Sol for Codex (MBRU-139).
