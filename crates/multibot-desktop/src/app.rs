@@ -127,7 +127,7 @@ pub struct MultibotView {
     pub(crate) table_modal_state: TableModalState,
     /// Built-in native GPU terminal pane (`Alt+C`). Owns no PTY while closed.
     pub(crate) terminal: TerminalPaneState,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) browser: crate::browser_pane::DesktopBrowserPane,
     pub(crate) shell_host: crate::shell_host::ShellHost,
     /// Lazy-loaded Computer View pane (MBRU-7). Owns no webview while closed.
@@ -430,6 +430,9 @@ impl MultibotView {
 
         SharedAppStore::schedule_reminder_timer(cx);
 
+        #[cfg(any(windows, test))]
+        let browser =
+            crate::browser_pane::DesktopBrowserPane::with_split_ratio(settings.browser_split_ratio);
         let mut view = Self {
             runtime,
             focus: ViewFocusState {
@@ -454,8 +457,8 @@ impl MultibotView {
             mention_picker_state: Default::default(),
             table_modal_state: TableModalState::default(),
             terminal: TerminalPaneState::default(),
-            #[cfg(windows)]
-            browser: Default::default(),
+            #[cfg(any(windows, test))]
+            browser,
             shell_host: crate::shell_host::ShellHost::default(),
             computer: ComputerViewState::default(),
             last_computer_url: None,
@@ -792,13 +795,7 @@ impl Render for MultibotView {
                         };
                         #[cfg(windows)]
                         let surface = if let Some(pane) = browser_pane {
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .child(surface)
-                                .child(pane)
-                                .into_any_element()
+                            self.render_chat_browser_split(surface, pane, cx)
                         } else {
                             surface
                         };

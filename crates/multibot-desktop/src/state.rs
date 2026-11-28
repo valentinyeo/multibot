@@ -123,6 +123,7 @@ pub(crate) struct PaletteEntry {
 /// sibling window redraws (`cx.notify()`).
 pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) -> bool {
     let MultibotSettings {
+        browser_split_ratio: a_split,
         voice: a_voice,
         gpu: a_gpu,
         ssh_hosts: a_hosts,
@@ -137,6 +138,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         auto_check_updates: a_auto,
     } = a;
     let MultibotSettings {
+        browser_split_ratio: b_split,
         voice: b_voice,
         gpu: b_gpu,
         ssh_hosts: b_hosts,
@@ -150,7 +152,8 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         last_update_etag: _,
         auto_check_updates: b_auto,
     } = b;
-    a_voice == b_voice
+    a_split == b_split
+        && a_voice == b_voice
         && a_gpu == b_gpu
         && a_hosts == b_hosts
         && a_sel == b_sel

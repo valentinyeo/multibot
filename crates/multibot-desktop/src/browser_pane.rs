@@ -15,7 +15,6 @@ mod windows {
     use gpui_kit::{
         AnyElement, InteractiveElement, IntoElement, Keystroke, ParentElement, Styled, Task,
         component::{Sizable, button::Button, v_flex},
-        relative,
     };
     use multibot_core::browser_pane::{BrowserPaneRect, BrowserPaneState, DEFAULT_URL};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -44,7 +43,9 @@ mod windows {
 
     #[derive(Default)]
     pub(crate) struct DesktopBrowserPane {
-        model: BrowserPaneState,
+        pub(super) model: BrowserPaneState,
+        pub(super) split_container_bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
+        pub(super) browser_split_dragging: bool,
         tabs: HashMap<String, Tab>,
         shortcuts: Option<native::Shortcuts>,
         clock: Option<Instant>,
@@ -60,6 +61,7 @@ mod windows {
     impl DesktopBrowserPane {
         fn start_google_signin(&mut self) -> anyhow::Result<native::SigninProcess> {
             let session = native::SigninProcess::reserve()?;
+            self.cancel_split_drag();
             self.model.close_all();
             self.tabs.clear();
             self.shown = None;
@@ -104,7 +106,7 @@ mod windows {
         }
     }
 
-    fn parent_handle(window: &Window) -> Option<usize> {
+    pub(super) fn parent_handle(window: &Window) -> Option<usize> {
         match HasWindowHandle::window_handle(window).ok()?.as_raw() {
             RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as usize),
             _ => None,
@@ -207,13 +209,17 @@ mod windows {
                 let result = rx.await;
                 let _ = this.update(cx, |view, cx| {
                     view.notice = Some(match result {
-                        Ok(Ok(())) => "Google sign-in window closed. Press Alt+A to open docked Chrome.".into(),
+                        Ok(Ok(())) => {
+                            "Google sign-in window closed. Press Alt+A to open docked Chrome."
+                                .into()
+                        }
                         Ok(Err(error)) => format!("Could not complete Google sign-in: {error}"),
                         Err(_) => "Google sign-in monitor stopped unexpectedly.".into(),
                     });
                     cx.notify();
                 });
-            }).detach();
+            })
+            .detach();
             cx.notify();
         }
 
@@ -512,6 +518,7 @@ mod windows {
         }
 
         pub(crate) fn hide_browser_pane(&mut self) {
+            self.browser.cancel_split_drag();
             self.browser.focus_on_show = None;
             if let Some(key) = self.browser.shown.as_ref().cloned() {
                 self.browser.place(&key, None);
@@ -526,6 +533,7 @@ mod windows {
                 .browser_session()
                 .filter(|key| self.browser.model.is_open(key));
             if active != self.browser.shown {
+                self.browser.cancel_split_drag();
                 if self.browser.focus_on_show != active {
                     self.browser.focus_on_show = None;
                 }
@@ -558,16 +566,11 @@ mod windows {
             let weak = cx.entity().downgrade();
             Some(
                 v_flex()
-                    .w(relative(BrowserPaneRect::split_width(
-                        1.,
-                        self.browser.model.split_ratio,
-                    )))
+                    .w_full()
                     .h_full()
                     .flex_shrink_0()
                     .min_w_0()
                     .bg(theme::bg_canvas())
-                    .border_l_1()
-                    .border_color(theme::border_subtle())
                     .child(
                         v_flex()
                             .w_full()
@@ -669,3 +672,213 @@ impl MultibotView {
     }
     pub(crate) fn capture_browser_pane(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
+
+#[cfg(all(test, not(windows)))]
+#[derive(Default)]
+pub(crate) struct DesktopBrowserPane {
+    model: multibot_core::browser_pane::BrowserPaneState,
+    split_container_bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
+    browser_split_dragging: bool,
+}
+
+#[cfg(any(windows, test))]
+impl DesktopBrowserPane {
+    pub(crate) fn with_split_ratio(ratio: Option<f32>) -> Self {
+        let mut pane = Self::default();
+        if let Some(ratio) = ratio {
+            pane.model.split_ratio = multibot_core::browser_pane::clamp_split_ratio(ratio, 0.0);
+        }
+        pane
+    }
+
+    fn cancel_split_drag(&mut self) {
+        if self.browser_split_dragging {
+            self.browser_split_dragging = false;
+            #[cfg(windows)]
+            native::release_mouse_capture();
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for DesktopBrowserPane {
+    fn drop(&mut self) {
+        self.cancel_split_drag();
+    }
+}
+
+#[cfg(any(windows, test))]
+impl MultibotView {
+    fn persist_browser_split(&mut self, cx: &mut Context<Self>) {
+        self.settings.browser_split_ratio = Some(self.browser.model.split_ratio);
+        self.sync_settings_to_shared(cx);
+        if self.is_disk_persistence_enabled(cx) {
+            if let Err(error) = self.settings.save() {
+                self.notice = Some(format!("Could not save browser width: {error}"));
+            }
+        }
+    }
+
+    fn finish_browser_split_drag(&mut self, cx: &mut Context<Self>) {
+        if self.browser.browser_split_dragging {
+            self.browser.cancel_split_drag();
+            self.persist_browser_split(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn render_chat_browser_split(
+        &self,
+        surface: gpui_kit::AnyElement,
+        pane: gpui_kit::AnyElement,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        use crate::theme;
+        use gpui_kit::{
+            AnyElement, InteractiveElement, IntoElement, MouseButton, MouseExitEvent,
+            MouseMoveEvent, MouseUpEvent, ParentElement, Styled, TestSupportExt, component::h_flex,
+            div, prelude::FluentBuilder, px, relative,
+        };
+        use multibot_core::browser_pane::{
+            DEFAULT_SPLIT_RATIO, clamp_split_ratio, split_ratio_from_pointer_x,
+        };
+
+        let geometry_view = cx.entity().downgrade();
+        let pointer_view = geometry_view.clone();
+        let dragging = self.browser.browser_split_dragging;
+        let geometry = gpui_kit::canvas(
+            move |bounds, _, cx| {
+                let _ = geometry_view.update(cx, |view, cx| {
+                    if view.browser.split_container_bounds != Some(bounds) {
+                        view.browser.split_container_bounds = Some(bounds);
+                        cx.notify();
+                    }
+                });
+            },
+            move |_, _, window, _| {
+                if !dragging {
+                    return;
+                }
+                let view = pointer_view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if !phase.capture() {
+                        return;
+                    }
+                    let _ = view.update(cx, |view, cx| {
+                        if !view.browser.browser_split_dragging {
+                            return;
+                        }
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            view.browser.cancel_split_drag();
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(bounds) = view.browser.split_container_bounds {
+                            // Exclude the handle itself so both content panes retain their minimum width.
+                            view.browser.model.split_ratio = split_ratio_from_pointer_x(
+                                event.position.x.as_f32() + 3.0,
+                                bounds.left().as_f32() + 6.0,
+                                bounds.size.width.as_f32() - 6.0,
+                            );
+                            cx.notify();
+                        }
+                    });
+                });
+                let view = pointer_view.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase.capture() && event.button == MouseButton::Left {
+                        let _ = view.update(cx, |view, cx| view.finish_browser_split_drag(cx));
+                    }
+                });
+                let view = pointer_view.clone();
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase.capture() {
+                        let _ = view.update(cx, |view, cx| {
+                            view.browser.cancel_split_drag();
+                            cx.notify();
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        let divider = div()
+            .id("browser-split-divider")
+            .test_support()
+            .group("browser-split-divider")
+            .w(px(6.0))
+            .h_full()
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h_full()
+                    .bg(theme::border_subtle())
+                    .group_hover("browser-split-divider", |el| {
+                        el.w(px(2.0)).bg(theme::accent_blue())
+                    })
+                    .when(dragging, |el| el.w(px(2.0)).bg(theme::accent_blue())),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        view.browser.cancel_split_drag();
+                        view.browser.model.split_ratio = DEFAULT_SPLIT_RATIO;
+                        view.persist_browser_split(cx);
+                    } else {
+                        view.browser.browser_split_dragging = true;
+                        #[cfg(windows)]
+                        if let Some(parent) = windows::parent_handle(window) {
+                            native::set_mouse_capture(parent);
+                        }
+                        #[cfg(not(windows))]
+                        let _ = window;
+                    }
+                    cx.notify();
+                }),
+            );
+        let ratio = self.browser.model.split_ratio;
+        let pane = div()
+            .h_full()
+            .flex_shrink_0()
+            .min_w_0()
+            .w(relative(ratio))
+            .when_some(self.browser.split_container_bounds, |el, bounds| {
+                let width = (bounds.size.width.as_f32() - 6.0).max(0.0);
+                el.w(px(width * clamp_split_ratio(ratio, width)))
+            })
+            .child(pane);
+        let split: AnyElement = h_flex()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(
+                div()
+                    .id("browser-split-chat")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(surface),
+            )
+            .child(divider)
+            .child(pane)
+            .child(geometry)
+            .into_any_element();
+        split
+    }
+}
+
+#[cfg(test)]
+#[path = "browser_pane_tests.rs"]
+mod tests;

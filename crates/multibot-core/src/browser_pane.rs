@@ -5,6 +5,40 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const DEFAULT_SPLIT_RATIO: f32 = 0.45;
+pub const MIN_BROWSER_SPLIT_PANE_PX: f32 = 280.0;
+pub const MIN_SPLIT_RATIO: f32 = 0.20;
+pub const MAX_SPLIT_RATIO: f32 = 0.80;
+
+pub fn clamp_split_ratio(ratio: f32, container_width: f32) -> f32 {
+    if !ratio.is_finite() {
+        return DEFAULT_SPLIT_RATIO;
+    }
+    if container_width.is_finite() && container_width > MIN_BROWSER_SPLIT_PANE_PX * 2.0 {
+        let min_r = (MIN_BROWSER_SPLIT_PANE_PX / container_width).max(MIN_SPLIT_RATIO);
+        let max_r = (1.0 - MIN_BROWSER_SPLIT_PANE_PX / container_width).min(MAX_SPLIT_RATIO);
+        ratio.clamp(min_r.min(max_r), max_r)
+    } else {
+        ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+    }
+}
+
+pub fn split_ratio_from_pointer_x(
+    pointer_x: f32,
+    container_left: f32,
+    container_width: f32,
+) -> f32 {
+    if !pointer_x.is_finite()
+        || !container_left.is_finite()
+        || !container_width.is_finite()
+        || container_width <= 1.0
+    {
+        return DEFAULT_SPLIT_RATIO;
+    }
+    let browser_width = (container_left + container_width) - pointer_x;
+    clamp_split_ratio(browser_width / container_width, container_width)
+}
+
 pub const DEFAULT_URL: &str = "about:blank";
 pub const GOOGLE_SIGNIN_URL: &str = "https://accounts.google.com";
 
@@ -29,7 +63,7 @@ impl Default for BrowserPaneState {
         Self {
             tabs: HashMap::new(),
             visible: None,
-            split_ratio: 0.45,
+            split_ratio: DEFAULT_SPLIT_RATIO,
             hibernated_after_ms: 5 * 60 * 1_000,
         }
     }
@@ -274,7 +308,7 @@ pub struct BrowserPaneRect {
 
 impl BrowserPaneRect {
     pub fn split_width(width: f32, ratio: f32) -> f32 {
-        width.max(0.) * ratio.clamp(0., 1.)
+        width.max(0.) * clamp_split_ratio(ratio, width)
     }
 
     pub fn from_bounds(x: f32, y: f32, width: f32, height: f32, scale: f32) -> Self {
@@ -293,6 +327,48 @@ impl BrowserPaneRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_pointer_direction_and_minimum_widths() {
+        assert_eq!(split_ratio_from_pointer_x(500., 200., 1000.), 0.7);
+        assert_eq!(split_ratio_from_pointer_x(900., 200., 1000.), 0.3);
+        assert_eq!(split_ratio_from_pointer_x(-1000., 200., 1000.), 0.72);
+        assert_eq!(split_ratio_from_pointer_x(2000., 200., 1000.), 0.28);
+        assert_eq!(clamp_split_ratio(0., 600.), 280. / 600.);
+        assert_eq!(clamp_split_ratio(1., 600.), 1. - 280. / 600.);
+        assert_eq!(clamp_split_ratio(0., 2000.), 0.2);
+        assert_eq!(clamp_split_ratio(1., 2000.), 0.8);
+        assert_eq!(BrowserPaneRect::split_width(1000., 1.), 720.);
+    }
+
+    #[test]
+    fn split_invalid_and_small_geometry_is_safe() {
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(clamp_split_ratio(invalid, 1000.), DEFAULT_SPLIT_RATIO);
+            assert_eq!(
+                split_ratio_from_pointer_x(invalid, 0., 1000.),
+                DEFAULT_SPLIT_RATIO
+            );
+            assert_eq!(
+                split_ratio_from_pointer_x(0., invalid, 1000.),
+                DEFAULT_SPLIT_RATIO
+            );
+            assert_eq!(
+                split_ratio_from_pointer_x(0., 0., invalid),
+                DEFAULT_SPLIT_RATIO
+            );
+        }
+        for width in [-100., 0., 1.] {
+            assert_eq!(
+                split_ratio_from_pointer_x(0., 0., width),
+                DEFAULT_SPLIT_RATIO
+            );
+        }
+        for width in [0., 400., 560., f32::NAN, f32::INFINITY] {
+            assert_eq!(clamp_split_ratio(-1., width), MIN_SPLIT_RATIO);
+            assert_eq!(clamp_split_ratio(2., width), MAX_SPLIT_RATIO);
+        }
+    }
 
     #[test]
     fn signin_uses_only_shared_profile_and_google_url() {

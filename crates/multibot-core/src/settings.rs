@@ -103,8 +103,10 @@ impl SshHostConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MultibotSettings {
+    #[serde(default)]
+    pub browser_split_ratio: Option<f32>,
     #[serde(default)]
     pub voice: crate::voice::VoiceSettings,
     #[serde(default)]
@@ -134,6 +136,7 @@ pub struct MultibotSettings {
 impl Default for MultibotSettings {
     fn default() -> Self {
         Self {
+            browser_split_ratio: None,
             voice: crate::voice::VoiceSettings::default(),
             gpu: GpuPreference::default(),
             ssh_hosts: Vec::new(),

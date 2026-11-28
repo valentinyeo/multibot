@@ -26,7 +26,7 @@ use windows_sys::Win32::{
     System::{JobObjects::*, LibraryLoader::GetModuleHandleW, Threading::*},
     UI::{
         Accessibility::*,
-        Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus},
         WindowsAndMessaging::*,
     },
 };
@@ -957,4 +957,16 @@ pub(super) fn capture_directory() -> Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new()
         .prefix("screenshots-")
         .tempdir_in(isolated_root()?)?)
+}
+
+pub(super) fn set_mouse_capture(parent: usize) {
+    unsafe {
+        SetCapture(parent as HWND);
+    }
+}
+
+pub(super) fn release_mouse_capture() {
+    unsafe {
+        ReleaseCapture();
+    }
 }
