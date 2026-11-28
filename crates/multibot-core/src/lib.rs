@@ -22,3 +22,7 @@ pub use zigshel_import::{
     import_ssh_hosts_readonly, import_zigshel_bundle_readonly, merge_zigshel_bundle,
 };
 pub mod crash;
+
+pub mod table;
+pub mod terminal;
+pub mod inbox;
