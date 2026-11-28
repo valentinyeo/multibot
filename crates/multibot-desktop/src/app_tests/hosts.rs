@@ -1,0 +1,426 @@
+use super::*;
+
+#[gpui_kit::test]
+fn multi_host_sessions_merge_with_real_host_keys_and_workspace_metadata(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    let (_rx_a, _shutdown_a) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let (_rx_b, _shutdown_b) = cx.update(|cx| install_test_host(cx, "host-b"));
+    let a = make_session("shared-session-id", AgentKind::Claude, "A", false);
+    let mut b = a.clone();
+    b.title = "B".into();
+    b.updated_at_ms += 1;
+    let key_a = canonical_session_key("host-a", a.agent, &a.id);
+    let key_b = canonical_session_key("host-b", b.agent, &b.id);
+    cx.update(|cx| {
+        let store = cx.global_mut::<SharedAppStore>();
+        let workspace_a = store.workspace_store.create_workspace("A", None).unwrap();
+        let workspace_b = store.workspace_store.create_workspace("B", None).unwrap();
+        store
+            .workspace_store
+            .assign_session_workspace(&key_a, &workspace_a.id);
+        store
+            .workspace_store
+            .assign_session_workspace(&key_b, &workspace_b.id);
+        for (host, session) in [("host-a", a.clone()), ("host-b", b.clone())] {
+            assert!(MultibotView::apply_host_bridge_event_to_app(
+                host,
+                1,
+                UiBridgeEvent::Server(ServerEvent::Sessions {
+                    sessions: vec![session]
+                }),
+                &rt,
+                cx
+            ));
+        }
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.connection_status, "2/2 hosts · 2 sessions");
+        assert_eq!(
+            store.host_sessions,
+            vec![("host-b".into(), b.clone()), ("host-a".into(), a.clone())]
+        );
+        assert_eq!(store.sessions, vec![b, a]);
+        assert_eq!(
+            store.workspace_store.session_meta[&key_a]
+                .workspace_id
+                .as_deref(),
+            Some(workspace_a.id.as_str())
+        );
+        assert_eq!(
+            store.workspace_store.session_meta[&key_b]
+                .workspace_id
+                .as_deref(),
+            Some(workspace_b.id.as_str())
+        );
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            let inputs = v.session_inputs();
+            assert_eq!(
+                inputs.iter().map(|s| s.host).collect::<Vec<_>>(),
+                vec!["host-b", "host-a"]
+            );
+            assert_eq!(
+                inputs.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
+                vec![key_b.as_str(), key_a.as_str()]
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn multi_host_chat_routes_identical_session_ids_and_rejects_other_host_history(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    let (mut rx_a, _shutdown_a) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let (mut rx_b, _shutdown_b) = cx.update(|cx| install_test_host(cx, "host-b"));
+    let session = make_session("same-session", AgentKind::Claude, "Same", false);
+    cx.update(|cx| {
+        for host in ["host-a", "host-b"] {
+            MultibotView::apply_host_bridge_event_to_app(
+                host,
+                1,
+                UiBridgeEvent::Server(ServerEvent::Sessions {
+                    sessions: vec![session.clone()],
+                }),
+                &rt,
+                cx,
+            );
+        }
+    });
+    cx.run_until_parked();
+    while rx_a.try_recv().is_ok() {}
+    while rx_b.try_recv().is_ok() {}
+    for host in ["host-a", "host-b"] {
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |v, cx| {
+                let key = canonical_session_key(host, session.agent, &session.id);
+                v.open_session_key_with_tracking(&key, false, cx);
+                assert_eq!(v.selection.selected_session_host.as_deref(), Some(host));
+                assert_eq!(
+                    v.history.active_switch_token.as_ref().unwrap().key.host,
+                    host
+                );
+                v.send_or_queue_prompt(&session, "msg".into(), "hello".into());
+                assert!(v.interrupt_active_session(cx));
+            });
+        })
+        .unwrap();
+        let (rx, other) = if host == "host-a" {
+            (&mut rx_a, &mut rx_b)
+        } else {
+            (&mut rx_b, &mut rx_a)
+        };
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientRequest::ReadHistory { .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientRequest::WatchSession { .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientRequest::ListCommands { .. }
+        ));
+        assert!(
+            matches!(rx.try_recv().unwrap(), ClientRequest::SendPrompt { text, .. } if text == "hello")
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientRequest::InterruptSession { .. }
+        ));
+        assert!(other.try_recv().is_err());
+    }
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let message = ChatMessage {
+                id: "keep-b".into(),
+                role: MessageRole::Assistant,
+                text: "B".into(),
+                ..Default::default()
+            };
+            v.history.messages = vec![message.clone()];
+            v.handle_daemon_server_event_with_hint(
+                "host-a",
+                ServerEvent::History {
+                    session_id: session.id.clone(),
+                    messages: Vec::new(),
+                    todos: Vec::new(),
+                    oldest_offset: None,
+                    latest_offset: None,
+                    has_more: false,
+                    file_size: None,
+                    file_mtime_ms: None,
+                    probe_sha256: None,
+                },
+                false,
+                cx,
+            );
+            assert_eq!(v.history.messages, vec![message]);
+            MultibotView::disconnect_host_on_app("host-b", cx);
+            v.sync_from_shared_store(cx);
+            v.send_or_queue_prompt(&session, "offline".into(), "only for B".into());
+            assert!(
+                v.outbox.chat_outbox.entries.iter().any(|e| e.session_key
+                    == ChatOutbox::session_key("host-b", session.agent, &session.id))
+            );
+            assert_eq!(v.flush_outbox_for_host("host-a"), 0);
+            assert!(rx_a.try_recv().is_err());
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn multi_host_composer_options_follow_prompt_queue_and_spawn(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (mut rx_a, _shutdown_a) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let (mut rx_b, _shutdown_b) = cx.update(|cx| install_test_host(cx, "host-b"));
+    let session = make_session("same-session", AgentKind::Claude, "Same", false);
+    cx.update(|cx| {
+        let store = cx.global_mut::<SharedAppStore>();
+        for host in ["host-a", "host-b"] {
+            store.host_connections.get_mut(host).unwrap().sessions = vec![session.clone()];
+        }
+        store.rebuild_merged_sessions();
+        store.bump_revision();
+    });
+    let options_a = multibot_proto::SessionOptions {
+        model: Some("opus".into()),
+        effort: Some(multibot_proto::EffortLevel::High),
+        permission: Some(multibot_proto::PermissionLevel::Auto),
+    };
+    let options_b = multibot_proto::SessionOptions {
+        model: Some("sonnet".into()),
+        effort: Some(multibot_proto::EffortLevel::Low),
+        permission: Some(multibot_proto::PermissionLevel::Ask),
+    };
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            v.selection.selected_session = Some(session.clone());
+            for (host, options) in [("host-a", &options_a), ("host-b", &options_b)] {
+                let (rx, other) = if host == "host-a" {
+                    (&mut rx_a, &mut rx_b)
+                } else {
+                    (&mut rx_b, &mut rx_a)
+                };
+                v.selection.selected_session_host = Some(host.into());
+                let key = canonical_session_key(host, session.agent, &session.id);
+                v.chat_state.composer_options.insert(key, options.clone());
+                v.send_or_queue_prompt(&session, "send".into(), "hello".into());
+                assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { options: Some(ref o), .. }) if o == options));
+                assert!(v.steer_active_session("steer".into(), cx));
+                assert!(matches!(rx.try_recv(), Ok(ClientRequest::SteerSession { options: Some(ref o), .. }) if o == options));
+                assert!(v.spawn_new_session(session.agent, ".".into(), None, None, cx));
+                assert!(matches!(rx.try_recv(), Ok(ClientRequest::SpawnSession { options: Some(ref o), .. }) if o == options));
+                assert!(other.try_recv().is_err());
+            }
+            v.send_or_queue_prompt_on_host("host-a", &session, "delayed".into(), "uploaded".into());
+            assert!(rx_a.try_recv().is_err());
+            assert_eq!(v.outbox.chat_outbox.entries.last().unwrap().options.as_ref(), Some(&options_a));
+            for working in [true, false] {
+                let mut updated = session.clone();
+                updated.working = working;
+                let event = ServerEvent::SessionUpdated { session: updated };
+                MultibotView::apply_host_bridge_event_to_app("host-a", 1,
+                    UiBridgeEvent::Server(event.clone()), &v.runtime, cx);
+                v.handle_daemon_server_event_with_hint("host-a", event, false, cx);
+            }
+            assert!(matches!(rx_a.try_recv(), Ok(ClientRequest::SendPrompt { options: Some(ref o), .. }) if o == &options_a));
+            assert!(rx_b.try_recv().is_err());
+
+            v.selection.selected_session_host = Some("host-a".into());
+            let spawned = make_session("spawned", session.agent, "New", false);
+            v.handle_daemon_server_event_with_hint(
+                "host-a",
+                ServerEvent::SessionSpawned { session: spawned.clone() },
+                false,
+                cx,
+            );
+            assert_eq!(v.selection.pending_spawn_host.as_deref(), Some("host-b"));
+            assert_eq!(v.chat_state.pending_spawn_options, Some(options_b.clone()));
+            v.handle_daemon_server_event_with_hint(
+                "host-b",
+                ServerEvent::SessionSpawned { session: spawned.clone() },
+                false,
+                cx,
+            );
+            assert_eq!(v.selection.selected_session_host.as_deref(), Some("host-b"));
+            assert_eq!(v.composer_options_for(&spawned), Some(options_b.clone()));
+            assert!(!v.chat_state.composer_options.contains_key(
+                &canonical_session_key("host-a", spawned.agent, &spawned.id)
+            ));
+            assert!(v.chat_state.pending_spawn_options.is_none());
+            assert!(v.selection.pending_spawn_host.is_none());
+            while rx_b.try_recv().is_ok() {}
+
+            MultibotView::disconnect_host_on_app("host-b", cx);
+            v.sync_from_shared_store(cx);
+            v.send_or_queue_prompt(&spawned, "offline".into(), "queued".into());
+            assert_eq!(v.outbox.chat_outbox.entries.last().unwrap().options, Some(options_b));
+            assert_eq!(v.flush_outbox_for_host("host-a"), 0);
+            assert!(rx_a.try_recv().is_err());
+        });
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn multi_host_disconnect_preserves_other_host_and_rejects_stale_events(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    let (_rx_a, mut shutdown_a) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let (_rx_b, mut shutdown_b) = cx.update(|cx| install_test_host(cx, "host-b"));
+    cx.update(|cx| {
+        for host in ["host-a", "host-b"] {
+            MultibotView::apply_host_bridge_event_to_app(
+                host,
+                1,
+                UiBridgeEvent::Server(ServerEvent::Sessions {
+                    sessions: vec![make_session("same", AgentKind::Claude, host, false)],
+                }),
+                &rt,
+                cx,
+            );
+        }
+        MultibotView::disconnect_host_on_app("host-a", cx);
+        assert!(!MultibotView::apply_host_bridge_event_to_app(
+            "host-a",
+            1,
+            UiBridgeEvent::Server(ServerEvent::Sessions {
+                sessions: Vec::new()
+            }),
+            &rt,
+            cx
+        ));
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.connection_status, "1/2 hosts · 1 sessions");
+        assert_eq!(store.host_sessions.len(), 1);
+        assert_eq!(store.host_sessions[0].0, "host-b");
+        assert!(store.host_connections["host-a"].manually_disconnected);
+        assert!(store.host_connections["host-b"].connected);
+        assert!(store.host_connections["host-b"].daemon_tx.is_some());
+    });
+    assert!(matches!(
+        shutdown_a.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+    assert!(matches!(
+        shutdown_b.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+}
+
+#[gpui_kit::test]
+fn multi_host_connect_and_reconnect_replace_only_the_requested_host(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    let (_rx_a, mut shutdown_a) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let (_rx_b, mut shutdown_b) = cx.update(|cx| install_test_host(cx, "host-b"));
+    cx.update(|cx| {
+        let generation = MultibotView::connect_host_on_app(
+            rt.clone(),
+            "host-b".into(),
+            DaemonTarget::LocalBinary("/unused-in-headless-tests".into()),
+            false,
+            cx,
+        );
+        assert_eq!(generation, 2);
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.host_connections["host-a"].connection_gen, 1);
+        assert!(store.host_connections["host-a"].connected);
+        assert!(store.host_connections["host-a"].daemon_tx.is_some());
+        assert_eq!(store.connection_status, "1/2 hosts · 0 sessions");
+        assert!(!MultibotView::apply_host_bridge_event_to_app(
+            "host-b",
+            1,
+            UiBridgeEvent::Disconnected("stale".into()),
+            &rt,
+            cx
+        ));
+        let generation = MultibotView::connect_host_on_app(
+            rt.clone(),
+            "host-b".into(),
+            DaemonTarget::LocalBinary("/unused-in-headless-tests".into()),
+            false,
+            cx,
+        );
+        assert_eq!(generation, 3);
+        assert_eq!(
+            cx.global::<SharedAppStore>().host_connections["host-a"].connection_gen,
+            1
+        );
+    });
+    assert!(matches!(
+        shutdown_a.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        shutdown_b.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+}
+
+#[gpui_kit::test]
+fn multi_host_connections_live_until_last_window_closes(cx: &mut TestAppContext) {
+    let (handle1, view1) = open_test_view_with_entity(cx);
+    let (handle2, view2) = open_test_view_with_entity(cx);
+    let (_rx_a, mut shutdown_a) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let (_rx_b, mut shutdown_b) = cx.update(|cx| install_test_host(cx, "host-b"));
+    drop(view1);
+    cx.update_window(handle1, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.window_count, 1);
+        assert_eq!(store.host_connections.len(), 2);
+        assert!(
+            store
+                .host_connections
+                .values()
+                .all(|h| h.connected && h.daemon_tx.is_some())
+        );
+    });
+    assert!(matches!(
+        shutdown_a.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        shutdown_b.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(view2);
+    cx.update_window(handle2, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.window_count, 0);
+        assert!(store.host_connections.is_empty());
+        assert!(store.host_sessions.is_empty());
+        assert!(store.daemon_tx.is_none());
+    });
+    assert!(matches!(
+        shutdown_a.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+    assert!(matches!(
+        shutdown_b.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+}

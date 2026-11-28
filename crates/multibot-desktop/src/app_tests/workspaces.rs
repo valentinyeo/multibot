@@ -1,0 +1,506 @@
+use super::*;
+
+#[gpui_kit::test]
+fn workspace_header_palette_filters_all_favorites_and_named_workspace(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let mut first = make_session("first", AgentKind::Claude, "First", false);
+            first.updated_at_ms = 10;
+            let mut second = make_session("second", AgentKind::Codex, "Second", false);
+            second.updated_at_ms = 20;
+            v.connection.sessions = vec![first, second];
+            let workspace = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Work", None)
+                .unwrap();
+            let key = v.session_key_for(&v.connection.sessions[0]);
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace(&key, &workspace.id);
+            v.sidebar_state.workspace_store.toggle_favorite(&key);
+            v.open_session_with_tracking(v.connection.sessions[0].clone(), false, cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).sidebar_state.active_workspace_id,
+            multibot_core::workspaces::ALL_WORKSPACES_ID
+        );
+        assert!(window.try_find("session-0").is_some());
+        assert!(window.try_find("session-1").is_some());
+        assert!(window.try_find("workspace-menu").is_none());
+        window.click("workspace-switcher", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-menu").is_none());
+        assert!(window.try_find("workspace-new").is_none());
+        assert!(window.try_find("workspace-option-0").is_none());
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        let rows = view.read(cx).build_palette_rows("", now_unix_ms());
+        let names: Vec<_> = rows
+            .iter()
+            .map(|row| match row {
+                multibot_core::workspaces::PaletteRow::Workspace { name, .. } => name.as_str(),
+                other => panic!("workspace submenu contains {other:?}"),
+            })
+            .collect();
+        assert_eq!(&names[..3], &["All", "Frequent", "Favorites"]);
+        window.click("pal-ws-1", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).sidebar_state.active_workspace_view,
+            WorkspaceView::Frequent
+        );
+        assert!(window.try_find("session-0").is_some());
+        assert!(window.try_find("session-1").is_none());
+        window.click("workspace-switcher", cx);
+        window.render_frame(cx);
+        window.click("pal-ws-2", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).sidebar_state.active_workspace_view,
+            WorkspaceView::Favorites
+        );
+        assert!(window.try_find("workspace-menu").is_none());
+        assert!(window.try_find("session-0").is_some());
+        assert!(window.try_find("session-1").is_none());
+        window.click("workspace-switcher", cx);
+        window.render_frame(cx);
+        window.click("pal-ws-4", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .sidebar_state
+                .workspace_store
+                .workspace_by_id(&view.read(cx).sidebar_state.active_workspace_id)
+                .unwrap()
+                .name,
+            "Work"
+        );
+        assert_eq!(
+            view.read(cx).sidebar_state.active_workspace_view,
+            WorkspaceView::All
+        );
+        assert!(window.try_find("session-0").is_some());
+        assert!(window.try_find("session-1").is_none());
+        let workspace_id = view.read(cx).sidebar_state.active_workspace_id.clone();
+        window.press("alt-shift-2", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).sidebar_state.active_workspace_id,
+            workspace_id
+        );
+        assert_eq!(
+            view.read(cx).sidebar_state.active_workspace_view,
+            WorkspaceView::Frequent
+        );
+        assert!(window.try_find("session-0").is_some());
+        assert!(window.try_find("session-1").is_none());
+        window.click("workspace-switcher", cx);
+        window.render_frame(cx);
+        window.click("pal-ws-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("session-1").is_some());
+        window.click("workspace-switcher", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-menu").is_none());
+    })
+    .unwrap();
+}
+
+#[test]
+fn startup_backfill_restores_workspaces_after_session_view_history() {
+    let seq = APP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("multibot-backfill-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let source = r#"{"workspaces":[{"id":"work","name":"Work"}],"tabs":[{"host":"vps0","csid":"legacy-session-id","workspace":0}]}"#;
+    std::fs::write(root.join("session.json"), source).unwrap();
+    let mut store = WorkspaceStore::new();
+    store.record_session_view("vps0:claude:legacy-session-id", 123);
+    assert!(
+        store.session_meta["vps0:claude:legacy-session-id"]
+            .workspace_id
+            .is_none()
+    );
+    assert!(backfill_zigshel_workspaces(&mut store, &root));
+    assert_eq!(
+        store.session_meta["vps0:claude:legacy-session-id"]
+            .workspace_id
+            .as_deref(),
+        Some("work")
+    );
+    assert_eq!(
+        store.session_meta["vps0:claude:legacy-session-id"].last_used_ms,
+        123
+    );
+    let before = store.clone();
+    assert!(!backfill_zigshel_workspaces(&mut store, &root));
+    assert_eq!(store, before);
+    assert_eq!(
+        std::fs::read_to_string(root.join("session.json")).unwrap(),
+        source
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[gpui_kit::test]
+fn session_lists_reconcile_imported_keys_in_app_and_view_paths(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = "c0a80101-1234-4567-89ab-0123456789ab";
+            let live = format!("vps hetzner:codex:{sid}");
+            for app_scoped in [false, true] {
+                let mut store = WorkspaceStore::new();
+                let ws = store.create_workspace("Work", None).unwrap();
+                let imported = format!("vps0:claude:{sid}");
+                store.assign_session_workspace(&imported, &ws.id);
+                store.favorites.insert(imported);
+                store.record_session_view(&live, 123);
+                v.sidebar_state.workspace_store = store;
+                v.connection.connected_host = Some("VPS Hetzner".into());
+                v.sync_workspace_to_shared(cx);
+                v.sync_sessions_to_shared(cx);
+                let event = UiBridgeEvent::Server(ServerEvent::Sessions {
+                    sessions: vec![make_session(sid, AgentKind::Codex, "Live", false)],
+                });
+                if app_scoped {
+                    let connection_gen = cx.global::<SharedAppStore>().connection_gen;
+                    assert!(MultibotView::apply_daemon_bridge_event_to_app(
+                        connection_gen,
+                        event,
+                        &v.runtime,
+                        cx
+                    ));
+                    v.sync_from_shared_store(cx);
+                } else {
+                    v.handle_bridge_event(event, cx);
+                }
+                assert_eq!(
+                    v.sidebar_state.workspace_store.session_meta[&live]
+                        .workspace_id
+                        .as_deref(),
+                    Some(ws.id.as_str())
+                );
+                assert!(v.sidebar_state.workspace_store.is_favorite(&live));
+                let shared = &cx.global::<SharedAppStore>().workspace_store;
+                assert_eq!(
+                    shared.session_meta[&live].workspace_id.as_deref(),
+                    Some(ws.id.as_str())
+                );
+                assert!(shared.is_favorite(&live));
+            }
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn server_workspace_hint_lands_in_app_and_view_paths_and_keeps_manual_moves(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = "e2f2f8d3-b2de-4c17-9727-d3beef065f6d";
+            let mut summary = make_session(sid, AgentKind::Claude, "HT Product Lead", false);
+            summary.workspace = Some("HT Product".into());
+            v.connection.connected_host = Some("VPS Hetzner".into());
+            for app_scoped in [false, true] {
+                // Fresh store per path so the second iteration starts unassigned.
+                v.sidebar_state.workspace_store = WorkspaceStore::new();
+                v.sync_workspace_to_shared(cx);
+                let event = UiBridgeEvent::Server(ServerEvent::Sessions {
+                    sessions: vec![summary.clone()],
+                });
+                if app_scoped {
+                    let connection_gen = cx.global::<SharedAppStore>().connection_gen;
+                    assert!(MultibotView::apply_daemon_bridge_event_to_app(
+                        connection_gen,
+                        event,
+                        &v.runtime,
+                        cx
+                    ));
+                    v.sync_from_shared_store(cx);
+                } else {
+                    v.handle_bridge_event(event, cx);
+                }
+
+                let key = canonical_session_key("VPS Hetzner", AgentKind::Claude, sid);
+                let place = |store: &WorkspaceStore| {
+                    let ws_id = store.session_meta[&key].workspace_id.clone().unwrap();
+                    store.workspace_by_id(&ws_id).unwrap().name.clone()
+                };
+                assert_eq!(place(&v.sidebar_state.workspace_store), "HT Product");
+                assert_eq!(
+                    place(&cx.global::<SharedAppStore>().workspace_store),
+                    "HT Product"
+                );
+
+                // The user moves the session somewhere else; the next refresh must
+                // not drag it back to the server's workspace.
+                let mine = v
+                    .sidebar_state
+                    .workspace_store
+                    .create_workspace("Mine", None)
+                    .unwrap();
+                v.sidebar_state
+                    .workspace_store
+                    .assign_session_workspace(&key, &mine.id);
+                v.sync_workspace_to_shared(cx);
+                let event = UiBridgeEvent::Server(ServerEvent::Sessions {
+                    sessions: vec![summary.clone()],
+                });
+                if app_scoped {
+                    let connection_gen = cx.global::<SharedAppStore>().connection_gen;
+                    assert!(MultibotView::apply_daemon_bridge_event_to_app(
+                        connection_gen,
+                        event,
+                        &v.runtime,
+                        cx
+                    ));
+                    v.sync_from_shared_store(cx);
+                } else {
+                    v.handle_bridge_event(event, cx);
+                }
+                assert_eq!(place(&v.sidebar_state.workspace_store), "Mine");
+            }
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn manual_import_reconciles_already_loaded_sessions(cx: &mut TestAppContext) {
+    let seq = APP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root =
+        std::env::temp_dir().join(format!("multibot-live-import-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let source = r#"{"workspaces":[{"id":"work","name":"Work"}],"tabs":[{"host":"remote-1","csid":"c0a80101-1234-4567-89ab-0123456789ab","workspace":0,"favorite":true,"pinned_top":true}]}"#;
+    std::fs::write(root.join("session.json"), source).unwrap();
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _window, cx| {
+        view.update(cx, |v, cx| {
+            let sid = "c0a80101-1234-4567-89ab-0123456789ab";
+            let live = format!("vps hetzner:codex:{sid}");
+            v.connection.connected_host = Some("VPS Hetzner".into());
+            v.connection.sessions = vec![make_session(sid, AgentKind::Codex, "Live", false)];
+            v.sidebar_state
+                .workspace_store
+                .record_session_view(&live, 123);
+            v.import_from_zigshel_dir(Some(&root), cx);
+            let store = &v.sidebar_state.workspace_store;
+            assert_eq!(
+                store.session_meta[&live].workspace_id.as_deref(),
+                Some("work")
+            );
+            assert!(store.session_meta[&live].pinned);
+            assert!(store.is_favorite(&live));
+            assert_eq!(cx.global::<SharedAppStore>().workspace_store, *store);
+        });
+    })
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("session.json")).unwrap(),
+        source
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_shows_build_version_and_imports_zigshel_bundle_readonly(cx: &mut TestAppContext) {
+    let seq = APP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "multibot-desktop-zigshel-test-{}-{seq}",
+        std::process::id()
+    ));
+    let ssh_dir = root.join("ssh-key");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    std::fs::write(
+        ssh_dir.join("config"),
+        "Host vps1\n  HostName 10.9.0.1\n  User ubuntu\n  IdentityFile id_ed25519\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("session.json"),
+        r#"{"workspaces":[{"id":"work","name":"Work"}],"tabs":[{"host":"vps1","csid":"s1","favorite":true},{"host":"vps1","csid":"s2","name":"Ordinary session"}]}"#,
+    )
+    .unwrap();
+
+    let before_hosts = std::fs::read(ssh_dir.join("config")).unwrap();
+    let before_workspaces = std::fs::read(root.join("session.json")).unwrap();
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-,", cx);
+        window.render_frame(cx);
+        window.click("settings-tab-updates", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-version-label").is_some());
+        assert!(window.try_find("settings-check-updates-btn").is_some());
+
+        view.update(cx, |v, cx| {
+            v.import_from_zigshel_dir(Some(&root), cx);
+        });
+        let v = view.read(cx);
+        assert_eq!(v.settings.ssh_hosts.len(), 1);
+        assert_eq!(
+            v.settings.ssh_hosts[0].identity_file.as_deref(),
+            Some(ssh_dir.join("id_ed25519").to_string_lossy().as_ref())
+        );
+        assert!(
+            v.sidebar_state
+                .workspace_store
+                .workspaces
+                .iter()
+                .any(|w| w.name == "Work")
+        );
+        assert!(
+            v.sidebar_state
+                .workspace_store
+                .is_favorite("vps1:claude:s1")
+        );
+        assert_eq!(
+            v.sidebar_state.workspace_store.session_meta["vps1:claude:s2"]
+                .workspace_id.as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            v.notice.as_deref(),
+            Some("Imported 1 host(s), 1 workspace(s), 2 session assignment(s), and 1 favorite(s) from ZigShell (read-only).")
+        );
+    })
+    .unwrap();
+
+    assert_eq!(std::fs::read(ssh_dir.join("config")).unwrap(), before_hosts);
+    assert_eq!(
+        std::fs::read(root.join("session.json")).unwrap(),
+        before_workspaces
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui_kit::test]
+fn multi_window_workspace_create_waiting_and_unread_only_stay_synced(cx: &mut TestAppContext) {
+    let (handle1, view1) = open_test_view_with_entity(cx);
+    let (handle2, view2) = open_test_view_with_entity(cx);
+    let mut sess = make_session("mw-ws-1", AgentKind::Claude, "MultiWin Session", false);
+    sess.needs_attention = true;
+    sess.last_assistant_id = Some("a-unread-1".into());
+    sess.last_assistant_ms = Some(20_000);
+
+    cx.update_window(handle1, |_, window, cx| {
+        view1.update(cx, |v, cx| {
+            v.connection.sessions = vec![sess.clone()];
+            v.selection.selected_session = Some(sess.clone());
+            v.sync_sessions_to_shared(cx);
+            v.sync_workspace_to_shared(cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        // Create Workspace 2 through the main palette in Window 1
+        window.press("ctrl-k", cx);
+        window.input("New workspace", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view1
+                .read(cx)
+                .sidebar_state
+                .workspace_store
+                .workspaces
+                .len(),
+            2
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Window 2 MUST see Workspace 2 immediately AND toggling favorite in Window 2 must NOT wipe it!
+    let key = cx
+        .update_window(handle2, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                view2
+                    .read(cx)
+                    .sidebar_state
+                    .workspace_store
+                    .workspaces
+                    .len(),
+                2,
+                "Window 2 must receive Workspace 2 created via the palette in Window 1"
+            );
+            let key = view2.read(cx).session_key_for(&sess);
+            view2.update(cx, |v, cx| {
+                v.selection.selected_session = Some(sess.clone());
+                v.toggle_active_favorite(cx);
+            });
+            window.render_frame(cx);
+            key
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Window 1 retains Workspace 2 AND sees Window 2's favorite!
+    cx.update_window(handle1, |_, window, cx| {
+        window.render_frame(cx);
+        let v1 = view1.read(cx);
+        assert_eq!(
+            v1.sidebar_state.workspace_store.workspaces.len(),
+            2,
+            "Window 2 favorite sync must NOT overwrite Window 1's Workspace 2"
+        );
+        assert!(v1.sidebar_state.workspace_store.is_favorite(&key));
+
+        // Clicking Recents in Window 1 must not collapse it.
+        window.click("sidebar-recents-header", cx);
+        window.render_frame(cx);
+
+        // Switch Window 1 to Inbox (All split), toggle unread_only via Ctrl+Shift+U (the pill is
+        // gone in minimal Inbox), and mark the session Waiting via 'e'
+        view1.update(cx, |v, cx| {
+            v.main_surface = MainSurface::Inbox;
+            v.inbox_state.select_all_split();
+            v.focus_inbox(window, cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("ctrl-shift-u", cx);
+        window.render_frame(cx);
+        assert!(view1.read(cx).sidebar_state.unread_only);
+        view1.update(cx, |v, cx| {
+            v.focus_inbox(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("e", cx);
+        window.render_frame(cx);
+        assert!(
+            view1
+                .read(cx)
+                .sidebar_state
+                .workspace_store
+                .waiting_sessions
+                .contains_key(&key)
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Window 2 keeps Recents open and sees unread_only and waiting_sessions.
+    cx.update_window(handle2, |_, window, cx| {
+        window.render_frame(cx);
+        let v2 = view2.read(cx);
+        assert!(!v2.sidebar_state.recents_collapsed);
+        assert!(v2.sidebar_state.unread_only);
+        assert!(
+            v2.sidebar_state
+                .workspace_store
+                .waiting_sessions
+                .contains_key(&key)
+        );
+    })
+    .unwrap();
+}

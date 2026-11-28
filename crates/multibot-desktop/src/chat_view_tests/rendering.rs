@@ -1,0 +1,842 @@
+use super::*;
+// ------------------------------------------------------------------------
+// Pure Unit Tests
+// ------------------------------------------------------------------------
+
+#[test]
+fn extract_latest_code_block_strips_backtick_and_tilde_fences_and_preserves_blank_lines() {
+    let msgs = vec![
+        ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            text: "Here is rust:\n```rust\nfn a() {\n\n    println!(\"hi\");\n}\n```\n".into(),
+            ..Default::default()
+        },
+        ChatMessage {
+            id: "m2".into(),
+            role: MessageRole::Assistant,
+            text:
+                "And python:\n~~~python\ndef f():\n\n    return 1\n~~~\nAnd empty:\n```\n   \n```"
+                    .into(),
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        extract_latest_code_block(&msgs).as_deref(),
+        Some("def f():\n\n    return 1")
+    );
+
+    let no_code = vec![ChatMessage {
+        id: "m3".into(),
+        role: MessageRole::Assistant,
+        text: "Plain prose only.".into(),
+        ..Default::default()
+    }];
+    assert_eq!(extract_latest_code_block(&no_code), None);
+}
+
+#[test]
+fn copy_latest_code_block_chord_rejects_altgr_ctrl_alt() {
+    assert!(is_copy_latest_code_block_modifiers(
+        true, true, false, false, "d"
+    ));
+    assert!(is_copy_latest_code_block_modifiers(
+        true, true, false, false, "D"
+    ));
+    assert!(!is_copy_latest_code_block_modifiers(
+        true, true, true, false, "d"
+    ));
+    assert!(!is_copy_latest_code_block_modifiers(
+        true, false, true, false, "d"
+    ));
+    assert!(!is_copy_latest_code_block_modifiers(
+        true, false, false, false, "d"
+    ));
+    assert!(!is_copy_latest_code_block_modifiers(
+        true, true, false, true, "d"
+    ));
+}
+
+#[test]
+fn diff_classification_and_fold_expand_counts() {
+    assert_eq!(classify_diff_line("+added"), DiffLineKind::Added);
+    assert_eq!(classify_diff_line("+++ b/file"), DiffLineKind::Context);
+    assert_eq!(classify_diff_line("-removed"), DiffLineKind::Removed);
+    assert_eq!(classify_diff_line("--- a/file"), DiffLineKind::Context);
+    assert_eq!(classify_diff_line(" context"), DiffLineKind::Context);
+
+    let diff = DiffBlock {
+        path: Some("src/lib.rs".into()),
+        added: 25,
+        removed: 25,
+        lines: (0..50).map(|i| format!("+line {i}")).collect(),
+        truncated_lines: 12,
+    };
+    let (folded, folded_rem) = visible_diff_slice(&diff, false);
+    assert_eq!(folded.len(), DIFF_FOLDED_ROWS);
+    assert_eq!(folded_rem, 50 - 6 + 12);
+
+    let (expanded, expanded_rem) = visible_diff_slice(&diff, true);
+    assert_eq!(expanded.len(), DIFF_EXPANDED_ROWS);
+    assert_eq!(expanded_rem, 50 - 40 + 12);
+}
+
+#[test]
+fn effective_todos_prefers_latest_message_todos_and_counts_done() {
+    let msgs = vec![
+        ChatMessage {
+            id: "m1".into(),
+            todos: vec![TodoItem {
+                content: "old".into(),
+                status: TodoStatus::Pending,
+            }],
+            ..Default::default()
+        },
+        ChatMessage {
+            id: "m2".into(),
+            todos: vec![
+                TodoItem {
+                    content: "a".into(),
+                    status: TodoStatus::Completed,
+                },
+                TodoItem {
+                    content: "b".into(),
+                    status: TodoStatus::InProgress,
+                },
+                TodoItem {
+                    content: "c".into(),
+                    status: TodoStatus::Completed,
+                },
+            ],
+            ..Default::default()
+        },
+    ];
+    let (todos, done, total) = effective_todos(&msgs, None, None);
+    assert_eq!(todos.len(), 3);
+    assert_eq!(done, 2);
+    assert_eq!(total, 3);
+}
+
+#[test]
+fn font_zoom_clamps_10_to_28_and_resets_to_14() {
+    let mut st = ChatViewState::default();
+    assert_eq!(st.font_size_pt, 14);
+    assert_eq!(st.zoom_font(100), 28);
+    assert_eq!(st.zoom_font(-100), 10);
+    assert_eq!(st.reset_font(), 14);
+}
+
+#[gpui_kit::test]
+fn tool_calls_are_absent_until_ctrl_k_reveals_expandable_clusters(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "cluster-chat".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            });
+            let tool = |id: &str| MessageBlock::ToolUse {
+                call_id: id.into(),
+                name: "exec".into(),
+                summary: "Run command".into(),
+                detail: "secret tool details".into(),
+                status: ToolStatus::Completed,
+                diff: None,
+                output: None,
+            };
+            v.history.messages = vec![
+                ChatMessage {
+                    id: "mixed".into(),
+                    role: MessageRole::Assistant,
+                    blocks: vec![
+                        tool("c1"),
+                        MessageBlock::Text {
+                            text: "Answer stays visible".into(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "tool-only".into(),
+                    role: MessageRole::Assistant,
+                    blocks: vec![tool("c2"), MessageBlock::Text { text: "".into() }],
+                    ..Default::default()
+                },
+            ];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("msg-bubble-0").is_some());
+        assert!(window.try_find("msg-bubble-1").is_none());
+        for i in 0..2 {
+            assert!(window.try_find(format!("tool-cluster-{i}")).is_none());
+            assert!(window.try_find(format!("tool-row-{i}-0")).is_none());
+        }
+        for show in [true, false, true] {
+            window.press("ctrl-k", cx);
+            window.render_frame(cx);
+            view.update(cx, |v, cx| {
+                v.inputs
+                    .palette_input
+                    .update(cx, |input, cx| input.set_value("tool calls", window, cx));
+            });
+            window.render_frame(cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+            assert_eq!(window.try_find("tool-cluster-0").is_some(), show);
+            assert_eq!(window.try_find("msg-bubble-1").is_some(), show);
+            assert!(window.try_find("tool-row-0-0").is_none());
+            if show {
+                assert_eq!(window.find("tool-cluster-0").expanded(), Some(false));
+                window.click("tool-cluster-0", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("tool-row-0-0").expanded(), Some(false));
+                window.click("tool-row-0-0", cx);
+                window.render_frame(cx);
+                assert_eq!(window.find("tool-row-0-0").expanded(), Some(true));
+            }
+        }
+        view.update(cx, |v, cx| {
+            v.selection.selected_session.as_mut().unwrap().id = "other-chat".into();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("tool-cluster-0").is_none());
+        assert!(window.try_find("tool-row-0-0").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn chat_urls_open_on_regular_click_and_reject_unsafe_schemes(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        crate::external_url::take_opened_urls();
+        for role in [MessageRole::Assistant, MessageRole::User] {
+            for with_blocks in [false, true] {
+                for (text, expected) in [
+                    (
+                        "[Browser](https://example.com/a?x=1&y=2)",
+                        Some("https://example.com/a?x=1&y=2"),
+                    ),
+                    (
+                        "https://example.com/a_(b)).,;",
+                        Some("https://example.com/a_(b)"),
+                    ),
+                    ("http://example.com/path.", Some("http://example.com/path")),
+                    ("[Unsafe](javascript:alert%281%29)", None),
+                    ("[Local](file:///etc/passwd)", None),
+                ] {
+                    view.update(cx, |v, cx| {
+                        v.history.messages = vec![ChatMessage {
+                            id: format!("url-{role:?}-{with_blocks}-{text}"),
+                            role,
+                            text: text.into(),
+                            blocks: if with_blocks {
+                                vec![MessageBlock::Text { text: text.into() }]
+                            } else {
+                                vec![]
+                            },
+                            ..Default::default()
+                        }];
+                        cx.notify();
+                    });
+                    window.render_frame(cx);
+                    if expected.is_some() {
+                        window.click_with_options(
+                            "msg-bubble-0",
+                            gpui_kit::test::ClickOptions::new()
+                                .with_offset(gpui_kit::point(px(24.0), px(20.0)))
+                                .with_button(MouseButton::Right),
+                            cx,
+                        );
+                        assert!(crate::external_url::take_opened_urls().is_empty());
+                        window.press("escape", cx);
+                        let bounds = window.find("msg-bubble-0").bounds();
+                        let from = bounds.origin + gpui_kit::point(px(24.0), px(20.0));
+                        window.drag(from, from + gpui_kit::point(px(30.0), px(0.0)), cx);
+                        assert!(
+                            crate::external_url::take_opened_urls().is_empty(),
+                            "dragging selects without opening"
+                        );
+                        window.press("escape", cx);
+                    }
+                    window.click_at("msg-bubble-0", gpui_kit::point(px(24.0), px(20.0)), cx);
+                    assert_eq!(
+                        crate::external_url::take_opened_urls(),
+                        expected.into_iter().collect::<Vec<_>>(),
+                        "{role:?}, blocks={with_blocks}, {text}"
+                    );
+                }
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn renders_rich_chat_blocks_and_toggles_tools_diff_and_todo_drawer(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "sess-rich".into(),
+                agent: AgentKind::Claude,
+                title: "Rich Chat Test".into(),
+                working: true,
+                todos_done: 1,
+                todos_total: 2,
+                ..Default::default()
+            });
+            let react_wire =
+                format_reaction_message(ReactionEmoji::Heart, "a1", "Implementing rich chat")
+                    .unwrap();
+            v.history.messages = vec![
+                ChatMessage {
+                    id: "a1".into(),
+                    role: MessageRole::Assistant,
+                    text: "Implementing rich chat".into(),
+                    blocks: vec![
+                        MessageBlock::Text {
+                            text: "Implementing rich chat\n```rust\nfn answer() -> u32 { 42 }\n```"
+                                .into(),
+                        },
+                        MessageBlock::ToolUse {
+                            call_id: "call-1".into(),
+                            name: "Edit".into(),
+                            summary: "Edited chat_view.rs".into(),
+                            detail: "applied patch".into(),
+                            status: ToolStatus::Completed,
+                            diff: Some(DiffBlock {
+                                path: Some("src/chat_view.rs".into()),
+                                added: 8,
+                                removed: 2,
+                                lines: (0..10).map(|i| format!("+added line {i}")).collect(),
+                                truncated_lines: 0,
+                            }),
+                            output: Some("done".into()),
+                        },
+                    ],
+                    todos: vec![
+                        TodoItem {
+                            content: "Step 1".into(),
+                            status: TodoStatus::Completed,
+                        },
+                        TodoItem {
+                            content: "Step 2".into(),
+                            status: TodoStatus::InProgress,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "u_react".into(),
+                    role: MessageRole::User,
+                    text: react_wire,
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "u_fail".into(),
+                    role: MessageRole::User,
+                    text: "Failed message".into(),
+                    ..Default::default()
+                },
+            ];
+            v.record_send_failure(
+                "u_fail".into(),
+                "Failed message".into(),
+                "Offline".into(),
+                cx,
+            );
+        });
+
+        window.render_frame(cx);
+        assert!(window.try_find("chat-busy-dots").is_some());
+        assert!(window.try_find("chat-todo-pill").is_some());
+        assert!(window.try_find("chat-todo-drawer").is_none());
+        assert!(window.try_find("retry-send-2").is_some());
+
+        // Open todo drawer
+        window.click("chat-todo-pill", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("chat-todo-drawer").is_some());
+
+        assert!(window.try_find("tool-cluster-0").is_none());
+        view.update(cx, |v, cx| {
+            assert!(v.toggle_all_tool_steps(cx));
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("tool-cluster-0").is_some());
+        assert!(window.try_find("tool-row-0-1").is_none());
+        window.click("tool-cluster-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("tool-row-0-1").is_some());
+
+        // Expand tool row -> diff toggle appears -> expand diff
+        window.click("tool-row-0-1", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("diff-toggle-0-1").is_some());
+        window.click("diff-toggle-0-1", cx);
+        window.render_frame(cx);
+
+        // Fold all tool steps
+        view.update(cx, |v, cx| {
+            assert!(!v.toggle_all_tool_steps(cx));
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("diff-toggle-0-1").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn empty_chat_has_uniform_floating_chrome_without_welcome_or_inbox_dot(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "empty-chrome".into(),
+                title: "Empty chat".into(),
+                agent: AgentKind::Claude,
+                last_assistant_id: Some("unread".into()),
+                last_assistant_ms: Some(now_unix_ms()),
+                ..Default::default()
+            };
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session);
+            v.set_sidebar_mode_synced(multibot_core::SidebarMode::Open, cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        for id in [
+            "toggle-inbox",
+            "chat-menu",
+            "attach-file-btn",
+            "composer-voice",
+            "send-prompt",
+        ] {
+            assert_eq!(
+                window.find(id).bounds().size,
+                gpui_kit::size(px(32.0), px(32.0)),
+                "{id}"
+            );
+        }
+        let text = gpui_kit::base::test_support::texts(window);
+        assert!(
+            !text
+                .iter()
+                .any(|t| t.text().contains("Obsidian Dark GPUI Shell"))
+        );
+        assert!(!text.iter().any(|t| t.path().contains(&"welcome-md".into())));
+        assert!(window.try_find("msg-bubble-0").is_none());
+        assert!(window.try_find("chat-busy-dots").is_none());
+        let inbox = window.find("toggle-inbox").bounds();
+        let menu = window.find("chat-menu").bounds();
+        assert_eq!(menu.left() - inbox.right(), px(6.0));
+        assert!(!window.painted_quads().iter().any(|q| {
+            q.bounds.size == gpui_kit::size(px(5.0), px(5.0)).scale(window.scale_factor())
+                && q.background == gpui_kit::Background::from(theme::accent_blue())
+        }));
+        let panel = window.find("chat-panel-root").bounds();
+        let scroll = view.read(cx).chat_state.scroll_handle.bounds();
+        assert_eq!(
+            scroll.top(),
+            window.find("chat-top-overlay").bounds().bottom()
+        );
+        assert_eq!(
+            scroll.bottom(),
+            window.find("chat-composer-overlay").bounds().bottom()
+        );
+        let title = window.find("header-title-pill").bounds();
+        assert!((f32::from(title.center().x - panel.center().x)).abs() <= 1.0);
+        for id in ["workspace-switcher", "toggle-inbox", "chat-menu"] {
+            let bounds = window.find(id).bounds();
+            assert!(
+                (f32::from(bounds.center().y - title.center().y)).abs() <= 1.0,
+                "{id}"
+            );
+        }
+        let composer = window.find("chat-composer-pill").bounds();
+        let attach = window.find("attach-file-btn").bounds();
+        let send = window.find("send-prompt").bounds();
+        assert_eq!(
+            attach.left() - composer.left(),
+            composer.right() - send.right()
+        );
+        for id in ["attach-file-btn", "composer-voice", "send-prompt"] {
+            assert_eq!(
+                window.find(id).bounds().center().y,
+                composer.center().y,
+                "{id}"
+            );
+        }
+        for id in ["chat-top-overlay", "chat-composer-overlay"] {
+            let bounds = window.find(id).bounds().scale(window.scale_factor());
+            assert!(
+                !window.painted_quads().iter().any(|q| q.bounds == bounds),
+                "{id} must have no painted background"
+            );
+        }
+        let sidebar = window.find("sidebar-open").bounds();
+        let sessions = window.find("sessions-scroll").bounds();
+        assert_eq!(sidebar.top(), sessions.top());
+        assert_eq!(sidebar.bottom(), sessions.bottom());
+        let version = window.find("gpu-status-card").bounds();
+        assert_eq!(version.size.height, px(26.0));
+        assert!(version.size.width < sidebar.size.width / 2.0);
+        view.update(cx, |v, cx| {
+            v.selection.selected_session.as_mut().unwrap().working = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("chat-busy-dots").visible());
+        assert_eq!(
+            window.find("stop-agent").bounds().size,
+            gpui_kit::size(px(32.0), px(32.0))
+        );
+        view.update(cx, |v, cx| {
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("First line\nSecond line\nThird line", window, cx);
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let composer = window.find("chat-composer-pill").bounds();
+        for id in [
+            "attach-file-btn",
+            "composer-voice",
+            "stop-agent",
+            "send-prompt",
+        ] {
+            assert_eq!(
+                window.find(id).bounds().center().y,
+                composer.center().y,
+                "{id}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn chat_companion_overlays_match_the_column_width(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    for (width, fullscreen) in [(1080.0, false), (1440.0, false), (1440.0, true)] {
+        cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(900.0)));
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.settings.shell_fullscreen = fullscreen;
+                v.set_sidebar_mode_synced(multibot_core::SidebarMode::Hidden, cx);
+                let session = SessionSummary {
+                    id: "gridlines-overlays".into(),
+                    title: "Chat overlays".into(),
+                    agent: AgentKind::Claude,
+                    ..Default::default()
+                };
+                v.connection.sessions = vec![session.clone()];
+                v.selection.selected_session = Some(session);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let composer = window.find("chat-composer-pill").bounds();
+            let column_width = if fullscreen {
+                window.find("chat-panel-root").bounds().size.width
+            } else {
+                assert_eq!(composer.size.width, px(960.0));
+                px(960.0)
+            };
+            for (chord, id) in [
+                ("/", "slash-picker"),
+                ("@", "mention-picker"),
+                ("ctrl-f", "chat-find-bar-container"),
+            ] {
+                view.update(cx, |v, cx| {
+                    v.inputs.prompt_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.focus(window, cx);
+                    });
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                window.press(chord, cx);
+                window.render_frame(cx);
+                let overlay = window.find(id);
+                assert!(overlay.visible(), "{id}");
+                let bounds = overlay.bounds();
+                assert_eq!(bounds.size.width, column_width, "{id}");
+                assert_eq!(bounds.center().x, composer.center().x, "{id}");
+                if fullscreen {
+                    assert!(bounds.size.width > px(960.0), "{id}");
+                } else {
+                    assert_eq!(bounds.left(), composer.left(), "{id}");
+                    assert_eq!(bounds.right(), composer.right(), "{id}");
+                }
+                window.press("escape", cx);
+                window.render_frame(cx);
+            }
+            view.update(cx, |v, cx| {
+                v.selection.selected_session.as_mut().unwrap().agent = AgentKind::Shell;
+                v.chat_state.find_open = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let shell = window.find("server-shell-panel").bounds();
+            let find = window.find("chat-find-bar-container").bounds();
+            assert_eq!(find.size.width, shell.size.width);
+            assert_eq!(find.center().x, shell.center().x);
+            if !fullscreen {
+                assert_eq!(find.size.width, px(760.0));
+            }
+            view.update(cx, |v, cx| {
+                v.chat_state.find_open = false;
+                cx.notify();
+            });
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn chat_column_and_bubbles_keep_their_approved_widths(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    for (width, fullscreen) in [
+        (1440.0, false),
+        (1440.0, true),
+        (679.0, false),
+        (559.0, false),
+        (390.0, false),
+        (390.0, true),
+    ] {
+        cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(900.0)));
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.settings.shell_fullscreen = fullscreen;
+                v.set_sidebar_mode_synced(multibot_core::SidebarMode::Hidden, cx);
+                let session = SessionSummary {
+                    id: "gridlines-widths".into(),
+                    title: "Chat widths".into(),
+                    agent: AgentKind::Claude,
+                    ..Default::default()
+                };
+                v.chat_state.queued_prompts.insert(
+                    v.session_key_for(&session),
+                    vec![("queued".into(), "Queued message".into())],
+                );
+                v.selection.selected_session = Some(session);
+                v.history.messages = [
+                    (MessageRole::User, "Hi".to_string()),
+                    (MessageRole::Assistant, "Hello".to_string()),
+                    (
+                        MessageRole::User,
+                        "Long message that should wrap. ".repeat(20),
+                    ),
+                    (
+                        MessageRole::Assistant,
+                        "- List item that should wrap. ".repeat(20),
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (role, text))| ChatMessage {
+                    id: format!("width-{i}"),
+                    role,
+                    text,
+                    ..Default::default()
+                })
+                .collect();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let composer = window.find("chat-composer-pill").bounds();
+            let queue = window.find("queued-messages-bar").bounds();
+            assert_eq!(composer.size.width, queue.size.width);
+            assert_eq!(composer.center().x, queue.center().x);
+            if fullscreen && width > 960.0 {
+                assert!(composer.size.width > px(960.0));
+            } else if width > 960.0 {
+                assert_eq!(composer.size.width, px(960.0));
+            } else {
+                assert!(composer.size.width < px(width));
+            }
+            for (i, cap) in [(0, 560.0), (1, 680.0), (2, 560.0), (3, 680.0)] {
+                let bubble = window.find(format!("msg-bubble-{i}")).bounds();
+                assert!(bubble.size.width <= px(cap));
+                assert!(
+                    bubble.size.width <= composer.size.width + px(8.0),
+                    "bubble {i} must fit the column at width {width}: {bubble:?}, composer: {composer:?}"
+                );
+                if i < 2 {
+                    assert!(
+                        bubble.size.width < px(200.0),
+                        "short bubble must hug its text: {bubble:?}"
+                    );
+                }
+                if !fullscreen && width > 960.0 {
+                    if i % 2 == 0 {
+                        assert_eq!(bubble.right(), composer.right());
+                    } else {
+                        assert_eq!(bubble.left(), composer.left());
+                    }
+                }
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn standalone_chat_skill_and_code_tokens_use_rich_text_without_a_url(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        for role in [MessageRole::User, MessageRole::Assistant] {
+            for with_blocks in [false, true] {
+                for text in ["/foo_bar", "`inline_code`", "```rust\nlet x = 1;\n```"] {
+                    view.update(cx, |v, cx| {
+                        v.history.messages = vec![ChatMessage {
+                            id: format!("standalone-{role:?}-{with_blocks}-{text}"),
+                            role,
+                            text: text.into(),
+                            blocks: if with_blocks {
+                                vec![MessageBlock::Text { text: text.into() }]
+                            } else {
+                                vec![]
+                            },
+                            ..Default::default()
+                        }];
+                        cx.notify();
+                    });
+                    window.render_frame(cx);
+                    if text.starts_with('/') {
+                        assert!(window.find("chat-skill-0").visible());
+                    } else if text.starts_with("```") {
+                        window.click(format!("copy-code-0-{:016x}", fnv1a_64(b"let x = 1;")), cx);
+                        assert_eq!(
+                            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+                            Some("let x = 1;")
+                        );
+                    } else {
+                        let painted = gpui_kit::base::test_support::texts(window);
+                        assert!(painted.iter().any(|t| t.text() == "inline_code"));
+                        assert!(!painted.iter().any(|t| t.text().contains('`')));
+                    }
+                }
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn live_subworkers_expand_without_tools_and_stop_idle_animation(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let now = now_unix_ms();
+            v.selection.selected_session = Some(SessionSummary {
+                id: "owner-workers".into(),
+                subworkers: vec![
+                    multibot_proto::SubworkerInfo {
+                        pid: 101,
+                        label: "MBRU-117".into(),
+                        ticket: Some("MBRU-117".into()),
+                        cwd: Some("/repo/multibot-wt-w5-subworkers".into()),
+                        runtime: Some("codex".into()),
+                        model: Some("gpt-6.1-sol".into()),
+                        started_at_ms: Some(now - 185_000),
+                    },
+                    multibot_proto::SubworkerInfo {
+                        pid: 102,
+                        label: "MBRU-116".into(),
+                        started_at_ms: Some(now - 45_000),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            });
+            assert!(!v.is_active_chat_working());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("chat-live-activity").visible());
+        assert!(window.try_find("chat-busy-dots").is_none());
+        assert!(window.try_find("stop-agent").is_none());
+        assert!(window.find("chat-live-activity-chevron").visible());
+        assert!(window.try_find("chat-live-subworkers").is_none());
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Ready to chat · 2 workers running")
+        );
+        window.click("chat-live-activity", cx);
+        window.render_frame(cx);
+        assert!(window.find("chat-live-subworkers").visible());
+        assert!(
+            window.find("chat-live-activity-steps").bounds().bottom()
+                <= window.find("chat-live-activity").bounds().top()
+        );
+        let texts = gpui_kit::base::test_support::texts(window);
+        for expected in [
+            "Active workers",
+            "MBRU-117 · multibot-wt-w5-subworkers",
+            "codex · gpt-6.1-sol",
+            "3m",
+            "45s",
+        ] {
+            assert!(
+                texts.iter().any(|text| text.text() == expected),
+                "missing {expected}: {texts:?}"
+            );
+        }
+        view.update(cx, |v, cx| {
+            v.selection.selected_session.as_mut().unwrap().working = true;
+            v.history.messages = vec![ChatMessage {
+                role: MessageRole::Assistant,
+                blocks: vec![activity_tool(
+                    "read_file",
+                    "",
+                    "/repo/chat_view.rs",
+                    ToolStatus::Running,
+                )],
+                ..Default::default()
+            }];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Reading chat_view.rs · 2 workers")
+        );
+        assert!(window.find("tool-row-0-0").visible());
+        assert!(
+            window.find("chat-live-subworkers").bounds().bottom()
+                <= window.find("tool-row-0-0").bounds().top()
+        );
+        view.update(cx, |v, cx| {
+            v.selection.selected_session.as_mut().unwrap().working = false;
+            v.selection
+                .selected_session
+                .as_mut()
+                .unwrap()
+                .subworkers
+                .clear();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(!view.read(cx).is_active_chat_working());
+        assert!(window.try_find("chat-live-activity").is_none());
+        assert!(window.try_find("chat-live-subworkers").is_none());
+        assert!(view.read(cx).chat_state.busy_timer.is_none());
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(5));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.chat_state.busy_timer.is_none());
+        assert!(v.chat_state.busy_timer_key.is_none());
+        assert_eq!(v.chat_state.busy_tick_phase, 0);
+    });
+}

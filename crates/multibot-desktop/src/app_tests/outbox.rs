@@ -1,0 +1,791 @@
+use super::*;
+
+#[gpui_kit::test]
+fn dispatched_messages_survive_history_until_each_echo(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("optimistic", AgentKind::Claude, "Immediate", false);
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            while rx.try_recv().is_ok() {}
+            v.apply_pending_draft(window, cx);
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.set_value("ping", window, cx));
+            v.send_current_prompt(window, cx);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ClientRequest::SendPrompt { .. })
+            ));
+            assert_eq!(v.history.messages.len(), 1);
+            let first_id = v.history.messages[0].id.clone();
+            v.apply_history_append_event(ServerEvent::HistoryAppend {
+                session_id: session.id.clone(),
+                messages: vec![],
+                latest_offset: None,
+                working: Some(true),
+                todos: vec![],
+                probe_sha256: None,
+            });
+            assert_eq!(
+                v.history.messages.len(),
+                1,
+                "working event erased sent bubble"
+            );
+            let snapshot = |messages| ServerEvent::History {
+                session_id: session.id.clone(),
+                messages,
+                oldest_offset: Some(0),
+                latest_offset: Some(100),
+                has_more: false,
+                file_size: Some(100),
+                file_mtime_ms: None,
+                probe_sha256: None,
+                todos: vec![],
+            };
+            v.apply_history_event(snapshot(vec![]), false);
+            assert_eq!(
+                v.history.messages.len(),
+                1,
+                "stale snapshot erased sent bubble"
+            );
+            let other = make_session("other", AgentKind::Claude, "Other", false);
+            v.select_session(other, cx);
+            assert!(v.history.messages.is_empty());
+            v.select_session(session.clone(), cx);
+            assert_eq!(v.history.messages.len(), 1, "switch erased pending message");
+            // A second identical dispatch must not consume the first prompt's echo.
+            v.selection.selected_session.as_mut().unwrap().working = false;
+            v.outbox
+                .shared_chat_outbox
+                .lock()
+                .unwrap()
+                .outbox
+                .dispatching
+                .clear();
+            while rx.try_recv().is_ok() {}
+            v.apply_pending_draft(window, cx);
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.set_value("ping", window, cx));
+            v.send_current_prompt(window, cx);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ClientRequest::SendPrompt { .. })
+            ));
+            assert_eq!(v.history.messages.len(), 2);
+            assert_ne!(v.history.messages[1].id, first_id);
+            let echo = |id: &str| ChatMessage {
+                id: id.into(),
+                role: MessageRole::User,
+                text: " ping ".into(),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                v.apply_history_event(snapshot(vec![echo("server-1")]), false);
+                assert_eq!(v.history.messages.len(), 2);
+                assert!(v.history.messages[1].id.starts_with("local-msg-"));
+            }
+            v.apply_history_event(snapshot(vec![echo("server-1"), echo("server-2")]), false);
+            assert_eq!(v.history.messages.len(), 2);
+            assert!(
+                v.history
+                    .messages
+                    .iter()
+                    .all(|m| m.id.starts_with("server-"))
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.find("msg-bubble-1").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn force_sent_message_survives_quiet_interrupt_and_history(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("force-echo", AgentKind::Claude, "Force", false);
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            while rx.try_recv().is_ok() {}
+            v.apply_pending_draft(window, cx);
+            v.inputs.prompt_input.update(cx, |input, cx| input.set_value("original turn", window, cx));
+            v.send_current_prompt(window, cx);
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { .. })));
+            v.apply_pending_draft(window, cx);
+            v.inputs.prompt_input.update(cx, |input, cx| input.set_value("urgent", window, cx));
+            v.send_current_prompt(window, cx);
+            assert_eq!(v.history.messages.len(), 1, "queued prompt belongs only in tray");
+            let id = v.outbox.chat_outbox.entries[0].id.clone();
+            v.notice = Some("old notice".into());
+            v.force_send_queued_entry(&id, cx);
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::InterruptSession { .. })));
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "urgent"));
+            assert_eq!(v.history.messages.len(), 2);
+            assert_eq!(v.history.messages[1].text, "urgent");
+            assert!(v.notice.is_none());
+            for (ok, detail) in [(true, "sent SIGINT to pid 12345"),
+                (false, "no active hosted process for session"), (false, "process already exited")] {
+                v.handle_bridge_event(UiBridgeEvent::Server(ServerEvent::SessionInterrupted {
+                    session_id: session.id.clone(), ok, detail: detail.into(),
+                }), cx);
+                assert!(v.notice.is_none());
+                assert!(v.is_active_chat_working(), "an old interrupt acknowledgement must not end the newly sent prompt");
+            }
+            v.apply_history_append_event(ServerEvent::HistoryAppend {
+                session_id: session.id.clone(), messages: vec![], latest_offset: None,
+                working: Some(true), todos: vec![], probe_sha256: None,
+            });
+            assert_eq!(v.history.messages.len(), 2);
+            v.apply_history_append_event(ServerEvent::HistoryAppend {
+                session_id: session.id, messages: vec![ChatMessage {
+                    id: "urgent-server".into(), role: MessageRole::User,
+                    text: "urgent".into(), ..Default::default()
+                }], latest_offset: None, working: Some(true), todos: vec![], probe_sha256: None,
+            });
+            assert_eq!(v.history.messages.len(), 2);
+            assert_eq!(v.history.messages.iter().filter(|m| m.text == "urgent").count(), 1);
+        });
+        window.render_frame(cx);
+        assert!(window.find("msg-bubble-1").visible());
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn failed_send_retry_preserves_one_bubble_until_echo(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("retry-echo", AgentKind::Claude, "Retry", false);
+            v.connection.daemon_tx = Some(tx);
+            v.select_session(session.clone(), cx);
+            v.apply_pending_draft(window, cx);
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.set_value("retry me", window, cx));
+            v.send_current_prompt(window, cx);
+            let id = v.history.messages[0].id.clone();
+            v.record_send_failure(id.clone(), "retry me".into(), "offline".into(), cx);
+            let snapshot = |messages| ServerEvent::History {
+                session_id: session.id.clone(),
+                messages,
+                oldest_offset: None,
+                latest_offset: None,
+                has_more: false,
+                file_size: None,
+                file_mtime_ms: None,
+                probe_sha256: None,
+                todos: vec![],
+            };
+            v.apply_history_event(snapshot(vec![]), false);
+            assert_eq!(v.history.messages.len(), 1);
+            assert!(v.retry_failed_send(&id, cx));
+            v.apply_history_event(snapshot(vec![]), false);
+            assert_eq!(v.history.messages.len(), 1);
+            assert!(v.chat_state.failed_sends.is_empty());
+            v.apply_history_event(
+                snapshot(vec![ChatMessage {
+                    id: "retry-server".into(),
+                    role: MessageRole::User,
+                    text: "retry me".into(),
+                    ..Default::default()
+                }]),
+                false,
+            );
+            assert_eq!(v.history.messages.len(), 1);
+            assert_eq!(v.history.messages[0].id, "retry-server");
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn busy_composer_queues_fifo_once_for_every_chat_client(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    for agent in [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Antigravity,
+        AgentKind::Pi,
+        AgentKind::Cursor,
+    ] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        cx.update_window(handle, |_, window, cx| {
+            let mut session = make_session(agent.label(), agent, agent.label(), true);
+            view.update(cx, |v, cx| {
+                v.connection.daemon_tx = Some(tx);
+                v.connection.sessions = vec![session.clone()];
+                v.select_session(session.clone(), cx);
+            });
+            while rx.try_recv().is_ok() {}
+            for text in ["first follow-up", "second follow-up"] {
+                view.update(cx, |v, cx| {
+                    v.apply_pending_draft(window, cx);
+                    v.inputs.prompt_input.update(cx, |input, cx| {
+                        input.set_value(text, window, cx);
+                        input.focus(window, cx);
+                    });
+                });
+                window.render_frame(cx);
+                window.press("enter", cx);
+                window.render_frame(cx);
+                assert!(view.read(cx).inputs.prompt_input.read(cx).value().is_empty());
+                assert!(window.find("stop-agent").visible());
+                assert_eq!(window.find("send-prompt").label(), Some("Queue"));
+                let tray = window.find("queued-messages-bar").bounds();
+                assert!(tray.bottom() <= window.find("prompt-input").bounds().top());
+            }
+            assert!(rx.try_recv().is_err());
+            assert!(view.read(cx).history.messages.is_empty());
+            session.working = false;
+            for _ in 0..3 {
+                view.update(cx, |v, cx| v.handle_bridge_event(UiBridgeEvent::Server(
+                    ServerEvent::SessionUpdated { session: session.clone() }), cx));
+            }
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, agent: actual, .. })
+                if text == "first follow-up" && actual == agent));
+            assert_eq!(view.read(cx).history.messages.len(), 1);
+            assert_eq!(view.read(cx).history.messages[0].text, "first follow-up");
+            assert!(rx.try_recv().is_err(), "duplicate idle events must not drain the queue");
+            view.update(cx, |v, cx| {
+                v.handle_bridge_event(UiBridgeEvent::Server(ServerEvent::HistoryAppend {
+                    session_id: session.id.clone(), messages: vec![], latest_offset: None,
+                    working: Some(true), todos: vec![], probe_sha256: None,
+                }), cx);
+                for _ in 0..3 {
+                    v.handle_bridge_event(UiBridgeEvent::Server(ServerEvent::HistoryAppend {
+                        session_id: session.id.clone(), messages: vec![], latest_offset: None,
+                        working: Some(false), todos: vec![], probe_sha256: None,
+                    }), cx);
+                }
+            });
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "second follow-up"));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(view.read(cx).history.messages.len(), 2);
+            assert_eq!(view.read(cx).history.messages[1].text, "second follow-up");
+            window.render_frame(cx);
+            assert!(window.try_find("queued-messages-bar").is_none());
+        }).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn queued_message_edit_remove_and_force_send_are_clickable(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("queue-actions", AgentKind::Claude, "Queue actions", true);
+            v.connection.sessions = vec![session.clone()];
+            v.connection.daemon_tx = Some(tx);
+            v.select_session(session.clone(), cx);
+            v.send_or_queue_prompt(&session, "edit".into(), "edit this".into());
+            v.send_or_queue_prompt(&session, "remove".into(), "remove this".into());
+            v.send_or_queue_prompt(&session, "force".into(), "urgent steering".into());
+            v.send_or_queue_prompt(&session, "next".into(), "after forced turn".into());
+        });
+        while rx.try_recv().is_ok() {}
+        window.render_frame(cx);
+        for (id, label) in [
+            ("queue-send-0", "Send now"),
+            ("queue-edit-0", "Edit queued message"),
+            ("queue-remove-0", "Remove queued message"),
+        ] {
+            assert_eq!(window.find(id).label(), Some(label));
+            let bounds = window.find(id).bounds();
+            assert_eq!(bounds.size.width, px(24.0));
+            assert_eq!(bounds.size.height, px(24.0));
+            let id = gpui_kit::ElementId::from(id);
+            assert!(!gpui_kit::base::test_support::texts(window)
+                .iter().any(|text| text.path().contains(&id)));
+        }
+        window.click("queue-edit-0", cx);
+        assert_eq!(view.read(cx).inputs.prompt_input.read(cx).value().as_ref(), "edit this");
+        assert!(view.read(cx).inputs.prompt_input.read(cx).focus_handle(cx).is_focused(window));
+        window.render_frame(cx);
+        window.click("queue-remove-0", cx);
+        window.render_frame(cx);
+        let force_id = view.read(cx).outbox.chat_outbox.entries[0].id.clone();
+        window.click("queue-send-0", cx);
+        window.render_frame(cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::InterruptSession { session_id, agent: AgentKind::Claude }) if session_id == "queue-actions"));
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "urgent steering"));
+        assert_eq!(view.read(cx).outbox.shared_chat_outbox.lock().unwrap().outbox.entries.len(), 1);
+        view.update(cx, |v, cx| {
+            v.force_send_queued_entry(&force_id, cx);
+            assert_eq!(v.flush_outbox_for_current_host(), 0);
+        });
+        assert!(rx.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            for working in [false, false, true, false, false] {
+                let mut session = v.selection.selected_session.clone().unwrap();
+                session.working = working;
+                v.handle_bridge_event(UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }), cx);
+            }
+        });
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "after forced turn"));
+        assert!(rx.try_recv().is_err());
+        window.render_frame(cx);
+        assert!(window.try_find("queued-messages-bar").is_none());
+        view.update(cx, |v, _| {
+            let mut session = v.selection.selected_session.clone().unwrap();
+            session.working = true;
+            v.send_or_queue_prompt(&session, "edit-with-draft".into(), "queued edit".into());
+        });
+        window.render_frame(cx);
+        window.click("queue-edit-0", cx);
+        assert_eq!(view.read(cx).inputs.prompt_input.read(cx).value().as_ref(), "queued edit");
+        assert_eq!(view.read(cx).outbox.chat_outbox.entries[0].text, "edit this");
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn wave1_queue_bar_tracks_daemon_acknowledgements_and_offline_outbox(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![make_session("queued", AgentKind::Claude, "Queue", true)];
+            v.selection.selected_session = Some(v.connection.sessions[0].clone());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("queued-messages-bar").is_none());
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::PromptStatus {
+                    session_id: "queued".into(),
+                    message_id: "q-1".into(),
+                    status: "queued".into(),
+                    detail: String::new(),
+                },
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("queued-messages-bar").is_some());
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::PromptStatus {
+                    session_id: "queued".into(),
+                    message_id: "q-1".into(),
+                    status: "sent".into(),
+                    detail: String::new(),
+                },
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("queued-messages-bar").is_none());
+        view.update(cx, |v, cx| {
+            let session = v.selection.selected_session.clone().unwrap();
+            v.send_or_queue_prompt(&session, "offline-1".into(), "Offline draft".into());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("queued-messages-bar").is_some());
+        view.update(cx, |v, cx| {
+            v.cancel_outbox_message("offline-1");
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("queued-messages-bar").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn offline_send_queues_in_outbox_and_flushes_fifo_on_hello_ack(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<ClientRequest>();
+
+    cx.update_window(handle, |_, _window, cx| {
+        let sess = make_session("off1", AgentKind::Claude, "Offline Session", false);
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![sess.clone()];
+            v.selection.selected_session = Some(sess.clone());
+            v.connection.daemon_tx = None;
+
+            v.send_or_queue_prompt(&sess, "local-0".into(), "First message".into());
+            v.send_or_queue_prompt(&sess, "local-1".into(), "Second message".into());
+            assert_eq!(v.outbox.chat_outbox.entries.len(), 2);
+
+            // Reconnect + HelloAck flushes FIFO in exact order
+            v.handle_bridge_event(
+                UiBridgeEvent::Connected {
+                    host_label: "local".into(),
+                    req_tx,
+                },
+                cx,
+            );
+            v.handle_bridge_event(
+                UiBridgeEvent::Server(ServerEvent::HelloAck {
+                    protocol_version: 1,
+                    hostname: "devbox".into(),
+                    daemon_version: multibot_proto::build_version().into(),
+                    binary_hash: "0123456789ab".into(),
+                    pid: 1234,
+                }),
+                cx,
+            );
+            assert_eq!(v.outbox.chat_outbox.entries.len(), 1);
+            for working in [true, false] {
+                let mut session = sess.clone();
+                session.working = working;
+                v.handle_bridge_event(
+                    UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }),
+                    cx,
+                );
+            }
+            assert!(v.outbox.chat_outbox.entries.is_empty());
+        });
+    })
+    .unwrap();
+
+    let mut sent_texts = Vec::new();
+    while let Ok(req) = req_rx.try_recv() {
+        if let ClientRequest::SendPrompt { text, .. } = req {
+            sent_texts.push(text);
+        }
+    }
+    assert_eq!(sent_texts, vec!["First message", "Second message"]);
+}
+
+#[test]
+fn parse_outbox_session_key_handles_pipe_and_colon_delimiters() {
+    let key = ChatOutbox::session_key("host:22|a", AgentKind::Codex, "sid|1:2");
+    let parsed = parse_outbox_session_key(&key).expect("must parse lossless outbox key");
+    assert_eq!(parsed, ("host:22|a", AgentKind::Codex, "sid|1:2"));
+}
+
+#[gpui_kit::test]
+fn multi_window_hello_ack_flushes_shared_chat_outbox_exactly_once(cx: &mut TestAppContext) {
+    let (handle1, view1) = open_test_view_with_entity(cx);
+    let (handle2, view2) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle1, |_, _, cx| view1.read(cx).runtime.clone())
+        .unwrap();
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<ClientRequest>();
+
+    let sess = make_session("off-mw", AgentKind::Claude, "Multi-Window Offline", false);
+
+    // Start offline with both windows sharing SharedAppStore
+    cx.update(|cx| {
+        let store = cx.global_mut::<SharedAppStore>();
+        store.connection_gen = 1;
+        store.connected_host = Some("local".into());
+        store.daemon_tx = None;
+        store.sessions = vec![sess.clone()];
+        store.bump_revision();
+    });
+    cx.run_until_parked();
+
+    // Queue offline prompts from BOTH Window 1 and Window 2
+    cx.update_window(handle1, |_, _window, cx| {
+        view1.update(cx, |v, _| {
+            v.selection.selected_session = Some(sess.clone());
+            v.send_or_queue_prompt(&sess, "w1-local-0".into(), "Offline prompt 1".into());
+        });
+    })
+    .unwrap();
+    cx.update_window(handle2, |_, _window, cx| {
+        view2.update(cx, |v, _| {
+            v.selection.selected_session = Some(sess.clone());
+            v.send_or_queue_prompt(&sess, "w2-local-0".into(), "Offline prompt 2".into());
+            v.send_or_queue_prompt(&sess, "w2-local-1".into(), "Offline prompt 3".into());
+        });
+    })
+    .unwrap();
+
+    assert_eq!(
+        cx.update(|cx| {
+            cx.global::<SharedAppStore>()
+                .shared_chat_outbox
+                .lock()
+                .unwrap()
+                .outbox
+                .entries
+                .len()
+        }),
+        3,
+        "both windows must enqueue into the single App-scoped SharedChatOutbox"
+    );
+
+    // Reconnect + HelloAck + Sessions broadcast to BOTH windows via App-scoped bridge
+    cx.update(|cx| {
+        assert!(MultibotView::apply_daemon_bridge_event_to_app(
+            1,
+            UiBridgeEvent::Connected {
+                host_label: "local".into(),
+                req_tx,
+            },
+            &rt,
+            cx,
+        ));
+        assert!(MultibotView::apply_daemon_bridge_event_to_app(
+            1,
+            UiBridgeEvent::Server(ServerEvent::HelloAck {
+                protocol_version: 1,
+                hostname: "devbox".into(),
+                daemon_version: multibot_proto::build_version().into(),
+                binary_hash: "0123456789ab".into(),
+                pid: 4321,
+            }),
+            &rt,
+            cx,
+        ));
+        assert!(MultibotView::apply_daemon_bridge_event_to_app(
+            1,
+            UiBridgeEvent::Server(ServerEvent::Sessions {
+                sessions: vec![sess.clone()],
+            }),
+            &rt,
+            cx,
+        ));
+    });
+    cx.run_until_parked();
+
+    for remaining in [1, 0] {
+        for working in [true, false] {
+            cx.update(|cx| {
+                let mut session = sess.clone();
+                session.working = working;
+                MultibotView::apply_daemon_bridge_event_to_app(
+                    1,
+                    UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }),
+                    &rt,
+                    cx,
+                );
+            });
+        }
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx
+                .global::<SharedAppStore>()
+                .shared_chat_outbox
+                .lock()
+                .unwrap()
+                .outbox
+                .entries
+                .len()),
+            remaining
+        );
+    }
+
+    // Each queued prompt MUST have been sent EXACTLY ONCE over daemon_tx (zero duplicates!)
+    let mut sent_texts = Vec::new();
+    while let Ok(req) = req_rx.try_recv() {
+        if let ClientRequest::SendPrompt { text, .. } = req {
+            sent_texts.push(text);
+        }
+    }
+    assert_eq!(
+        sent_texts,
+        vec!["Offline prompt 1", "Offline prompt 2", "Offline prompt 3"],
+        "multi-window HelloAck must flush each queued offline prompt exactly once in FIFO order"
+    );
+
+    // Shared outbox and both windows' local snapshots/maps are cleanly drained
+    assert!(cx.update(|cx| {
+        cx.global::<SharedAppStore>()
+            .shared_chat_outbox
+            .lock()
+            .unwrap()
+            .outbox
+            .entries
+            .is_empty()
+    }));
+    for (handle, view) in [(handle1, &view1), (handle2, &view2)] {
+        cx.update_window(handle, |_, _window, cx| {
+            let v = view.read(cx);
+            assert!(v.outbox.chat_outbox.entries.is_empty());
+            assert!(v.outbox.outbox_msg_map.is_empty());
+        })
+        .unwrap();
+    }
+
+    let _ = (handle1, view1, handle2, view2);
+}
+
+#[gpui_kit::test]
+fn force_send_shortcut_targets_first_active_queued_message_in_both_focus_contexts(
+    cx: &mut TestAppContext,
+) {
+    let spec = multibot_keys::by_id("chat.force_send").unwrap();
+    assert!(spec.wired);
+    assert_eq!(spec.display, "Ctrl+Enter");
+    assert_eq!(spec.gpui_key, "ctrl-enter");
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let active = make_session("force-active", AgentKind::Claude, "Active", true);
+            let other = make_session("force-other", AgentKind::Claude, "Other", true);
+            v.connection.sessions = vec![active.clone(), other.clone()];
+            v.connection.daemon_tx = Some(tx);
+            v.select_session(active.clone(), cx);
+            v.send_or_queue_prompt(&other, "other".into(), "leave queued".into());
+            v.send_or_queue_prompt(&active, "first".into(), "first queued".into());
+            v.send_or_queue_prompt(&active, "second".into(), "second queued".into());
+            v.apply_pending_draft(window, cx);
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("keep draft", window, cx);
+                input.focus(window, cx);
+            });
+        });
+        while rx.try_recv().is_ok() {}
+        window.render_frame(cx);
+        window.press("ctrl-enter", cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::InterruptSession { session_id, .. }) if session_id == "force-active"));
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "first queued"));
+        assert_eq!(view.read(cx).inputs.prompt_input.read(cx).value().as_ref(), "keep draft");
+        view.update(cx, |v, cx| v.focus_chat_panel(window, cx));
+        window.render_frame(cx);
+        window.press("ctrl-enter", cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::InterruptSession { session_id, .. }) if session_id == "force-active"));
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "second queued"));
+        assert_eq!(view.read(cx).outbox.chat_outbox.entries.len(), 1);
+        assert_eq!(view.read(cx).outbox.chat_outbox.entries[0].text, "leave queued");
+        window.press("ctrl-enter", cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::InterruptSession { .. })));
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "keep draft"));
+        assert!(view.read(cx).inputs.prompt_input.read(cx).value().is_empty());
+        view.update(cx, |v, cx| {
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("busy composer draft", window, cx);
+                input.focus(window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.press("ctrl-enter", cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::InterruptSession { .. })));
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "busy composer draft"));
+        assert!(rx.try_recv().is_err(), "force sending must not duplicate");
+        assert!(view.read(cx).inputs.prompt_input.read(cx).value().is_empty());
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn force_send_shortcut_respects_surfaces_modals_and_shells(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("force-guard", AgentKind::Claude, "Guard", true);
+            v.connection.sessions = vec![session.clone()];
+            v.connection.daemon_tx = Some(tx);
+            v.select_session(session.clone(), cx);
+            v.send_or_queue_prompt(&session, "queued".into(), "stay queued".into());
+        });
+        while rx.try_recv().is_ok() {}
+        view.update(cx, |v, cx| {
+            v.main_surface = MainSurface::Inbox;
+            v.force_send_next_queued(window, cx);
+            v.main_surface = MainSurface::Chat;
+            v.active_modal = ActiveModal::Shortcuts;
+            v.force_send_next_queued(window, cx);
+            v.active_modal = ActiveModal::None;
+            v.selection.selected_session.as_mut().unwrap().agent = AgentKind::Shell;
+            v.force_send_next_queued(window, cx);
+        });
+        assert!(rx.try_recv().is_err());
+        assert_eq!(view.read(cx).outbox.chat_outbox.entries.len(), 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn force_send_idle_draft_and_palette_command_use_registered_shortcut(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("force-idle", AgentKind::Claude, "Idle", false);
+            v.connection.sessions = vec![session.clone()];
+            v.connection.daemon_tx = Some(tx);
+            v.select_session(session, cx);
+            let command = v.build_palette_command_catalog(now_unix_ms()).into_iter()
+                .find(|command| command.id == "pal-cmd-force-send").unwrap();
+            assert_eq!(command.label, "Force Send Queued Message");
+            assert_eq!(command.chord, multibot_keys::by_id("chat.force_send").unwrap().display);
+            v.apply_pending_draft(window, cx);
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("idle draft", window, cx);
+                input.focus(window, cx);
+            });
+        });
+        while rx.try_recv().is_ok() {}
+        window.render_frame(cx);
+        window.press("ctrl-enter", cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "idle draft"));
+        assert!(rx.try_recv().is_err(), "idle sends must not interrupt or duplicate");
+        window.press("ctrl-enter", cx);
+        assert!(rx.try_recv().is_err(), "empty composer must not send");
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn force_send_accepts_attachment_or_reply_without_typed_text(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("force-content", AgentKind::Claude, "Content", true);
+            v.connection.sessions = vec![session.clone()];
+            v.connection.daemon_tx = Some(tx);
+            v.select_session(session, cx);
+            v.apply_pending_draft(window, cx);
+            v.chat_state.pending_attachments.push(crate::chat_view::StagedAttachment {
+                path: std::path::PathBuf::from("/tmp/force-attachment.txt"),
+                is_image: false,
+                size_bytes: 3,
+                inserted_token: "/tmp/force-attachment.txt".into(),
+            });
+        });
+        while rx.try_recv().is_ok() {}
+        view.update(cx, |v, cx| v.force_send_next_queued(window, cx));
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::InterruptSession { .. })));
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text.contains("/tmp/force-attachment.txt")));
+        view.update(cx, |v, cx| {
+            v.chat_state.reply_quote = Some(crate::chat_view::ReplyQuote {
+                message_id: "quoted".into(), preview: "Quoted reply".into(), full_text: "Quoted reply".into(),
+            });
+            v.force_send_next_queued(window, cx);
+        });
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::InterruptSession { .. })));
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text.contains("Quoted reply")));
+        assert!(rx.try_recv().is_err());
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn antigravity_background_worker_sends_directly_and_force_send_never_interrupts(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let mut session = make_session("agy-delivery", AgentKind::Antigravity, "AGY", false);
+            session.subworkers = vec![multibot_proto::SubworkerInfo { pid: 101, ..Default::default() }];
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            while rx.try_recv().is_ok() {}
+            v.send_or_queue_prompt(&session, "direct".into(), "hello".into());
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "hello"));
+            assert!(v.outbox.chat_outbox.entries.is_empty());
+            session.working = true;
+            v.send_or_queue_prompt(&session, "queued".into(), "urgent".into());
+            let id = v.outbox.chat_outbox.entries[0].id.clone();
+            v.force_send_queued_entry(&id, cx);
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, agent: AgentKind::Antigravity, .. }) if text == "urgent"));
+            assert!(rx.try_recv().is_err(), "Antigravity must not be interrupted");
+        });
+    }).unwrap();
+}

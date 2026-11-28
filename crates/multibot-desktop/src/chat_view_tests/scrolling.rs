@@ -1,0 +1,591 @@
+use super::*;
+
+#[test]
+fn double_g_requires_empty_composer_and_500ms_window() {
+    let mut chord = NewestChord::default();
+    // Empty composer -> first G arms, second G within 500ms fires
+    assert!(!chord.on_char('G', "", 1000, true, false));
+    assert!(chord.on_char('G', "G", 1499, true, false));
+    // Third G must not immediately fire
+    assert!(!chord.on_char('G', "G", 1650, true, false));
+
+    // > 500ms does NOT fire
+    assert!(!chord.on_char('G', "", 2000, true, false));
+    assert!(!chord.on_char('G', "G", 2501, true, false));
+
+    // Non-empty composer NEVER fires
+    assert!(!chord.on_char('G', "hello", 3000, true, false));
+    assert!(!chord.on_char('G', "helloG", 3100, true, false));
+}
+
+#[gpui_kit::test]
+fn chat_scroll_late_history_follow_send_and_jump(cx: &mut TestAppContext) {
+    use multibot_proto::ServerEvent;
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.daemon_tx = Some(tx);
+            v.selection.selected_session = Some(SessionSummary {
+                id: "scroll".into(),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::History {
+                    session_id: "scroll".into(),
+                    messages: chat_scroll_messages(),
+                    oldest_offset: None,
+                    latest_offset: None,
+                    has_more: false,
+                    file_size: None,
+                    file_mtime_ms: None,
+                    probe_sha256: None,
+                    todos: vec![],
+                },
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        assert!(scroll.max_offset().y > px(100.0));
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        assert_eq!(scroll.children_count(), 40);
+        assert_eq!(
+            view.read(cx).chat_state.scroll.pending_scroll,
+            PendingScrollTarget::None
+        );
+
+        let append = |id: &str| ServerEvent::HistoryAppend {
+            session_id: "scroll".into(),
+            messages: vec![ChatMessage {
+                id: id.into(),
+                role: MessageRole::Assistant,
+                text: "New reply".into(),
+                ..Default::default()
+            }],
+            latest_offset: None,
+            working: None,
+            todos: vec![],
+            probe_sha256: None,
+        };
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(append("reply-1"), cx)
+        });
+        window.render_frame(cx);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+
+        view.update(cx, |_, cx| {
+            scroll.set_offset(gpui_kit::point(px(0.0), px(-100.0)));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.scroll.scrolled_up);
+        let old_offset = scroll.offset();
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(append("reply-2"), cx)
+        });
+        window.render_frame(cx);
+        assert_eq!(scroll.offset(), old_offset);
+        assert_eq!(
+            view.read(cx)
+                .chat_state
+                .scroll
+                .new_messages_while_scrolled_up,
+            1
+        );
+        window.click("chat-jump-to-bottom-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        assert_eq!(
+            view.read(cx)
+                .chat_state
+                .scroll
+                .new_messages_while_scrolled_up,
+            0
+        );
+
+        view.update(cx, |v, cx| {
+            scroll.set_offset(gpui_kit::point(px(0.0), px(-100.0)));
+            v.chat_state.scroll.sync_position(200.0);
+            v.chat_state.scroll.unread_divider_msg_idx = Some(10);
+            v.dispatch_text_prompt("Sent message".into(), None, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        assert!(view.read(cx).chat_state.scroll.follow_bottom);
+        assert_eq!(view.read(cx).chat_state.scroll.unread_divider_msg_idx, None);
+        assert_eq!(
+            view.read(cx).chat_state.scroll.pending_scroll,
+            PendingScrollTarget::None
+        );
+        assert!(window.try_find("chat-unread-divider").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn chat_scroll_first_visit_unread_tall_reply_aligns_new_divider_at_top(cx: &mut TestAppContext) {
+    use multibot_core::cache::{CacheKey, CachedSession};
+    use multibot_proto::ServerEvent;
+
+    for cached in [false, true] {
+        let (handle, view) = open_test_chat_window(cx);
+        cx.update_window(handle, |_, window, cx| {
+            let session = SessionSummary {
+                id: format!("first-unread-{cached}"),
+                agent: AgentKind::Claude,
+                needs_attention: true,
+                last_assistant_id: Some("reply-tail".into()),
+                ..Default::default()
+            };
+            let mut messages = chat_scroll_messages();
+            messages.extend([
+                ChatMessage {
+                    id: "tall-reply".into(),
+                    role: MessageRole::Assistant,
+                    text: "Start of the unread reply.\n\n".repeat(100),
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "reply-tail".into(),
+                    role: MessageRole::Assistant,
+                    text: "End of the unread turn.".into(),
+                    ..Default::default()
+                },
+            ]);
+            view.update(cx, |v, cx| {
+                if cached {
+                    v.history.chat_cache.put(
+                        CacheKey::new("local", session.agent, &session.id),
+                        CachedSession {
+                            messages: messages.clone(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                v.open_session_on_host("local".into(), session.clone(), false, cx);
+            });
+            window.render_frame(cx);
+            if cached {
+                assert_eq!(
+                    view.read(cx).chat_state.scroll.unread_divider_msg_idx,
+                    Some(40)
+                );
+                assert_eq!(
+                    window.find("chat-unread-divider").bounds().top(),
+                    view.read(cx).chat_state.scroll_handle.bounds().top(),
+                );
+            }
+            view.update(cx, |v, cx| {
+                v.handle_daemon_server_event(
+                    ServerEvent::History {
+                        session_id: session.id.clone(),
+                        messages,
+                        oldest_offset: None,
+                        latest_offset: None,
+                        has_more: false,
+                        file_size: None,
+                        file_mtime_ms: None,
+                        probe_sha256: None,
+                        todos: vec![],
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            let scroll = view.read(cx).chat_state.scroll_handle.clone();
+            assert_eq!(scroll.children_count(), 42);
+            assert_eq!(
+                view.read(cx).chat_state.scroll.unread_divider_msg_idx,
+                Some(40)
+            );
+            let row = scroll.bounds_for_item(40).unwrap();
+            assert!(row.size.height > scroll.bounds().size.height);
+            assert_eq!(row.top() + scroll.offset().y, scroll.bounds().top());
+            let divider = window.find("chat-unread-divider");
+            assert!(divider.visible());
+            assert_eq!(divider.bounds().top(), scroll.bounds().top());
+            let bubble = window.find("msg-bubble-40").bounds();
+            assert!(bubble.top() >= divider.bounds().bottom());
+            assert!(bubble.top() < scroll.bounds().bottom());
+            assert!(scroll.offset().y > -scroll.max_offset().y);
+            assert_eq!(
+                view.read(cx).chat_state.scroll.pending_scroll,
+                PendingScrollTarget::None
+            );
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("chat-unread-divider").bounds().top(),
+                scroll.bounds().top()
+            );
+
+            window.click("chat-jump-to-bottom-btn", cx);
+            window.render_frame(cx);
+            assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+            assert_eq!(
+                view.read(cx).chat_state.scroll.pending_scroll,
+                PendingScrollTarget::None
+            );
+
+            view.update(cx, |v, cx| {
+                v.open_session_on_host("local".into(), session, false, cx);
+            });
+            window.render_frame(cx);
+            let scroll = &view.read(cx).chat_state.scroll_handle;
+            assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+            assert_eq!(view.read(cx).chat_state.scroll.unread_divider_msg_idx, None);
+            assert!(window.try_find("chat-unread-divider").is_none());
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn chat_scroll_unread_cache_and_older_page_keep_the_cutoff(cx: &mut TestAppContext) {
+    use multibot_core::{
+        cache::{CacheKey, CachedSession},
+        workspaces::{UnreadBoundary, canonical_session_key},
+    };
+    use multibot_proto::ServerEvent;
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let session = SessionSummary {
+            id: "unread-scroll".into(),
+            agent: AgentKind::Claude,
+            needs_attention: true,
+            last_assistant_id: Some("scroll-39".into()),
+            ..Default::default()
+        };
+        view.update(cx, |v, cx| {
+            let mut messages = chat_scroll_messages();
+            messages[10].role = MessageRole::Assistant;
+            messages[10].text = "Start of the returning unread reply.\n\n".repeat(100);
+            v.history.chat_cache.put(
+                CacheKey::new("local", session.agent, &session.id),
+                CachedSession {
+                    messages,
+                    oldest_offset: 100,
+                    consumed_offset: 200,
+                    file_size: 200,
+                    has_more: true,
+                    ..Default::default()
+                },
+            );
+            let key = canonical_session_key("local", session.agent, &session.id);
+            v.sidebar_state.workspace_store.unread_boundaries.insert(
+                key.clone(),
+                UnreadBoundary {
+                    last_read_assistant_id: Some("scroll-9".into()),
+                    ..Default::default()
+                },
+            );
+            v.open_session_on_host("local".into(), session.clone(), false, cx);
+            assert_eq!(v.chat_state.scroll.unread_divider_msg_idx, Some(10));
+            assert_eq!(
+                v.sidebar_state.workspace_store.unread_boundaries[&key].last_read_assistant_id,
+                session.last_assistant_id
+            );
+        });
+        window.render_frame(cx);
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        let cutoff = scroll.bounds_for_item(10).unwrap();
+        let cutoff_top = cutoff.top();
+        assert!(cutoff.size.height > scroll.bounds().size.height);
+        assert_eq!(cutoff_top + scroll.offset().y, scroll.bounds().top());
+        assert!(window.find("chat-unread-divider").visible());
+        assert_eq!(
+            window.find("chat-unread-divider").bounds().top(),
+            scroll.bounds().top()
+        );
+        assert!(view.read(cx).chat_state.scroll.scrolled_up);
+        let previous_cutoff_screen_y = cutoff_top + scroll.offset().y;
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event_with_hint(
+                "local",
+                ServerEvent::History {
+                    session_id: session.id.clone(),
+                    messages: vec![ChatMessage {
+                        id: "older".into(),
+                        role: MessageRole::User,
+                        text: "Earlier message\nMore history".into(),
+                        ..Default::default()
+                    }],
+                    oldest_offset: Some(0),
+                    latest_offset: Some(100),
+                    has_more: false,
+                    file_size: Some(200),
+                    file_mtime_ms: None,
+                    probe_sha256: None,
+                    todos: vec![],
+                },
+                true,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).chat_state.scroll.unread_divider_msg_idx,
+            Some(11)
+        );
+        assert_eq!(
+            scroll.bounds_for_item(11).unwrap().top() + scroll.offset().y,
+            previous_cutoff_screen_y
+        );
+        assert_eq!(scroll.children_count(), 41);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn chat_scroll_shift_gg_capture_preserves_typing_and_drafts(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.history.messages = chat_scroll_messages();
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+            v.chat_state.focused_message_idx = Some(0);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        view.update(cx, |v, cx| {
+            scroll.set_offset(gpui_kit::point(px(0.0), px(-100.0)));
+            v.chat_state.scroll.sync_position(200.0);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("shift-g", cx);
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            "G"
+        );
+        window.press("shift-g", cx);
+        window.render_frame(cx);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        assert_eq!(
+            view.read(cx).chat_state.scroll.pending_scroll,
+            PendingScrollTarget::None
+        );
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            ""
+        );
+        assert_eq!(view.read(cx).chat_state.focused_message_idx, None);
+        window.press("shift-g", cx);
+        window.press("o", cx);
+        window.press("o", cx);
+        window.press("d", cx);
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            "Good"
+        );
+        view.update(cx, |v, cx| {
+            v.focus_chat_panel(window, cx);
+            v.chat_state.focused_message_idx = Some(0);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("shift-g", cx);
+        window.press("shift-g", cx);
+        assert_eq!(view.read(cx).chat_state.focused_message_idx, None);
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            "Good"
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn newest_chord_reset_disarms_on_intervening_key() {
+    let mut chord = NewestChord::default();
+    assert!(!chord.on_char('G', "", 1000, true, false));
+    chord.reset();
+    // Even if composer is back to "G" within 500ms, reset disarmed the chord.
+    assert!(!chord.on_char('G', "G", 1100, true, false));
+}
+
+#[gpui_kit::test]
+fn scrolling_near_top_loads_once_and_preserves_reading_anchor(cx: &mut TestAppContext) {
+    use multibot_core::cache::{CacheKey, CachedSession};
+    use multibot_proto::{ClientRequest, ServerEvent};
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "scroll-pages".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            v.connection.daemon_tx = Some(tx);
+            v.history.chat_cache.put(
+                CacheKey::new("local", session.agent, &session.id),
+                CachedSession {
+                    messages: chat_scroll_messages(),
+                    oldest_offset: 1000,
+                    consumed_offset: 2000,
+                    has_more: true,
+                    ..Default::default()
+                },
+            );
+            v.select_session(session, cx);
+        });
+        while rx.try_recv().is_ok() {}
+        window.render_frame(cx);
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        assert!(scroll.max_offset().y > px(500.0));
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        assert!(
+            rx.try_recv().is_err(),
+            "opening at bottom must not paginate"
+        );
+        window.scroll(
+            "chat-scroll",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                px(0.0),
+                scroll.max_offset().y - px(150.0),
+            )),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::ReadHistory {
+                before_offset: Some(1000),
+                ..
+            })
+        ));
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            rx.try_recv().is_err(),
+            "prepaint must not duplicate an in-flight page"
+        );
+        let old_max = scroll.max_offset().y;
+        let old_offset = scroll.offset().y;
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::History {
+                    session_id: "scroll-pages".into(),
+                    messages: chat_scroll_messages()
+                        .into_iter()
+                        .map(|mut message| {
+                            message.id = format!("older-{}", message.id);
+                            message
+                        })
+                        .collect(),
+                    oldest_offset: Some(0),
+                    latest_offset: Some(1000),
+                    has_more: false,
+                    file_size: Some(2000),
+                    file_mtime_ms: None,
+                    probe_sha256: None,
+                    todos: vec![],
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            scroll.children_count(),
+            80,
+            "overlays must not alter message indices"
+        );
+        assert!(scroll.max_offset().y > old_max);
+        assert_eq!(
+            scroll.offset().y,
+            old_offset - (scroll.max_offset().y - old_max)
+        );
+        assert!(!view.read(cx).chat_state.scroll.follow_bottom);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn older_history_pill_loads_non_overflowing_chat_and_backfill_stays_at_bottom(
+    cx: &mut TestAppContext,
+) {
+    use multibot_core::cache::{CacheKey, CachedSession};
+    use multibot_proto::{ClientRequest, ServerEvent};
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "pill-pages".into(),
+                agent: AgentKind::Antigravity,
+                ..Default::default()
+            };
+            v.connection.daemon_tx = Some(tx);
+            v.history.chat_cache.put(
+                CacheKey::new("local", session.agent, &session.id),
+                CachedSession {
+                    messages: vec![ChatMessage {
+                        id: "tail".into(),
+                        role: MessageRole::User,
+                        text: "Newest message".into(),
+                        ..Default::default()
+                    }],
+                    oldest_offset: 1000,
+                    consumed_offset: 512 * 1024,
+                    file_size: 512 * 1024,
+                    has_more: true,
+                    ..Default::default()
+                },
+            );
+            v.select_session(session, cx);
+        });
+        while rx.try_recv().is_ok() {}
+        window.render_frame(cx);
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        assert_eq!(scroll.max_offset().y, px(0.0));
+        assert_eq!(scroll.children_count(), 1);
+        window.click("chat-load-older-history", cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::ReadHistory {
+                before_offset: Some(1000),
+                ..
+            })
+        ));
+        window.click("chat-load-older-history", cx);
+        assert!(rx.try_recv().is_err());
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::History {
+                    session_id: "pill-pages".into(),
+                    messages: chat_scroll_messages(),
+                    oldest_offset: Some(500),
+                    latest_offset: Some(1000),
+                    has_more: true,
+                    file_size: Some(512 * 1024),
+                    file_mtime_ms: None,
+                    probe_sha256: None,
+                    todos: vec![],
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(scroll.max_offset().y > px(0.0));
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        assert!(view.read(cx).chat_state.scroll.follow_bottom);
+        assert_eq!(scroll.children_count(), 41);
+        assert!(
+            rx.try_recv().is_err(),
+            "enough visible messages stops backfill"
+        );
+    })
+    .unwrap();
+}

@@ -1,0 +1,253 @@
+use super::*;
+
+#[gpui_kit::test]
+fn daily_driver_shell_and_computer_view_share_the_split(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("split-shell", AgentKind::Shell, "Split Shell", false);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session, cx);
+        });
+        window.render_frame(cx);
+        let full_width = window.find("server-shell-panel").bounds().size.width;
+        window.press("ctrl-k", cx);
+        window.input("Toggle Computer View", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).embedded_shell_visible());
+        assert!(window.find("computer-header").visible());
+        let shell = window.find("server-shell-panel").bounds();
+        let computer = window.find("computer-pane").bounds();
+        assert!(shell.size.width < full_width);
+        assert!(shell.right() <= computer.left() + px(1.0));
+        let input = view.read(cx).computer.open().unwrap().url_input.clone();
+        assert!(input.read(cx).focus_handle(cx).is_focused(window));
+        window.input("https://example.com", cx);
+        assert_eq!(input.read(cx).value(), "https://example.com");
+        window.render_frame(cx);
+        assert!(input.read(cx).focus_handle(cx).is_focused(window));
+        window.click("computer-close", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).computer.is_open());
+        assert!(view.read(cx).embedded_shell_visible());
+        assert_eq!(
+            window.find("server-shell-panel").bounds().size.width,
+            full_width
+        );
+        assert!(
+            view.read(cx)
+                .chat_state
+                .focus_handle
+                .as_ref()
+                .unwrap()
+                .is_focused(window)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn computer_view_starts_closed_and_owns_no_backend(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // Hard Invariant #4: a closed pane owns no backend, no webview and no layout.
+        let computer = &view.read(cx).computer;
+        assert!(!computer.is_open());
+        assert_eq!(computer.backend_handle_count(), 0);
+        assert!(computer.backend().is_none());
+        assert_computer_view_unmounted(window);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_k_offers_toggle_computer_view_and_opens_the_pane(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+
+        let catalog = view.read(cx).build_palette_command_catalog(now_unix_ms());
+        let entry = catalog
+            .iter()
+            .find(|c| c.id == "pal-cmd-toggle-computer-view")
+            .expect("Ctrl+K must offer 'Toggle Computer View'");
+        assert_eq!(entry.label, "Toggle Computer View");
+        // No new chord: the palette row is the entry point, by design.
+        assert!(entry.chord.is_empty());
+        assert!(entry.aliases.iter().any(|alias| alias == "vnc"));
+
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(
+                PaletteRow::Command {
+                    id: "pal-cmd-toggle-computer-view".into(),
+                    label: "Toggle Computer View".into(),
+                    chord: String::new(),
+                    category: PaletteCategory::LookAndSettings,
+                    destructive: false,
+                    match_rank: 0,
+                    frecency: 0,
+                },
+                now_unix_ms(),
+                Some(window),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let computer = &view.read(cx).computer;
+        assert!(computer.is_open());
+        // The pane opens on the connect prompt, so it holds no backend yet.
+        assert_eq!(computer.backend_handle_count(), 0);
+        assert!(window.try_find("computer-pane").is_some());
+        assert!(window.try_find("computer-header").is_some());
+        assert!(window.try_find("computer-url-input").is_some());
+        assert!(window.try_find("computer-connect-prompt").is_some());
+        for control in ["computer-reload", "computer-external", "computer-close"] {
+            assert!(window.try_find(control).is_some(), "missing {control}");
+        }
+        assert_eq!(
+            window.find("computer-status").value(),
+            Some("Enter a URL to start")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn closing_computer_view_destroys_the_backend_and_restores_the_chat(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.open_computer_view(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).computer.is_open());
+        // The pane takes real horizontal space, so the centred header pill sits left
+        // of where it sits without the pane.
+        let pill_x_open = window.find("header-title-pill").bounds().origin.x;
+
+        view.update(cx, |v, cx| {
+            v.computer
+                .open()
+                .unwrap()
+                .url_input
+                .update(cx, |state, cx| {
+                    state.set_value("http://localhost:6080", window, cx);
+                });
+            v.connect_computer_view_with_window(window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).computer.backend_handle_count(), 1);
+        assert_eq!(
+            view.read(cx)
+                .computer
+                .open()
+                .map(|open| open.status.clone()),
+            Some(crate::computer_view::ComputerStatus::Loaded)
+        );
+
+        window.click("computer-close", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).computer.is_open());
+        assert_eq!(view.read(cx).computer.backend_handle_count(), 0);
+        assert_computer_view_unmounted(window);
+        // The chat column gets its full width back.
+        let pill_x_closed = window.find("header-title-pill").bounds().origin.x;
+        assert!(
+            pill_x_closed > pill_x_open,
+            "closing the pane must widen the chat (pill x {pill_x_closed:?} vs {pill_x_open:?})"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn computer_view_rejects_a_dangerous_url_without_starting_a_backend(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.open_computer_view(window, cx);
+        });
+        window.render_frame(cx);
+        for bad in [
+            "javascript:alert(1)",
+            "file:///c:/windows/system32/calc.exe",
+            "data:text/html,x",
+        ] {
+            view.update(cx, |v, cx| {
+                v.computer
+                    .open()
+                    .unwrap()
+                    .url_input
+                    .update(cx, |state, cx| {
+                        state.set_value(bad, window, cx);
+                    });
+                v.connect_computer_view_with_window(window, cx);
+            });
+            window.render_frame(cx);
+            let computer = &view.read(cx).computer;
+            assert_eq!(
+                computer.backend_handle_count(),
+                0,
+                "{bad} must not start a backend"
+            );
+            assert!(matches!(
+                computer.open().map(|open| open.status.clone()),
+                Some(crate::computer_view::ComputerStatus::Failed(_))
+            ));
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn reopening_computer_view_offers_the_last_url_without_starting_a_backend(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.open_computer_view(window, cx);
+            v.computer
+                .open()
+                .unwrap()
+                .url_input
+                .update(cx, |state, cx| {
+                    state.set_value("https://vnc.example.com:6080", window, cx);
+                });
+            v.connect_computer_view_with_window(window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).computer.backend_handle_count(), 1);
+        view.update(cx, |v, cx| {
+            v.close_computer_view(cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).computer.backend_handle_count(), 0);
+
+        // Reopening offers the same address but starts nothing: remembering an
+        // address is not permission to launch a browser.
+        view.update(cx, |v, cx| {
+            v.open_computer_view(window, cx);
+        });
+        window.render_frame(cx);
+        let computer = &view.read(cx).computer;
+        assert_eq!(computer.backend_handle_count(), 0);
+        assert_eq!(
+            computer
+                .open()
+                .map(|open| open.url_input.read(cx).value().to_string()),
+            Some("https://vnc.example.com:6080".to_string())
+        );
+        assert!(matches!(
+            computer.open().map(|open| open.status.clone()),
+            Some(crate::computer_view::ComputerStatus::NeedsUrl)
+        ));
+    })
+    .unwrap();
+}

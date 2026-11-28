@@ -1,0 +1,155 @@
+use super::*;
+
+fn exercise_provider_switch(cx: &mut TestAppContext, composer: bool) {
+    use multibot_proto::{HandoverContext, HarnessChoice};
+    let mut choices = HarnessChoice::defaults();
+    choices.push(HarnessChoice {
+        agent: AgentKind::Pi,
+        model: Some("custom/fast".into()),
+        label: "Pi · custom · fast".into(),
+    });
+    for (index, target) in choices.iter().cloned().enumerate() {
+        let (handle, view) = open_test_chat_window(cx);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        cx.update_window(handle, |_, window, cx| {
+            let previous = SessionSummary {
+                id: format!("old-{index}"),
+                agent: if target.agent == AgentKind::Claude {
+                    AgentKind::Codex
+                } else {
+                    AgentKind::Claude
+                },
+                title: "Release planning".into(),
+                cwd: Some("/repo/multibot".into()),
+                workspace: Some("Build".into()),
+                ..Default::default()
+            };
+            let history = vec![ChatMessage {
+                id: "old-message".into(),
+                text: "Keep the GPU invariant.".into(),
+                ..Default::default()
+            }];
+            let workspace_id = view.update(cx, |v, cx| {
+                v.connection.daemon_tx = Some(tx.clone());
+                v.chat_state
+                    .harness_choices
+                    .insert("local".into(), choices.clone());
+                v.connection.sessions = vec![previous.clone()];
+                v.selection.selected_session = Some(previous.clone());
+                v.history.messages = history.clone();
+                let ws = v
+                    .sidebar_state
+                    .workspace_store
+                    .create_workspace("Build", None)
+                    .unwrap();
+                let key = v.session_key_for(&previous);
+                v.sidebar_state
+                    .workspace_store
+                    .assign_session_workspace(&key, &ws.id);
+                v.sidebar_state.workspace_store.favorites.insert(key);
+                v.sync_sessions_to_shared(cx);
+                v.sync_workspace_to_shared(cx);
+                v.inputs.prompt_input.update(cx, |input, cx| {
+                    input.set_value("my draft", window, cx);
+                    input.focus(window, cx);
+                });
+                cx.notify();
+                ws.id
+            });
+            window.render_frame(cx);
+            if composer {
+                window.click("attach-file-btn", cx);
+                window.render_frame(cx);
+                assert!(window.find("composer-provider").visible());
+                window.click("composer-provider", cx);
+            } else {
+                window.press("ctrl-k", cx);
+                window.render_frame(cx);
+                window.input("switch provider", cx);
+                window.render_frame(cx);
+                window.press("enter", cx);
+            }
+            window.render_frame(cx);
+            assert!(view.read(cx).palette_state.provider_picker);
+            for i in 0..choices.len() {
+                assert!(window.find(format!("pal-provider-{i}")).visible());
+            }
+            for _ in 0..index {
+                window.press("down", cx);
+            }
+            window.press("enter", cx);
+            let mut switch = None;
+            while let Ok(request) = rx.try_recv() {
+                if let ClientRequest::SwitchHarness {
+                    session,
+                    target: chosen,
+                    context,
+                } = request
+                {
+                    assert_eq!(chosen, target);
+                    assert_eq!(session.title, previous.title);
+                    assert_eq!(session.cwd, previous.cwd);
+                    assert_eq!(session.workspace, previous.workspace);
+                    assert_eq!(context, HandoverContext::from_messages(&history));
+                    switch = Some(session);
+                }
+            }
+            assert!(switch.is_some());
+            let next = SessionSummary {
+                id: format!("new-{index}"),
+                agent: target.agent,
+                model: target.model.clone(),
+                ..previous.clone()
+            };
+            view.update(cx, |v, cx| {
+                v.handle_daemon_server_event(
+                    multibot_proto::ServerEvent::HarnessSwitched {
+                        previous: previous.clone(),
+                        session: next.clone(),
+                    },
+                    cx,
+                )
+            });
+            window.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!(v.selection.selected_session.as_ref(), Some(&next));
+            assert_eq!(v.history.messages, history);
+            assert_eq!(v.inputs.prompt_input.read(cx).value().as_ref(), "my draft");
+            let key = v.session_key_for(&next);
+            assert_eq!(
+                v.sidebar_state.workspace_store.effective_workspace_id(&key),
+                workspace_id
+            );
+            assert!(v.sidebar_state.workspace_store.favorites.contains(&key));
+            assert!(!v.connection.sessions.iter().any(|s| s.id == previous.id));
+            view.update(cx, |v, cx| v.send_current_prompt(window, cx));
+            let mut sent = false;
+            while let Ok(request) = rx.try_recv() {
+                if let ClientRequest::SendPrompt {
+                    session_id,
+                    text,
+                    options,
+                    ..
+                } = request
+                {
+                    assert_eq!(session_id, next.id);
+                    assert_eq!(text, "my draft");
+                    assert_eq!(options.and_then(|o| o.model), target.model);
+                    sent = true;
+                }
+            }
+            assert!(sent);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn provider_switch_palette_preserves_chat_and_workspace(cx: &mut TestAppContext) {
+    exercise_provider_switch(cx, false);
+}
+
+#[gpui_kit::test]
+fn provider_switch_composer_preserves_chat_and_workspace(cx: &mut TestAppContext) {
+    exercise_provider_switch(cx, true);
+}
