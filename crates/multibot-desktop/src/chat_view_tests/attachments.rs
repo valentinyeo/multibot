@@ -104,6 +104,336 @@ fn plan_image_insert_trims_all_whitespace_and_rejects_control_ws_only() {
 }
 
 #[gpui_kit::test]
+fn focused_composer_capture_actions_nav_paste_end_and_normal_editing(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let sess = SessionSummary {
+        id: "composer-nav-1".into(),
+        agent: AgentKind::Claude,
+        title: "Composer Nav".into(),
+        ..Default::default()
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("multibot-paste-cap-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let png_path = tmp_dir.join("pasted.png");
+    std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n12345678").unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![sess.clone()];
+            v.selection.selected_session = Some(sess.clone());
+            v.history.messages = vec![
+                ChatMessage {
+                    id: "m0".into(),
+                    role: MessageRole::Assistant,
+                    text: "First message".into(),
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "m1".into(),
+                    role: MessageRole::User,
+                    text: "Waiting message".into(),
+                    ..Default::default()
+                },
+            ];
+            v.chat_state.failed_sends.insert(
+                "m1".into(),
+                FailedSend {
+                    message_id: "m1".into(),
+                    text: "Waiting message".into(),
+                    reason: "offline".into(),
+                },
+            );
+            v.inputs.prompt_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+                inp.focus(window, cx);
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        // 1. Up/Down/Delete directly while prompt-input is focused (NO ctrl-f!)
+        window.press("up", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).chat_state.focused_message_idx,
+            Some(1),
+            "Up while empty prompt-input is focused must focus newest message"
+        );
+
+        window.press("up", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).chat_state.focused_message_idx, Some(0));
+
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).chat_state.focused_message_idx, Some(1));
+
+        window.press("delete", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).history.messages.len(),
+            1,
+            "Delete on focused waiting message while prompt-input is focused must cancel it"
+        );
+
+        // 2. End on empty focused prompt-input jumps to newest (clears focus)
+        window.press("up", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).chat_state.focused_message_idx, Some(0));
+        window.press("end", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).chat_state.focused_message_idx,
+            None,
+            "End on empty focused prompt-input must jump to newest"
+        );
+
+        // 3. Ctrl+V with ExternalPaths stages image while prompt-input is focused
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                [png_path.clone()].into_iter().collect(),
+            ))],
+        });
+        window.press("ctrl-v", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).chat_state.pending_attachments.len(),
+            1,
+            "Ctrl+V with ExternalPaths while prompt-input is focused must stage the image"
+        );
+        assert!(
+            view.read(cx)
+                .inputs
+                .prompt_input
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        let composer = window.find("chat-composer-pill").bounds();
+        let strip = window.find("composer-attachments-strip");
+        assert!(strip.visible());
+        let strip = strip.bounds();
+        assert!(strip.left() > composer.left() && strip.right() < composer.right());
+        assert!(strip.top() > composer.top() && strip.bottom() < composer.bottom());
+        assert_eq!(
+            window.find("staged-att-0").bounds().size,
+            gpui_kit::size(px(48.0), px(48.0))
+        );
+
+        // 4. Normal text paste & non-empty Up stay untouched
+        cx.write_to_clipboard(ClipboardItem::new_string(" hello".into()));
+        window.press("ctrl-v", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .inputs
+                .prompt_input
+                .read(cx)
+                .value()
+                .contains("hello"),
+            "Ctrl+V with text clipboard must paste text normally"
+        );
+        window.press("up", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).chat_state.focused_message_idx,
+            None,
+            "Up with non-empty prompt-input must NOT hijack message navigation"
+        );
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[gpui_kit::test]
+fn composer_shows_image_thumbnails_inside_box_preview_and_remove(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let tmp_dir = std::env::temp_dir().join(format!("multibot-composer-thumbs-{}", now_unix_ms()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let paths = [
+        tmp_dir.join("first.png"),
+        tmp_dir.join("second.png"),
+        tmp_dir.join("crash-report.log"),
+    ];
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\x0bIDAT\x78\x9c\x63\x60\0\x02\0\0\x05\0\x01\x7a\x5e\xab\x3f\0\0\0\0IEND\xae\x42\x60\x82";
+    std::fs::write(&paths[0], png).unwrap();
+    std::fs::write(&paths[1], png).unwrap();
+    std::fs::write(&paths[2], vec![b'x'; 18_000]).unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "composer-thumbnails".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            });
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let empty_composer = window.find("chat-composer-pill").bounds();
+        assert!(window.try_find("composer-attachments-strip").is_none());
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                paths.iter().cloned().collect(),
+            ))],
+        });
+        window.press("ctrl-v", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).chat_state.pending_attachments.len(), 3);
+        assert!(
+            view.read(cx)
+                .inputs
+                .prompt_input
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        let composer = window.find("chat-composer-pill").bounds();
+        let strip = window.find("composer-attachments-strip");
+        assert!(strip.visible());
+        let strip = strip.bounds();
+        let prompt = window.find("prompt-input").bounds();
+        assert!(strip.left() > composer.left() && strip.right() < composer.right());
+        assert!(strip.top() > composer.top() && strip.bottom() < composer.bottom());
+        assert!(strip.bottom() <= prompt.top());
+        for id in ["staged-att-0", "staged-att-1"] {
+            let bounds = window.find(id).bounds();
+            assert_eq!(bounds.size, gpui_kit::size(px(48.0), px(48.0)), "{id}");
+            assert!(bounds.left() > strip.left() && bounds.right() < strip.right());
+            assert!(bounds.top() > strip.top() && bounds.bottom() < strip.bottom());
+        }
+        let file = window.find("staged-att-2").bounds();
+        assert_eq!(file.size.height, px(48.0));
+        assert!(file.size.width <= px(190.0));
+        let text = window.painted_text();
+        for label in ["LOG", "crash-report.log", "18 KB"] {
+            assert!(text.iter().any(|t| t.text() == label), "{label}");
+        }
+
+        window.click("staged-att-0", cx);
+        window.render_frame(cx);
+        assert!(window.find("image-viewer-modal").visible());
+        assert_eq!(
+            view.read(cx)
+                .chat_state
+                .image_viewer
+                .as_ref()
+                .unwrap()
+                .local_path
+                .as_ref(),
+            Some(&paths[0])
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.image_viewer.is_none());
+        assert!(window.try_find("image-viewer-modal").is_none());
+        window.click("remove-att-0", cx);
+        window.render_frame(cx);
+        let remaining = &view.read(cx).chat_state.pending_attachments;
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].path, paths[1]);
+        assert_eq!(remaining[1].path, paths[2]);
+        assert!(view.read(cx).chat_state.image_viewer.is_none());
+        assert!(
+            view.read(cx)
+                .inputs
+                .prompt_input
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        window.click("remove-att-0", cx);
+        window.render_frame(cx);
+        window.click("remove-att-0", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.pending_attachments.is_empty());
+        assert!(
+            view.read(cx)
+                .inputs
+                .prompt_input
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert!(window.try_find("composer-attachments-strip").is_none());
+        let composer = window.find("chat-composer-pill").bounds();
+        assert_eq!(composer, empty_composer);
+        let attach = window.find("attach-file-btn").bounds();
+        let send = window.find("send-prompt").bounds();
+        assert_eq!(
+            attach.left() - composer.left(),
+            composer.right() - send.right()
+        );
+        for id in ["attach-file-btn", "composer-voice", "send-prompt"] {
+            assert_eq!(
+                window.find(id).bounds().center().y,
+                composer.center().y,
+                "{id}"
+            );
+        }
+    })
+    .unwrap();
+    std::fs::remove_dir_all(tmp_dir).unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_enter_sends_attachments_without_text(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let path = std::env::temp_dir().join(format!("multibot-composer-send-{}.log", now_unix_ms()));
+    std::fs::write(&path, b"attachment only").unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "attachment-only".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            });
+            v.connection.daemon_tx = Some(tx);
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            v.stage_dropped_paths(&[path.clone()], window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .inputs
+                .prompt_input
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.pending_attachments.is_empty());
+        assert!(window.try_find("composer-attachments-strip").is_none());
+        let sent: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|request| match request {
+                ClientRequest::SendPrompt {
+                    session_id, text, ..
+                } => Some((session_id, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![(
+                "attachment-only".into(),
+                path.file_name().unwrap().to_string_lossy().into_owned()
+            )]
+        );
+    })
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui_kit::test]
 fn cumulative_attachment_caps_enforce_max_10_images_and_10_files_across_batches(
     cx: &mut TestAppContext,
 ) {

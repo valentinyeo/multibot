@@ -665,62 +665,6 @@ impl MultibotView {
                         ),
                 )
             })
-            .when(!self.chat_state.pending_attachments.is_empty(), |el| {
-                let mut chips = h_flex()
-                    .w_full()
-                    .when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0)))
-                    .mx_auto()
-                    .px_5()
-                    .pb_1()
-                    .gap_1p5()
-                    .flex_wrap();
-                for (att_idx, att) in self.chat_state.pending_attachments.iter().enumerate() {
-                    let name = att
-                        .path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "attachment".to_string());
-                    let badge = if att.is_image { "img" } else { "file" };
-                    chips = chips.child(
-                        h_flex()
-                            .id(SharedString::from(format!("staged-att-{att_idx}")))
-                            .gap_1p5()
-                            .items_center()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(RADIUS_CHIP)
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child(format!("[{badge}] {name}"))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("remove-att-{att_idx}")))
-                                    .tooltip(|window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new("Remove").build(window, cx)
-                                    })
-                                    .role(Role::Button)
-                                    .test_support()
-                                    .cursor_pointer()
-                                    .text_color(theme::text_muted())
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if att_idx < this.chat_state.pending_attachments.len() {
-                                                this.chat_state.pending_attachments.remove(att_idx);
-                                                cx.notify();
-                                            }
-                                        }),
-                                    )
-                                    .child(lucide_icon(icons::X, 12.0)),
-                            ),
-                    );
-                }
-                el.child(chips)
-            })
             .when(lifecycle != multibot_core::workspaces::SessionLifecycle::Active, |el| el.child(
                 h_flex().id("lifecycle-peek-banner").test_support().w_full().when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0))).mx_auto()
                     .px_4().py_2().gap_3().items_center().justify_between().rounded(RADIUS_ROW).bg(theme::bg_surface())
@@ -751,18 +695,18 @@ impl MultibotView {
                             gpui_kit::deferred(div().absolute().bottom_full().left_0().pb(px(8.0))
                                 .child(self.render_composer_options(cx)))
                         ))
-                        .child(h_flex()
+                        .child(v_flex()
                         .id("chat-composer-pill")
                         .test_support()
                         .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
                         .rounded(px(20.0))
                         .bg(theme::bg_surface())
                         .border_1()
                         .border_color(theme::border_subtle())
+                        .when(!self.chat_state.pending_attachments.is_empty(), |el| {
+                            el.child(self.render_staged_attachments(cx))
+                        })
+                        .child(h_flex().w_full().px_3().py_1p5().gap_2().items_center()
                         .child(
                             div()
                                 .id("attach-file-btn")
@@ -853,7 +797,7 @@ impl MultibotView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.send_current_prompt(window, cx);
                                 })),
-                        )),
+                        ))),
                 ),
             )
     }
