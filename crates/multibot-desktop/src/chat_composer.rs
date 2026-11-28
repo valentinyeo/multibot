@@ -93,6 +93,56 @@ fn composer_model_label(agent: AgentKind, model: &str) -> String {
         )
 }
 
+fn render_queued_message_body(display: &QueuedMessageDisplay, row_id_prefix: &str) -> AnyElement {
+    let body = div()
+        .id(SharedString::from(format!("{row_id_prefix}-body")))
+        .test_support()
+        .min_w_0()
+        .truncate()
+        .text_xs()
+        .text_color(theme::text_primary())
+        .child(Label::new(display.body.clone()).text_color(theme::text_primary()));
+    let Some(quote_preview) = &display.quote else {
+        return body.flex_1().pt(px(3.0)).into_any_element();
+    };
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(
+            h_flex()
+                .id(SharedString::from(format!("{row_id_prefix}-quote")))
+                .test_support()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_0p5()
+                .rounded(px(6.0))
+                .bg(theme::bg_canvas())
+                .min_w_0()
+                .max_w_full()
+                .child(
+                    div()
+                        .w(px(2.0))
+                        .h(px(12.0))
+                        .rounded(RADIUS_CHIP)
+                        .bg(theme::accent_blue())
+                        .flex_shrink_0(),
+                )
+                .child(lucide_icon(icons::CORNER_DOWN_LEFT, 12.0).text_color(theme::text_muted()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(Label::new(quote_preview.clone()).text_color(theme::text_muted())),
+                ),
+        )
+        .child(body)
+        .into_any_element()
+}
+
 impl MultibotView {
     pub(crate) fn composer_options_for(&self, session: &SessionSummary) -> Option<SessionOptions> {
         self.chat_state
@@ -166,6 +216,8 @@ impl MultibotView {
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border_subtle())
+            .occlude()
+            .shadow_lg()
             .child(
                 div()
                     .text_xs()
@@ -417,105 +469,117 @@ impl MultibotView {
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border_subtle())
-            .child(div().text_xs().child(format!(
-                "Queued messages · {}",
-                queued_previews.len() + queued_entries.len()
-            )));
-        for preview in &queued_previews {
-            queue_bar = queue_bar.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_secondary())
-                    .truncate()
-                    .child(preview.clone()),
+            .child(
+                div().text_xs().child(
+                    Label::new(format!(
+                        "Queued messages · {}",
+                        queued_previews.len() + queued_entries.len()
+                    ))
+                    .text_color(theme::text_muted()),
+                ),
             );
+        for (index, preview) in queued_previews.iter().enumerate() {
+            let display = format_queued_message_display(preview);
+            queue_bar = queue_bar.child(render_queued_message_body(
+                &display,
+                &format!("queue-preview-{index}"),
+            ));
         }
-
         for (index, entry) in queued_entries.iter().enumerate() {
             let force_id = entry.id.clone();
             let edit_id = entry.id.clone();
             let remove_id = entry.id.clone();
+            let display = format_queued_message_display(&entry.text);
             queue_bar = queue_bar.child(
                 h_flex()
-                    .gap_2()
-                    .items_center()
+                    .id(SharedString::from(format!("queue-row-{index}")))
+                    .test_support()
+                    .gap_2p5()
+                    .items_start()
                     .text_xs()
                     .child(
                         div()
-                            .rounded(RADIUS_CHIP)
-                            .px_2()
-                            .py_1()
+                            .id(SharedString::from(format!("queue-badge-{index}")))
+                            .test_support()
+                            .pt(px(3.0))
+                            .flex_shrink_0()
                             .text_color(theme::accent_amber())
                             .child("Queued"),
                     )
+                    .child(render_queued_message_body(
+                        &display,
+                        &format!("queue-entry-{index}"),
+                    ))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(entry.text.clone()),
-                    )
-                    .child(
-                        Button::new(format!("queue-send-{index}"))
-                            .ghost()
-                            .size(px(24.0))
-                            .rounded(RADIUS_CHIP)
-                            .icon(lucide_icon(icons::ARROW_UP, 14.0))
-                            .accessibility_label("Send now")
-                            .tooltip(crate::icons::shortcut_tooltip(
-                                "Send now",
-                                "chat.force_send",
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.force_send_queued_entry(&force_id, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("queue-edit-{index}"))
-                            .ghost()
-                            .size(px(24.0))
-                            .rounded(RADIUS_CHIP)
-                            .icon(lucide_icon(icons::PENCIL, 14.0))
-                            .accessibility_label("Edit queued message")
-                            .tooltip("Edit queued message")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let draft = this.inputs.prompt_input.read(cx).value().to_string();
-                                if let Some(mut entry) = this.remove_queued_entry(&edit_id) {
-                                    let text = std::mem::replace(&mut entry.text, draft.clone());
-                                    if !draft.is_empty()
-                                        && let Ok(mut shared) =
-                                            this.outbox.shared_chat_outbox.lock()
-                                    {
-                                        let _ = shared.outbox.enqueue_entry(entry);
-                                        if shared.persist_to_disk
-                                            || this.outbox.persist_outbox_to_disk
+                        h_flex()
+                            .items_center()
+                            .gap_0p5()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new(format!("queue-send-{index}"))
+                                    .ghost()
+                                    .size(px(24.0))
+                                    .rounded(RADIUS_CHIP)
+                                    .icon(lucide_icon(icons::ARROW_UP, 14.0))
+                                    .accessibility_label("Send now")
+                                    .tooltip(crate::icons::shortcut_tooltip(
+                                        "Send now",
+                                        "chat.force_send",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.force_send_queued_entry(&force_id, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("queue-edit-{index}"))
+                                    .ghost()
+                                    .size(px(24.0))
+                                    .rounded(RADIUS_CHIP)
+                                    .icon(lucide_icon(icons::PENCIL, 14.0))
+                                    .accessibility_label("Edit queued message")
+                                    .tooltip("Edit queued message")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let draft =
+                                            this.inputs.prompt_input.read(cx).value().to_string();
+                                        if let Some(mut entry) = this.remove_queued_entry(&edit_id)
                                         {
-                                            if let Err(err) = shared.outbox.save() {
-                                                this.notice = Some(err.to_string());
+                                            let text =
+                                                std::mem::replace(&mut entry.text, draft.clone());
+                                            if !draft.is_empty()
+                                                && let Ok(mut shared) =
+                                                    this.outbox.shared_chat_outbox.lock()
+                                            {
+                                                let _ = shared.outbox.enqueue_entry(entry);
+                                                if shared.persist_to_disk
+                                                    || this.outbox.persist_outbox_to_disk
+                                                {
+                                                    if let Err(err) = shared.outbox.save() {
+                                                        this.notice = Some(err.to_string());
+                                                    }
+                                                }
+                                                this.outbox.chat_outbox = shared.outbox.clone();
                                             }
+                                            this.inputs.prompt_input.update(cx, |input, cx| {
+                                                input.set_value(text, window, cx);
+                                                input.focus(window, cx);
+                                            });
                                         }
-                                        this.outbox.chat_outbox = shared.outbox.clone();
-                                    }
-                                    this.inputs.prompt_input.update(cx, |input, cx| {
-                                        input.set_value(text, window, cx);
-                                        input.focus(window, cx);
-                                    });
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(format!("queue-remove-{index}"))
-                            .ghost()
-                            .size(px(24.0))
-                            .rounded(RADIUS_CHIP)
-                            .icon(lucide_icon(icons::TRASH_2, 14.0))
-                            .accessibility_label("Remove queued message")
-                            .tooltip("Remove queued message")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_queued_entry(&remove_id);
-                                cx.notify();
-                            })),
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("queue-remove-{index}"))
+                                    .ghost()
+                                    .size(px(24.0))
+                                    .rounded(RADIUS_CHIP)
+                                    .icon(lucide_icon(icons::TRASH_2, 14.0))
+                                    .accessibility_label("Remove queued message")
+                                    .tooltip("Remove queued message")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_queued_entry(&remove_id);
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             );
         }
@@ -678,19 +742,19 @@ impl MultibotView {
             .when(!queued_previews.is_empty() || !queued_entries.is_empty(), |el| el.child(div().w_full().px_5().pt_2().child(queue_bar)))
             .when_some(self.render_slash_picker(cx), |el, picker| el.child(picker))
             .when_some(self.render_mention_picker(cx), |el, picker| el.child(picker))
-            .when(self.chat_state.composer_menu_open, |el| el.child(
-                div().w_full().when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0))).mx_auto().px_5().child(
-                    self.render_composer_options(cx)
-                )
-            ))
             .child(
                 div().w_full().flex_shrink_0().px_5().pb_4().pt_2().child(
-                    h_flex()
+                    div().relative().w_full()
+                        .when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0)))
+                        .mx_auto()
+                        .when(self.chat_state.composer_menu_open, |el| el.child(
+                            gpui_kit::deferred(div().absolute().bottom_full().left_0().pb(px(8.0))
+                                .child(self.render_composer_options(cx)))
+                        ))
+                        .child(h_flex()
                         .id("chat-composer-pill")
                         .test_support()
                         .w_full()
-                        .when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0)))
-                        .mx_auto()
                         .px_3()
                         .py_1p5()
                         .gap_2()
@@ -789,7 +853,7 @@ impl MultibotView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.send_current_prompt(window, cx);
                                 })),
-                        ),
+                        )),
                 ),
             )
     }

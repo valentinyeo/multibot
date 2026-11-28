@@ -643,3 +643,120 @@ fn backspace_removes_quote_and_never_sends_deleted_text(cx: &mut TestAppContext)
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn queued_quoted_message_is_clean_top_aligned_and_edits_the_raw_prompt(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let raw = "> Built **[MBRU-155](https://app.hypertask.ai/detail/project-14063/155)**\n>\n> - **Design...\n\nmy clean reply";
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "queued-quote".into(),
+                agent: AgentKind::Claude,
+                working: true,
+                ..Default::default()
+            };
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session);
+            v.outbox.persist_outbox_to_disk = false;
+            v.outbox.shared_chat_outbox.lock().unwrap().persist_to_disk = false;
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.set_value(raw, window, cx));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("send-prompt", cx);
+        window.render_frame(cx);
+        let row = window.find("queue-row-0").bounds();
+        let quote = window.find("queue-entry-0-quote").bounds();
+        let body = window.find("queue-entry-0-body").bounds();
+        let badge = window.find("queue-badge-0").bounds();
+        assert!(body.top() > quote.top());
+        assert!(body.top() >= quote.bottom());
+        assert!((f32::from(badge.top() - row.top())).abs() <= 4.0);
+        assert!(badge.top() < row.center().y);
+        assert_eq!(badge.left(), row.left());
+        for id in ["queue-send-0", "queue-edit-0", "queue-remove-0"] {
+            let button = window.find(id).bounds();
+            assert_eq!(button.size, gpui_kit::size(px(24.0), px(24.0)), "{id}");
+            assert!(button.top() <= row.top() + px(4.0), "{id}");
+        }
+        let texts = gpui_kit::base::test_support::texts(window);
+        let queue_texts: Vec<_> = texts
+            .iter()
+            .filter(|t| t.path().contains(&"queued-messages-bar".into()))
+            .collect();
+        assert!(!queue_texts.is_empty());
+        assert!(queue_texts.iter().all(|t| !t.text().contains('>')
+            && !t.text().contains("**")
+            && !t.text().contains("https://")));
+        assert!(
+            queue_texts
+                .iter()
+                .any(|t| t.path().contains(&"queue-entry-0-quote".into())
+                    && t.text() == "Built MBRU-155")
+        );
+        assert!(queue_texts.iter().any(
+            |t| t.path().contains(&"queue-entry-0-body".into()) && t.text() == "my clean reply"
+        ));
+        let heading = queue_texts
+            .iter()
+            .find(|t| t.text() == "Queued messages · 1")
+            .unwrap();
+        assert_eq!(badge.left(), heading.bounds().left());
+        assert_eq!(
+            view.read(cx)
+                .outbox
+                .shared_chat_outbox
+                .lock()
+                .unwrap()
+                .outbox
+                .entries[0]
+                .text,
+            raw
+        );
+        window.click("queue-edit-0", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            raw
+        );
+        assert!(window.try_find("queued-messages-bar").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn daemon_queued_previews_clean_quotes_and_keep_plain_follow_ups(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "daemon-queued-quotes".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            v.chat_state.queued_prompts.insert(v.session_key_for(&session), vec![
+                ("quoted".into(), "> Built **[MBRU-155](https://example.com)**\n>\n> - **Design...\n\nmy clean reply".into()),
+                ("plain".into(), "plain\n follow-up".into()),
+                ("incomplete".into(), "> **Missing**\n> `separator`\nreply".into()),
+            ]);
+            v.selection.selected_session = Some(session);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("queue-preview-0-quote").visible());
+        assert!(window.find("queue-preview-0-body").bounds().top() > window.find("queue-preview-0-quote").bounds().top());
+        let texts = gpui_kit::base::test_support::texts(window);
+        for (id, expected) in [
+            ("queue-preview-0-quote", "Built MBRU-155"),
+            ("queue-preview-0-body", "my clean reply"),
+            ("queue-preview-1-body", "plain follow-up"),
+            ("queue-preview-2-body", "Missing separator reply"),
+        ] {
+            assert!(texts.iter().any(|t| t.path().contains(&id.into()) && t.text() == expected), "{id}");
+        }
+        assert!(texts.iter().filter(|t| t.path().contains(&"queued-messages-bar".into())).all(|t| !t.text().contains('>') && !t.text().contains("**") && !t.text().contains("https://")));
+    }).unwrap();
+}
