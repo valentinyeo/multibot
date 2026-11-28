@@ -101,7 +101,7 @@ fn render_queued_message_body(display: &QueuedMessageDisplay, row_id_prefix: &st
         .truncate()
         .text_xs()
         .text_color(theme::text_primary())
-        .child(display.body.clone());
+        .child(Label::new(display.body.clone()).text_color(theme::text_primary()));
     let Some(quote_preview) = &display.quote else {
         return body.flex_1().pt(px(3.0)).into_any_element();
     };
@@ -469,10 +469,15 @@ impl MultibotView {
             .bg(theme::bg_surface())
             .border_1()
             .border_color(theme::border_subtle())
-            .child(div().text_xs().child(format!(
-                "Queued messages · {}",
-                queued_previews.len() + queued_entries.len()
-            )));
+            .child(
+                div().text_xs().child(
+                    Label::new(format!(
+                        "Queued messages · {}",
+                        queued_previews.len() + queued_entries.len()
+                    ))
+                    .text_color(theme::text_muted()),
+                ),
+            );
         for (index, preview) in queued_previews.iter().enumerate() {
             let display = format_queued_message_display(preview);
             queue_bar = queue_bar.child(render_queued_message_body(
@@ -480,7 +485,6 @@ impl MultibotView {
                 &format!("queue-preview-{index}"),
             ));
         }
-
         for (index, entry) in queued_entries.iter().enumerate() {
             let force_id = entry.id.clone();
             let edit_id = entry.id.clone();
