@@ -423,10 +423,7 @@ fn composer_enter_sends_attachments_without_text(cx: &mut TestAppContext) {
             .collect();
         assert_eq!(
             sent,
-            vec![(
-                "attachment-only".into(),
-                path.file_name().unwrap().to_string_lossy().into_owned()
-            )]
+            vec![("attachment-only".into(), path.display().to_string())]
         );
     })
     .unwrap();

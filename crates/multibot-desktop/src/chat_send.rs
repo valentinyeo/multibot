@@ -460,6 +460,15 @@ impl MultibotView {
             session.agent,
             &session.id,
         );
+        let payload = if staged.is_empty() {
+            payload
+        } else {
+            let replacements: Vec<(String, String)> = staged
+                .iter()
+                .map(|att| (att.inserted_token.clone(), att.path.display().to_string()))
+                .collect();
+            substitute_uploaded_attachment_paths(&payload, &replacements)
+        };
         self.dispatch_text_prompt_for_session(&session_host, session, payload, quoted_id, cx);
         if force {
             self.force_send_first_for_key(&outbox_key, cx);
