@@ -33,6 +33,30 @@ fn assistant_replies(messages: &[ChatMessage]) -> impl Iterator<Item = (String, 
     })
 }
 
+pub(crate) fn confirmed_turn_is_active(messages: &[ChatMessage], working: bool) -> bool {
+    let Some(user) = messages.iter().rposition(|m| m.role == MessageRole::User) else {
+        return false;
+    };
+    let turn = &messages[user + 1..];
+    let has_reply = turn.iter().any(|m| {
+        !m.blocks
+            .iter()
+            .any(|b| matches!(b, MessageBlock::ToolUse { .. }))
+            && assistant_replies(std::slice::from_ref(m)).next().is_some()
+    });
+    !has_reply
+        && (working
+            || turn.iter().flat_map(|m| &m.blocks).any(|b| {
+                matches!(
+                    b,
+                    MessageBlock::ToolUse {
+                        status: ToolStatus::Running,
+                        ..
+                    }
+                )
+            }))
+}
+
 pub(crate) fn activity_label(messages: &[ChatMessage]) -> String {
     let turn = messages
         .iter()
