@@ -2748,12 +2748,12 @@ fn wave1_composer_controls_preserve_drafts_and_stop_working_session(cx: &mut Tes
         window.render_frame(cx);
         window.click("attach-file-btn", cx);
         window.render_frame(cx);
-        for id in ["composer-options", "composer-model-1", "composer-effort-3", "composer-permission-2"] {
+        for id in ["composer-options", "composer-model-0", "composer-effort-2", "composer-permission-2"] {
             assert!(window.try_find(id).is_some(), "Missing {id}");
         }
-        window.click("composer-effort-3", cx);
+        window.click("composer-effort-2", cx);
         window.render_frame(cx);
-        assert_eq!(window.find("composer-effort-3").checked(), Some(true));
+        assert_eq!(window.find("composer-effort-2").checked(), Some(true));
         assert_eq!(view.read(cx).inputs.prompt_input.read(cx).value().as_str(), "Unsent draft");
         let stop = window.find("stop-agent");
         assert_eq!(stop.label(), Some("Stop response"));
@@ -2772,8 +2772,10 @@ fn wave1_composer_controls_preserve_drafts_and_stop_working_session(cx: &mut Tes
         window.render_frame(cx);
         window.click("composer-model-1", cx);
         window.render_frame(cx);
-        assert_eq!(window.find("composer-model-1").checked(), Some(true));
-        assert_eq!(window.find("composer-effort-3").checked(), Some(true));
+        window.click("composer-model-0", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("composer-model-0").checked(), Some(true));
+        assert_eq!(window.find("composer-effort-2").checked(), Some(true));
         assert!(view.read(cx).inputs.prompt_input.read(cx).value().is_empty());
         let v = view.read(cx);
         let options = v.composer_options_for(v.selection.selected_session.as_ref().unwrap()).unwrap();

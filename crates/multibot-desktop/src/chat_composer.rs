@@ -1,6 +1,98 @@
 use super::*;
 use gpui_kit::base::TestTextExt;
 
+fn composer_models(agent: AgentKind) -> &'static [(&'static str, &'static str)] {
+    match agent {
+        AgentKind::Claude => &[("Opus", "opus"), ("Sonnet", "sonnet")],
+        AgentKind::Codex => &[
+            ("GPT-6.1 Sol", "gpt-6.1-sol"),
+            ("GPT-5.4", "gpt-5.4"),
+            ("Codex", "gpt-5.3-codex"),
+        ],
+        AgentKind::Antigravity => &[
+            ("Gemini 4 Neon", "gemini-4-neon"),
+            ("Gemini 4 Carbon", "gemini-4-carbon"),
+            ("Gemini 4 Argon", "gemini-4-argon"),
+            ("Gemini 4 Hydrogen", "gemini-4-hydrogen"),
+            ("Gemini 3.8 Flash", "gemini-3.8-flash"),
+            ("Opus 5.5", "claude-opus-5-5"),
+            ("Sonnet 5.5", "claude-sonnet-5-5"),
+            ("Orchestrator", "gemini-pro-orchestrator-neon"),
+            ("GPT-OSS 120B", "gpt-oss-120b-medium"),
+        ],
+        AgentKind::Shell | AgentKind::Pi | AgentKind::Cursor => &[],
+    }
+}
+
+fn effective_composer_model<'a>(
+    agent: AgentKind,
+    session: Option<&'a SessionSummary>,
+    options: &'a SessionOptions,
+) -> &'a str {
+    if let Some(model) = options.model.as_deref() {
+        return model;
+    }
+    if let Some(raw) = session.and_then(|s| s.model.as_deref()) {
+        let lower = raw.to_ascii_lowercase();
+        return composer_models(agent)
+            .iter()
+            .find(|(_, id)| match agent {
+                AgentKind::Claude | AgentKind::Codex => lower.contains(id),
+                AgentKind::Antigravity => {
+                    lower.starts_with(id.strip_suffix("-medium").unwrap_or(id))
+                }
+                _ => false,
+            })
+            .map_or(raw, |(_, id)| *id);
+    }
+    composer_models(agent)
+        .first()
+        .map_or("System default", |(_, id)| *id)
+}
+
+fn effective_composer_effort(
+    agent: AgentKind,
+    session: Option<&SessionSummary>,
+    options: &SessionOptions,
+) -> EffortLevel {
+    if let Some(effort) = options.effort.or_else(|| session.and_then(|s| s.effort)) {
+        return effort;
+    }
+    if agent == AgentKind::Antigravity {
+        if let Some(effort) = session
+            .and_then(|s| s.model.as_deref())
+            .and_then(|model| model.rsplit('-').next())
+            .and_then(|suffix| match suffix {
+                "low" => Some(EffortLevel::Low),
+                "medium" => Some(EffortLevel::Medium),
+                "high" => Some(EffortLevel::High),
+                "xhigh" => Some(EffortLevel::Max),
+                _ => None,
+            })
+        {
+            return effort;
+        }
+        // Keep these defaults aligned with multibotd's resolve_antigravity_model.
+        if matches!(
+            effective_composer_model(agent, session, options),
+            "gemini-4-neon" | "gemini-4-hydrogen" | "claude-opus-5-5"
+        ) {
+            return EffortLevel::High;
+        }
+    }
+    EffortLevel::Medium
+}
+
+fn composer_model_label(agent: AgentKind, model: &str) -> String {
+    composer_models(agent)
+        .iter()
+        .find(|(_, id)| *id == model)
+        .map_or_else(
+            || model.replace(['-', '_'], " "),
+            |(label, _)| label.to_string(),
+        )
+}
+
 impl MultibotView {
     pub(crate) fn composer_options_for(&self, session: &SessionSummary) -> Option<SessionOptions> {
         self.chat_state
@@ -94,36 +186,22 @@ impl MultibotView {
                     .text_color(theme::text_secondary())
                     .child("AI model"),
             );
-        let models: &[(&str, Option<&str>)] = match agent {
-            AgentKind::Claude => &[
-                ("Default", None),
-                ("Opus", Some("opus")),
-                ("Sonnet", Some("sonnet")),
-            ],
-            AgentKind::Codex => &[
-                ("Default", None),
-                ("GPT-6.1 Sol", Some("gpt-6.1-sol")),
-                ("GPT-5.4", Some("gpt-5.4")),
-                ("Codex", Some("gpt-5.3-codex")),
-            ],
-            AgentKind::Antigravity => &[
-                ("Default", None),
-                ("Gemini 4 Neon", Some("gemini-4-neon")),
-                ("Gemini 4 Carbon", Some("gemini-4-carbon")),
-                ("Gemini 4 Argon", Some("gemini-4-argon")),
-                ("Gemini 4 Hydrogen", Some("gemini-4-hydrogen")),
-                ("Gemini 3.8 Flash", Some("gemini-3.8-flash")),
-                ("Opus 5.5", Some("claude-opus-5-5")),
-                ("Sonnet 5.5", Some("claude-sonnet-5-5")),
-                ("Orchestrator", Some("gemini-pro-orchestrator-neon")),
-                ("GPT-OSS 120B", Some("gpt-oss-120b-medium")),
-            ],
-            AgentKind::Shell | AgentKind::Pi | AgentKind::Cursor => &[("Default", None)],
-        };
+        let session = self.selection.selected_session.as_ref();
+        let active_model = effective_composer_model(agent, session, &options);
+        let active_effort = effective_composer_effort(agent, session, &options);
+        let mut models: Vec<_> = composer_models(agent)
+            .iter()
+            .map(|(label, id)| (label.to_string(), id.to_string()))
+            .collect();
+        if !models.iter().any(|(_, id)| id == active_model) {
+            models.push((
+                composer_model_label(agent, active_model),
+                active_model.to_string(),
+            ));
+        }
         let mut row = h_flex().flex_wrap().gap_1();
-        for (index, &(label, model)) in models.iter().enumerate() {
-            let selected = options.model.as_deref() == model;
-            let model = model.map(String::from);
+        for (index, (label, model)) in models.into_iter().enumerate() {
+            let selected = active_model == model;
             row = row.child(
                 Button::new(format!("composer-model-{index}"))
                     .small()
@@ -134,7 +212,9 @@ impl MultibotView {
                     .when(selected, |b| b.primary())
                     .disabled(!supported)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_composer_options(|o| o.model = model.clone(), cx);
+                        if !selected {
+                            this.update_composer_options(|o| o.model = Some(model.clone()), cx);
+                        }
                     })),
             );
         }
@@ -146,28 +226,28 @@ impl MultibotView {
         );
         let mut row = h_flex().flex_wrap().gap_1();
         for (index, (label, effort)) in [
-            ("Default", None),
-            ("Low", Some(EffortLevel::Low)),
-            ("Medium", Some(EffortLevel::Medium)),
-            ("High", Some(EffortLevel::High)),
+            ("Low", EffortLevel::Low),
+            ("Medium", EffortLevel::Medium),
+            ("High", EffortLevel::High),
             (
                 if agent == AgentKind::Antigravity {
                     "XHigh"
                 } else {
                     "Max"
                 },
-                Some(EffortLevel::Max),
+                EffortLevel::Max,
             ),
         ]
         .into_iter()
         .enumerate()
         {
-            if effort == Some(EffortLevel::Max)
+            if effort == EffortLevel::Max
+                && active_effort != EffortLevel::Max
                 && !matches!(agent, AgentKind::Codex | AgentKind::Antigravity)
             {
                 continue;
             }
-            let selected = options.effort == effort;
+            let selected = active_effort == effort;
             row = row.child(
                 Button::new(format!("composer-effort-{index}"))
                     .small()
@@ -178,7 +258,9 @@ impl MultibotView {
                     .when(selected, |b| b.primary())
                     .disabled(!supported)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_composer_options(|o| o.effort = effort, cx);
+                        if !selected {
+                            this.update_composer_options(|o| o.effort = Some(effort), cx);
+                        }
                     })),
             );
         }
@@ -265,7 +347,15 @@ impl MultibotView {
             .unwrap_or_default();
         let options = self.active_composer_options();
         let options_summary = [
-            options.model.clone(),
+            options.model.as_deref().map(|model| {
+                composer_model_label(
+                    self.selection
+                        .selected_session
+                        .as_ref()
+                        .map_or(AgentKind::Claude, |s| s.agent),
+                    model,
+                )
+            }),
             options.effort.map(|effort| {
                 match effort {
                     EffortLevel::Low => "Low",
@@ -731,5 +821,143 @@ impl MultibotView {
                         ),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod active_options_tests {
+    use super::*;
+
+    #[test]
+    fn composer_model_defaults_and_reported_aliases() {
+        for (agent, raw, expected) in [
+            (AgentKind::Claude, None, "opus"),
+            (AgentKind::Codex, None, "gpt-6.1-sol"),
+            (AgentKind::Antigravity, None, "gemini-4-neon"),
+            (AgentKind::Claude, Some("CLAUDE-OPUS-4-6"), "opus"),
+            (AgentKind::Claude, Some("claude-sonnet-4-6"), "sonnet"),
+            (
+                AgentKind::Claude,
+                Some("claude-haiku-4-5"),
+                "claude-haiku-4-5",
+            ),
+            (
+                AgentKind::Codex,
+                Some("openai/gpt-6.1-sol-20261101"),
+                "gpt-6.1-sol",
+            ),
+            (AgentKind::Codex, Some("openai/gpt-5.4-20261101"), "gpt-5.4"),
+            (
+                AgentKind::Codex,
+                Some("gpt-5.3-codex-20261101"),
+                "gpt-5.3-codex",
+            ),
+            (AgentKind::Codex, Some("custom-codex"), "custom-codex"),
+            (
+                AgentKind::Antigravity,
+                Some("custom-agy-high"),
+                "custom-agy-high",
+            ),
+            (AgentKind::Shell, Some("my-shell"), "my-shell"),
+            (AgentKind::Pi, None, "System default"),
+            (AgentKind::Cursor, None, "System default"),
+        ] {
+            let session = SessionSummary {
+                model: raw.map(str::to_string),
+                ..Default::default()
+            };
+            assert_eq!(
+                effective_composer_model(agent, Some(&session), &SessionOptions::default()),
+                expected
+            );
+            let options = SessionOptions {
+                model: Some("explicit-custom".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                effective_composer_model(agent, Some(&session), &options),
+                "explicit-custom"
+            );
+        }
+        for (_, id) in composer_models(AgentKind::Antigravity) {
+            let session = SessionSummary {
+                model: Some(format!("{id}-xhigh")),
+                ..Default::default()
+            };
+            assert_eq!(
+                effective_composer_model(
+                    AgentKind::Antigravity,
+                    Some(&session),
+                    &SessionOptions::default()
+                ),
+                *id
+            );
+        }
+    }
+
+    #[test]
+    fn composer_effort_precedence_and_agent_defaults() {
+        for (model, expected) in [
+            ("gemini-4-neon", EffortLevel::High),
+            ("gemini-4-hydrogen", EffortLevel::High),
+            ("claude-opus-5-5", EffortLevel::High),
+            ("gemini-4-carbon", EffortLevel::Medium),
+            ("gemini-4-argon", EffortLevel::Medium),
+            ("claude-sonnet-5-5", EffortLevel::Medium),
+            ("gemini-3.8-flash", EffortLevel::Medium),
+            ("gemini-pro-orchestrator-neon", EffortLevel::Medium),
+            ("gpt-oss-120b-medium", EffortLevel::Medium),
+            ("gemini-4-neon-low", EffortLevel::Low),
+            ("gemini-4-neon-medium", EffortLevel::Medium),
+            ("gemini-4-neon-high", EffortLevel::High),
+            ("gemini-4-neon-xhigh", EffortLevel::Max),
+        ] {
+            let mut session = SessionSummary {
+                model: Some(model.into()),
+                ..Default::default()
+            };
+            let mut options = SessionOptions::default();
+            assert_eq!(
+                effective_composer_effort(AgentKind::Antigravity, Some(&session), &options),
+                expected,
+                "{model}"
+            );
+            session.effort = Some(EffortLevel::Low);
+            assert_eq!(
+                effective_composer_effort(AgentKind::Antigravity, Some(&session), &options),
+                EffortLevel::Low
+            );
+            options.effort = Some(EffortLevel::High);
+            assert_eq!(
+                effective_composer_effort(AgentKind::Antigravity, Some(&session), &options),
+                EffortLevel::High
+            );
+        }
+        for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity] {
+            assert_eq!(
+                effective_composer_effort(agent, None, &SessionOptions::default()),
+                if agent == AgentKind::Antigravity {
+                    EffortLevel::High
+                } else {
+                    EffortLevel::Medium
+                }
+            );
+        }
+        let options = SessionOptions {
+            model: Some("claude-opus-5-5".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_composer_effort(AgentKind::Antigravity, None, &options),
+            EffortLevel::High
+        );
+        assert_eq!(
+            composer_model_label(AgentKind::Claude, "claude-haiku-4-5"),
+            "claude haiku 4 5"
+        );
+        assert_eq!(
+            composer_model_label(AgentKind::Codex, "gpt-6.1-sol"),
+            "GPT-6.1 Sol"
+        );
     }
 }
