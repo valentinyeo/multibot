@@ -1,0 +1,347 @@
+use super::*;
+
+/// True when a title has something in it once trimmed, so an empty hint never wins a slot.
+pub(super) fn non_blank(title: String) -> Option<String> {
+    (!title.trim().is_empty()).then_some(title)
+}
+
+/// True when a live id such as a Codex session uuid ends the file name's last path segment.
+pub(super) fn is_uuid_suffix(id: &str, file_name: &str) -> bool {
+    file_name
+        .strip_suffix(".jsonl")
+        .unwrap_or(file_name)
+        .ends_with(id)
+}
+
+pub fn summarize_session_by_agent(
+    agent: AgentKind,
+    path: &Path,
+    mtime_ms: i64,
+    ctx: &DiscoveryContext<'_>,
+) -> SessionSummary {
+    let provider = provider_for(agent);
+    summarize_session(provider.as_ref(), path, mtime_ms, ctx)
+}
+
+pub fn summarize_session(
+    provider: &dyn AgentProvider,
+    path: &Path,
+    file_mtime_ms: i64,
+    ctx: &DiscoveryContext<'_>,
+) -> SessionSummary {
+    let header = provider.extract_header_meta(path);
+    let resolved;
+    let original_path = path;
+    let path = if provider.kind() == AgentKind::Antigravity
+        && let Some(home) = path.parent().and_then(Path::parent).and_then(Path::parent)
+        && path.starts_with(home.join(".multibot/history"))
+    {
+        resolved = antigravity::resolve_transcript(
+            home,
+            header.session_id_hint.as_deref().unwrap_or(""),
+            path,
+        );
+        resolved.as_path()
+    } else {
+        path
+    };
+    let file_mtime_ms = if path != original_path {
+        path.metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(system_time_ms)
+            .unwrap_or(file_mtime_ms)
+    } else {
+        file_mtime_ms
+    };
+    let tail = read_tail_slice_for_summary(provider, path);
+
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.strip_suffix(".history").unwrap_or(s))
+        .unwrap_or("session")
+        .to_string();
+
+    let id = header
+        .session_id_hint
+        .clone()
+        .or_else(|| tail.session_id_hint.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(stem);
+
+    let mut alias_active = ctx.active_session_ids.contains(&id);
+    let mut updated_at_ms = file_mtime_ms;
+    let id = if provider.kind() == AgentKind::Antigravity {
+        let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        ctx.metadata
+            .sessions
+            .iter()
+            .filter(|(sid, m)| {
+                m.agent == Some(AgentKind::Antigravity)
+                    && (sid.as_str() == id
+                        || m.native_session_id.as_deref() == Some(id.as_str())
+                        || m.source_path.as_deref().is_some_and(|source| {
+                            let source = Path::new(source);
+                            fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf())
+                                == canonical_path
+                        }))
+            })
+            .inspect(|(sid, m)| {
+                alias_active |= ctx.active_session_ids.contains(sid.as_str());
+                updated_at_ms = updated_at_ms.max(m.updated_at_ms);
+            })
+            .max_by_key(|(sid, m)| (session_metadata_priority(sid, m), *sid))
+            .map(|(sid, _)| sid.clone())
+            .unwrap_or(id)
+    } else {
+        id
+    };
+    let meta_entry = ctx.metadata.get(&id);
+
+    let cwd = meta_entry
+        .and_then(|m| m.cwd.clone())
+        .or_else(|| tail.cwd.clone())
+        .or(header.cwd);
+
+    let title = meta_entry
+        .and_then(|m| m.title.clone())
+        .and_then(non_blank)
+        // A chat the user renamed in the legacy app keeps that name here, so the same chat
+        // reads `"Poteto"` in both apps instead of its first prompt.
+        .or_else(|| ctx.server_workspaces.name_for(&id).map(str::to_string))
+        .or_else(|| tail.title_hint.clone().and_then(non_blank))
+        .or_else(|| header.title_hint.clone().and_then(non_blank))
+        .unwrap_or_else(|| id.clone());
+
+    let now = now_ms();
+    let working = compute_semantic_working(
+        alias_active || ctx.active_session_ids.contains(&id),
+        tail.tail_activity,
+        file_mtime_ms,
+        now,
+    );
+
+    let last_assistant_id = tail.last_assistant_id;
+    let last_assistant_preview = tail.last_assistant_preview;
+    let last_assistant_ms = match (tail.last_assistant_ms, &last_assistant_id) {
+        (Some(ts), _) => Some(ts),
+        (None, Some(_)) => Some(file_mtime_ms),
+        (None, None) => None,
+    };
+
+    let todos_done = tail
+        .todos
+        .iter()
+        .filter(|t| t.status == TodoStatus::Completed)
+        .count() as u32;
+    let todos_total = tail.todos.len() as u32;
+
+    SessionSummary {
+        id: id.clone(),
+        agent: provider.kind(),
+        title,
+        cwd_exists: cwd.as_deref().map(|p| Path::new(p).is_dir()),
+        cwd,
+        source_path: path.to_string_lossy().to_string(),
+        updated_at_ms,
+        working,
+        subworkers: Vec::new(),
+        shell_attached: None,
+        last_assistant_id,
+        last_assistant_preview,
+        last_assistant_ms,
+        todos_done,
+        todos_total,
+        needs_attention: tail.has_pending_question,
+        archived: ctx.is_archived(&id, path),
+        archive_kill_process: ctx
+            .archive
+            .archived
+            .get(&id)
+            .is_some_and(|entry| entry.kill_process),
+        model: tail.model.or(header.model),
+        effort: tail.effort.or(header.effort),
+        context_tokens: tail.context_tokens,
+        context_limit: tail.context_limit,
+        workspace: meta_entry
+            .and_then(|m| m.workspace.clone())
+            .or_else(|| ctx.server_workspaces.workspace_for(&id).map(str::to_string)),
+    }
+}
+
+pub(super) fn reported_effort(value: Option<&str>) -> Option<EffortLevel> {
+    match value? {
+        "low" => Some(EffortLevel::Low),
+        "medium" => Some(EffortLevel::Medium),
+        "high" => Some(EffortLevel::High),
+        "max" | "xhigh" => Some(EffortLevel::Max),
+        _ => None,
+    }
+}
+
+pub fn compute_semantic_working(
+    has_active_hosted_pid: bool,
+    tail_activity: TailActivity,
+    file_mtime_ms: i64,
+    now_ms: i64,
+) -> bool {
+    if has_active_hosted_pid {
+        return true;
+    }
+    match tail_activity {
+        TailActivity::Idle | TailActivity::AwaitingUserInput => false,
+        TailActivity::Working => now_ms.saturating_sub(file_mtime_ms) <= WORKING_STALENESS_MS,
+        TailActivity::Unknown => {
+            let age = now_ms.saturating_sub(file_mtime_ms);
+            age >= 0 && age < 5_000
+        }
+    }
+}
+
+/// Reads up to `max_lines` lines from the first `SUMMARY_HEADER_SCAN_BYTES` (64 KiB) of `path`.
+///
+/// Guarantees O(64 KiB) bounded memory even when an early JSONL line is multi-MiB (e.g. a
+/// pasted screenshot on turn 1). If the file exceeds 64 KiB, only complete `\n`-terminated
+/// lines within the first 64 KiB are returned; any truncated line crossing the 64 KiB boundary
+/// is cleanly dropped rather than allocating >64 KiB or feeding truncated JSON to `serde_json`.
+pub fn read_header_lines_bounded(path: &Path, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    if file
+        .take((SUMMARY_HEADER_SCAN_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    if buf.is_empty() {
+        return Vec::new();
+    }
+
+    let usable: &[u8] = if buf.len() <= SUMMARY_HEADER_SCAN_BYTES {
+        &buf
+    } else {
+        let prefix = &buf[..SUMMARY_HEADER_SCAN_BYTES];
+        match prefix.iter().rposition(|&b| b == b'\n') {
+            Some(last_nl) => &prefix[..=last_nl],
+            None => return Vec::new(),
+        }
+    };
+
+    let mut lines = Vec::with_capacity(max_lines.min(32));
+    let mut start = 0usize;
+    while start < usable.len() && lines.len() < max_lines {
+        let (end, next_start) = match usable[start..].iter().position(|&b| b == b'\n') {
+            Some(rel) => (start + rel, start + rel + 1),
+            None => (usable.len(), usable.len()),
+        };
+        let mut line_bytes = &usable[start..end];
+        if let Some(stripped) = line_bytes.strip_suffix(b"\r") {
+            line_bytes = stripped;
+        }
+        lines.push(String::from_utf8_lossy(line_bytes).into_owned());
+        start = next_start;
+    }
+    lines
+}
+
+pub(super) fn read_tail_slice_for_summary(
+    provider: &dyn AgentProvider,
+    path: &Path,
+) -> ParsedSlice {
+    let Ok(mut file) = File::open(path) else {
+        return ParsedSlice::default();
+    };
+    let Ok(meta) = file.metadata() else {
+        return ParsedSlice::default();
+    };
+    let file_size = meta.len();
+    if file_size == 0 {
+        return ParsedSlice::default();
+    }
+    let read_len = (file_size as usize).min(SUMMARY_TAIL_SCAN_BYTES);
+    let raw_start = file_size - read_len as u64;
+    if file.seek(SeekFrom::Start(raw_start)).is_err() {
+        return ParsedSlice::default();
+    }
+    let mut buf = vec![0u8; read_len];
+    if file.read_exact(&mut buf).is_err() {
+        return ParsedSlice::default();
+    }
+    let first_nl = buf.iter().position(|&b| b == b'\n');
+    let (slice_start_idx, aligned_start) = if raw_start == 0 {
+        (0, 0)
+    } else if let Some(pos) = first_nl {
+        (pos + 1, raw_start + pos as u64 + 1)
+    } else {
+        // Single line larger than 64 KiB with no '\n' in last 64 KiB; skip tail parse safely
+        return ParsedSlice::default();
+    };
+    let tail_slice = &buf[slice_start_idx..];
+    let complete_len = tail_slice
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let tail_parsed = if complete_len > 0 {
+        let parsed = provider.parse_slice(&tail_slice[..complete_len], aligned_start);
+        if parsed
+            .messages
+            .iter()
+            .any(|msg| !msg.id.starts_with("agy-native-") || !msg.text.trim().is_empty())
+        {
+            return parsed;
+        }
+        parsed
+    } else {
+        ParsedSlice::default()
+    };
+
+    // When the tail 64 KiB yielded no chat messages (either the last complete line exceeded
+    // 64 KiB, or it was followed only by non-message metadata/turn-end records such as Claude
+    // `file-history-snapshot`/`progress`/`system`/`isSidechain` or Antigravity `multibot_turn_end`)
+    // and the straddling line's tail looks like base64, perform a bounded backward scan +
+    // streaming scrub and parse the scrubbed line together with any trailing complete lines in
+    // chronological order. This accurately recovers `last_assistant_preview`, semantic `working`
+    // state, and trailing metadata while keeping 20 MiB non-base64 files at zero seeks.
+    if raw_start > 0
+        && let Some(pos) = first_nl
+        && tail_looks_like_base64(&buf[..=pos])
+    {
+        let line_end = raw_start + pos as u64 + 1;
+        let tail_complete = if complete_len > 0 {
+            buf[slice_start_idx..slice_start_idx + complete_len].to_vec()
+        } else {
+            Vec::new()
+        };
+        drop(buf);
+        let max_back = MAX_SCRUB_RAW_LINE_BYTES.saturating_sub(line_end - raw_start);
+        if let Ok(Some(line_start)) =
+            find_line_start_backward_bounded(&mut file, raw_start, max_back)
+            && let Ok(Some(scrubbed)) = scrub_line_range_from_file(
+                &mut file,
+                line_start,
+                line_end,
+                MAX_HISTORY_LINE_BYTES - 1,
+            )
+        {
+            let mut lines = Vec::new();
+            lines.push(LineSlice {
+                bytes: &scrubbed,
+                start_offset: line_start,
+                end_offset: line_end,
+            });
+            if !tail_complete.is_empty() {
+                lines.extend(iter_complete_lines(&tail_complete, aligned_start));
+            }
+            return provider.parse_lines(&lines);
+        }
+    }
+    tail_parsed
+}

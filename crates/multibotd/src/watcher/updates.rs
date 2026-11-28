@@ -1,0 +1,361 @@
+use super::*;
+
+pub(super) fn session_watch_targets(
+    home: &Path,
+    id: &str,
+    source: &Path,
+    agent: AgentKind,
+) -> Vec<PathBuf> {
+    let mut targets = vec![source.to_path_buf()];
+    if agent == AgentKind::Antigravity {
+        let native = crate::providers::antigravity::transcript_target(home, id, source);
+        if native != source {
+            targets.push(native);
+        }
+    }
+    targets
+}
+
+pub(super) fn sync_session_watches(
+    watcher: &mut RecommendedWatcher,
+    targets: &[PathBuf],
+    current: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    let desired: HashSet<_> = targets
+        .iter()
+        .filter_map(|target| {
+            target
+                .parent()
+                .and_then(|parent| parent.ancestors().find(|p| p.is_dir()))
+                .map(Path::to_path_buf)
+        })
+        .collect();
+    for path in desired.difference(current) {
+        watcher.watch(path, RecursiveMode::NonRecursive)?;
+    }
+    for path in current.difference(&desired) {
+        let _ = watcher.unwatch(path);
+    }
+    *current = desired;
+    Ok(())
+}
+
+pub(super) fn is_ignored_read_event(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Access(
+            AccessKind::Open(_)
+                | AccessKind::Read
+                | AccessKind::Any
+                | AccessKind::Other
+                | AccessKind::Close(AccessMode::Read | AccessMode::Other | AccessMode::Any)
+        )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_file_update(
+    home: &Path,
+    session_id: &str,
+    path: &Path,
+    agent: AgentKind,
+    consumed_offset: &mut u64,
+    last_probe: &mut String,
+    process_mgr: &Arc<ProcessManager>,
+    out_tx: &mpsc::UnboundedSender<ServerEvent>,
+) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+
+    let mut did_append = false;
+    let mut needs_more = false;
+
+    for chunk_idx in 0..MAX_DELTA_CHUNKS_PER_WAKEUP {
+        let prev_offset = *consumed_offset;
+        let delta = match read_history_delta(agent, path, prev_offset, Some(last_probe.as_str())) {
+            Ok(d) => d,
+            Err(_) => break,
+        };
+
+        match delta {
+            DeltaRead::Unchanged { .. } => break,
+            DeltaRead::ResetRequired { .. } => {
+                if let Ok(page) = crate::continuity::read_page(
+                    home,
+                    session_id,
+                    agent,
+                    path,
+                    None,
+                    Some(DEFAULT_HISTORY_MAX_BYTES),
+                    None,
+                    None,
+                ) {
+                    *consumed_offset = page
+                        .latest_offset
+                        .saturating_sub(crate::continuity::base(home, session_id));
+                    *last_probe = page.probe_sha256.clone();
+                    let _ = out_tx.send(ServerEvent::History {
+                        session_id: session_id.to_string(),
+                        messages: page.messages,
+                        oldest_offset: Some(page.oldest_offset),
+                        latest_offset: Some(page.latest_offset),
+                        has_more: page.has_more,
+                        file_size: Some(page.file_size),
+                        file_mtime_ms: Some(page.file_mtime_ms),
+                        probe_sha256: Some(page.probe_sha256),
+                        todos: page.todos,
+                    });
+                    emit_session_updated(home, path, agent, process_mgr, out_tx);
+                }
+                return false;
+            }
+            DeltaRead::Appended {
+                mut messages,
+                latest_offset,
+                probe_sha256,
+                todos,
+                tail_activity,
+                ..
+            } => {
+                *consumed_offset = latest_offset;
+                *last_probe = probe_sha256.clone();
+                did_append = true;
+
+                let meta = path.metadata().ok();
+                let file_size = meta.as_ref().map(|m| m.len()).unwrap_or(latest_offset);
+                let mtime_ms = meta
+                    .and_then(|m| m.modified().ok())
+                    .map(system_time_ms)
+                    .unwrap_or_else(now_ms);
+                let working = compute_semantic_working(
+                    process_mgr.is_session_busy(session_id),
+                    tail_activity,
+                    mtime_ms,
+                    now_ms(),
+                );
+                let handover = crate::continuity::load(home, session_id).ok().flatten();
+                let base = handover.as_ref().map_or(0, |h| h.previous_end);
+                if handover.is_some() {
+                    crate::continuity::strip_context(&mut messages);
+                }
+                for message in &mut messages {
+                    if let Some((start, end)) = message.source_byte_range {
+                        message.source_byte_range = Some((start + base, end + base));
+                    }
+                }
+                if !messages.is_empty() || !todos.is_empty() {
+                    let _ = out_tx.send(ServerEvent::HistoryAppend {
+                        session_id: session_id.to_string(),
+                        messages,
+                        latest_offset: Some(latest_offset + base),
+                        working: Some(working),
+                        todos,
+                        probe_sha256: Some(probe_sha256),
+                    });
+                }
+
+                if latest_offset <= prev_offset || latest_offset >= file_size {
+                    break;
+                }
+                if chunk_idx + 1 == MAX_DELTA_CHUNKS_PER_WAKEUP {
+                    needs_more = true;
+                }
+            }
+        }
+    }
+
+    if did_append {
+        emit_session_updated(home, path, agent, process_mgr, out_tx);
+    }
+    needs_more
+}
+
+pub(super) fn emit_session_updated(
+    home: &Path,
+    path: &Path,
+    agent: AgentKind,
+    process_mgr: &Arc<ProcessManager>,
+    out_tx: &mpsc::UnboundedSender<ServerEvent>,
+) {
+    let metadata = MetadataStore::load(home);
+    let archive = ArchiveStore::load(home);
+    let live = LiveActivity::cached(home);
+    let active_ids = process_mgr.active_session_ids();
+    let connected_ids = process_mgr.connected_session_ids();
+    let server_workspaces = crate::server_workspaces::ServerWorkspaceIndex::load_default_cached();
+    let ctx = DiscoveryContext {
+        active_session_ids: &active_ids,
+        active_session_pids: &process_mgr.active_session_pids(),
+        connected_session_ids: &connected_ids,
+        metadata: &metadata,
+        archive: &archive,
+        live: &live,
+        include_archived: true,
+        server_workspaces: &server_workspaces,
+    };
+    let mtime_ms = path
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(system_time_ms)
+        .unwrap_or_else(now_ms);
+    let mut summary = summarize_session_by_agent(agent, path, mtime_ms, &ctx);
+    crate::subworkers::populate(
+        std::slice::from_mut(&mut summary),
+        &metadata,
+        ctx.active_session_pids,
+    );
+    if agent == AgentKind::Codex && summary.archived {
+        return;
+    }
+    let _ = out_tx.send(ServerEvent::SessionUpdated { session: summary });
+}
+
+pub(super) fn sync_dir_watches(
+    watcher: &mut RecommendedWatcher,
+    desired_roots: &[(PathBuf, AgentKind)],
+    watched_roots: &mut Vec<(PathBuf, AgentKind)>,
+    watched_root_set: &mut HashSet<PathBuf>,
+    watched_ancestors: &mut HashSet<PathBuf>,
+    scan_new_roots: bool,
+) -> Vec<PathBuf> {
+    let mut discovered_jsonl = Vec::new();
+    for (root, agent) in desired_roots {
+        if root.is_dir() {
+            let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if !watched_root_set.contains(&canon)
+                && watcher.watch(&canon, RecursiveMode::Recursive).is_ok()
+            {
+                watched_root_set.insert(canon.clone());
+                watched_roots.push((canon.clone(), *agent));
+                if scan_new_roots {
+                    for entry in WalkDir::new(&canon).max_depth(5).into_iter().flatten() {
+                        let ep = entry.path();
+                        if ep.is_file() && ep.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                        {
+                            discovered_jsonl.push(ep.to_path_buf());
+                        }
+                    }
+                }
+            }
+        } else if let Some(ancestor) = nearest_existing_ancestor(root) {
+            let canon_anc = std::fs::canonicalize(&ancestor).unwrap_or(ancestor);
+            if !watched_ancestors.contains(&canon_anc)
+                && !watched_root_set.contains(&canon_anc)
+                && watcher
+                    .watch(&canon_anc, RecursiveMode::NonRecursive)
+                    .is_ok()
+            {
+                watched_ancestors.insert(canon_anc);
+            }
+        }
+    }
+    discovered_jsonl
+}
+
+pub(super) fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = path.parent();
+    while let Some(p) = cur {
+        if p.is_dir() {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+pub(super) fn desired_provider_watch_roots(home: &Path) -> Vec<(PathBuf, AgentKind)> {
+    let base_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let mut candidates: Vec<(PathBuf, AgentKind)> = Vec::new();
+
+    if let Ok(cfg) = std::env::var("CLAUDE_CONFIG_DIR") {
+        let trimmed = cfg.trim();
+        if !trimmed.is_empty() {
+            let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+                base_home.join(rest)
+            } else {
+                PathBuf::from(trimmed)
+            };
+            candidates.push((expanded.join("projects"), AgentKind::Claude));
+        }
+    }
+    candidates.push((
+        base_home.join(".claude").join("projects"),
+        AgentKind::Claude,
+    ));
+    candidates.push((
+        base_home.join(".config").join("claude").join("projects"),
+        AgentKind::Claude,
+    ));
+
+    if let Ok(codex_home) = std::env::var("CODEX_HOME") {
+        let trimmed = codex_home.trim();
+        if !trimmed.is_empty() {
+            let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+                base_home.join(rest)
+            } else {
+                PathBuf::from(trimmed)
+            };
+            candidates.push((expanded.join("sessions"), AgentKind::Codex));
+        }
+    }
+    candidates.push((base_home.join(".codex").join("sessions"), AgentKind::Codex));
+    candidates.extend(
+        crate::providers::pi::pi_discovery_roots(&base_home)
+            .into_iter()
+            .map(|p| (p, AgentKind::Pi)),
+    );
+    candidates.extend(
+        crate::providers::cursor::cursor_discovery_roots(&base_home)
+            .into_iter()
+            .map(|p| (p, AgentKind::Cursor)),
+    );
+
+    candidates.push((
+        base_home.join(".multibot").join("history"),
+        AgentKind::Antigravity,
+    ));
+    candidates.push((
+        base_home.join(".gemini").join("antigravity").join("brain"),
+        AgentKind::Antigravity,
+    ));
+    candidates.push((
+        base_home.join(".gemini").join("jetski").join("brain"),
+        AgentKind::Antigravity,
+    ));
+    candidates.push((
+        base_home.join(".antigravity").join("sessions"),
+        AgentKind::Antigravity,
+    ));
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (root, agent) in candidates {
+        if seen.insert(root.clone()) {
+            out.push((root, agent));
+        }
+    }
+    out
+}
+
+pub(super) fn classify_agent_for_path(
+    path: &Path,
+    roots: &[(PathBuf, AgentKind)],
+) -> Option<AgentKind> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    for (root, agent) in roots {
+        if canon.starts_with(root) {
+            if *agent == AgentKind::Cursor {
+                if root.ends_with("projects")
+                    && path.is_file()
+                    && !crate::providers::cursor::is_native_transcript(&canon, root)
+                {
+                    return None;
+                }
+            }
+            return Some(*agent);
+        }
+    }
+    None
+}

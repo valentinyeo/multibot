@@ -1,0 +1,541 @@
+use super::*;
+
+impl ProcessManager {
+    pub(crate) fn switch_harness(
+        self: &Arc<Self>,
+        previous: SessionSummary,
+        target: multibot_proto::HarnessChoice,
+        context: multibot_proto::HandoverContext,
+    ) -> Result<()> {
+        if previous.agent == AgentKind::Shell || target.agent == AgentKind::Shell {
+            return Err(anyhow!("Shell sessions cannot switch harness"));
+        }
+        if previous.working
+            || self.is_session_busy(&previous.id)
+            || self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queues
+                .get(&previous.id)
+                .is_some_and(|q| !q.is_empty())
+        {
+            return Err(anyhow!(
+                "Wait for the current turn and queued prompts before switching"
+            ));
+        }
+        let cwd = previous
+            .cwd
+            .as_deref()
+            .ok_or_else(|| anyhow!("Chat has no working directory"))?;
+        validate_cwd(cwd).map_err(|e| anyhow!(e))?;
+        if context.turns.len() > 24
+            || context
+                .turns
+                .iter()
+                .map(|t| t.text.chars().count())
+                .sum::<usize>()
+                > 16_000
+        {
+            return Err(anyhow!("handover context exceeds limit"));
+        }
+        validate_options(
+            target.agent,
+            Some(&SessionOptions {
+                model: target.model.clone(),
+                ..Default::default()
+            }),
+        )?;
+        let previous_page = crate::continuity::read_page(
+            &self.home,
+            &previous.id,
+            previous.agent,
+            Path::new(&previous.source_path),
+            None,
+            Some(1),
+            Some(1),
+            None,
+        )?;
+        let id = mint_uuid_v4(self.next_seq(), cwd);
+        let source_path = if target.agent == AgentKind::Codex {
+            self.home
+                .join(".multibot/codex")
+                .join(format!("{id}.jsonl"))
+        } else {
+            self.resolve_session_source_path(&id, target.agent, Some(cwd))
+        };
+        if let Some(parent) = source_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let session = SessionSummary {
+            id: id.clone(),
+            agent: target.agent,
+            source_path: source_path.to_string_lossy().into_owned(),
+            working: false,
+            model: target.model.clone(),
+            effort: None,
+            context_tokens: None,
+            context_limit: None,
+            ..previous.clone()
+        };
+        let handover = crate::continuity::Handover {
+            previous: previous.clone(),
+            previous_end: previous_page.file_size,
+            target,
+            context,
+            started: false,
+        };
+        crate::continuity::save(&self.home, &id, &handover)?;
+        let mut metadata = MetadataStore::load(&self.home);
+        metadata.sessions.insert(
+            id.clone(),
+            SessionMetaEntry {
+                title: Some(session.title.clone()),
+                cwd: session.cwd.clone(),
+                agent: Some(session.agent),
+                source_path: Some(session.source_path.clone()),
+                native_session_id: None,
+                workspace: session.workspace.clone(),
+                updated_at_ms: now_ms(),
+            },
+        );
+        metadata.save(&self.home)?;
+        let mut archive = ArchiveStore::load(&self.home);
+        archive.archived.insert(
+            previous.id.clone(),
+            ArchivedEntry {
+                kill_process: false,
+                archived_at_ms: now_ms(),
+                agent: Some(previous.agent),
+                source_path: Some(previous.source_path.clone()),
+            },
+        );
+        if let Err(err) = archive.save(&self.home) {
+            metadata.sessions.remove(&id);
+            metadata.save(&self.home)?;
+            return Err(err);
+        }
+        let _ = self
+            .out_tx
+            .send(ServerEvent::HarnessSwitched { previous, session });
+        Ok(())
+    }
+
+    pub async fn spawn_session(
+        self: &Arc<Self>,
+        agent: AgentKind,
+        cwd: String,
+        title: Option<String>,
+        initial_prompt: Option<String>,
+        options: Option<SessionOptions>,
+    ) {
+        if let Err(err) = validate_options(agent, options.as_ref()) {
+            let _ = self.out_tx.send(ServerEvent::Error {
+                code: "invalid_options".into(),
+                message: err.to_string(),
+            });
+            return;
+        }
+        if let Err(msg) = validate_cwd(&cwd) {
+            let _ = self.out_tx.send(ServerEvent::Error {
+                code: "invalid_cwd".to_string(),
+                message: msg,
+            });
+            return;
+        }
+
+        let session_id = mint_uuid_v4(self.next_seq(), &cwd);
+        let session_id = if agent == AgentKind::Shell {
+            format!("term-{session_id}")
+        } else {
+            session_id
+        };
+        let clean_title = title
+            .as_deref()
+            .and_then(sanitize_title)
+            .unwrap_or_else(|| {
+                Path::new(&cwd)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("New {} session", agent.label()))
+            });
+
+        if agent == AgentKind::Shell {
+            let result = Command::new("tmux")
+                .args([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    &session_id,
+                    "-c",
+                    &cwd,
+                    "-e",
+                    &format!("MULTIBOT_SESSION_ID={session_id}"),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            if !result.is_ok_and(|status| status.success()) {
+                let _ = self.out_tx.send(ServerEvent::Error {
+                    code: "spawn_failed".into(),
+                    message: "Could not create server shell with tmux".into(),
+                });
+                return;
+            }
+        }
+
+        let source_path = self.resolve_session_source_path(&session_id, agent, Some(&cwd));
+        let ts = now_ms();
+
+        let mut created_history_file = false;
+        if matches!(
+            agent,
+            AgentKind::Antigravity | AgentKind::Pi | AgentKind::Cursor
+        ) {
+            let existed_before = source_path.exists();
+            if let Err(err) = append_history_record(
+                &source_path,
+                &if agent == AgentKind::Pi {
+                    json!({"type":"session", "version":3, "id":session_id, "cwd":cwd,
+                        "timestamp":chrono::Utc::now().to_rfc3339()})
+                } else {
+                    json!({
+                        "type": "multibot_meta",
+                        "session_id": session_id,
+                        "agent": agent,
+                        "cwd": cwd,
+                        "title": clean_title,
+                        "created_at_ms": ts,
+                    })
+                },
+            ) {
+                if !existed_before {
+                    let _ = std::fs::remove_file(&source_path);
+                }
+                let _ = self.out_tx.send(ServerEvent::Error {
+                    code: "spawn_failed".to_string(),
+                    message: format!("Failed to initialize {} history: {err}", agent.label()),
+                });
+                return;
+            }
+            created_history_file = !existed_before;
+        }
+
+        let mut meta = MetadataStore::load(&self.home);
+        meta.sessions.insert(
+            session_id.clone(),
+            SessionMetaEntry {
+                title: Some(clean_title.clone()),
+                cwd: Some(cwd.clone()),
+                agent: Some(agent),
+                source_path: Some(source_path.to_string_lossy().to_string()),
+                native_session_id: None,
+                workspace: None,
+                updated_at_ms: ts,
+            },
+        );
+        if let Err(err) = meta.save(&self.home) {
+            if created_history_file {
+                let _ = std::fs::remove_file(&source_path);
+            }
+            if agent == AgentKind::Shell {
+                let _ = Command::new("tmux")
+                    .args(["kill-session", "-t", &format!("={session_id}")])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+            let _ = self.out_tx.send(ServerEvent::Error {
+                code: "spawn_failed".to_string(),
+                message: format!("Failed to save session metadata: {err}"),
+            });
+            return;
+        }
+
+        let mut working = false;
+        if let Some(prompt) = initial_prompt
+            && agent != AgentKind::Shell
+            && !prompt.trim().is_empty()
+        {
+            match self.dispatch_prompt_internal(
+                &session_id,
+                agent,
+                Some(&cwd),
+                &prompt,
+                true,
+                options.as_ref(),
+            ) {
+                Ok(_) => {
+                    working = true;
+                }
+                Err(err) => {
+                    // Roll back metadata entry AND newly created history file on spawn failure
+                    if created_history_file {
+                        let _ = std::fs::remove_file(&source_path);
+                    }
+                    let mut meta_rb = MetadataStore::load(&self.home);
+                    meta_rb.sessions.remove(&session_id);
+                    let _ = meta_rb.save(&self.home);
+                    let _ = self.out_tx.send(ServerEvent::Error {
+                        code: "spawn_failed".to_string(),
+                        message: format!("Failed to spawn {}: {err}", agent.label()),
+                    });
+                    return;
+                }
+            }
+        }
+
+        let summary = SessionSummary {
+            id: session_id.clone(),
+            agent,
+            title: clean_title,
+            cwd: Some(cwd),
+            source_path: source_path.to_string_lossy().to_string(),
+            updated_at_ms: ts,
+            working,
+            workspace: crate::server_workspaces::ServerWorkspaceIndex::load_default_cached()
+                .workspace_for(&session_id)
+                .map(str::to_string),
+            ..Default::default()
+        };
+        let _ = self
+            .out_tx
+            .send(ServerEvent::SessionSpawned { session: summary });
+    }
+
+    pub fn rename_session(
+        &self,
+        session_id: String,
+        agent: AgentKind,
+        source_path: String,
+        title: String,
+    ) {
+        let Some(clean_title) = sanitize_title(&title) else {
+            let _ = self.out_tx.send(ServerEvent::Error {
+                code: "invalid_title".to_string(),
+                message: "Session title cannot be blank".to_string(),
+            });
+            return;
+        };
+
+        let mut meta = MetadataStore::load(&self.home);
+        let entry = meta.sessions.entry(session_id.clone()).or_default();
+        entry.title = Some(clean_title.clone());
+        entry.agent = Some(agent);
+        if !source_path.trim().is_empty() {
+            entry.source_path = Some(source_path.clone());
+        }
+        entry.updated_at_ms = now_ms();
+        if let Err(err) = meta.save(&self.home) {
+            let _ = self.out_tx.send(ServerEvent::Error {
+                code: "rename_failed".to_string(),
+                message: format!("Failed to save session metadata: {err}"),
+            });
+            return;
+        }
+
+        let archive = ArchiveStore::load(&self.home);
+        let live = LiveActivity::load(&self.home);
+        let active_ids = self.active_session_ids();
+        let connected_ids = self.connected_session_ids();
+        let server_workspaces =
+            crate::server_workspaces::ServerWorkspaceIndex::load_default_cached();
+        let ctx = DiscoveryContext {
+            active_session_ids: &active_ids,
+            active_session_pids: &self.active_session_pids(),
+            connected_session_ids: &connected_ids,
+            metadata: &meta,
+            archive: &archive,
+            live: &live,
+            include_archived: true,
+            server_workspaces: &server_workspaces,
+        };
+
+        let path = Path::new(&source_path);
+        let session = if path.is_file() {
+            let mtime_ms = path
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(system_time_ms)
+                .unwrap_or_else(now_ms);
+            summarize_session_by_agent(agent, path, mtime_ms, &ctx)
+        } else {
+            SessionSummary {
+                id: session_id.clone(),
+                agent,
+                // `clean_title` was just written to `metadata.json`, so the manual rename is
+                // authoritative and outranks any legacy name.
+                title: clean_title,
+                cwd: meta.get(&session_id).and_then(|e| e.cwd.clone()),
+                source_path,
+                updated_at_ms: now_ms(),
+                working: active_ids.contains(&session_id),
+                archived: archive.is_archived(&session_id),
+                workspace: server_workspaces
+                    .workspace_for(&session_id)
+                    .map(str::to_string),
+                ..Default::default()
+            }
+        };
+
+        let _ = self.out_tx.send(ServerEvent::SessionUpdated { session });
+    }
+
+    pub async fn archive_session(
+        &self,
+        session_id: String,
+        agent: AgentKind,
+        source_path: String,
+        kill_process: bool,
+    ) {
+        if agent == AgentKind::Shell && kill_process {
+            let mut command = Command::new("tmux");
+            if let Ok(tmux) = std::env::var("TMUX")
+                && let Some(socket) = tmux.split(',').next().filter(|s| !s.is_empty())
+            {
+                command.args(["-S", socket]);
+            }
+            let result = command
+                .env_remove("TMUX")
+                .args(["kill-session", "-t", &format!("={session_id}")])
+                .stdin(Stdio::null())
+                .output()
+                .await;
+            match result {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    let error = String::from_utf8_lossy(&output.stderr);
+                    // A shell can exit between discovery and the dissolve request.
+                    if !error.contains("can't find session")
+                        && !error.contains("no server running")
+                        && !error.contains("No such file or directory")
+                    {
+                        let _ = self.out_tx.send(ServerEvent::Error {
+                            code: "archive_failed".into(),
+                            message: format!("Could not kill server shell {session_id}: {error}"),
+                        });
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _ = self.out_tx.send(ServerEvent::Error {
+                        code: "archive_failed".into(),
+                        message: format!("Could not kill server shell {session_id}: {err}"),
+                    });
+                    return;
+                }
+            }
+            let mut metadata = MetadataStore::load(&self.home);
+            metadata.sessions.remove(&session_id);
+            if let Err(err) = metadata.save(&self.home) {
+                let _ = self.out_tx.send(ServerEvent::Error {
+                    code: "archive_failed".into(),
+                    message: format!("Failed to remove shell metadata: {err}"),
+                });
+                return;
+            }
+        }
+        if kill_process {
+            let (pid_opt, cancelled_ids) = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let pid = guard.active.remove(&session_id).map(|p| p.pid);
+                let cancelled: Vec<String> = guard
+                    .queues
+                    .remove(&session_id)
+                    .map(|q| q.into_iter().map(|p| p.message_id).collect())
+                    .unwrap_or_default();
+                (pid, cancelled)
+            };
+
+            for mid in cancelled_ids {
+                let _ = self.out_tx.send(ServerEvent::PromptStatus {
+                    session_id: session_id.clone(),
+                    message_id: mid,
+                    status: "cancelled".to_string(),
+                    detail: "session archived".to_string(),
+                });
+            }
+
+            if let Some(pid) = pid_opt
+                && pid > 0
+            {
+                let _ = Command::new("kill")
+                    .args(["-s", "TERM", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                // Check if still alive with `kill -0`, escalate to KILL if needed
+                let still_alive = Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success());
+                if still_alive {
+                    let _ = Command::new("kill")
+                        .args(["-s", "KILL", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
+                }
+            }
+        }
+
+        // HARD RULE: NEVER delete or modify the underlying `.jsonl` transcript file!
+        let mut archive = ArchiveStore::load(&self.home);
+        archive.archived.insert(
+            session_id.clone(),
+            ArchivedEntry {
+                kill_process,
+                archived_at_ms: now_ms(),
+                agent: Some(agent),
+                source_path: if source_path.trim().is_empty() {
+                    None
+                } else {
+                    Some(source_path)
+                },
+            },
+        );
+        if let Err(err) = archive.save(&self.home) {
+            let _ = self.out_tx.send(ServerEvent::Error {
+                code: "archive_failed".to_string(),
+                message: format!("Failed to persist archive state: {err}"),
+            });
+            return;
+        }
+        let _ = self.out_tx.send(ServerEvent::SessionArchived {
+            session_id,
+            archived: true,
+        });
+    }
+
+    pub fn unarchive_session(&self, session_id: String) {
+        let mut archive = ArchiveStore::load(&self.home);
+        archive.archived.remove(&session_id);
+        if let Err(err) = archive.save(&self.home) {
+            let _ = self.out_tx.send(ServerEvent::Error {
+                code: "unarchive_failed".to_string(),
+                message: format!("Failed to persist unarchive state: {err}"),
+            });
+            return;
+        }
+        let _ = self.out_tx.send(ServerEvent::SessionArchived {
+            session_id,
+            archived: false,
+        });
+    }
+}
