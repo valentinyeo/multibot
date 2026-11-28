@@ -29,6 +29,7 @@
   - Prefer ready-made **`gpui-kit` / `gpui-component`** widgets over hand-drawn UI.
 
 ## Verification & Workflow
+- **Verification recipes:** Follow `.claude/skills/verify-multibot/SKILL.md` for targeted checks and full real-artifact verification before push.
 - **Release notes:** GitHub CI generates release notes automatically from commit subjects (`feat(...)` / `fix(...)`). Parallel coding workers must NOT edit `CHANGELOG.md`; reserve updates for dedicated release/doc sweeps if desired. Keep release headings as `##` and each change as a single-line `-` bullet. The desktop embeds this file at compile time for its offline Changelog modal.
 - **Fast local verification (~15s on Linux):**
   ```bash
