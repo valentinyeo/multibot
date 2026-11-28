@@ -1,0 +1,436 @@
+use super::*;
+
+#[tokio::test]
+async fn antigravity_watch_follows_first_native_transcript_without_polling() {
+    use crate::providers::antigravity::{append_history_record, hosted_history_path};
+    use serde_json::json;
+    let home = temp_home("agy-source-switch");
+    let cid = "4d5d5535-249c-4f10-90d9-7ec49c2eeb53";
+    let mirror = hosted_history_path(&home, "new-chat");
+    append_history_record(
+        &mirror,
+        &json!({"type":"multibot_meta", "session_id":"new-chat"}),
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::new(home.clone(), tx, pm);
+    wm.watch_session("new-chat".into(), mirror.clone(), AgentKind::Antigravity)
+        .await
+        .unwrap();
+    assert!(matches!(rx.recv().await, Some(ServerEvent::History { .. })));
+    append_history_record(
+        &mirror,
+        &json!({"type":"multibot_meta", "session_id":"new-chat", "conversation_id":cid}),
+    )
+    .unwrap();
+    // A ping through the watcher is not available, so wait for the metadata update.
+    assert!(
+        recv_matching(&mut rx, Duration::from_secs(3), |ev| matches!(
+            ev,
+            ServerEvent::SessionUpdated { .. }
+        ))
+        .await
+        .is_some()
+    );
+    let native = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(cid)
+        .join(".system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(native.parent().unwrap()).unwrap();
+    append_history_record(
+        &native,
+        &json!({"type":"PLANNER_RESPONSE", "content":"First native reply"}),
+    )
+    .unwrap();
+    assert!(recv_matching(&mut rx, Duration::from_secs(3), |ev| matches!(ev, ServerEvent::History { session_id, messages, .. } if session_id == "new-chat" && messages.iter().any(|m| m.text == "First native reply"))).await.is_some());
+    append_history_record(
+        &native,
+        &json!({"type":"PLANNER_RESPONSE", "content":"Next native reply"}),
+    )
+    .unwrap();
+    assert!(recv_matching(&mut rx, Duration::from_secs(3), |ev| matches!(ev, ServerEvent::HistoryAppend { messages, .. } if messages.iter().any(|m| m.text == "Next native reply"))).await.is_some());
+    wm.shutdown().await;
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn antigravity_mirror_recovers_native_replies_and_watches_native_appends() {
+    use crate::providers::antigravity::{append_history_record, hosted_history_path};
+    use serde_json::json;
+    let home = temp_home("agy-authoritative");
+    let cid = "4d5d5535-249c-4f10-90d9-7ec49c2eeb53";
+    let mirror = hosted_history_path(&home, "hosted");
+    append_history_record(
+        &mirror,
+        &json!({"type":"multibot_meta", "session_id":"hosted", "conversation_id":cid}),
+    )
+    .unwrap();
+    append_history_record(&mirror, &json!({"type":"multibot_history", "row":{"id":"old", "role":"assistant", "text":"Before restart"}})).unwrap();
+    let native = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(cid)
+        .join(".system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(native.parent().unwrap()).unwrap();
+    append_history_record(
+        &native,
+        &json!({"type":"PLANNER_RESPONSE", "content":"Before restart"}),
+    )
+    .unwrap();
+    append_history_record(
+        &native,
+        &json!({"type":"PLANNER_RESPONSE", "content":"Saved while daemon stopped"}),
+    )
+    .unwrap();
+    let page = crate::continuity::read_page(
+        &home,
+        "hosted",
+        AgentKind::Antigravity,
+        &mirror,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        page.messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Before restart", "Saved while daemon stopped"]
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::new(home.clone(), tx, pm);
+    wm.watch_session("hosted".into(), mirror, AgentKind::Antigravity)
+        .await
+        .unwrap();
+    assert!(
+        matches!(rx.recv().await, Some(ServerEvent::History { messages, .. }) if messages.len() == 2)
+    );
+    append_history_record(
+        &native,
+        &json!({"type":"PLANNER_RESPONSE", "content":"Native live reply"}),
+    )
+    .unwrap();
+    let event = recv_matching(&mut rx, Duration::from_secs(3), |ev| matches!(ev, ServerEvent::HistoryAppend { messages, session_id, .. } if session_id == "hosted" && messages.iter().any(|m| m.text == "Native live reply"))).await;
+    assert!(event.is_some(), "must tail native transcript, not mirror");
+    wm.shutdown().await;
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn switched_chat_watcher_preserves_history_and_translates_live_offsets() {
+    use multibot_proto::{HandoverContext, HarnessChoice, SessionSummary};
+    let home = temp_home("switch-watch");
+    let original = home.join("original.jsonl");
+    fs::write(
+        &original,
+        "{\"type\":\"assistant\",\"uuid\":\"old\",\"message\":{\"content\":\"Old reply\"}}\n",
+    )
+    .unwrap();
+    let base = original.metadata().unwrap().len();
+    crate::continuity::save(
+        &home,
+        "new",
+        &crate::continuity::Handover {
+            previous: SessionSummary {
+                id: "original".into(),
+                agent: AgentKind::Claude,
+                source_path: original.to_string_lossy().into(),
+                ..Default::default()
+            },
+            previous_end: base,
+            target: HarnessChoice::defaults()[4].clone(),
+            context: HandoverContext { turns: vec![] },
+            started: true,
+        },
+    )
+    .unwrap();
+    let current = home.join("new.jsonl");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::new(home.clone(), tx, pm);
+    wm.watch_session("new".into(), current.clone(), AgentKind::Cursor)
+        .await
+        .unwrap();
+    let initial = recv_matching(&mut rx, Duration::from_secs(2), |e| {
+        matches!(e, ServerEvent::History { .. })
+    })
+    .await
+    .unwrap();
+    let ServerEvent::History {
+        messages,
+        latest_offset,
+        ..
+    } = initial
+    else {
+        unreachable!()
+    };
+    assert_eq!(messages[0].text, "Old reply");
+    assert_eq!(latest_offset, Some(base));
+    fs::write(
+        &current,
+        "{\"type\":\"assistant\",\"uuid\":\"new-reply\",\"message\":{\"content\":\"New reply\"}}\n",
+    )
+    .unwrap();
+    let event = recv_matching(&mut rx, Duration::from_secs(2), |e| {
+        matches!(e, ServerEvent::HistoryAppend { .. })
+    })
+    .await
+    .unwrap();
+    let ServerEvent::HistoryAppend {
+        messages,
+        latest_offset,
+        ..
+    } = event
+    else {
+        unreachable!()
+    };
+    assert_eq!(messages[0].text, "New reply");
+    assert_eq!(
+        latest_offset,
+        Some(base + current.metadata().unwrap().len())
+    );
+    wm.unwatch_session(Some("new".into()));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn multi_session_concurrent_watch_and_selective_unwatch() {
+    let home = temp_home("multi");
+    let dir = home.join(".claude/projects/p");
+    fs::create_dir_all(&dir).unwrap();
+    let path_a = dir.join("sessA.jsonl");
+    let path_b = dir.join("sessB.jsonl");
+    fs::write(
+        &path_a,
+        r#"{"type":"user","uuid":"a0","message":{"content":"init A"}}"#.to_string() + "\n",
+    )
+    .unwrap();
+    fs::write(
+        &path_b,
+        r#"{"type":"user","uuid":"b0","message":{"content":"init B"}}"#.to_string() + "\n",
+    )
+    .unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::new(home.clone(), tx, pm);
+
+    wm.watch_session("sessA".into(), path_a.clone(), AgentKind::Claude)
+        .await
+        .unwrap();
+    wm.watch_session("sessB".into(), path_b.clone(), AgentKind::Claude)
+        .await
+        .unwrap();
+
+    // Drain initial History events
+    let _ = recv_matching(
+        &mut rx,
+        Duration::from_secs(2),
+        |e| matches!(e, ServerEvent::History { session_id, .. } if session_id == "sessA"),
+    )
+    .await
+    .expect("initial History A");
+    let _ = recv_matching(
+        &mut rx,
+        Duration::from_secs(2),
+        |e| matches!(e, ServerEvent::History { session_id, .. } if session_id == "sessB"),
+    )
+    .await
+    .expect("initial History B");
+
+    // Append to A -> HistoryAppend for A
+    let mut fa = OpenOptions::new().append(true).open(&path_a).unwrap();
+    writeln!(
+        fa,
+        r#"{{"type":"assistant","uuid":"a1","message":{{"content":"reply A"}}}}"#
+    )
+    .unwrap();
+    fa.flush().unwrap();
+
+    let ev_a = recv_matching(
+        &mut rx,
+        Duration::from_secs(2),
+        |e| matches!(e, ServerEvent::HistoryAppend { session_id, .. } if session_id == "sessA"),
+    )
+    .await
+    .expect("HistoryAppend A");
+    if let ServerEvent::HistoryAppend { messages, .. } = ev_a {
+        assert_eq!(messages[0].text, "reply A");
+    }
+
+    // Unwatch A only -> B stays live!
+    wm.unwatch_session(Some("sessA"));
+
+    let mut fb = OpenOptions::new().append(true).open(&path_b).unwrap();
+    writeln!(
+        fb,
+        r#"{{"type":"assistant","uuid":"b1","message":{{"content":"reply B"}}}}"#
+    )
+    .unwrap();
+    fb.flush().unwrap();
+
+    let ev_b = recv_matching(
+        &mut rx,
+        Duration::from_secs(2),
+        |e| matches!(e, ServerEvent::HistoryAppend { session_id, .. } if session_id == "sessB"),
+    )
+    .await
+    .expect("HistoryAppend B while A unwatched");
+    if let ServerEvent::HistoryAppend { messages, .. } = ev_b {
+        assert_eq!(messages[0].text, "reply B");
+    }
+
+    // Unwatch all (`None`) stops B
+    wm.unwatch_session(None);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    while rx.try_recv().is_ok() {}
+
+    writeln!(
+        fb,
+        r#"{{"type":"assistant","uuid":"b2","message":{{"content":"after unwatch"}}}}"#
+    )
+    .unwrap();
+    fb.flush().unwrap();
+
+    let after = recv_matching(&mut rx, Duration::from_millis(120), |e| {
+        matches!(e, ServerEvent::HistoryAppend { .. })
+    })
+    .await;
+    assert!(after.is_none());
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn watcher_handles_partial_line_and_atomic_rename_rotation() {
+    let home = temp_home("partial-rot");
+    let dir = home.join(".claude/projects/p");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("stream.jsonl");
+    fs::write(
+        &path,
+        r#"{"type":"user","uuid":"u1","message":{"content":"start"}}"#.to_string() + "\n",
+    )
+    .unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::new(home.clone(), tx, pm);
+    wm.watch_session("stream".into(), path.clone(), AgentKind::Claude)
+        .await
+        .unwrap();
+    let _ = recv_matching(&mut rx, Duration::from_secs(2), |e| {
+        matches!(e, ServerEvent::History { .. })
+    })
+    .await
+    .expect("initial History");
+
+    // Write partial line WITHOUT '\n' -> must NOT emit HistoryAppend
+    let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+    f.write_all(br#"{"type":"assistant","uuid":"a1","message":{"content":"half"#)
+        .unwrap();
+    f.flush().unwrap();
+
+    let no_emit = recv_matching(&mut rx, Duration::from_millis(120), |e| {
+        matches!(e, ServerEvent::HistoryAppend { .. })
+    })
+    .await;
+    assert!(no_emit.is_none(), "partial line must not emit");
+
+    // Finish line with '\n' -> emits cleanly
+    f.write_all(b" complete\"}}\n").unwrap();
+    f.flush().unwrap();
+
+    let ev = recv_matching(&mut rx, Duration::from_secs(2), |e| {
+        matches!(e, ServerEvent::HistoryAppend { .. })
+    })
+    .await
+    .expect("completed line HistoryAppend");
+    if let ServerEvent::HistoryAppend {
+        messages,
+        probe_sha256,
+        ..
+    } = ev
+    {
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, "half complete");
+        assert_eq!(probe_sha256.as_deref().map(str::len), Some(64));
+    }
+
+    // Atomic rename replacement with different content (larger size) -> probe mismatch -> fresh History!
+    let tmp = dir.join("stream.jsonl.tmp");
+    fs::write(
+        &tmp,
+        concat!(
+            r#"{"type":"user","uuid":"rot1","message":{"content":"completely replaced transcript line one"}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"rot2","message":{"content":"completely replaced transcript line two"}}"#,
+            "\n",
+            r#"{"type":"assistant","uuid":"rot3","message":{"content":"completely replaced transcript line three"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    fs::rename(&tmp, &path).unwrap();
+
+    let reset_ev = recv_matching(&mut rx, Duration::from_secs(2), |e| {
+        matches!(e, ServerEvent::History { .. })
+    })
+    .await
+    .expect("rotation reset History");
+    if let ServerEvent::History { messages, .. } = reset_ev {
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].id, "rot1");
+    }
+
+    wm.unwatch_session(None);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn new_chat_watches_missing_transcript_and_parent_until_first_message() {
+    let home = temp_home("missing-parent");
+    let path = home.join(".claude/projects/new/chat.jsonl");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::new(home.clone(), tx, pm);
+    wm.watch_session("chat".into(), path.clone(), AgentKind::Claude)
+        .await
+        .unwrap();
+    assert!(
+        matches!(rx.try_recv(), Ok(ServerEvent::History { messages, has_more: false, .. }) if messages.is_empty())
+    );
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        "{\"type\":\"user\",\"uuid\":\"first\",\"message\":{\"content\":\"Hello\"}}\n",
+    )
+    .unwrap();
+    let event = recv_matching(&mut rx, Duration::from_secs(2), |e| {
+        matches!(e, ServerEvent::HistoryAppend { .. })
+    })
+    .await;
+    assert!(
+        matches!(event, Some(ServerEvent::HistoryAppend { messages, .. }) if messages[0].text == "Hello")
+    );
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(
+        file,
+        "{{\"type\":\"assistant\",\"uuid\":\"reply\",\"message\":{{\"content\":\"Reply\"}}}}"
+    )
+    .unwrap();
+    file.flush().unwrap();
+    let event = recv_matching(&mut rx, Duration::from_secs(2), |e| {
+        matches!(e, ServerEvent::HistoryAppend { .. })
+    })
+    .await;
+    assert!(
+        matches!(event, Some(ServerEvent::HistoryAppend { messages, .. }) if messages[0].text == "Reply")
+    );
+    wm.shutdown().await;
+    fs::remove_dir_all(home).unwrap();
+}

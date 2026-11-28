@@ -1,0 +1,277 @@
+use super::*;
+
+pub(super) async fn read_harness_output(
+    stdout: tokio::process::ChildStdout,
+    home: &Path,
+    session_id: &str,
+    sink: &Path,
+    owned: bool,
+    agent: AgentKind,
+) {
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
+    let mut oversized = false;
+    loop {
+        let Ok(bytes) = reader.fill_buf().await else {
+            break;
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        let count = bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| i + 1);
+        let complete = bytes[count - 1] == b'\n';
+        if !oversized && line.len() + count <= crate::providers::MAX_HISTORY_LINE_BYTES {
+            line.extend_from_slice(&bytes[..count]);
+        } else {
+            oversized = true;
+            line.clear();
+        }
+        reader.consume(count);
+        if !complete {
+            continue;
+        }
+        if !oversized {
+            let raw = String::from_utf8_lossy(&line);
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&strip_base64_cow(&raw)) {
+                let kind = value.get("type").and_then(serde_json::Value::as_str);
+                if agent == AgentKind::Codex {
+                    if let Some(native) = value.get("thread_id").and_then(serde_json::Value::as_str)
+                    {
+                        let mut meta = MetadataStore::load(home);
+                        if let Some(entry) = meta.sessions.get_mut(session_id) {
+                            entry.native_session_id = Some(native.to_string());
+                            let _ = meta.save(home);
+                        }
+                    }
+                    if kind == Some("item.completed") {
+                        if let Some(item) = value.get("item").filter(|i| {
+                            i.get("type").and_then(|v| v.as_str()) == Some("agent_message")
+                        }) {
+                            let _ = append_history_record(
+                                sink,
+                                &json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "id":item.get("id"), "content":[{"type":"output_text", "text":item.get("text")} ]}}),
+                            );
+                        }
+                    }
+                }
+
+                if kind == Some("system")
+                    && value.get("subtype").and_then(serde_json::Value::as_str) == Some("init")
+                    && let Some(native) =
+                        value.get("session_id").and_then(serde_json::Value::as_str)
+                {
+                    let mut meta = MetadataStore::load(home);
+                    if let Some(entry) = meta.sessions.get_mut(session_id) {
+                        entry.native_session_id = Some(native.to_string());
+                        let _ = meta.save(home);
+                    }
+                }
+                // Cursor also writes its native transcript. Never mirror into that file.
+                if owned && matches!(kind, Some("assistant" | "result" | "system")) {
+                    let _ = append_history_record(sink, &value);
+                }
+            }
+        }
+        line.clear();
+        oversized = false;
+    }
+}
+
+pub(super) fn append_agy_user_row(
+    history_path: &Path,
+    session_id: &str,
+    cwd: Option<&str>,
+    text: &str,
+    seq: u64,
+) -> Result<()> {
+    let ts = now_ms();
+    let rec = json!({
+        "type": "multibot_history",
+        "session_id": session_id,
+        "cwd": cwd,
+        "row": {
+            "id": format!("user-{ts}-{seq}"),
+            "role": "user",
+            "text": text,
+            "timestamp_ms": ts,
+        }
+    });
+    append_history_record(history_path, &rec)
+}
+
+/// Applies one decoded `AgyStreamOutput` event to daemon-owned `~/.multibot/history/`
+/// and `~/.multibot/metadata.json`.
+///
+/// Returns `true` when the assistant has finished answering. That is a completed
+/// `agent_response` step as well as `event == "result"`: `result` can wait on background tasks,
+/// and a chat that stays `busy` until then cannot take a follow-up and shows "Working" for
+/// minutes after the reply already landed. The turn-end marker is written once, at `result`.
+pub fn apply_agy_stream_output(
+    home: &Path,
+    session_id: &str,
+    history_path: &Path,
+    out: AgyStreamOutput,
+    seq: u64,
+) -> bool {
+    let ts = now_ms();
+    if let AgyStreamOutput::Init {
+        conversation_id: Some(ref cid),
+        ..
+    } = out
+    {
+        let mut meta = MetadataStore::load(home);
+        let entry = meta.sessions.entry(session_id.to_string()).or_default();
+        entry.native_session_id = Some(cid.clone());
+        entry.updated_at_ms = ts;
+        let _ = meta.save(home);
+    }
+    let native = crate::providers::antigravity::resolve_transcript(home, session_id, history_path);
+    if native != history_path {
+        let mut meta = MetadataStore::load(home);
+        let entry = meta.sessions.entry(session_id.to_string()).or_default();
+        if entry.source_path.as_deref() != native.to_str() {
+            entry.source_path = Some(native.to_string_lossy().into_owned());
+            let _ = meta.save(home);
+            let _ = append_history_record(
+                history_path,
+                &json!({"type":"multibot_meta", "session_id":session_id,
+                "conversation_id": meta.get(session_id).and_then(|m| m.native_session_id.as_deref())}),
+            );
+        }
+    }
+    // Native transcripts belong to the CLI. Mirroring stdout there duplicates its replies.
+    if (!matches!(out, AgyStreamOutput::Init { .. }) && native != history_path)
+        || !history_path.starts_with(home.join(".multibot/history"))
+    {
+        return matches!(
+            out,
+            AgyStreamOutput::AssistantMessage(_) | AgyStreamOutput::TurnEnded { .. }
+        );
+    }
+    match out {
+        AgyStreamOutput::Init {
+            conversation_id,
+            model,
+        } => {
+            let _ = append_history_record(
+                history_path,
+                &json!({
+                    "type": "multibot_meta",
+                    "session_id": session_id,
+                    "agent": "antigravity",
+                    "conversation_id": conversation_id,
+                    "model": model,
+                }),
+            );
+            false
+        }
+        AgyStreamOutput::UserAccepted { .. } => false,
+        AgyStreamOutput::AssistantMessage(msg) => {
+            let _ = append_history_record(
+                history_path,
+                &json!({
+                    "type": "multibot_history",
+                    "session_id": session_id,
+                    "row": {
+                        "id": format!("{}-{seq}", msg.id),
+                        "role": "assistant",
+                        "text": msg.text,
+                        "timestamp_ms": msg.timestamp_ms.unwrap_or(ts),
+                    }
+                }),
+            );
+            true
+        }
+        AgyStreamOutput::ToolStarted {
+            call_id,
+            name,
+            summary,
+            detail,
+            diff,
+            todos,
+        } => {
+            let _ = append_history_record(
+                history_path,
+                &json!({
+                    "type": "multibot_history",
+                    "session_id": session_id,
+                    "row": {
+                        "id": call_id,
+                        "call_id": call_id,
+                        "role": "tool",
+                        "name": name,
+                        "summary": summary,
+                        "detail": detail,
+                        "status": "running",
+                        "diff": diff,
+                        "todos": todos,
+                        "timestamp_ms": ts,
+                    }
+                }),
+            );
+            false
+        }
+        AgyStreamOutput::ToolFinished {
+            call_id,
+            status,
+            output,
+            detail,
+            ..
+        } => {
+            let status_str = match status {
+                ToolStatus::Running => "running",
+                ToolStatus::Completed => "completed",
+                ToolStatus::Error => "error",
+            };
+            let _ = append_history_record(
+                history_path,
+                &json!({
+                    "type": "multibot_history",
+                    "session_id": session_id,
+                    "row": {
+                        "id": call_id,
+                        "call_id": call_id,
+                        "role": "tool_result",
+                        "status": status_str,
+                        "output": output,
+                        "detail": detail,
+                        "timestamp_ms": ts,
+                    }
+                }),
+            );
+            false
+        }
+        AgyStreamOutput::TurnEnded {
+            status,
+            fallback_message,
+        } => {
+            if let Some(msg) = fallback_message {
+                let _ = append_history_record(
+                    history_path,
+                    &json!({
+                        "type": "multibot_history",
+                        "session_id": session_id,
+                        "row": {
+                            "id": format!("{}-{seq}", msg.id),
+                            "role": "assistant",
+                            "text": msg.text,
+                            "timestamp_ms": msg.timestamp_ms.unwrap_or(ts),
+                        }
+                    }),
+                );
+            }
+            let _ = append_history_record(
+                history_path,
+                &json!({
+                    "type": "multibot_turn_end",
+                    "status": status,
+                    "timestamp_ms": ts,
+                }),
+            );
+            true
+        }
+    }
+}

@@ -1,0 +1,208 @@
+use super::*;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cursor_output_is_bounded_scrubbed_and_records_native_resume_id() {
+    let home = temp_home("cursor-output");
+    let sink = home.join(".multibot/cursor/session.jsonl");
+    let mut metadata = MetadataStore::default();
+    metadata.sessions.insert(
+        "session".into(),
+        SessionMetaEntry {
+            agent: Some(AgentKind::Cursor),
+            source_path: Some(sink.to_string_lossy().into()),
+            ..Default::default()
+        },
+    );
+    metadata.save(&home).unwrap();
+    let mut child = Command::new("sh").arg("-c").arg(concat!(
+            "printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cursor-native\"}'; ",
+            "head -c 300000 /dev/zero | tr '\\000' X; printf '\\n'; ",
+            "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":\"done\"}}'"
+        )).stdout(Stdio::piped()).spawn().unwrap();
+    read_harness_output(
+        child.stdout.take().unwrap(),
+        &home,
+        "session",
+        &sink,
+        true,
+        AgentKind::Cursor,
+    )
+    .await;
+    assert!(child.wait().await.unwrap().success());
+    assert_eq!(
+        MetadataStore::load(&home)
+            .get("session")
+            .unwrap()
+            .native_session_id
+            .as_deref(),
+        Some("cursor-native")
+    );
+    let page = read_history_page(AgentKind::Cursor, &sink, None, None, None, None).unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].text, "done");
+    assert!(fs::metadata(&sink).unwrap().len() < 1024);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn agy_stream_writer_persists_and_parses_back_rich_messages() {
+    let home = temp_home("agy-writer");
+    let sid = "agy-hosted-1";
+    let hp = hosted_history_path(&home, sid);
+    append_agy_user_row(&hp, sid, Some("/repo"), "Run build", 1).unwrap();
+
+    let mut acc = AgyStreamAccumulator::new();
+    let events = vec![
+        json!({"event":"init","conversation_id":"conv-99","model":"gemini-4"}),
+        json!({"event":"step_update","step_update":{"step_type":"tool","step_index":1,"state":"RUNNING","tool_name":"bash","tool_info":{"parameters":{"command":"cargo build"}}}}),
+        json!({"event":"step_update","step_update":{"step_type":"tool","step_index":1,"state":"DONE","tool_name":"bash","tool_info":{"output":"Finished dev"}}}),
+        json!({"event":"step_update","step_update":{"step_type":"agent_response","step_index":2,"state":"DONE","text_delta":"Build succeeded"}}),
+        json!({"event":"result","result":{"status":"SUCCESS","conversation_id":"conv-99"}}),
+    ];
+    let mut seq = 2u64;
+    let mut saw_end = false;
+    for ev in events {
+        for out in acc.feed_value(&ev, Some(1000), None) {
+            if apply_agy_stream_output(&home, sid, &hp, out, seq) {
+                saw_end = true;
+            }
+            seq += 1;
+        }
+    }
+    assert!(saw_end);
+    assert_eq!(
+        MetadataStore::load(&home)
+            .get(sid)
+            .and_then(|e| e.native_session_id.as_deref()),
+        Some("conv-99")
+    );
+
+    let page = read_history_page(AgentKind::Antigravity, &hp, None, None, None, None).unwrap();
+    assert_eq!(page.messages.len(), 3);
+    assert_eq!(page.messages[0].text, "Run build");
+    assert_eq!(page.messages[2].text, "Build succeeded");
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn completed_agent_response_ends_turn_before_result_event() {
+    let home = temp_home("agy-early-end");
+    let sid = "agy-early-1";
+    let hp = hosted_history_path(&home, sid);
+    let mut acc = AgyStreamAccumulator::new();
+
+    let mut ended = false;
+    for ev in [
+        json!({"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"DONE","text_delta":"Done already"}}),
+    ] {
+        for out in acc.feed_value(&ev, Some(1000), None) {
+            if apply_agy_stream_output(&home, sid, &hp, out, 1) {
+                ended = true;
+            }
+        }
+    }
+    assert!(
+        ended,
+        "a completed agent_response must end the turn without waiting for event == \"result\""
+    );
+    let page = read_history_page(AgentKind::Antigravity, &hp, None, None, None, None).unwrap();
+    assert_eq!(page.messages.last().unwrap().text, "Done already");
+    assert_eq!(page.tail_activity, crate::providers::TailActivity::Idle);
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn hosted_stream_stops_mirroring_messages_as_soon_as_native_exists() {
+    let home = temp_home("agy-stop-mirror");
+    let conversation = "4d5d5535-249c-4f10-90d9-7ec49c2eeb53";
+    let mirror = hosted_history_path(&home, "hosted");
+    append_agy_user_row(&mirror, "hosted", Some("/repo"), "Start", 1).unwrap();
+    apply_agy_stream_output(
+        &home,
+        "hosted",
+        &mirror,
+        AgyStreamOutput::Init {
+            conversation_id: Some(conversation.into()),
+            model: Some("gemini".into()),
+        },
+        2,
+    );
+    let native = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(conversation)
+        .join(".system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(native.parent().unwrap()).unwrap();
+    fs::write(
+        &native,
+        "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Native reply\"}\n",
+    )
+    .unwrap();
+    let mut acc = AgyStreamAccumulator::new();
+    for event in [
+        json!({"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"DONE","text_delta":"Native reply"}}),
+        json!({"event":"result","result":{"status":"SUCCESS"}}),
+    ] {
+        for output in acc.feed_value(&event, None, None) {
+            apply_agy_stream_output(&home, "hosted", &mirror, output, 3);
+        }
+    }
+    assert!(
+        !fs::read_to_string(&mirror)
+            .unwrap()
+            .contains("Native reply")
+    );
+    assert_eq!(
+        MetadataStore::load(&home)
+            .get("hosted")
+            .unwrap()
+            .source_path
+            .as_deref(),
+        native.to_str()
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn native_stream_events_never_duplicate_cli_transcript_rows() {
+    let home = temp_home("agy-native-no-duplicates");
+    let conversation = "4d5d5535-249c-4f10-90d9-7ec49c2eeb53";
+    let path = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(conversation)
+        .join(".system_generated/logs/transcript.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"native reply\"}\n";
+    fs::write(&path, original).unwrap();
+    let mut acc = AgyStreamAccumulator::new();
+    for event in [
+        json!({"event":"init","conversation_id":conversation}),
+        json!({"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"DONE","text_delta":"native reply"}}),
+        json!({"event":"result","result":{"status":"SUCCESS"}}),
+    ] {
+        for out in acc.feed_value(&event, Some(1000), None) {
+            apply_agy_stream_output(&home, conversation, &path, out, 1);
+        }
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(
+        MetadataStore::load(&home)
+            .get(conversation)
+            .unwrap()
+            .native_session_id
+            .as_deref(),
+        Some(conversation)
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    let hosted = hosted_history_path(&home, "hosted-session");
+    fs::create_dir_all(hosted.parent().unwrap()).unwrap();
+    fs::write(&hosted, "").unwrap();
+    assert_eq!(
+        mgr.agy_history_sink("hosted-session", Some(conversation)),
+        path
+    );
+    fs::remove_dir_all(home).unwrap();
+}

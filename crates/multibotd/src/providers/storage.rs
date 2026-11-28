@@ -1,0 +1,150 @@
+use super::*;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionMetaEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+pub(crate) fn session_metadata_priority(id: &str, meta: &SessionMetaEntry) -> u8 {
+    u8::from(
+        meta.native_session_id
+            .as_deref()
+            .is_some_and(|native| native != id),
+    ) * 4
+        + u8::from(
+            meta.title
+                .as_deref()
+                .is_some_and(|title| !title.trim().is_empty()),
+        ) * 2
+        + u8::from(meta.workspace.is_some())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MetadataStore {
+    #[serde(default)]
+    pub sessions: HashMap<String, SessionMetaEntry>,
+}
+
+impl MetadataStore {
+    pub fn path(home: &Path) -> PathBuf {
+        home.join(".multibot").join("metadata.json")
+    }
+
+    pub fn load(home: &Path) -> Self {
+        let p = Self::path(home);
+        let Ok(raw) = fs::read_to_string(&p) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, home: &Path) -> Result<()> {
+        write_json_atomic(&Self::path(home), self)
+    }
+
+    pub fn get(&self, session_id: &str) -> Option<&SessionMetaEntry> {
+        self.sessions.get(session_id)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchivedEntry {
+    #[serde(default)]
+    pub kill_process: bool,
+    pub archived_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchiveStore {
+    #[serde(default)]
+    pub archived: HashMap<String, ArchivedEntry>,
+}
+
+impl ArchiveStore {
+    pub fn path(home: &Path) -> PathBuf {
+        home.join(".multibot").join("archive.json")
+    }
+
+    pub fn load(home: &Path) -> Self {
+        let p = Self::path(home);
+        let Ok(raw) = fs::read_to_string(&p) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, home: &Path) -> Result<()> {
+        write_json_atomic(&Self::path(home), self)
+    }
+
+    pub fn is_archived(&self, session_id: &str) -> bool {
+        self.archived.contains_key(session_id)
+    }
+}
+
+/// Context passed into discovery/summarization to combine transcript state with daemon state.
+///
+/// `server_workspaces` carries the workspace the legacy `multiprompt` server recorded for a
+/// chat, so a live session can be surfaced with the workspace it belongs to instead of
+/// landing in the desktop's catch-all bucket.
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let counter = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("state"),
+        std::process::id(),
+        counter
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_res = (|| -> Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        let data = serde_json::to_vec_pretty(value)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}

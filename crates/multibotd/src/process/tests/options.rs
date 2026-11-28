@@ -1,0 +1,444 @@
+use super::*;
+
+#[test]
+fn pi_and_cursor_dispatch_use_explicit_sessions_and_safe_prompt_separators() {
+    let pi = build_pi_cursor_args(
+        AgentKind::Pi,
+        "session",
+        Path::new("/repo/pi.jsonl"),
+        None,
+        "--prompt",
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        pi,
+        ["--print", "--session", "/repo/pi.jsonl", "--", "--prompt"]
+    );
+    let cursor = build_pi_cursor_args(
+        AgentKind::Cursor,
+        "session",
+        Path::new("/repo/session.jsonl"),
+        None,
+        "hi",
+        false,
+    )
+    .unwrap();
+    assert!(cursor.windows(2).any(|a| a == ["--resume", "session"]));
+    let new_cursor = build_pi_cursor_args(
+        AgentKind::Cursor,
+        "session",
+        Path::new("/home/.multibot/cursor/session.jsonl"),
+        None,
+        "hi",
+        true,
+    )
+    .unwrap();
+    assert!(!new_cursor.iter().any(|a| a == "--resume"));
+    let resumed = build_pi_cursor_args(
+        AgentKind::Cursor,
+        "session",
+        Path::new("/home/.multibot/cursor/session.jsonl"),
+        Some("native-session"),
+        "hi",
+        false,
+    )
+    .unwrap();
+    assert!(
+        resumed
+            .windows(2)
+            .any(|a| a == ["--resume", "native-session"])
+    );
+    assert!(
+        build_pi_cursor_args(
+            AgentKind::Cursor,
+            "session",
+            Path::new("/repo/session.jsonl"),
+            Some("--bad"),
+            "hi",
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        validate_options(
+            AgentKind::Pi,
+            Some(&SessionOptions {
+                model: Some("openai/gpt-5.4".into()),
+                ..Default::default()
+            })
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_options(
+            AgentKind::Pi,
+            Some(&SessionOptions {
+                effort: Some(EffortLevel::High),
+                ..Default::default()
+            })
+        )
+        .is_err()
+    );
+    for agent in [AgentKind::Cursor] {
+        assert!(
+            validate_options(
+                agent,
+                Some(&SessionOptions {
+                    model: Some("wrong".into()),
+                    ..Default::default()
+                })
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn default_permissions_bypass_for_claude_and_codex_with_or_without_other_options() {
+    let defaults = SessionOptions::default();
+    let model_only = SessionOptions {
+        model: Some("custom-model".into()),
+        ..Default::default()
+    };
+    for options in [None, Some(&defaults), Some(&model_only)] {
+        for is_new in [true, false] {
+            let claude = build_claude_args("session", "hello", is_new, options).unwrap();
+            assert!(
+                claude
+                    .windows(2)
+                    .any(|a| a == ["--permission-mode", "bypassPermissions"])
+            );
+            let codex = build_codex_args("session", "hello", is_new, options).unwrap();
+            assert!(codex.contains(&"sandbox_mode=\"danger-full-access\"".into()));
+            assert!(codex.contains(&"approval_policy=\"never\"".into()));
+        }
+    }
+}
+
+#[test]
+fn permission_overrides_are_accepted_for_all_agent_harnesses() {
+    for agent in [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Pi,
+        AgentKind::Cursor,
+        AgentKind::Antigravity,
+    ] {
+        for permission in [
+            PermissionLevel::FullAccess,
+            PermissionLevel::Auto,
+            PermissionLevel::Ask,
+        ] {
+            let options = SessionOptions {
+                permission: Some(permission),
+                ..Default::default()
+            };
+            assert!(
+                validate_options(agent, Some(&options)).is_ok(),
+                "{agent:?}: {permission:?}"
+            );
+        }
+    }
+    for agent in [AgentKind::Pi, AgentKind::Cursor] {
+        let options = SessionOptions {
+            effort: Some(EffortLevel::High),
+            permission: Some(PermissionLevel::FullAccess),
+            ..Default::default()
+        };
+        assert!(validate_options(agent, Some(&options)).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_and_cursor_only_bypass_permissions_when_requested_or_defaulted() {
+    use std::os::unix::fs::PermissionsExt;
+    for agent in [AgentKind::Antigravity, AgentKind::Cursor, AgentKind::Pi] {
+        for permission in [
+            None,
+            Some(PermissionLevel::FullAccess),
+            Some(PermissionLevel::Auto),
+            Some(PermissionLevel::Ask),
+        ] {
+            let home = temp_home("permission-args");
+            let bin = home.join("fake-agent");
+            let log = home.join("argv");
+            fs::write(&bin, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nif [ \"$1\" = --input-format ]; then IFS= read -r input; fi\n", log.display())).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mgr = ProcessManager::new(home.clone(), tx);
+            mgr.set_test_bin_override(Some(bin));
+            let options = permission.map(|permission| SessionOptions {
+                permission: Some(permission),
+                ..Default::default()
+            });
+            mgr.dispatch_prompt_internal(
+                "session",
+                agent,
+                Some(home.to_str().unwrap()),
+                "hello",
+                true,
+                options.as_ref(),
+            )
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = rx.recv().await {
+                    if matches!(
+                        event,
+                        ServerEvent::HistoryAppend {
+                            working: Some(false),
+                            ..
+                        }
+                    ) {
+                        return;
+                    }
+                }
+                panic!("missing exit event");
+            })
+            .await
+            .unwrap();
+            let args = fs::read_to_string(log).unwrap();
+            let bypass = matches!(permission, None | Some(PermissionLevel::FullAccess));
+            if agent == AgentKind::Antigravity {
+                assert_eq!(
+                    args.lines().any(|a| a == "--dangerously-skip-permissions"),
+                    bypass
+                );
+            } else if agent == AgentKind::Cursor {
+                assert_eq!(args.lines().any(|a| a == "--force"), bypass);
+            } else {
+                assert!(!args.contains("--force"));
+                assert!(!args.contains("--dangerously-skip-permissions"));
+            }
+            assert!(args.ends_with("--\nhello\n") || agent == AgentKind::Antigravity);
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+}
+
+#[test]
+fn composer_options_map_to_provider_flags_before_prompt_separator() {
+    let options = SessionOptions {
+        model: Some("opus".into()),
+        effort: Some(EffortLevel::High),
+        permission: Some(PermissionLevel::Auto),
+    };
+    for is_new in [true, false] {
+        let args = build_claude_args("session", "--unsafe-looking prompt", is_new, Some(&options))
+            .unwrap();
+        assert!(args.windows(2).any(|a| a == ["--model", "opus"]));
+        assert!(args.windows(2).any(|a| a == ["--effort", "high"]));
+        assert!(
+            args.windows(2)
+                .any(|a| a == ["--permission-mode", "acceptEdits"])
+        );
+        assert_eq!(&args[args.len() - 2..], ["--", "--unsafe-looking prompt"]);
+        for (permission, sandbox, approval) in [
+            (PermissionLevel::Ask, "read-only", "on-request"),
+            (PermissionLevel::Auto, "workspace-write", "on-request"),
+            (PermissionLevel::FullAccess, "danger-full-access", "never"),
+        ] {
+            let options = SessionOptions {
+                model: Some("gpt-5.3-codex".into()),
+                effort: Some(EffortLevel::Max),
+                permission: Some(permission),
+            };
+            let args = build_codex_args("session", "hello", is_new, Some(&options)).unwrap();
+            assert!(args.windows(2).any(|a| a == ["--model", "gpt-5.3-codex"]));
+            assert!(args.contains(&"model_reasoning_effort=\"xhigh\"".to_string()));
+            assert!(args.contains(&format!("sandbox_mode=\"{sandbox}\"")));
+            assert!(args.contains(&format!("approval_policy=\"{approval}\"")));
+            assert_eq!(&args[args.len() - 2..], ["--", "hello"]);
+        }
+    }
+    for (permission, mode) in [
+        (PermissionLevel::Ask, "default"),
+        (PermissionLevel::FullAccess, "bypassPermissions"),
+    ] {
+        let options = SessionOptions {
+            permission: Some(permission),
+            ..Default::default()
+        };
+        let args = build_claude_args("session", "hello", false, Some(&options)).unwrap();
+        assert!(args.windows(2).any(|a| a == ["--permission-mode", mode]));
+    }
+}
+
+#[tokio::test]
+async fn composer_unsupported_options_fail_without_spawning_or_writing_metadata() {
+    let home = temp_home("unsupported-options");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    let options = SessionOptions {
+        model: Some("opus".into()),
+        ..Default::default()
+    };
+    assert!(
+        mgr.send_prompt(
+            "s1",
+            AgentKind::Cursor,
+            None,
+            "hello",
+            Some(options.clone())
+        )
+        .await
+        .is_err()
+    );
+    mgr.spawn_session(
+        AgentKind::Cursor,
+        home.to_string_lossy().into(),
+        None,
+        Some("hello".into()),
+        Some(options),
+    )
+    .await;
+    assert!(
+        matches!(rx.recv().await, Some(ServerEvent::Error { code, .. }) if code == "invalid_options")
+    );
+    assert!(MetadataStore::load(&home).sessions.is_empty());
+    assert!(mgr.active_session_ids().is_empty());
+    for model in ["", "--help", "bad\nmodel"] {
+        let options = SessionOptions {
+            model: Some(model.into()),
+            ..Default::default()
+        };
+        assert!(
+            mgr.send_prompt("s1", AgentKind::Claude, None, "hello", Some(options))
+                .await
+                .is_err()
+        );
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cli_arg_builders_insert_double_dash_and_reject_leading_dash_session_id() {
+    let c_new = build_claude_args("sess-1", "--help", true, None).unwrap();
+    assert_eq!(c_new[c_new.len() - 2], "--");
+    assert_eq!(c_new[c_new.len() - 1], "--help");
+
+    let c_res = build_claude_args("sess-1", "- bullet item", false, None).unwrap();
+    assert_eq!(c_res[0], "--resume");
+    assert_eq!(c_res[c_res.len() - 2], "--");
+    assert_eq!(c_res[c_res.len() - 1], "- bullet item");
+
+    assert!(build_claude_args("-bad", "hello", false, None).is_err());
+    assert!(build_claude_args("", "hello", true, None).is_err());
+
+    let x_new = build_codex_args("ignored", "- fix tests", true, None).unwrap();
+    assert_eq!(x_new[0], "exec");
+    assert_eq!(&x_new[x_new.len() - 2..], ["--", "- fix tests"]);
+
+    let x_res = build_codex_args("codex-1", "--version", false, None).unwrap();
+    assert_eq!(&x_res[..3], ["exec", "resume", "codex-1"]);
+    assert_eq!(&x_res[x_res.len() - 2..], ["--", "--version"]);
+
+    assert!(build_codex_args("--evil", "hello", false, None).is_err());
+}
+
+#[test]
+fn antigravity_models_resolve_families_concrete_ids_and_effort_defaults() {
+    assert_eq!(resolve_antigravity_model(None, None), None);
+    for (family, default, max) in [
+        ("gemini-4-neon", "high", "xhigh"),
+        ("gemini-4-carbon", "medium", "high"),
+        ("gemini-4-argon", "medium", "high"),
+        ("gemini-4-hydrogen", "high", "xhigh"),
+        ("gemini-3.8-flash", "medium", "high"),
+        ("claude-opus-5-5", "high", "high"),
+        ("claude-sonnet-5-5", "medium", "high"),
+    ] {
+        assert_eq!(
+            resolve_antigravity_model(Some(family), None),
+            Some(format!("{family}-{default}"))
+        );
+        for (effort, suffix) in [
+            (EffortLevel::Low, "low"),
+            (EffortLevel::Medium, "medium"),
+            (EffortLevel::High, "high"),
+            (EffortLevel::Max, max),
+        ] {
+            let expected = Some(format!("{family}-{suffix}"));
+            assert_eq!(
+                resolve_antigravity_model(Some(family), Some(effort)),
+                expected
+            );
+            for old in ["low", "medium", "high", "xhigh"] {
+                let concrete = format!("{family}-{old}");
+                assert_eq!(
+                    resolve_antigravity_model(Some(&concrete), None),
+                    Some(concrete.clone())
+                );
+                assert_eq!(
+                    resolve_antigravity_model(Some(&concrete), Some(effort)),
+                    expected
+                );
+            }
+            if family == "gemini-4-neon" {
+                assert_eq!(resolve_antigravity_model(None, Some(effort)), expected);
+            }
+        }
+    }
+    for effort in [None, Some(EffortLevel::Max)] {
+        assert_eq!(
+            resolve_antigravity_model(Some("gemini-pro-orchestrator-neon"), effort),
+            Some("gemini-pro-orchestrator-neon".into())
+        );
+    }
+    assert_eq!(
+        resolve_antigravity_model(Some("gpt-oss-120b-medium"), None),
+        Some("gpt-oss-120b-medium".into())
+    );
+    assert_eq!(
+        resolve_antigravity_model(Some("gpt-oss-120b-medium"), Some(EffortLevel::Low)),
+        Some("gpt-oss-120b-low".into())
+    );
+}
+
+#[test]
+fn antigravity_args_forward_model_effort_permissions_and_conversation() {
+    assert_eq!(
+        build_antigravity_args(None, None),
+        [
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--dangerously-skip-permissions",
+            "--print="
+        ]
+    );
+    for (permission, flags) in [
+        (None, vec!["--dangerously-skip-permissions"]),
+        (
+            Some(PermissionLevel::FullAccess),
+            vec!["--dangerously-skip-permissions"],
+        ),
+        (Some(PermissionLevel::Ask), vec!["--mode", "accept-edits"]),
+        (Some(PermissionLevel::Auto), vec!["--mode", "auto"]),
+    ] {
+        let options = SessionOptions {
+            model: Some("gemini-4-hydrogen".into()),
+            effort: Some(EffortLevel::Max),
+            permission,
+        };
+        assert!(validate_options(AgentKind::Antigravity, Some(&options)).is_ok());
+        assert!(validate_options(AgentKind::Codex, Some(&options)).is_ok());
+        assert!(validate_options(AgentKind::Claude, Some(&options)).is_err());
+        let mut expected = vec![
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--model",
+            "gemini-4-hydrogen-xhigh",
+        ];
+        expected.extend(flags);
+        expected.extend(["--print=", "--conversation", "conv-id"]);
+        assert_eq!(
+            build_antigravity_args(Some("conv-id"), Some(&options)),
+            expected
+        );
+    }
+}
