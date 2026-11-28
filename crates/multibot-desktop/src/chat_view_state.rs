@@ -187,6 +187,7 @@ pub(crate) enum MessageNavOutcome {
 pub(crate) struct ChatViewState {
     pub scroll_handle: ScrollHandle,
     pub viewport_size: gpui_kit::Size<Pixels>,
+    pub scroll_content_height: Pixels,
     pub scroll: ChatScrollTracker,
     pub prepend_scroll_anchor: Option<(Pixels, Point<Pixels>)>,
     pub busy_tick_phase: u8,
@@ -253,6 +254,7 @@ impl Default for ChatViewState {
         Self {
             scroll_handle: ScrollHandle::default(),
             viewport_size: gpui_kit::Size::default(),
+            scroll_content_height: px(0.0),
             scroll: ChatScrollTracker::default(),
             prepend_scroll_anchor: None,
             busy_tick_phase: 0,

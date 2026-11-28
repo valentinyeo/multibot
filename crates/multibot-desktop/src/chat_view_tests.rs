@@ -4405,7 +4405,13 @@ fn message_navigation_scroll_menu_copy_reply_quote_and_focus(cx: &mut TestAppCon
             window.press("up", cx);
             window.render_frame(cx);
             assert_eq!(view.read(cx).chat_state.focused_message_idx, Some(index));
-            assert!(window.find(format!("msg-bubble-{index}")).visible());
+            assert!(
+                window.find(format!("msg-bubble-{index}")).visible(),
+                "index {index}, bounds {:?}, scroll {:?}, offset {:?}",
+                window.find(format!("msg-bubble-{index}")).bounds(),
+                view.read(cx).chat_state.scroll_handle.bounds(),
+                view.read(cx).chat_state.scroll_handle.offset()
+            );
         }
         window.press("up", cx);
         assert_eq!(view.read(cx).chat_state.focused_message_idx, Some(0));
@@ -5098,7 +5104,7 @@ fn empty_chat_has_uniform_floating_chrome_without_welcome_or_inbox_dot(cx: &mut 
         );
         assert_eq!(
             scroll.bottom(),
-            window.find("chat-composer-overlay").bounds().top()
+            window.find("chat-composer-overlay").bounds().bottom()
         );
         let title = window.find("header-title-pill").bounds();
         assert!((f32::from(title.center().x - panel.center().x)).abs() <= 1.0);
@@ -5853,12 +5859,13 @@ fn live_subworkers_expand_without_tools_and_stop_idle_animation(cx: &mut TestApp
                 .iter()
                 .any(|text| text.text() == "Ready to chat · 2 workers running")
         );
-        let row = window.find("chat-live-activity").bounds();
         window.click("chat-live-activity", cx);
         window.render_frame(cx);
         assert!(window.find("chat-live-subworkers").visible());
-        assert_eq!(window.find("chat-live-activity").bounds(), row);
-        assert!(window.find("chat-live-activity-steps").bounds().bottom() <= row.top());
+        assert!(
+            window.find("chat-live-activity-steps").bounds().bottom()
+                <= window.find("chat-live-activity").bounds().top()
+        );
         let texts = gpui_kit::base::test_support::texts(window);
         for expected in [
             "Active workers",
@@ -7206,15 +7213,15 @@ fn session_drafts_survive_rapid_switches_clear_and_same_ids_on_other_hosts(
 }
 
 #[gpui_kit::test]
-fn live_activity_stays_above_composer_when_history_scrolls_and_expands_upward(
+fn live_activity_flows_with_history_and_follows_above_transparent_composer(
     cx: &mut TestAppContext,
 ) {
     let (handle, view) = open_test_chat_window(cx);
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
             let session = SessionSummary {
-                id: "pinned-activity".into(),
-                working: true,
+                id: "scrolling-activity".into(),
+                working: false,
                 ..Default::default()
             };
             let key = v.session_key_for(&session);
@@ -7238,11 +7245,40 @@ fn live_activity_stays_above_composer_when_history_scrolls_and_expands_upward(
         });
         window.render_frame(cx);
         window.render_frame(cx);
+        assert!(window.try_find("chat-live-activity").is_none());
+        view.update(cx, |v, cx| {
+            v.selection.selected_session.as_mut().unwrap().working = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).chat_state.scroll_handle.offset().y,
+            -view.read(cx).chat_state.scroll_handle.max_offset().y
+        );
         assert!(window.try_find("chat-turn-notice").is_none());
         let row = window.find("chat-live-activity").bounds();
         let input = window.find("prompt-input").bounds();
-        assert!(row.bottom() <= input.top());
-        assert!(row.top() >= window.find("chat-composer-overlay").bounds().top());
+        let overlay = window.find("chat-composer-overlay").bounds();
+        let scroll = view.read(cx).chat_state.scroll_handle.bounds();
+        assert_eq!(scroll.bottom(), overlay.bottom());
+        assert!(row.bottom() <= overlay.top());
+        assert!(window.find("msg-bubble-39").bounds().bottom() <= row.top());
+        assert!(view.read(cx).chat_state.scroll.follow_bottom);
+        window.click("chat-live-activity", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.find("chat-live-activity-steps").visible());
+        assert!(
+            window.find("chat-live-activity-steps").bounds().bottom()
+                <= window.find("chat-live-activity").bounds().top()
+        );
+        assert!(window.find("chat-live-activity").bounds().bottom() <= overlay.top());
+        assert_eq!(window.find("prompt-input").bounds(), input);
+        window.click("chat-live-activity", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("chat-live-activity-steps").is_none());
         view.update(cx, |v, cx| {
             v.chat_state
                 .scroll_handle
@@ -7251,13 +7287,17 @@ fn live_activity_stays_above_composer_when_history_scrolls_and_expands_upward(
             cx.notify();
         });
         window.render_frame(cx);
-        assert_eq!(window.find("chat-live-activity").bounds(), row);
-        window.click("chat-live-activity", cx);
+        assert!(!window.find("chat-live-activity").visible());
+        assert!(window.find("chat-live-activity").bounds().top() > scroll.bottom());
+        assert!(window.find("chat-jump-to-bottom-btn").bounds().bottom() <= overlay.top());
+        window.click("chat-jump-to-bottom-btn", cx);
         window.render_frame(cx);
         window.render_frame(cx);
-        assert_eq!(window.find("prompt-input").bounds(), input);
-        assert_eq!(window.find("chat-live-activity").bounds(), row);
-        assert!(window.find("chat-live-activity-steps").bounds().bottom() <= row.top());
+        assert!(window.find("chat-live-activity").visible());
+        assert!(window.find("chat-live-activity").bounds().bottom() <= overlay.top());
+        window.click("prompt-input", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.scroll.follow_bottom);
     })
     .unwrap();
 }

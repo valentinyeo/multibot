@@ -287,13 +287,18 @@ impl MultibotView {
             PendingScrollTarget::None => {}
         }
         let view = cx.entity().downgrade();
-        // Each direct scroll child is one visible message, including its NEW divider.
+        // Visible messages come first so unread-divider indices remain exact.
         let mut msg_col = v_flex()
             .on_children_prepainted(move |_, _, cx| {
                 let _ = view.update(cx, |this, cx| {
                     let handle = &this.chat_state.scroll_handle;
                     let size = handle.bounds().size;
-                    if size != this.chat_state.viewport_size && this.chat_state.scroll.follow_bottom
+                    let content_height = handle.max_offset().y;
+                    // Focus styling can resize content; don't undo keyboard message navigation.
+                    if (size != this.chat_state.viewport_size
+                        || (content_height != this.chat_state.scroll_content_height
+                            && this.chat_state.focused_message_idx.is_none()))
+                        && this.chat_state.scroll.follow_bottom
                     {
                         let offset = Point {
                             x: handle.offset().x,
@@ -305,6 +310,7 @@ impl MultibotView {
                         }
                     }
                     this.chat_state.viewport_size = size;
+                    this.chat_state.scroll_content_height = content_height;
                     if let Some((old_max, old_offset)) =
                         this.chat_state.prepend_scroll_anchor.take()
                     {
@@ -329,12 +335,10 @@ impl MultibotView {
             .min_h_0()
             .w_full()
             .gap_3()
-            // Clip selectable text at the overlays so GPUI's single native drag-scroll
-            // owner sees the same viewport edges the user sees.
             .mt(px(self.chat_state.header_height))
-            .mb(px(self.chat_state.composer_height))
             .pt_3()
-            .pb_3()
+            // Keep the final item above the pill while history scrolls behind its margins.
+            .pb(px(self.chat_state.composer_height + 12.0))
             .px_4()
             .overflow_y_scroll()
             .track_scroll(&self.chat_state.scroll_handle)
@@ -1246,6 +1250,8 @@ impl MultibotView {
             live_activity = Some(activity.child(activity_row).pb_2());
         }
 
+        msg_col = msg_col.children(live_activity);
+
         if !is_working
             && let Some(session) = &self.selection.selected_session
             && let Some(notice) = self
@@ -1419,8 +1425,7 @@ impl MultibotView {
                             .absolute()
                             .bottom_0()
                             .left_0()
-                            .right_0()
-                            .when_some(live_activity, |el, activity| el.child(activity)),
+                            .right_0(),
                         cx,
                     )
                     .test_support(),
