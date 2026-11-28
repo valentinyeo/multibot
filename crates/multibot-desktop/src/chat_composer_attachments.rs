@@ -5,7 +5,7 @@ use crate::theme::{self, RADIUS_CHIP};
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, TestSupportExt,
-    base::ElementExt,
+    base::{ElementExt, TestTextExt},
     component::{h_flex, v_flex},
     div, img, px, rgb,
 };
@@ -103,7 +103,8 @@ impl MultibotView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(extension),
+                                .child(extension.clone())
+                                .test_text(extension),
                         )
                         .child(
                             v_flex()
@@ -113,9 +114,16 @@ impl MultibotView {
                                         .text_xs()
                                         .text_color(theme::text_primary())
                                         .truncate()
-                                        .child(att_name),
+                                        .child(att_name.clone())
+                                        .test_text(att_name),
                                 )
-                                .child(div().text_xs().text_color(theme::text_muted()).child(size)),
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(size.clone())
+                                        .test_text(size),
+                                ),
                         ),
                 )
             };

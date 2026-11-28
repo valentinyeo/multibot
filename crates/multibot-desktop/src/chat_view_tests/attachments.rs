@@ -310,7 +310,7 @@ fn composer_shows_image_thumbnails_inside_box_preview_and_remove(cx: &mut TestAp
         let file = window.find("staged-att-2").bounds();
         assert_eq!(file.size.height, px(48.0));
         assert!(file.size.width <= px(190.0));
-        let text = window.painted_text();
+        let text = gpui_kit::base::test_support::texts(window);
         for label in ["LOG", "crash-report.log", "18 KB"] {
             assert!(text.iter().any(|t| t.text() == label), "{label}");
         }
