@@ -139,7 +139,7 @@ impl MultibotView {
         is_selected: bool,
         jump_digit: Option<usize>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + Styled {
         let key_left = row.session_key.clone();
         let key_right = row.session_key.clone();
         let is_renaming = self
@@ -476,7 +476,52 @@ impl MultibotView {
             );
         }
 
-        let mut avatars = v_flex().gap_1p5().items_center();
+        let active_child_idx = rail_rows
+            .iter()
+            .position(|row| active_key.as_deref() == Some(row.session_key.as_str()));
+        let view = cx.entity().downgrade();
+        let focus_key = active_key.clone();
+        let mut avatars = v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_1p5()
+            .items_center()
+            .on_children_prepainted(move |_, _, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if focus_key.is_none()
+                        || (this.sidebar_state.last_scrolled_key == focus_key
+                            && this.sidebar_state.last_scrolled_mode == this.sidebar_state.mode)
+                    {
+                        return;
+                    }
+                    let handle = &this.sidebar_state.rail_scroll_handle;
+                    if let Some(item) = active_child_idx.and_then(|idx| handle.bounds_for_item(idx))
+                    {
+                        let viewport = handle.bounds();
+                        let offset = handle.offset();
+                        if let Some(target_y) = compute_sidebar_focus_scroll_y(
+                            f32::from(item.top() + offset.y),
+                            f32::from(item.bottom() + offset.y),
+                            f32::from(viewport.top()),
+                            f32::from(viewport.bottom()),
+                            f32::from(-offset.y).max(0.0),
+                            f32::from(handle.max_offset().y).max(0.0),
+                        ) {
+                            handle.set_offset(Point {
+                                x: offset.x,
+                                y: px(-target_y),
+                            });
+                            cx.notify();
+                        }
+                    }
+                    this.sidebar_state.last_scrolled_key = focus_key.clone();
+                    this.sidebar_state.last_scrolled_mode = this.sidebar_state.mode;
+                });
+            })
+            .id("sessions-scroll")
+            .test_support()
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_state.rail_scroll_handle);
         for (idx, row) in rail_rows.iter().enumerate() {
             let is_selected = active_key.as_deref() == Some(row.session_key.as_str());
             let key_left = row.session_key.clone();
@@ -504,6 +549,7 @@ impl MultibotView {
                     .relative()
                     .w(px(34.0))
                     .h(px(38.0))
+                    .flex_shrink_0()
                     .rounded(px(6.0))
                     .bg(theme::bg_sidebar())
                     .border_1()
@@ -642,14 +688,7 @@ impl MultibotView {
                 )
             })
             .child(ws_rail)
-            .child(
-                div()
-                    .id("sessions-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(avatars),
-            )
+            .child(avatars)
             // Update card intentionally omitted in Collapsed rail mode to prevent overflow.
             .child(self.render_dev_stats_indicator(true, cx))
     }

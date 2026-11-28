@@ -9,7 +9,7 @@ use crate::state::{ActiveModal, MainSurface};
 use crate::theme::{self, RADIUS_CHIP, RADIUS_ROW};
 use gpui_kit::{
     Context, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Role, SharedString,
+    Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Point, Role, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt, Window,
     component::{Sizable, button::Button, h_flex, label::Label, v_flex},
     div,
@@ -23,6 +23,26 @@ use multibot_core::workspaces::{
     SessionInput, SidebarRow, WorkspaceStore, WorkspaceView, canonical_session_key, now_unix_ms,
 };
 use multibot_proto::{AgentKind, ClientRequest, SessionSummary};
+
+pub(crate) fn compute_sidebar_focus_scroll_y(
+    item_top: f32,
+    item_bottom: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+    current_scroll_y: f32,
+    max_scroll_y: f32,
+) -> Option<f32> {
+    if max_scroll_y <= 0.0 || viewport_bottom <= viewport_top {
+        return None;
+    }
+    if item_top >= viewport_top && item_bottom <= viewport_bottom {
+        return None;
+    }
+    let viewport_height = (viewport_bottom - viewport_top).max(1.0);
+    let item_content_top = current_scroll_y + (item_top - viewport_top);
+    let target = (item_content_top - viewport_height * 0.45).clamp(0.0, max_scroll_y);
+    ((target - current_scroll_y).abs() > 0.5).then_some(target)
+}
 
 fn session_subtitle(agent: AgentKind, cwd: Option<&str>, shell_preview: Option<&str>) -> String {
     let cli = match agent {
@@ -169,6 +189,10 @@ pub(crate) fn should_show_jump_badges(modifiers: Modifiers) -> bool {
 #[derive(Debug, Clone)]
 pub(crate) struct SidebarState {
     pub mode: SidebarMode,
+    pub scroll_handle: gpui_kit::ScrollHandle,
+    pub rail_scroll_handle: gpui_kit::ScrollHandle,
+    pub last_scrolled_key: Option<String>,
+    pub last_scrolled_mode: SidebarMode,
     pub workspace_store: WorkspaceStore,
     pub active_workspace_id: String,
     pub active_workspace_view: WorkspaceView,
@@ -188,6 +212,10 @@ impl Default for SidebarState {
     fn default() -> Self {
         Self {
             mode: SidebarMode::Open,
+            scroll_handle: gpui_kit::ScrollHandle::new(),
+            rail_scroll_handle: gpui_kit::ScrollHandle::new(),
+            last_scrolled_key: None,
+            last_scrolled_mode: SidebarMode::Open,
             workspace_store: WorkspaceStore::new(),
             active_workspace_id: ALL_WORKSPACES_ID.to_string(),
             active_workspace_view: WorkspaceView::All,
@@ -622,32 +650,45 @@ impl MultibotView {
 
         // Sessions scroll contents: Pinned Grid -> Groups -> Recents
         let update_card = self.render_update_card(false, cx);
+        let top_inset =
+            56.0 + if self.sidebar_state.new_workspace_draft.is_some() {
+                48.0
+            } else {
+                0.0
+            } + if self.sidebar_state.unread_only {
+                36.0
+            } else {
+                0.0
+            };
+        let bottom_inset = if update_card.is_some() { 220.0 } else { 52.0 };
+        let mut active_child_idx = None;
+        let active_pin_bounds = std::rc::Rc::new(std::cell::Cell::new(None));
+        let mut child_idx = 0;
         let mut sessions_content = v_flex()
-            .gap_2()
+            .flex_1()
+            .h_full()
+            .min_h_0()
+            .gap_1()
             .px_3()
-            .pt(px(56.0
-                + if self.sidebar_state.new_workspace_draft.is_some() {
-                    48.0
-                } else {
-                    0.0
-                }
-                + if self.sidebar_state.unread_only {
-                    36.0
-                } else {
-                    0.0
-                }))
-            .pb(px(if update_card.is_some() { 220.0 } else { 52.0 }));
+            .pt(px(top_inset))
+            .pb(px(bottom_inset));
 
         // 1. Pinned avatar tile grid
         if !layout.pinned_tiles.is_empty() {
-            let mut pin_grid = h_flex()
-                .id("sidebar-pinned-grid")
-                .test_support()
-                .flex_wrap()
-                .justify_center()
-                .gap(px(4.0));
+            let mut pin_grid = h_flex().flex_wrap().justify_center().gap(px(4.0));
+            let active_pin_idx = layout
+                .pinned_tiles
+                .iter()
+                .position(|row| active_key.as_deref() == Some(row.session_key.as_str()));
+            let pin_bounds = active_pin_bounds.clone();
+            pin_grid = pin_grid.on_children_prepainted(move |bounds, _, _| {
+                pin_bounds.set(active_pin_idx.and_then(|idx| bounds.get(idx).copied()));
+            });
             for (idx, row) in layout.pinned_tiles.iter().enumerate() {
                 let is_selected = active_key.as_deref() == Some(row.session_key.as_str());
+                if is_selected {
+                    active_child_idx = Some(child_idx + 1);
+                }
                 let badge = if jump_badges {
                     jump_index_for(&row.session_key)
                 } else {
@@ -812,16 +853,18 @@ impl MultibotView {
                         .text_color(theme::text_muted())
                         .child(Label::new("Pinned")),
                 )
-                .child(pin_grid);
+                .child(pin_grid.mt_1().id("sidebar-pinned-grid").test_support());
+            child_idx += 2;
         }
 
         // 2. Collapsible Named Groups (Ctrl+G)
         for (g_idx, gv) in layout.groups.iter().enumerate() {
             let collapsed = gv.group.collapsed;
             let dot_color = gv.group.color.as_deref().and_then(parse_hex_color);
-            let mut grp_box = v_flex().gap_1().child(
+            sessions_content = sessions_content.child(
                 div()
                     .id(SharedString::from(format!("sidebar-group-{g_idx}")))
+                    .when(child_idx > 0, |el| el.mt_1())
                     .test_support()
                     .px_2()
                     .py_1()
@@ -862,6 +905,7 @@ impl MultibotView {
                     ),
             );
 
+            child_idx += 1;
             if !collapsed {
                 for (m_idx, row) in gv.items.iter().enumerate() {
                     let badge = if jump_badges {
@@ -869,7 +913,11 @@ impl MultibotView {
                     } else {
                         None
                     };
-                    grp_box = grp_box.child(self.render_sidebar_session_row(
+                    if active_key.as_deref() == Some(row.session_key.as_str()) {
+                        active_child_idx = Some(child_idx);
+                    }
+                    child_idx += 1;
+                    sessions_content = sessions_content.child(self.render_sidebar_session_row(
                         SharedString::from(format!("sidebar-group-{g_idx}-item-{m_idx}")),
                         row,
                         active_key.as_deref() == Some(row.session_key.as_str()),
@@ -878,30 +926,31 @@ impl MultibotView {
                     ));
                 }
             }
-            sessions_content = sessions_content.child(grp_box);
         }
 
         // 3. Recents Section
-        let mut recents_section = v_flex().gap_1().when(
-            self.sidebar_state.active_workspace_id != ALL_WORKSPACES_ID,
-            |el| {
-                el.child(
-                    div()
-                        .id("sidebar-recents-header")
-                        .test_support()
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_muted())
-                        .child(Label::new("Recents")),
-                )
-            },
-        );
+        let recents_start = child_idx;
+        let has_recents_header = self.sidebar_state.active_workspace_id != ALL_WORKSPACES_ID;
+        if has_recents_header {
+            sessions_content = sessions_content.child(
+                div()
+                    .id("sidebar-recents-header")
+                    .test_support()
+                    .when(child_idx > 0, |el| el.mt_1())
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_muted())
+                    .child(Label::new("Recents")),
+            );
+            child_idx += 1;
+        }
 
         if self.connection.sessions.is_empty() {
-            recents_section = recents_section.child(
+            sessions_content = sessions_content.child(
                     div()
+                        .when(!has_recents_header && recents_start > 0, |el| el.mt_1())
                         .px_3()
                         .py_3()
                         .rounded(RADIUS_ROW)
@@ -914,8 +963,9 @@ impl MultibotView {
             && layout.pinned_tiles.is_empty()
             && layout.groups.is_empty()
         {
-            recents_section = recents_section.child(
+            sessions_content = sessions_content.child(
                 div()
+                    .when(!has_recents_header && recents_start > 0, |el| el.mt_1())
                     .px_3()
                     .py_3()
                     .rounded(RADIUS_ROW)
@@ -939,16 +989,70 @@ impl MultibotView {
                 } else {
                     None
                 };
-                recents_section = recents_section.child(self.render_sidebar_session_row(
-                    SharedString::from(format!("session-{idx}")),
-                    row,
-                    active_key.as_deref() == Some(row.session_key.as_str()),
-                    badge,
-                    cx,
-                ));
+                if active_key.as_deref() == Some(row.session_key.as_str()) {
+                    active_child_idx = Some(child_idx);
+                }
+                child_idx += 1;
+                sessions_content = sessions_content.child(
+                    self.render_sidebar_session_row(
+                        SharedString::from(format!("session-{idx}")),
+                        row,
+                        active_key.as_deref() == Some(row.session_key.as_str()),
+                        badge,
+                        cx,
+                    )
+                    .when(idx == 0 && !has_recents_header && recents_start > 0, |el| {
+                        el.mt_1()
+                    }),
+                );
             }
         }
-        sessions_content = sessions_content.child(recents_section);
+        let view = cx.entity().downgrade();
+        let sessions_content = sessions_content
+            .on_children_prepainted(move |_, _, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if active_key.is_none()
+                        || (this.sidebar_state.last_scrolled_key == active_key
+                            && this.sidebar_state.last_scrolled_mode == this.sidebar_state.mode)
+                    {
+                        return;
+                    }
+                    let handle = &this.sidebar_state.scroll_handle;
+                    if let Some(item) = active_child_idx.and_then(|idx| handle.bounds_for_item(idx))
+                    {
+                        let viewport = handle.bounds();
+                        let offset = handle.offset();
+                        // Direct child bounds need the scroll offset; tiles inside the wrapping
+                        // pinned grid are already measured in scrolled window coordinates.
+                        let (item_top, item_bottom) = active_pin_bounds
+                            .get()
+                            .map(|pin: gpui_kit::Bounds<gpui_kit::Pixels>| {
+                                (pin.top(), pin.bottom())
+                            })
+                            .unwrap_or((item.top() + offset.y, item.bottom() + offset.y));
+                        if let Some(target_y) = compute_sidebar_focus_scroll_y(
+                            f32::from(item_top),
+                            f32::from(item_bottom),
+                            f32::from(viewport.top()) + top_inset,
+                            f32::from(viewport.bottom()) - bottom_inset,
+                            f32::from(-offset.y).max(0.0),
+                            f32::from(handle.max_offset().y).max(0.0),
+                        ) {
+                            handle.set_offset(Point {
+                                x: offset.x,
+                                y: px(-target_y),
+                            });
+                            cx.notify();
+                        }
+                    }
+                    this.sidebar_state.last_scrolled_key = active_key.clone();
+                    this.sidebar_state.last_scrolled_mode = this.sidebar_state.mode;
+                });
+            })
+            .id("sessions-scroll")
+            .test_support()
+            .overflow_y_scroll()
+            .track_scroll(&self.sidebar_state.scroll_handle);
 
         v_flex()
             .id("sidebar-open")
@@ -999,16 +1103,7 @@ impl MultibotView {
                     this.focus_active_surface_default(window, cx);
                 }
             }))
-            .child(
-                div()
-                    .id("sessions-scroll")
-                    .test_support()
-                    .flex_1()
-                    .h_full()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(sessions_content),
-            )
+            .child(sessions_content)
             .child(
                 v_flex()
                     .id("sidebar-top-overlay")
