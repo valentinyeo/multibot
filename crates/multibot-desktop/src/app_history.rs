@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat_view::confirmed_turn_is_active;
 
 impl MultibotView {
     /// Matches and consumes an App-scoped `pending_older_page_before` entry for a `ServerEvent::History`.
@@ -112,6 +113,7 @@ impl MultibotView {
                     Vec::new()
                 }
             });
+        let sent_behind_active_turn = confirmed_turn_is_active(&server_msgs, session.working);
         self.begin_awaiting_reply(&key, host, session, &id, &text, &server_msgs);
         let server_user_count = server_msgs
             .iter()
@@ -124,6 +126,8 @@ impl MultibotView {
             .or_default();
         pending.push(PendingSentMessage {
             sent_at_ms: now_unix_ms(),
+            sent_behind_active_turn,
+            idle_since_ms: None,
             awaiting_reply: true,
             message: ChatMessage {
                 id: id.clone(),

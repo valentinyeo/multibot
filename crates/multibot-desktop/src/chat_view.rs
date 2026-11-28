@@ -252,6 +252,32 @@ impl MultibotView {
             None => "Multibot · Ready".to_string(),
         };
         let is_working = self.is_active_chat_working();
+        let mut confirmed_end = self.history.messages.len();
+        let mut earlier_turn_active = false;
+        if let Some(session) = self.selection.selected_session.as_ref() {
+            let key = self.session_key_for(session);
+            if let Some(pending) = self.history.pending_sent_messages.get_mut(&key) {
+                confirmed_end = self
+                    .history
+                    .messages
+                    .iter()
+                    .position(|m| pending.iter().any(|p| p.message.id == m.id))
+                    .unwrap_or(confirmed_end);
+                earlier_turn_active = confirmed_turn_is_active(
+                    &self.history.messages[..confirmed_end],
+                    session.working,
+                );
+                for sent in pending.iter_mut().filter(|p| p.sent_behind_active_turn) {
+                    if earlier_turn_active {
+                        sent.idle_since_ms = None;
+                    } else {
+                        sent.idle_since_ms.get_or_insert_with(now_unix_ms);
+                    }
+                }
+                // Local optimistic working must not turn an unreceived first send into a queue.
+                earlier_turn_active &= pending.iter().any(|p| p.sent_behind_active_turn);
+            }
+        }
         self.sync_remote_image_fetches(cx);
         let busy_phase = self.chat_state.busy_tick_phase % 3;
         let visible_messages = project_visible_messages_with_overrides(
@@ -937,7 +963,10 @@ impl MultibotView {
                         })
                         .and_then(|pending| pending.iter().find(|p| p.message.id == msg.id))
                 {
-                    let overdue = now_unix_ms() - pending.sent_at_ms >= 10_000;
+                    let waiting = pending.sent_behind_active_turn && earlier_turn_active;
+                    let overdue = !waiting
+                        && now_unix_ms() - pending.idle_since_ms.unwrap_or(pending.sent_at_ms)
+                            >= 10_000;
                     let resend_id = msg.id.clone();
                     msg_wrapper = msg_wrapper.child(
                         h_flex().w_full().justify_end().child(
@@ -960,7 +989,9 @@ impl MultibotView {
                                         )
                                 })
                                 .child(
-                                    Label::new(if overdue {
+                                    Label::new(if waiting {
+                                        "Waiting for current turn…"
+                                    } else if overdue {
                                         "Not received yet · Resend"
                                     } else {
                                         "Sending…"
@@ -988,13 +1019,12 @@ impl MultibotView {
                 .as_ref()
                 .map(|session| session.subworkers.as_slice())
                 .unwrap_or_default();
-            let turn_start = self
-                .history
-                .messages
+            let confirmed_messages = &self.history.messages[..confirmed_end];
+            let turn_start = confirmed_messages
                 .iter()
                 .rposition(|message| message.role == MessageRole::User)
                 .map_or(0, |index| index + 1);
-            let has_activity = self.history.messages[turn_start..].iter().any(|message| {
+            let has_activity = confirmed_messages[turn_start..].iter().any(|message| {
                 message
                     .blocks
                     .iter()
@@ -1009,22 +1039,15 @@ impl MultibotView {
                         .pending_sent_messages
                         .get(&self.session_key_for(session))
                 })
-                .and_then(|pending| {
-                    pending.iter().find(|p| {
-                        self.history
-                            .messages
-                            .get(turn_start.saturating_sub(1))
-                            .is_some_and(|message| message.id == p.message.id)
-                    })
-                });
-            let parent_label = if let Some(pending) = pending.filter(|_| !has_activity) {
-                if now_unix_ms() - pending.sent_at_ms >= 10_000 {
+                .and_then(|pending| pending.last());
+            let parent_label = if let Some(pending) = pending.filter(|_| !earlier_turn_active) {
+                if now_unix_ms() - pending.idle_since_ms.unwrap_or(pending.sent_at_ms) >= 10_000 {
                     "Waiting for agent to receive…".into()
                 } else {
                     "Sending to agent…".into()
                 }
             } else {
-                activity_label(&self.history.messages)
+                activity_label(confirmed_messages)
             };
             let workers = format!(
                 "{} {}",
