@@ -1,6 +1,21 @@
 use crate::app::MultibotView;
-use gpui_kit::{Context, Task, Window};
-use multibot_core::voice::{DictationPhase, VoiceSettings, append_transcript};
+use crate::icons::{self, lucide_icon};
+use crate::theme::{self, RADIUS_CHIP};
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role,
+    StatefulInteractiveElement, Styled, Task, TestSupportExt, Window,
+    component::{
+        Sizable,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
+        h_flex,
+        label::Label,
+        tooltip::Tooltip,
+    },
+    div, px, rgb, rgba,
+};
+use multibot_core::voice::{
+    DictationPhase, VoiceSettings, WAVEFORM_BARS, append_transcript, waveform_bar_heights,
+};
 
 #[derive(Default)]
 pub(crate) struct VoiceState {
@@ -11,9 +26,24 @@ pub(crate) struct VoiceState {
     pub started_at: Option<std::time::Instant>,
     timer: Option<Task<()>>,
     pub error: Option<String>,
+    pub levels: [f32; WAVEFORM_BARS],
 }
 
 impl VoiceState {
+    pub fn push_level(&mut self, level: f32) -> bool {
+        let level = if level.is_finite() && level > 0.01 {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if level == 0.0 && self.levels.iter().all(|&v| v == 0.0) {
+            return false;
+        }
+        self.levels.rotate_left(1);
+        self.levels[WAVEFORM_BARS - 1] = level;
+        true
+    }
+
     pub fn elapsed_label(&self) -> String {
         let seconds = self
             .started_at
@@ -26,6 +56,7 @@ impl VoiceState {
         self.timer = None;
         self.started_at = None;
         self.error = None;
+        self.levels = [0.0; WAVEFORM_BARS];
         #[cfg(target_os = "windows")]
         if let Some(capture) = self.capture.as_mut() {
             capture.cancel();
@@ -44,6 +75,139 @@ impl Drop for VoiceState {
 }
 
 impl MultibotView {
+    pub(crate) fn render_dictation_control(&self, cx: &mut Context<Self>) -> AnyElement {
+        match self.voice.phase {
+            DictationPhase::Listening => {
+                let heights = waveform_bar_heights(&self.voice.levels);
+                h_flex()
+                    .id("composer-voice")
+                    .role(Role::Button)
+                    .test_support()
+                    .h(px(32.0))
+                    .px(px(12.0))
+                    .rounded(RADIUS_CHIP)
+                    .bg(rgb(0x282828))
+                    .hover(|s| s.bg(rgb(0x333333)))
+                    .cursor_pointer()
+                    .items_center()
+                    .flex_shrink_0()
+                    .aria_label("Stop dictation")
+                    .tooltip(|window, cx| Tooltip::new("Stop dictation").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_dictation(window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .id("dictation-status")
+                            .test_support()
+                            .gap(px(8.0))
+                            .items_center()
+                            .text_xs()
+                            .text_color(rgb(0xF5F5F5))
+                            .child(
+                                div()
+                                    .id("dictation-stop")
+                                    .test_support()
+                                    .size(px(10.0))
+                                    .rounded(px(2.0))
+                                    .bg(rgb(0xF5F5F5)),
+                            )
+                            .child(
+                                div()
+                                    .id("dictation-timer")
+                                    .test_support()
+                                    .font_family("monospace")
+                                    .child(
+                                        Label::new(self.voice.elapsed_label())
+                                            .text_color(rgb(0xF5F5F5)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("dictation-waveform")
+                                    .test_support()
+                                    .h(px(14.0))
+                                    .items_center()
+                                    .gap(px(2.5))
+                                    .children(heights.into_iter().enumerate().map(
+                                        |(i, height)| {
+                                            let level = self.voice.levels[i];
+                                            div()
+                                                .id(gpui_kit::SharedString::from(format!(
+                                                    "dictation-wave-{i}"
+                                                )))
+                                                .test_support()
+                                                .w(px(2.5))
+                                                .h(px(height))
+                                                .rounded(RADIUS_CHIP)
+                                                .bg(rgb(if level >= 0.35 {
+                                                    0xF5F5F5
+                                                } else if level > 0.01 {
+                                                    0xBDBDBD
+                                                } else {
+                                                    0x8D8D8D
+                                                }))
+                                        },
+                                    )),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            DictationPhase::Off | DictationPhase::Finishing => {
+                let mic = Button::new("composer-voice")
+                    .small()
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .foreground(rgb(0xA3A3A3).into())
+                            .hover(rgb(0x333333).into())
+                            .active(rgb(0x333333).into()),
+                    )
+                    .h(px(32.0))
+                    .rounded(RADIUS_CHIP)
+                    .bg(rgb(0x262626))
+                    .text_color(rgb(0xA3A3A3))
+                    .accessibility_label("Voice dictation")
+                    .tooltip(format!(
+                        "{} / {}",
+                        crate::icons::shortcut_tooltip(
+                            "Start / stop dictation",
+                            "chat.dictation_inline"
+                        ),
+                        multibot_keys::by_id("chat.dictation").unwrap().display
+                    ))
+                    .w(px(32.0))
+                    .flex_shrink_0()
+                    .icon(lucide_icon(icons::MIC, 16.0))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_dictation(window, cx);
+                    }));
+                if self.voice.phase != DictationPhase::Off || self.voice.error.is_none() {
+                    return mic.into_any_element();
+                }
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .id("dictation-status")
+                            .test_support()
+                            .h(px(32.0))
+                            .px(px(11.0))
+                            .rounded(RADIUS_CHIP)
+                            .bg(rgba(0xF59E0B1F))
+                            .border_1()
+                            .border_color(rgba(0xF59E0B47))
+                            .items_center()
+                            .text_xs()
+                            .text_color(theme::accent_amber())
+                            .child("Mic unavailable"),
+                    )
+                    .child(mic)
+                    .into_any_element()
+            }
+        }
+    }
+
     pub(crate) fn append_dictation_transcript(
         &mut self,
         text: &str,
@@ -64,6 +228,7 @@ impl MultibotView {
         self.voice.phase.start();
         self.voice.started_at = Some(std::time::Instant::now());
         self.voice.error = None;
+        self.voice.levels = [0.0; WAVEFORM_BARS];
         self.voice.timer = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -89,6 +254,7 @@ impl MultibotView {
         match self.voice.phase {
             DictationPhase::Listening => {
                 self.voice.phase.stop();
+                self.voice.levels = [0.0; WAVEFORM_BARS];
                 self.voice.timer = None;
                 self.voice.capture = None;
                 cx.notify();
@@ -130,12 +296,21 @@ impl MultibotView {
                 if this
                     .update_in(cx, |view, window, cx| {
                         match event {
+                            VoiceEvent::Level(level) => {
+                                if view.voice.phase == DictationPhase::Listening
+                                    && view.voice.push_level(level)
+                                {
+                                    cx.notify();
+                                }
+                                return;
+                            }
                             VoiceEvent::Transcript(text) => {
                                 view.append_dictation_transcript(&text, window, cx);
                             }
                             VoiceEvent::Error(error) => {
                                 view.voice.capture = None;
                                 view.voice.phase.finish();
+                                view.voice.levels = [0.0; WAVEFORM_BARS];
                                 view.voice.timer = None;
                                 view.voice.started_at = None;
                                 view.voice.submit_after_finish = false;
@@ -145,6 +320,7 @@ impl MultibotView {
                             VoiceEvent::Finished => {
                                 view.voice.capture = None;
                                 view.voice.phase.finish();
+                                view.voice.levels = [0.0; WAVEFORM_BARS];
                                 view.voice.timer = None;
                                 view.voice.started_at = None;
                                 if std::mem::take(&mut view.voice.submit_after_finish) {
@@ -167,6 +343,7 @@ impl MultibotView {
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 enum VoiceEvent {
+    Level(f32),
     Transcript(String),
     Error(String),
     Finished,
@@ -204,7 +381,7 @@ mod windows_capture {
     use tokio::sync::mpsc::UnboundedSender;
 
     type Handle = *mut c_void;
-    const BUFFER_BYTES: usize = 6400; // 200 ms of 16 kHz mono PCM16.
+    const BUFFER_BYTES: usize = 2560; // 80 ms of 16 kHz mono PCM16.
     const HEADER_BYTES: u32 = std::mem::size_of::<WaveHeader>() as u32;
 
     #[repr(C, packed(1))]
@@ -322,7 +499,7 @@ mod windows_capture {
             let thread = std::thread::Builder::new()
                 .name("dictation-mic".into())
                 .spawn(move || {
-                    if let Err(err) = record(stop as Handle, &audio_tx) {
+                    if let Err(err) = record(stop as Handle, &audio_tx, &events) {
                         let _ = events.send(VoiceEvent::Error(err.to_string()));
                     }
                 });
@@ -361,8 +538,8 @@ mod windows_capture {
     struct Device {
         input: Handle,
         event: Handle,
-        headers: Box<[WaveHeader; 4]>,
-        buffers: Box<[[u8; BUFFER_BYTES]; 4]>,
+        headers: Box<[WaveHeader; 8]>,
+        buffers: Box<[[u8; BUFFER_BYTES]; 8]>,
         prepared: usize,
     }
 
@@ -392,7 +569,11 @@ mod windows_capture {
         })
     }
 
-    fn record(stop: Handle, audio: &mpsc::SyncSender<Vec<u8>>) -> Result<()> {
+    fn record(
+        stop: Handle,
+        audio: &mpsc::SyncSender<Vec<u8>>,
+        events: &UnboundedSender<VoiceEvent>,
+    ) -> Result<()> {
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event.is_null() {
             bail!("Could not create the microphone audio event.");
@@ -401,7 +582,7 @@ mod windows_capture {
             input: null_mut(),
             event,
             headers: Box::new(std::array::from_fn(|_| WaveHeader::default())),
-            buffers: Box::new([[0; BUFFER_BYTES]; 4]),
+            buffers: Box::new([[0; BUFFER_BYTES]; 8]),
             prepared: 0,
         };
         let format = WaveFormat {
@@ -427,7 +608,7 @@ mod windows_capture {
                     "Cannot open the microphone at 16 kHz. Check your Windows microphone and privacy settings."
                 );
             }
-            for i in 0..4 {
+            for i in 0..8 {
                 device.headers[i].data = device.buffers[i].as_mut_ptr();
                 device.headers[i].buffer_length = BUFFER_BYTES as u32;
                 if waveInPrepareHeader(device.input, &mut device.headers[i], HEADER_BYTES) != 0 {
@@ -453,17 +634,22 @@ mod windows_capture {
                     bail!("The microphone stopped responding.");
                 }
                 // Process in queue order, including partial buffers returned by reset.
-                for _ in 0..4 {
+                for _ in 0..8 {
                     let header = &mut device.headers[next];
                     if std::ptr::read_volatile(&header.flags) & 1 == 0 {
                         break;
                     }
                     let count = header.bytes_recorded as usize;
-                    pcm.extend_from_slice(&device.buffers[next][..count.min(BUFFER_BYTES)]);
+                    let chunk = &device.buffers[next][..count.min(BUFFER_BYTES)];
+                    if result != 0 && count > 0 {
+                        let _ = events
+                            .send(VoiceEvent::Level(multibot_core::voice::audio_level(chunk)));
+                    }
+                    pcm.extend_from_slice(chunk);
                     if result != 0 && waveInAddBuffer(device.input, header, HEADER_BYTES) != 0 {
                         bail!("Could not requeue the microphone audio buffer.");
                     }
-                    next = (next + 1) % 4;
+                    next = (next + 1) % 8;
                     if result != 0 {
                         while let Some(boundary) = utterance_boundary(&pcm) {
                             let mut utterance = pcm.drain(..boundary).collect();
@@ -486,6 +672,27 @@ mod tests {
     use super::*;
     use gpui_kit::{AppContext, TestAppContext, WindowOptions};
     use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn waveform_history_normalizes_levels_and_stops_redrawing_at_rest() {
+        let mut voice = VoiceState::default();
+        assert_eq!(voice.levels, [0.0; WAVEFORM_BARS]);
+        for level in [0.0, -1.0, 0.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!voice.push_level(level));
+        }
+        assert!(voice.push_level(2.0));
+        assert_eq!(voice.levels, [0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert!(voice.push_level(0.85));
+        assert_eq!(voice.levels, [0.0, 0.0, 0.0, 1.0, 0.85]);
+        for _ in 0..WAVEFORM_BARS {
+            assert!(voice.push_level(0.0));
+        }
+        assert_eq!(voice.levels, [0.0; WAVEFORM_BARS]);
+        assert!(!voice.push_level(0.0));
+        voice.push_level(0.85);
+        voice.cancel();
+        assert_eq!(voice.levels, [0.0; WAVEFORM_BARS]);
+    }
 
     #[gpui_kit::test]
     fn recording_clock_is_cancelled_on_stop_and_cancel(cx: &mut TestAppContext) {

@@ -314,6 +314,29 @@ fn frame_rms(frame: &[u8]) -> f64 {
     }
 }
 
+pub const WAVEFORM_BARS: usize = 5;
+
+pub fn audio_level(pcm: &[u8]) -> f32 {
+    let rms = frame_rms(pcm);
+    if pcm.len() < 2 || rms < 180.0 {
+        return 0.0;
+    }
+    ((rms - 180.0) / 3820.0)
+        .clamp(0.0, 1.0)
+        .sqrt()
+        .clamp(0.08, 1.0) as f32
+}
+
+pub fn waveform_bar_heights(levels: &[f32; WAVEFORM_BARS]) -> [f32; WAVEFORM_BARS] {
+    levels.map(|lv| {
+        if lv <= 0.01 {
+            2.5
+        } else {
+            2.5 + lv.clamp(0.0, 1.0) * 11.5
+        }
+    })
+}
+
 pub fn has_speech(pcm: &[u8]) -> bool {
     pcm.chunks(FRAME_BYTES)
         .any(|frame| frame_rms(frame) >= SPEECH_RMS)
@@ -360,6 +383,39 @@ mod tests {
 
     fn pcm_frames(amplitude: i16, frames: usize) -> Vec<u8> {
         amplitude.to_le_bytes().repeat(frames * FRAME_BYTES / 2)
+    }
+
+    #[test]
+    fn audio_levels_keep_quiet_rooms_at_rest_and_respond_to_speech() {
+        for amplitude in [0, 179, -179] {
+            let level = audio_level(&pcm_frames(amplitude, 1));
+            assert_eq!(level, 0.0);
+            assert_eq!(waveform_bar_heights(&[level; WAVEFORM_BARS]), [2.5; 5]);
+        }
+        for amplitude in [1000, -1000, 2000, -2000] {
+            let level = audio_level(&pcm_frames(amplitude, 1));
+            assert!((0.4..0.95).contains(&level));
+        }
+        assert_eq!(audio_level(&180i16.to_le_bytes()), 0.08);
+        for amplitude in [4000, -4000, i16::MAX, i16::MIN] {
+            let level = audio_level(&pcm_frames(amplitude, 1));
+            assert_eq!(level, 1.0);
+            assert_eq!(waveform_bar_heights(&[level; WAVEFORM_BARS]), [14.0; 5]);
+        }
+        assert_eq!(
+            waveform_bar_heights(&[-1.0, 0.01, 0.5, 1.0, 2.0]),
+            [2.5, 2.5, 8.25, 14.0, 14.0]
+        );
+    }
+
+    #[test]
+    fn audio_levels_ignore_incomplete_pcm_samples() {
+        assert_eq!(audio_level(&[]), 0.0);
+        assert_eq!(audio_level(&[255]), 0.0);
+        let mut pcm = pcm_frames(1000, 1);
+        let expected = audio_level(&pcm);
+        pcm.push(255);
+        assert_eq!(audio_level(&pcm), expected);
     }
 
     #[test]

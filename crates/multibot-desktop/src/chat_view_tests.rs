@@ -914,33 +914,111 @@ fn dictation_reference_controls_toggle_and_render(cx: &mut TestAppContext) {
         assert!(view.read(cx).notice.is_some());
         window.render_frame(cx);
         assert!(window.find("dictation-status").visible());
+        assert_eq!(
+            window.find("dictation-status").bounds().size.height,
+            px(32.0)
+        );
+        assert_eq!(window.find("composer-voice").bounds().size, mic.size);
+        window.hover("send-prompt", cx);
         view.update(cx, |v, cx| {
             v.begin_listening(window, cx);
             v.voice.started_at = Some(Instant::now() - std::time::Duration::from_secs(5));
             cx.notify();
         });
         window.render_frame(cx);
-        assert!(window.find("dictation-stop").visible());
-        assert!(window.find("dictation-status").bounds().size.width > px(32.0));
+        assert_eq!(window.find_all("composer-voice").len(), 1);
+        assert_eq!(
+            window.find("composer-voice").label(),
+            Some("Stop dictation")
+        );
+        let pill = window.find("composer-voice").bounds();
+        assert_eq!(pill.size.height, px(32.0));
+        assert!(pill.size.width > px(70.0));
+        assert!(window.painted_quads().into_iter().any(|q| {
+            q.bounds == pill.scale(window.scale_factor())
+                && q.background == gpui_kit::Background::from(rgb(0x282828))
+                && q.corner_radii.top_left >= q.bounds.size.height / 2.0
+        }));
+        assert_eq!(
+            window.find("dictation-stop").bounds().size,
+            gpui_kit::size(px(10.0), px(10.0))
+        );
+        assert!(window.find("dictation-waveform").visible());
+        for i in 0..multibot_core::voice::WAVEFORM_BARS {
+            let bar = window.find(SharedString::from(format!("dictation-wave-{i}")));
+            assert_eq!(bar.bounds().size, gpui_kit::size(px(2.5), px(2.5)));
+        }
         let text: String = gpui_kit::base::test_support::texts(window)
             .into_iter()
             .filter(|text| {
                 text.path()
-                    .contains(&gpui_kit::ElementId::from("dictation-status"))
+                    .contains(&gpui_kit::ElementId::from("dictation-timer"))
             })
             .map(|text| text.text().to_string())
             .collect();
-        assert_eq!(text, "0:05·····");
-        window.click("composer-voice", cx);
-        assert_eq!(
-            view.read(cx).voice.phase,
-            multibot_core::voice::DictationPhase::Finishing
-        );
+        assert_eq!(text, "0:05");
+        view.update(cx, |v, cx| {
+            assert!(v.voice.push_level(0.85));
+            cx.notify();
+        });
         window.render_frame(cx);
-        assert!(window.try_find("dictation-stop").is_none());
-        window.press("escape", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("dictation-status").is_none());
+        assert!(window.find("dictation-wave-4").bounds().size.height > px(10.0));
+        for i in 0..4 {
+            assert_eq!(
+                window
+                    .find(SharedString::from(format!("dictation-wave-{i}")))
+                    .bounds()
+                    .size
+                    .height,
+                px(2.5)
+            );
+        }
+        for target in ["dictation-stop", "composer-voice"] {
+            window.click(target, cx);
+            assert_eq!(
+                view.read(cx).voice.phase,
+                multibot_core::voice::DictationPhase::Finishing
+            );
+            assert_eq!(view.read(cx).voice.levels, [0.0; 5]);
+            window.render_frame(cx);
+            let finishing = window.find("composer-voice").bounds();
+            assert_eq!(finishing.size, mic.size);
+            assert!(window.painted_quads().into_iter().any(|q| {
+                q.bounds == finishing.scale(window.scale_factor())
+                    && q.background == gpui_kit::Background::from(rgb(0x262626))
+                    && q.corner_radii.top_left >= q.bounds.size.height / 2.0
+            }));
+            assert!(window.try_find("dictation-stop").is_none());
+            assert!(window.try_find("dictation-waveform").is_none());
+            assert!(window.try_find("dictation-status").is_none());
+            assert!(
+                gpui_kit::base::test_support::texts(window)
+                    .into_iter()
+                    .all(|text| !text.text().contains("Transcribing"))
+            );
+            window.hover("send-prompt", cx);
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).voice.phase,
+                multibot_core::voice::DictationPhase::Off
+            );
+            assert!(window.try_find("dictation-status").is_none());
+            let restored = window.find("composer-voice").bounds();
+            assert_eq!(restored.size, mic.size);
+            assert!(window.painted_quads().into_iter().any(|q| {
+                q.bounds == restored.scale(window.scale_factor())
+                    && q.background == gpui_kit::Background::from(rgb(0x262626))
+                    && q.corner_radii.top_left >= q.bounds.size.height / 2.0
+            }));
+            if target == "dictation-stop" {
+                view.update(cx, |v, cx| {
+                    v.begin_listening(window, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+            }
+        }
         view.update(cx, |v, cx| {
             v.selection.selected_session.as_mut().unwrap().working = true;
             cx.notify();
@@ -1650,11 +1728,14 @@ fn composer_options_are_session_and_host_scoped_and_can_switch_back(cx: &mut Tes
         window.render_frame(cx);
         assert!(window.try_find("composer-options-summary").is_some());
         view.update(cx, |v, cx| {
-            assert_eq!(v.composer_options_for(&session), Some(SessionOptions {
-                model: Some("gpt-6.1-sol".into()),
-                effort: Some(EffortLevel::Medium),
-                permission: None,
-            }));
+            assert_eq!(
+                v.composer_options_for(&session),
+                Some(SessionOptions {
+                    model: Some("gpt-6.1-sol".into()),
+                    effort: Some(EffortLevel::Medium),
+                    permission: None,
+                })
+            );
             assert!(v.inputs.prompt_input.read(cx).value().is_empty());
         });
     })
