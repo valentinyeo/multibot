@@ -620,7 +620,7 @@ fn stage_dropped_paths_rejects_directories_and_missing_paths_with_notice(cx: &mu
             v.stage_dropped_paths(&[sub_dir.clone(), valid_file.clone()], window, cx);
             assert_eq!(v.chat_state.pending_attachments.len(), 1);
             assert_eq!(v.chat_state.pending_attachments[0].path, valid_file);
-            assert_eq!(v.inputs.prompt_input.read(cx).value().as_ref(), "real.txt ");
+            assert!(v.inputs.prompt_input.read(cx).value().is_empty());
             assert!(
                 v.notice
                     .as_deref()
