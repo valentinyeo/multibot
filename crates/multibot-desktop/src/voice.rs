@@ -91,7 +91,7 @@ impl MultibotView {
                     .cursor_pointer()
                     .items_center()
                     .flex_shrink_0()
-                    .accessibility_label("Stop dictation")
+                    .aria_label("Stop dictation")
                     .tooltip(|window, cx| Tooltip::new("Stop dictation").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_dictation(window, cx);
