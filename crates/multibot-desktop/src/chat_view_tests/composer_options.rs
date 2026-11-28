@@ -409,3 +409,66 @@ fn antigravity_composer_chips_and_palette_forward_options(cx: &mut TestAppContex
         assert_eq!(window.find("composer-permission-1").checked(), Some(true));
     }).unwrap();
 }
+
+#[gpui_kit::test]
+fn composer_menu_floats_over_queue_without_moving_it(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    for (width, fullscreen) in [(1080.0, false), (1440.0, false), (1440.0, true)] {
+        cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(900.0)));
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let session = SessionSummary {
+                    id: "floating-menu-queue".into(),
+                    agent: AgentKind::Claude,
+                    ..Default::default()
+                };
+                v.settings.shell_fullscreen = fullscreen;
+                v.set_sidebar_mode_synced(multibot_core::SidebarMode::Hidden, cx);
+                v.chat_state.queued_prompts.insert(
+                    v.session_key_for(&session),
+                    vec![(
+                        "queued".into(),
+                        "> Built **[MBRU-155](https://example.com)**\n\nmy clean reply".into(),
+                    )],
+                );
+                v.selection.selected_session = Some(session);
+                v.chat_state.composer_menu_open = false;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let queue_before = window.find("queued-messages-bar").bounds();
+            let composer_before = window.find("chat-composer-pill").bounds();
+            assert_eq!(composer_before.size.width, queue_before.size.width);
+            assert_eq!(composer_before.center().x, queue_before.center().x);
+            for id in ["attach-file-btn", "composer-voice", "send-prompt"] {
+                assert_eq!(
+                    window.find(id).bounds().center().y,
+                    composer_before.center().y,
+                    "{id}"
+                );
+            }
+            window.click("attach-file-btn", cx);
+            window.render_frame(cx);
+            assert!(window.find("composer-options").visible());
+            assert_eq!(window.find("queued-messages-bar").bounds(), queue_before);
+            assert_eq!(window.find("chat-composer-pill").bounds(), composer_before);
+            let menu = window.find("composer-options").bounds();
+            assert_eq!(menu.left(), composer_before.left());
+            assert!(menu.bottom() <= composer_before.top());
+            assert!(menu.top() < queue_before.bottom());
+            assert!(menu.bottom() > queue_before.top());
+            window.click("composer-effort-0", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("composer-effort-0").checked(), Some(true));
+            assert_eq!(
+                view.read(cx).active_composer_options().effort,
+                Some(EffortLevel::Low)
+            );
+            window.click("attach-file-btn", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("composer-options").is_none());
+            assert_eq!(window.find("queued-messages-bar").bounds(), queue_before);
+        })
+        .unwrap();
+    }
+}
