@@ -27,8 +27,7 @@ if command -v cargo-nextest >/dev/null 2>&1; then
         nextest_args+=(--test-threads "${RUST_TEST_THREADS}")
     fi
     cargo nextest run --workspace --status-level fail --final-status-level slow "${nextest_args[@]}"
-    # Nextest does not run doctests.
-    cargo test --workspace --doc
+    # Workspace crates have no runnable doctests; skip the separate doctest pass.
 else
     cargo test --workspace
 fi

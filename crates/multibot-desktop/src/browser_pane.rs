@@ -207,7 +207,7 @@ mod windows {
                 let result = rx.await;
                 let _ = this.update(cx, |view, cx| {
                     view.notice = Some(match result {
-                        Ok(Ok(())) => "Google sign-in window closed. Press Ctrl+Shift+B to open docked Chrome.".into(),
+                        Ok(Ok(())) => "Google sign-in window closed. Press Alt+A to open docked Chrome.".into(),
                         Ok(Err(error)) => format!("Could not complete Google sign-in: {error}"),
                         Err(_) => "Google sign-in monitor stopped unexpectedly.".into(),
                     });
@@ -552,7 +552,7 @@ mod windows {
             let key = self.browser.shown.clone()?;
             let status = match self.browser.tabs.get(&key) {
                 Some(Tab::Ready(..)) => String::new(),
-                Some(Tab::Failed(error)) => format!("{error}\nCtrl+Shift+B closes the pane."),
+                Some(Tab::Failed(error)) => format!("{error}\nAlt+A closes the pane."),
                 _ => "Opening Chrome…".into(),
             };
             let weak = cx.entity().downgrade();

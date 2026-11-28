@@ -157,6 +157,27 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Select lld-link for faster Windows linking
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $lld = Get-Command lld-link -ErrorAction SilentlyContinue
+          $lldPath = if ($lld) { $lld.Source } else { $null }
+          if (-not $lldPath) {
+            $lldPath = @(
+              "C:\Program Files\LLVM\bin\lld-link.exe"
+              "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin\lld-link.exe"
+            ) | ForEach-Object { Get-Item $_ -ErrorAction SilentlyContinue } |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if ($lldPath) {
+            Write-Host "Selected linker: $lldPath"
+            Split-Path $lldPath -Parent >> $env:GITHUB_PATH
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> $env:GITHUB_ENV
+          } else {
+            Write-Warning "lld-link.exe not found; retaining the default MSVC linker"
+          }
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Run fast non-GPUI tests on Windows
@@ -189,6 +210,47 @@ jobs:
             throw "dist/multibot.exe is empty"
           }
           Get-ChildItem dist
+
+      - name: Smoke test multibot.exe on WARP (<= 15s, zero NVIDIA, zero crashes)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $smokeAppData = Join-Path $env:RUNNER_TEMP "multibot-smoke-appdata"
+          New-Item -ItemType Directory -Force -Path $smokeAppData | Out-Null
+          $env:APPDATA = $smokeAppData
+          # Windows known-folder APIs may ignore APPDATA; pin the app's own override too.
+          $env:MULTIBOT_DATA_DIR = Join-Path $smokeAppData "Multibot"
+          $process = Start-Process -FilePath (Resolve-Path "dist/multibot.exe").Path -ArgumentList "--smoke-test", "--gpu=warp" -PassThru
+          if (-not $process.WaitForExit(15000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            throw "WARP smoke launch exceeded 15 seconds"
+          }
+          if ($process.ExitCode -ne 0) {
+            throw "WARP smoke launch failed with exit code $($process.ExitCode)"
+          }
+          $crashes = @(Get-ChildItem (Join-Path $env:MULTIBOT_DATA_DIR "crashes") -Filter *.json -Recurse -ErrorAction SilentlyContinue)
+          if ($crashes.Count -gt 0) {
+            $crashes | ForEach-Object { Get-Content $_.FullName | Write-Host }
+            throw "WARP smoke launch produced crash reports"
+          }
+          # The DXGI patch writes last-gpu.txt, not JSON: MODE / ACTIVE / ADAPTER TSV rows.
+          $reportPath = Join-Path $env:MULTIBOT_DATA_DIR "last-gpu.txt"
+          if (-not (Test-Path $reportPath)) { throw "DXGI GPU report missing: $reportPath" }
+          $report = @(Get-Content $reportPath)
+          $report | Write-Host
+          if (@($report | Where-Object { $_ -eq "MODE`tsoftware_only" }).Count -ne 1) {
+            throw "DXGI report did not select software_only mode"
+          }
+          $active = @($report | Where-Object { $_.StartsWith("ACTIVE`t") })
+          if ($active.Count -ne 1) { throw "DXGI report must contain exactly one active adapter" }
+          # ACTIVE: luid, vendor_id (hex), device_id (hex), dedicated_vram_mb, is_software (0/1), name.
+          $fields = $active[0] -split "`t"
+          if ($fields.Count -ne 7) { throw "Malformed active adapter report" }
+          $vendorId = [Convert]::ToUInt32($fields[2], 16)
+          $isNvidia = $vendorId -eq 0x10DE
+          if ($isNvidia -or $fields[5] -ne "1") { throw "Expected non-NVIDIA WARP software adapter" }
+          Write-Host "WARP adapter: $($fields[6]); vendor_id=$vendorId; is_nvidia=$isNvidia; luid=$($fields[1])"
 
       - uses: actions/upload-artifact@v7
         with:

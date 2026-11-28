@@ -54,23 +54,30 @@ use multibot_updater::{
     UPDATE_READY_ARG, cleanup_old_update_artifacts, filter_preserved_cli_args, signal_update_ready,
 };
 
-fn parse_cli_gpu_override() -> Option<GpuPreference> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if let Some(val) = arg.strip_prefix("--gpu=") {
-            return Some(GpuPreference::from_cli_arg(val));
-        }
-        if arg == "--gpu"
-            && let Some(val) = args.next()
-        {
-            return Some(GpuPreference::from_cli_arg(&val));
-        }
-    }
-    None
+fn is_smoke_test_launch(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--smoke-test")
 }
 
-fn configure_gpu_env_before_gpui(settings: &MultibotSettings) {
-    let pref = parse_cli_gpu_override().unwrap_or_else(|| settings.gpu.clone());
+fn resolve_gpu_preference(args: &[String], settings: &MultibotSettings) -> GpuPreference {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--gpu=") {
+            return GpuPreference::from_cli_arg(val);
+        }
+        if arg == "--gpu"
+            && let Some(val) = iter.next()
+        {
+            return GpuPreference::from_cli_arg(val);
+        }
+    }
+    if is_smoke_test_launch(args) {
+        GpuPreference::SoftwareOnly
+    } else {
+        settings.gpu.clone()
+    }
+}
+
+fn configure_gpu_env_before_gpui(pref: &GpuPreference) {
     let report_path = MultibotSettings::gpu_report_path();
     let _ = std::fs::remove_file(&report_path);
 
@@ -240,24 +247,31 @@ fn main() {
         return;
     }
 
-    let is_update_ready_launch = raw_args
-        .iter()
-        .any(|a| a == UPDATE_READY_ARG || a.starts_with("--update-ready="));
+    let smoke_test = is_smoke_test_launch(&raw_args);
+    let is_update_ready_launch = !smoke_test
+        && raw_args
+            .iter()
+            .any(|a| a == UPDATE_READY_ARG || a.starts_with("--update-ready="));
     let preserved_cli_args = filter_preserved_cli_args(&raw_args);
 
     // Normal startup: silently remove stale `.old`/`.previous`/`.failed`/`.tmp` binaries
     // and leftover `staging-*` directories while preserving `rejected.txt`.
     // On `--update-ready` launches, defer cleanup until AFTER window creation + readiness signal
     // so the previous updating process can observe `.multibot-update-ready` and exit first.
-    if !is_update_ready_launch
+    if !smoke_test
+        && !is_update_ready_launch
         && let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
         let _ = cleanup_old_update_artifacts(exe_dir, &MultibotSettings::updates_dir());
     }
 
-    let settings = MultibotSettings::load();
-    configure_gpu_env_before_gpui(&settings);
+    let settings = if smoke_test {
+        MultibotSettings::default()
+    } else {
+        MultibotSettings::load()
+    };
+    configure_gpu_env_before_gpui(&resolve_gpu_preference(&raw_args, &settings));
 
     let runtime = std::sync::Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -271,7 +285,15 @@ fn main() {
         gpui_kit::init(cx);
         theme::apply_multibot_dark_theme(cx);
         bind_multibot_keys(cx);
-        state::SharedAppStore::init_persisted_with_args(cx, settings.clone(), preserved_cli_args);
+        if smoke_test {
+            state::SharedAppStore::init(cx, settings.clone());
+        } else {
+            state::SharedAppStore::init_persisted_with_args(
+                cx,
+                settings.clone(),
+                preserved_cli_args,
+            );
+        }
 
         let bounds = Bounds::centered(None, size(px(1260.0), px(800.0)), cx);
         let options = WindowOptions {
@@ -285,17 +307,30 @@ fn main() {
 
         let rt = runtime.clone();
         let (_handle, view) = gpui_kit::open_window(options, cx, move |window, cx| {
+            if smoke_test {
+                window.on_next_frame(|_, cx| {
+                    cx.spawn(async move |cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(500))
+                            .await;
+                        let _ = cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                });
+            }
             cx.new(|cx| MultibotView::new(rt, window, cx))
         })
         .expect("failed to open Multibot window");
 
-        view.update(cx, |v, cx| {
-            v.load_persisted_workspace_state(cx);
-            v.sync_workspace_to_shared(cx);
-            v.enable_disk_persistence();
-            v.start_update_runtime(cx);
-            v.auto_connect_configured_hosts(cx);
-        });
+        if !smoke_test {
+            view.update(cx, |v, cx| {
+                v.load_persisted_workspace_state(cx);
+                v.sync_workspace_to_shared(cx);
+                v.enable_disk_persistence();
+                v.start_update_runtime(cx);
+                v.auto_connect_configured_hosts(cx);
+            });
+        }
 
         // Signal update readiness ONLY AFTER GPUI/DXGI window creation succeeded!
         if is_update_ready_launch && let Ok(exe) = std::env::current_exe() {
@@ -312,4 +347,60 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn smoke_test_requires_exact_flag() {
+        assert!(is_smoke_test_launch(&args(&["--gpu=warp", "--smoke-test"])));
+        assert!(!is_smoke_test_launch(&args(&[])));
+        assert!(!is_smoke_test_launch(&args(&["--smoke-test=false"])));
+    }
+
+    #[test]
+    fn gpu_precedence_is_explicit_then_smoke_then_settings() {
+        let settings = MultibotSettings {
+            gpu: GpuPreference::SpecificLuid {
+                luid: "abcd:1234".into(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(resolve_gpu_preference(&args(&[]), &settings), settings.gpu);
+        assert_eq!(
+            resolve_gpu_preference(&args(&["--smoke-test"]), &settings),
+            GpuPreference::SoftwareOnly
+        );
+        for values in [
+            vec!["--smoke-test", "--gpu=auto"],
+            vec!["--gpu", "auto", "--smoke-test"],
+        ] {
+            assert_eq!(
+                resolve_gpu_preference(&args(&values), &settings),
+                GpuPreference::AutoIntegrated
+            );
+        }
+        assert_eq!(
+            resolve_gpu_preference(&args(&["--gpu=warp"]), &settings),
+            GpuPreference::SoftwareOnly
+        );
+    }
+
+    #[test]
+    fn preserved_cli_args_keep_smoke_and_gpu_flags() {
+        let raw = args(&["--smoke-test", "--gpu=warp", UPDATE_READY_ARG]);
+        let preserved = filter_preserved_cli_args(&raw);
+        assert!(is_smoke_test_launch(&preserved));
+        assert_eq!(
+            resolve_gpu_preference(&preserved, &MultibotSettings::default()),
+            GpuPreference::SoftwareOnly
+        );
+        assert!(!preserved.iter().any(|arg| arg == UPDATE_READY_ARG));
+    }
 }
