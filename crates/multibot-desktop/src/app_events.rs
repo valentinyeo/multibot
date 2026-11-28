@@ -39,6 +39,7 @@ impl MultibotView {
         }
         let mut changed = false;
         match event {
+            ServerEvent::CrashRecorded { .. } => {}
             ServerEvent::BrowserCommand {
                 request_id,
                 session_id,

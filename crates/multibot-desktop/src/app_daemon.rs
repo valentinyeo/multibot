@@ -45,6 +45,7 @@ impl MultibotView {
     }
 
     pub(crate) fn disconnect_host_on_app(host_label: &str, cx: &mut App) {
+        crate::crash_capture::disconnected(host_label);
         let store = cx.global_mut::<SharedAppStore>();
         if let Some(entry) = store.host_connections.get_mut(host_label) {
             entry.manually_disconnected = true;
@@ -166,6 +167,7 @@ impl MultibotView {
         reset_upgrade_guard: bool,
         cx: &mut App,
     ) -> u64 {
+        crate::crash_capture::disconnected(&label);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let store = cx.global_mut::<SharedAppStore>();
         let entry = store

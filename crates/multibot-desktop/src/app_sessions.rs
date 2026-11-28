@@ -100,6 +100,10 @@ impl MultibotView {
         session: SessionSummary,
         cx: &mut Context<Self>,
     ) {
+        multibot_core::crash::record_breadcrumb(&format!(
+            "session:switch:{}",
+            session.agent.label()
+        ));
         self.switch_session_draft(
             Some(canonical_session_key(&host, session.agent, &session.id)),
             cx,

@@ -181,6 +181,7 @@ mod windows {
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
+            multibot_core::crash::record_breadcrumb("action:StartBrowserGoogleSignin");
             let session = match self.browser.start_google_signin() {
                 Ok(session) => session,
                 Err(error) => {
@@ -217,6 +218,7 @@ mod windows {
         }
 
         pub(crate) fn toggle_browser_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            multibot_core::crash::record_breadcrumb("action:ToggleBrowserPane");
             if native::signin_active() {
                 self.notice = Some(
                     "Finish signing in and close the Google sign-in Chrome window first.".into(),
@@ -245,6 +247,7 @@ mod windows {
         }
 
         pub(crate) fn focus_browser_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            multibot_core::crash::record_breadcrumb("action:FocusBrowserPane");
             let Some(key) = self.browser_session() else {
                 return;
             };
@@ -645,11 +648,13 @@ impl MultibotView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        multibot_core::crash::record_breadcrumb("action:StartBrowserGoogleSignin");
         self.notice = Some("The docked Chrome sign-in flow requires Windows.".into());
         cx.notify();
     }
 
     pub(crate) fn toggle_browser_pane(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        multibot_core::crash::record_breadcrumb("action:ToggleBrowserPane");
         if self.main_surface == crate::state::MainSurface::Chat
             && self.active_modal == crate::state::ActiveModal::None
             && !self.table_modal_state.is_open()
@@ -659,6 +664,8 @@ impl MultibotView {
         }
     }
 
-    pub(crate) fn focus_browser_pane(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+    pub(crate) fn focus_browser_pane(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        multibot_core::crash::record_breadcrumb("action:FocusBrowserPane");
+    }
     pub(crate) fn capture_browser_pane(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }

@@ -2229,3 +2229,31 @@ done
     second.stop().await;
     fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test]
+async fn crash_report_wire_acknowledges_only_persisted_reports() {
+    let home = temp_home("crash-wire");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
+        .arg("--stdio").env("HOME", &home)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .kill_on_drop(true).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let requests = [
+        ClientRequest::ReportCrash { report_id: "../escape".into(), payload_json: "{}".into() },
+        ClientRequest::ReportCrash { report_id: "oversized".into(), payload_json: " ".repeat(65537) },
+        ClientRequest::ReportCrash { report_id: "crash-wire-1".into(), payload_json: "{\"kind\":\"panic\"}".into() },
+    ];
+    for req in requests { input.write_all(encode_line(&req).unwrap().as_bytes()).await.unwrap(); }
+    input.shutdown().await.unwrap();
+    drop(input);
+    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await.unwrap().unwrap();
+    assert!(output.status.success());
+    let events: Vec<ServerEvent> = String::from_utf8(output.stdout).unwrap().lines()
+        .map(|line| decode_line(line).unwrap()).collect();
+    assert_eq!(events.iter().filter(|e| matches!(e, ServerEvent::Error { code, .. } if code == "crash_report_failed")).count(), 2);
+    assert_eq!(events.iter().filter(|e| matches!(e, ServerEvent::CrashRecorded { report_id } if report_id == "crash-wire-1")).count(), 1);
+    assert_eq!(fs::read_to_string(home.join(".multibot/crashes/crash-wire-1.json")).unwrap(), "{\"kind\":\"panic\"}");
+    assert!(!home.join(".multibot/crashes/oversized.json").exists());
+    assert!(!home.join(".multibot/escape.json").exists());
+    fs::remove_dir_all(home).unwrap();
+}

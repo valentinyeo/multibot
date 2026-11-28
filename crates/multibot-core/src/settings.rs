@@ -151,6 +151,20 @@ impl Default for MultibotSettings {
 }
 
 impl MultibotSettings {
+    /// Root for new app data, isolated from the legacy app and its imports.
+    pub fn config_dir() -> PathBuf {
+        #[cfg(windows)]
+        {
+            Self::data_dir()
+        }
+        #[cfg(not(windows))]
+        {
+            dirs::config_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("multibot")
+        }
+    }
+
     /// Returns `%APPDATA%\Multibot` on Windows or `~/.config/Multibot` on Linux/macOS.
     /// Completely isolated from legacy `%APPDATA%\ZigShell`.
     pub fn data_dir() -> PathBuf {

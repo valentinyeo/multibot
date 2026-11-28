@@ -43,6 +43,7 @@ impl MultibotView {
                 self.sync_sessions_to_shared(cx);
             }
             UiBridgeEvent::Server(server_ev) => match server_ev {
+                ServerEvent::CrashRecorded { .. } => {}
                 ServerEvent::BrowserCommand {
                     request_id,
                     session_id,

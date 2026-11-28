@@ -162,8 +162,17 @@ jobs:
 
       - name: Build release multibot.exe (single GPUI compile, iGPU-locked DXGI patch)
         env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+          CARGO_PROFILE_RELEASE_STRIP: none
           MULTIBOT_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
         run: cargo build --release -p multibot-desktop
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: multibot-windows-pdb
+          path: target/release/multibot.pdb
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Stage and verify multibot.exe binary
         shell: pwsh

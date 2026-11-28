@@ -158,6 +158,7 @@ impl MultibotView {
     /// Transitions `self.main_surface` to `next` and clears any transient inline edit state
     /// that is no longer mounted or would lose focus across the surface transition.
     pub(crate) fn set_main_surface(&mut self, next: MainSurface) {
+        multibot_core::crash::record_breadcrumb(&format!("surface:{next:?}"));
         self.chat_state.composer_menu_open = false;
         if self.main_surface != next {
             self.chat_state.busy_timer = None;

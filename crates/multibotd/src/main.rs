@@ -2,6 +2,7 @@
 mod browser_bridge;
 mod commands;
 mod continuity;
+mod crash;
 mod process;
 mod providers;
 mod search;
@@ -145,6 +146,27 @@ async fn async_main(
         };
 
         match req {
+            ClientRequest::ReportCrash {
+                report_id,
+                payload_json,
+            } => {
+                let home = home.clone();
+                let tx = out_tx.clone();
+                let _ = disk_tx.send(Box::new(move || {
+                    match crash::record(&home, &report_id, &payload_json) {
+                        Ok(()) => {
+                            let _ = tx.send(ServerEvent::CrashRecorded { report_id });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(ServerEvent::Error {
+                                code: "crash_report_failed".into(),
+                                message: err.to_string(),
+                            });
+                        }
+                    }
+                }));
+            }
+
             request @ (ClientRequest::BrowserBind { .. }
             | ClientRequest::BrowserUnbind { .. }
             | ClientRequest::BrowserResult { .. }) => {

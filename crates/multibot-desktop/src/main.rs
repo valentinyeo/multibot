@@ -10,6 +10,7 @@ mod browser_pane;
 mod chat_info;
 mod chat_view;
 mod computer_view;
+mod crash_capture;
 mod external_url;
 mod icons;
 mod inbox;
@@ -232,6 +233,7 @@ fn startup_is_always_maximized() {
 }
 
 fn main() {
+    crash_capture::install_crash_handlers();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.iter().any(|a| a == "--version" || a == "-V") {
         println!("multibot {}", multibot_proto::build_version());

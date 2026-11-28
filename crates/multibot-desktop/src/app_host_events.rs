@@ -35,6 +35,7 @@ impl MultibotView {
                 store.bump_revision();
             }
             UiBridgeEvent::Disconnected(reason) => {
+                crate::crash_capture::disconnected(host_label);
                 let store = cx.global_mut::<SharedAppStore>();
                 let entry = store.host_connections.get_mut(host_label).unwrap();
                 if !entry.connected && entry.shutdown_tx.is_none() {
@@ -83,12 +84,24 @@ impl MultibotView {
                     shared.outbox.observe_server_event(host_label, &server_ev);
                 }
                 match &server_ev {
+                    ServerEvent::CrashRecorded { report_id } => {
+                        crate::crash_capture::recorded(host_label, report_id);
+                    }
+
                     ServerEvent::HelloAck {
                         hostname,
                         daemon_version,
                         binary_hash,
                         ..
                     } => {
+                        if let Some(tx) = cx
+                            .global::<SharedAppStore>()
+                            .host_connections
+                            .get(host_label)
+                            .and_then(|entry| entry.daemon_tx.as_ref())
+                        {
+                            crate::crash_capture::upload_pending(host_label, tx);
+                        }
                         let expected_ver = multibot_proto::build_version();
                         let upgrade_job = {
                             let store = cx.global_mut::<SharedAppStore>();

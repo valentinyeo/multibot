@@ -6,6 +6,8 @@ ships, move those bullets under its published version; keep older entries here.
 This file is embedded in Multibot so Changelog works offline.
 
 ## Unreleased
+
+- Capture desktop crashes locally with recent UI actions and automatically send pending reports over the daemon connection after reconnecting.
 - Quotes appear as abbreviated blue text inside the composer and quote the exact selected words.
 - Separate chat replies from background workers, deliver Antigravity messages without interrupt drops, and show unconfirmed delivery with a resend option.
 - Open Google sign-in in plain stock Chrome without extra software GPU or automation flags.

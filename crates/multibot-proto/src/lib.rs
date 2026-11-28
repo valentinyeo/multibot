@@ -481,6 +481,10 @@ pub fn valid_shell_session_id(id: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientRequest {
+    ReportCrash {
+        report_id: String,
+        payload_json: String,
+    },
     BrowserBind {
         session_id: String,
         binding_id: String,
@@ -623,6 +627,9 @@ pub enum ClientRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ServerEvent {
+    CrashRecorded {
+        report_id: String,
+    },
     BrowserCommand {
         request_id: u64,
         session_id: String,
@@ -1469,5 +1476,27 @@ mod handover_tests {
             unreachable!()
         };
         assert_eq!(actual, session);
+    }
+}
+
+#[cfg(test)]
+mod crash_tests {
+    use super::*;
+    #[test]
+    fn crash_messages_round_trip() {
+        let request = ClientRequest::ReportCrash {
+            report_id: "crash-123-4".into(),
+            payload_json: "{\"kind\":\"panic\"}".into(),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ClientRequest>(&json).unwrap(),
+            request
+        );
+        let event = ServerEvent::CrashRecorded {
+            report_id: "crash-123-4".into(),
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(serde_json::from_str::<ServerEvent>(&json).unwrap(), event);
     }
 }

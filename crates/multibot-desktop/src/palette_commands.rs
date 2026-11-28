@@ -66,6 +66,9 @@ impl MultibotView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if let PaletteRow::Command { id, .. } = &row {
+            multibot_core::crash::record_breadcrumb(&format!("palette:{}", id.split(':').next().unwrap_or("command")));
+        }
         if self.palette_state.permission_picker {
             if let PaletteRow::Command { id, .. } = row
                 && let Some((_, label, permission, _)) = PERMISSION_CHOICES
