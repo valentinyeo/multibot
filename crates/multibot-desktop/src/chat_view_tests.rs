@@ -982,14 +982,20 @@ fn dictation_reference_controls_toggle_and_render(cx: &mut TestAppContext) {
             assert_eq!(view.read(cx).voice.levels, [0.0; 5]);
             window.render_frame(cx);
             let finishing = window.find("composer-voice").bounds();
-            assert_eq!(finishing.size.height, px(32.0));
+            assert_eq!(finishing.size, mic.size);
             assert!(window.painted_quads().into_iter().any(|q| {
                 q.bounds == finishing.scale(window.scale_factor())
-                    && q.background == gpui_kit::Background::from(rgb(0x282828))
+                    && q.background == gpui_kit::Background::from(rgb(0x262626))
                     && q.corner_radii.top_left >= q.bounds.size.height / 2.0
             }));
             assert!(window.try_find("dictation-stop").is_none());
             assert!(window.try_find("dictation-waveform").is_none());
+            assert!(window.try_find("dictation-status").is_none());
+            assert!(
+                gpui_kit::base::test_support::texts(window)
+                    .into_iter()
+                    .all(|text| !text.text().contains("Transcribing"))
+            );
             window.hover("send-prompt", cx);
             window.press("escape", cx);
             window.render_frame(cx);

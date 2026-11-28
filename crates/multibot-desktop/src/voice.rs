@@ -153,27 +153,7 @@ impl MultibotView {
                     )
                     .into_any_element()
             }
-            DictationPhase::Finishing => h_flex()
-                .id("composer-voice")
-                .role(Role::Button)
-                .test_support()
-                .h(px(32.0))
-                .px(px(12.0))
-                .rounded(RADIUS_CHIP)
-                .bg(rgb(0x282828))
-                .items_center()
-                .flex_shrink_0()
-                .child(
-                    h_flex()
-                        .id("dictation-status")
-                        .test_support()
-                        .items_center()
-                        .text_xs()
-                        .text_color(rgb(0xD4D4D4))
-                        .child("Transcribing…"),
-                )
-                .into_any_element(),
-            DictationPhase::Off => {
+            DictationPhase::Off | DictationPhase::Finishing => {
                 let mic = Button::new("composer-voice")
                     .small()
                     .custom(
@@ -201,7 +181,7 @@ impl MultibotView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_dictation(window, cx);
                     }));
-                if self.voice.error.is_none() {
+                if self.voice.phase != DictationPhase::Off || self.voice.error.is_none() {
                     return mic.into_any_element();
                 }
                 h_flex()
