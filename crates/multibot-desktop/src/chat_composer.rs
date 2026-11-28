@@ -759,36 +759,7 @@ impl MultibotView {
                                     }),
                             ),
                         )
-                        .when(self.voice.phase != multibot_core::voice::DictationPhase::Off || self.voice.error.is_some(), |el| {
-                            el.child(div().px_2().py_1().child(
-                                h_flex().id("dictation-status").test_support().gap(px(6.0)).items_center().text_xs()
-                                    .text_color(rgb(0xF5F5F5))
-                                    .when(self.voice.phase == multibot_core::voice::DictationPhase::Listening, |el| el
-                                        .child(div().id("dictation-stop").test_support().size(px(9.0)).rounded(px(2.0)).bg(rgb(0xF5F5F5)))
-                                        .child(div().id("dictation-timer").test_support().font_family("monospace").child(Label::new(self.voice.elapsed_label()).text_color(rgb(0xF5F5F5))))
-                                        .child(div().child(Label::new("·····").text_color(rgb(0x737373)))))
-                                    .when(self.voice.phase == multibot_core::voice::DictationPhase::Finishing, |el| el.child("Transcribing..."))
-                                    .when(self.voice.error.is_some(), |el| el.text_color(theme::accent_amber()).child("Mic unavailable")),
-                            ))
-                        })
-                        .child(
-                            Button::new("composer-voice")
-                                .small()
-                                .custom(ButtonCustomVariant::new(cx).foreground(rgb(0xA3A3A3).into())
-                                    .hover(rgb(0x333333).into()).active(rgb(0x333333).into()))
-                                .h(px(32.0))
-                                .rounded(RADIUS_CHIP)
-                                .bg(rgb(0x262626))
-                                .text_color(rgb(0xA3A3A3))
-                                .accessibility_label("Voice dictation")
-                                .tooltip(format!("{} / {}", crate::icons::shortcut_tooltip("Start / stop dictation", "chat.dictation_inline"), multibot_keys::by_id("chat.dictation").unwrap().display))
-                                .w(px(32.0))
-                                .flex_shrink_0()
-                                .icon(lucide_icon(icons::MIC, 16.0))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_dictation(window, cx);
-                                })),
-                        )
+                        .child(self.render_dictation_control(cx))
                         .when(is_working, |el| el.child(
                             Button::new("stop-agent")
                                 .small()
