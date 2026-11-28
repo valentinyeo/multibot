@@ -281,9 +281,8 @@ impl MultibotView {
         let raw = self.bound_mention_prompt(cx);
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty()
-            && (!force
-                || (self.chat_state.pending_attachments.is_empty()
-                    && self.chat_state.reply_quote.is_none()))
+            && self.chat_state.pending_attachments.is_empty()
+            && (!force || self.chat_state.reply_quote.is_none())
         {
             return;
         }
@@ -336,7 +335,7 @@ impl MultibotView {
         self.chat_state.selection_quote_popover = None;
         let staged = std::mem::take(&mut self.chat_state.pending_attachments);
         let mut expanded = trimmed;
-        if force && expanded.is_empty() && !staged.is_empty() {
+        if expanded.is_empty() && !staged.is_empty() {
             expanded = staged
                 .iter()
                 .map(|attachment| attachment.inserted_token.as_str())
@@ -461,6 +460,15 @@ impl MultibotView {
             session.agent,
             &session.id,
         );
+        let payload = if staged.is_empty() {
+            payload
+        } else {
+            let replacements: Vec<(String, String)> = staged
+                .iter()
+                .map(|att| (att.inserted_token.clone(), att.path.display().to_string()))
+                .collect();
+            substitute_uploaded_attachment_paths(&payload, &replacements)
+        };
         self.dispatch_text_prompt_for_session(&session_host, session, payload, quoted_id, cx);
         if force {
             self.force_send_first_for_key(&outbox_key, cx);

@@ -1,6 +1,51 @@
 use super::*;
 
 #[gpui_kit::test]
+fn composer_enter_sends_text_and_staged_attachment_on_local_session(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let path = std::env::temp_dir().join(format!("multibot-local-send-{}.log", now_unix_ms()));
+    std::fs::write(&path, b"local attachment").unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        let store = cx.global_mut::<SharedAppStore>();
+        store.host_connections.clear();
+        store.connected_target = Some(DaemonTarget::LocalBinary(
+            "/unused-in-headless-tests".into(),
+        ));
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "local-text-attachment".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            });
+            v.connection.daemon_tx = Some(tx);
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("Please inspect this file", window, cx);
+                input.focus(window, cx);
+            });
+            v.stage_dropped_paths(&[path.clone()], window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let sent: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|request| match request {
+                ClientRequest::SendPrompt {
+                    session_id, text, ..
+                } => Some((session_id, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), 1);
+        let (session_id, text) = &sent[0];
+        assert_eq!(session_id, "local-text-attachment");
+        assert!(text.contains("Please inspect this file"));
+        assert!(text.contains(&path.display().to_string()));
+    })
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui_kit::test]
 fn pending_delivery_shows_resend_until_server_echo(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

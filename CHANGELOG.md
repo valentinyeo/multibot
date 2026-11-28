@@ -13,6 +13,7 @@ This file is embedded in Multibot so Changelog works offline.
 - Open Google sign-in in plain stock Chrome without extra software GPU or automation flags.
 - Keep Done and Hibernated sessions searchable in Ctrl+K (excluding only Dissolved sessions) with Done and Hibernated labels (MBRU-142).
 - Show active dictation as one clickable Grok Bot pill with a working stop square, timer, and live audio waveform (MBRU-155).
+- Show attached image thumbnails and file tiles inside the chat composer, with preview, removal, and attachment-only sending (MBRU-159).
 - Give sidebar sessions vibrant portrait icons matched to their topic, with distinct sibling colors and saved face/color overrides (MBRU-144).
 - Show queued quotes as clean previews above replies, align queue actions at the top, and float the composer menu over the queue without moving it (MBRU-161).
 - Widen Inbox, quiet row borders, hide repeated workspace badges, and show preview text without Markdown formatting (MBRU-143).

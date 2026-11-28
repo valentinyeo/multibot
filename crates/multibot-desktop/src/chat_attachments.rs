@@ -392,6 +392,7 @@ pub(crate) async fn prepare_attachment_upload_command(
 
 /// Inserts an uploaded image/file reference at `(selection_start, selection_end)` with
 /// exact single-space boundary rules (preserving `\t`/`\r`/`\n` and UTF-8 boundaries).
+#[cfg(test)]
 pub(crate) fn plan_image_insert(
     current: &str,
     selection_start: usize,
@@ -511,20 +512,12 @@ impl MultibotView {
             existing_images,
             existing_files,
         );
-        let mut current = self.inputs.prompt_input.read(cx).value().to_string();
-        let mut caret = current.len();
-        let staged_any = !classified.images.is_empty() || !classified.files.is_empty();
-
         for img_cand in classified.images {
             let name = img_cand
                 .path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "image.png".to_string());
-            if let Some(inserted) = plan_image_insert(&current, caret, caret, &name) {
-                current = inserted.text;
-                caret = inserted.caret_byte;
-            }
             self.chat_state.pending_attachments.push(StagedAttachment {
                 path: img_cand.path,
                 is_image: true,
@@ -539,10 +532,6 @@ impl MultibotView {
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "file".to_string());
-            if let Some(inserted) = plan_image_insert(&current, caret, caret, &name) {
-                current = inserted.text;
-                caret = inserted.caret_byte;
-            }
             self.chat_state.pending_attachments.push(StagedAttachment {
                 path: file_cand.path,
                 is_image: false,
@@ -568,12 +557,6 @@ impl MultibotView {
             self.notice = Some(format!("{}.", notice_parts.join("; ")));
         }
 
-        if staged_any {
-            self.inputs.prompt_input.update(cx, |state, cx| {
-                state.select_all(window, cx);
-                state.replace(current, window, cx);
-            });
-        }
         cx.notify();
     }
 
