@@ -1381,3 +1381,179 @@ fn sidebar_recents_sync_pinned_collapse_and_modal_precedence(cx: &mut TestAppCon
     })
     .unwrap();
 }
+
+#[test]
+fn sidebar_focus_scroll_math() {
+    let scroll = compute_sidebar_focus_scroll_y;
+    assert_eq!(scroll(20.0, 40.0, 0.0, 100.0, 0.0, 0.0), None);
+    assert_eq!(scroll(20.0, 40.0, 100.0, 100.0, 0.0, 500.0), None);
+    assert_eq!(scroll(0.0, 100.0, 0.0, 100.0, 100.0, 500.0), None);
+    assert_eq!(scroll(25.0, 50.0, 0.0, 100.0, 100.0, 500.0), None);
+    assert_eq!(scroll(95.0, 115.0, 0.0, 100.0, 0.0, 500.0), Some(50.0));
+    assert_eq!(scroll(-5.0, 15.0, 0.0, 100.0, 100.0, 500.0), Some(50.0));
+    assert_eq!(scroll(100.0, 120.0, 0.0, 100.0, 0.0, 500.0), Some(55.0));
+    assert_eq!(scroll(600.0, 620.0, 0.0, 100.0, 0.0, 500.0), Some(500.0));
+    assert_eq!(scroll(-600.0, -580.0, 0.0, 100.0, 500.0, 500.0), Some(0.0));
+    assert_eq!(scroll(-0.1, 20.0, 0.0, 100.0, 0.0, 500.0), None);
+    assert_eq!(scroll(99.9, 120.0, 0.0, 100.0, 445.0, 445.2), None);
+    // Overlay insets and nonzero window origins do not change the reveal distance.
+    assert_eq!(scroll(195.0, 215.0, 100.0, 200.0, 50.0, 500.0), Some(100.0));
+    let mut offset = 0.0;
+    for _ in 0..10 {
+        offset = scroll(95.0, 115.0, 0.0, 100.0, offset, 500.0).unwrap();
+    }
+    assert_eq!(offset, 500.0);
+    assert_eq!(scroll(95.0, 115.0, 0.0, 100.0, offset, 500.0), None);
+    for _ in 0..10 {
+        offset = scroll(-5.0, 15.0, 0.0, 100.0, offset, 500.0).unwrap();
+    }
+    assert_eq!(offset, 0.0);
+}
+
+#[gpui_kit::test]
+fn sidebar_focus_scroll_follows_keyboard_and_leaves_manual_scroll_free(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.simulate_window_resize(handle, gpui_kit::size(px(1000.0), px(600.0)));
+    cx.update_window(handle, |_, window, cx| {
+        for mode in [SidebarMode::Open, SidebarMode::Collapsed] {
+            for (forward, backward) in [("alt-j", "alt-k"), ("ctrl-tab", "ctrl-shift-tab")] {
+                let keys = view.update(cx, |v, cx| {
+                    v.sidebar_state.workspace_store = WorkspaceStore::new();
+                    v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.to_string();
+                    v.sidebar_state.active_workspace_view = WorkspaceView::Frequent;
+                    v.sidebar_state.mode = mode;
+                    v.sidebar_state.last_scrolled_key = None;
+                    v.sidebar_state.scroll_handle.set_offset(Point::default());
+                    v.sidebar_state
+                        .rail_scroll_handle
+                        .set_offset(Point::default());
+                    v.connection.sessions = (0..40)
+                        .map(|i| SessionSummary {
+                            id: format!("scroll-{i}"),
+                            agent: AgentKind::Claude,
+                            title: format!("Scroll session {i}"),
+                            updated_at_ms: 10_000 - i,
+                            ..Default::default()
+                        })
+                        .collect();
+                    let keys = v
+                        .connection
+                        .sessions
+                        .iter()
+                        .map(|s| v.session_key_for(s))
+                        .collect::<Vec<_>>();
+                    let now = now_unix_ms();
+                    for (index, key) in keys.iter().enumerate() {
+                        for visit in 0..(40 - index) * 3 {
+                            v.sidebar_state
+                                .workspace_store
+                                .record_frequent_visit(key, now - 100 - visit as i64);
+                        }
+                    }
+                    v.select_session(v.connection.sessions[0].clone(), cx);
+                    if forward == "alt-j" {
+                        v.inbox_state.step_order = keys.clone();
+                        v.inbox_state.step_index = Some(0);
+                    }
+                    v.focus_active_surface_default(window, cx);
+                    cx.notify();
+                    keys
+                });
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let scroll = view.read_with(cx, |v, _| {
+                    if mode == SidebarMode::Open {
+                        v.sidebar_state.scroll_handle.clone()
+                    } else {
+                        v.sidebar_state.rail_scroll_handle.clone()
+                    }
+                });
+                assert!(scroll.max_offset().y > px(0.0));
+                let mut reveals = 0;
+                let mut previous_offset = scroll.offset().y;
+                for (index, chord) in (1..40)
+                    .map(|index| (index, forward))
+                    .chain((0..39).rev().map(|index| (index, backward)))
+                {
+                    let viewport = scroll.bounds();
+                    let item = scroll.bounds_for_item(index).unwrap();
+                    let (top_inset, bottom_inset) = if mode == SidebarMode::Open {
+                        (56.0, 52.0)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let already_visible = item.top() + scroll.offset().y
+                        >= viewport.top() + px(top_inset)
+                        && item.bottom() + scroll.offset().y
+                            <= viewport.bottom() - px(bottom_inset);
+                    window.press(chord, cx);
+                    window.render_frame(cx);
+                    window.render_frame(cx);
+                    view.read_with(cx, |v, _| {
+                        assert_eq!(
+                            v.session_key_for(v.selection.selected_session.as_ref().unwrap()),
+                            keys[index]
+                        );
+                    });
+                    let row_id = SharedString::from(if mode == SidebarMode::Open {
+                        format!("session-{index}")
+                    } else {
+                        format!("rail-session-{index}")
+                    });
+                    let row = window.find(gpui_kit::ElementId::from(row_id)).bounds();
+                    let viewport = scroll.bounds();
+                    let (top_inset, bottom_inset) = if mode == SidebarMode::Open {
+                        (56.0, 52.0)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    assert!(
+                        row.top() >= viewport.top() + px(top_inset) - px(0.5),
+                        "{mode:?} row {index} above viewport: {row:?} {viewport:?}"
+                    );
+                    assert!(
+                        row.bottom() <= viewport.bottom() - px(bottom_inset) + px(0.5),
+                        "{mode:?} {chord} row {index} below viewport: {row:?} {viewport:?}, offset {:?}, max {:?}, item {:?}, recorded {:?}", scroll.offset(), scroll.max_offset(), scroll.bounds_for_item(index), view.read(cx).sidebar_state.last_scrolled_key
+                    );
+                    if already_visible {
+                        assert_eq!(
+                            scroll.offset().y,
+                            previous_offset,
+                            "visible focus must not jitter"
+                        );
+                    }
+                    if scroll.offset().y != previous_offset {
+                        reveals += 1;
+                    }
+                    previous_offset = scroll.offset().y;
+                }
+                assert!(
+                    reveals >= 4,
+                    "expected repeated half-page reveals, got {reveals}"
+                );
+                assert_eq!(scroll.offset().y, px(0.0));
+                let manual = Point {
+                    x: px(0.0),
+                    y: -scroll.max_offset().y,
+                };
+                scroll.set_offset(manual);
+                view.update(cx, |_, cx| cx.notify());
+                window.render_frame(cx);
+                window.render_frame(cx);
+                assert_eq!(
+                    scroll.offset(),
+                    manual,
+                    "manual scroll snapped back in {mode:?}"
+                );
+                window.press(forward, cx);
+                window.render_frame(cx);
+                window.render_frame(cx);
+                assert!(
+                    scroll.offset().y > manual.y,
+                    "selection change must reveal focus again"
+                );
+            }
+        }
+    })
+    .unwrap();
+}
