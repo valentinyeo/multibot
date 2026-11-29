@@ -43,8 +43,11 @@ impl MultibotView {
         cx.notify();
     }
 
-    pub(crate) fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
-        if self.updater.update_in_flight
+    fn is_update_busy(&self, cx: &Context<Self>) -> bool {
+        self.updater.update_in_flight
+            || cx
+                .try_global::<SharedAppStore>()
+                .is_some_and(|store| store.update_in_flight)
             || matches!(
                 self.update_ui.state,
                 UpdateState::Checking
@@ -52,12 +55,20 @@ impl MultibotView {
                     | UpdateState::Verifying { .. }
                     | UpdateState::Applying { .. }
             )
-        {
+    }
+
+    pub(crate) fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.is_update_busy(cx) {
             return;
         }
         self.update_ui.error_dismissed = false;
         self.update_ui.pending_action = Some(UpdateUiAction::CheckForUpdates);
-        self.dispatch_update_ui_action(UpdateUiAction::CheckForUpdates, cx);
+        if self
+            .dispatch_update_ui_action(UpdateUiAction::CheckForUpdates, cx)
+            .is_err()
+        {
+            return;
+        }
         self.update_ui.state = UpdateState::Checking;
         self.sync_update_state_to_shared(cx);
         self.notice = Some("Checking for updates...".to_string());
@@ -65,13 +76,18 @@ impl MultibotView {
     }
 
     pub(crate) fn retry_update(&mut self, cx: &mut Context<Self>) {
+        if self.is_update_busy(cx) {
+            return;
+        }
         self.update_ui.error_dismissed = false;
         if let Some(info) = self.update_ui.last_release.clone() {
             let ver = UpdateUiState::normalize_version(&info.version);
             let total = (info.asset.size_bytes > 0).then_some(info.asset.size_bytes);
             let action = UpdateUiAction::DownloadAndRestart(info);
             self.update_ui.pending_action = Some(action.clone());
-            self.dispatch_update_ui_action(action, cx);
+            if self.dispatch_update_ui_action(action, cx).is_err() {
+                return;
+            }
             self.update_ui.state = UpdateState::Downloading {
                 version: ver.clone(),
                 bytes_done: 0,
@@ -81,7 +97,12 @@ impl MultibotView {
             self.notice = Some(format!("Downloading Multibot v{ver}..."));
         } else {
             self.update_ui.pending_action = Some(UpdateUiAction::RetryUpdate);
-            self.dispatch_update_ui_action(UpdateUiAction::RetryUpdate, cx);
+            if self
+                .dispatch_update_ui_action(UpdateUiAction::RetryUpdate, cx)
+                .is_err()
+            {
+                return;
+            }
             self.update_ui.state = UpdateState::Checking;
             self.sync_update_state_to_shared(cx);
             self.notice = Some("Checking for updates...".to_string());
@@ -90,6 +111,9 @@ impl MultibotView {
     }
 
     pub(crate) fn trigger_primary_update_action(&mut self, cx: &mut Context<Self>) {
+        if self.is_update_busy(cx) {
+            return;
+        }
         match self.update_ui.state.clone() {
             UpdateState::Available(info) => {
                 let ver = UpdateUiState::normalize_version(&info.version);
@@ -104,7 +128,9 @@ impl MultibotView {
                 let total = (info.asset.size_bytes > 0).then_some(info.asset.size_bytes);
                 let action = UpdateUiAction::DownloadAndRestart(info);
                 self.update_ui.pending_action = Some(action.clone());
-                self.dispatch_update_ui_action(action, cx);
+                if self.dispatch_update_ui_action(action, cx).is_err() {
+                    return;
+                }
                 self.update_ui.state = UpdateState::Downloading {
                     version: ver.clone(),
                     bytes_done: 0,
@@ -118,7 +144,9 @@ impl MultibotView {
                 let ver = UpdateUiState::normalize_version(&staged.version);
                 let action = UpdateUiAction::ApplyAndRestart(staged);
                 self.update_ui.pending_action = Some(action.clone());
-                self.dispatch_update_ui_action(action, cx);
+                if self.dispatch_update_ui_action(action, cx).is_err() {
+                    return;
+                }
                 self.update_ui.state = UpdateState::Applying {
                     version: ver.clone(),
                 };
@@ -528,8 +556,16 @@ impl MultibotView {
                 true
             }
             PALETTE_CMD_UPDATE_RESTART => {
+                if self.is_update_busy(cx) {
+                    return true;
+                }
                 self.update_ui.pending_action = Some(UpdateUiAction::RestartApp);
-                self.dispatch_update_ui_action(UpdateUiAction::RestartApp, cx);
+                if self
+                    .dispatch_update_ui_action(UpdateUiAction::RestartApp, cx)
+                    .is_err()
+                {
+                    return true;
+                }
                 self.notice = Some("Restarting Multi Bot...".to_string());
                 cx.notify();
                 true

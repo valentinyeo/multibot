@@ -284,7 +284,8 @@ fn headless_palette_update_commands_execute_directly(cx: &mut TestAppContext) {
                 Some(UpdateUiAction::CheckForUpdates)
             );
 
-            // 3. Restart command triggers RestartApp.
+            // 3. Restart command triggers RestartApp once the check has finished.
+            v.set_update_state(UpdateState::UpToDate, cx);
             assert!(v.execute_update_palette_command(PALETTE_CMD_UPDATE_RESTART, cx));
             assert_eq!(v.update_ui.pending_action, Some(UpdateUiAction::RestartApp));
             assert_eq!(v.notice.as_deref(), Some("Restarting Multi Bot..."));
@@ -519,6 +520,197 @@ fn headless_trigger_update_check_ignores_in_flight_states(cx: &mut TestAppContex
             );
             assert_eq!(view.read(cx).update_ui.pending_action, None);
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn update_background_results_preserve_active_and_staged_phases(cx: &mut TestAppContext) {
+    use crate::state::UpdateBridgeEvent;
+    use multibot_updater::CheckOutcome;
+
+    let (handle, _view) = open_test_view(cx);
+    cx.update_window(handle, |_, _, cx| {
+        for state in [
+            UpdateState::Checking,
+            UpdateState::Downloading {
+                version: "0.2.0".into(),
+                bytes_done: 42,
+                bytes_total: Some(100),
+            },
+            UpdateState::Verifying {
+                version: "0.2.0".into(),
+            },
+            UpdateState::Applying {
+                version: "0.2.0".into(),
+            },
+            UpdateState::ReadyToRestart(sample_staged("0.2.0", vec![])),
+            UpdateState::Available(sample_release("0.2.0", vec![])),
+        ] {
+            for in_flight in [false, true] {
+                if matches!(state, UpdateState::Available(_)) && !in_flight {
+                    continue;
+                }
+                let release = sample_release("0.2.0", vec![]);
+                {
+                    let store = cx.global_mut::<SharedAppStore>();
+                    store.update_state = state.clone();
+                    store.update_last_release = Some(release.clone());
+                    store.update_in_flight = in_flight;
+                }
+                let revision = cx.global::<SharedAppStore>().revision;
+                for event in [
+                    UpdateBridgeEvent::CheckCompleted {
+                        outcome: CheckOutcome::UpdateAvailable {
+                            release: sample_release("0.3.0", vec![]),
+                            etag: Some("new-release".into()),
+                        },
+                        manual: false,
+                    },
+                    UpdateBridgeEvent::CheckCompleted {
+                        outcome: CheckOutcome::UpToDate {
+                            etag: Some("up-to-date".into()),
+                        },
+                        manual: false,
+                    },
+                    UpdateBridgeEvent::CheckCompleted {
+                        outcome: CheckOutcome::NotModified,
+                        manual: false,
+                    },
+                    UpdateBridgeEvent::CheckCompleted {
+                        outcome: CheckOutcome::RateLimited {
+                            retry_after: std::time::Duration::from_secs(900),
+                            etag: Some("limited".into()),
+                        },
+                        manual: false,
+                    },
+                    UpdateBridgeEvent::CheckFailed {
+                        message: "offline".into(),
+                        manual: false,
+                    },
+                ] {
+                    MultibotView::apply_update_bridge_event_to_app(event, cx);
+                    let store = cx.global::<SharedAppStore>();
+                    assert_eq!(store.update_state, state);
+                    assert_eq!(store.update_in_flight, in_flight);
+                    assert_eq!(store.update_last_release, Some(release.clone()));
+                    assert_eq!(store.revision, revision);
+                }
+                assert_eq!(
+                    cx.global::<SharedAppStore>()
+                        .settings
+                        .last_update_etag
+                        .as_deref(),
+                    Some("limited")
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn update_busy_actions_do_not_dispatch_duplicates(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            v.updater.update_action_tx = Some(tx);
+            for state in [
+                UpdateState::Available(sample_release("0.2.0", vec![])),
+                UpdateState::ReadyToRestart(sample_staged("0.2.0", vec![])),
+                UpdateState::Error {
+                    message: "offline".into(),
+                    retryable: true,
+                },
+                UpdateState::Idle,
+                UpdateState::Checking,
+                UpdateState::Downloading {
+                    version: "0.2.0".into(),
+                    bytes_done: 0,
+                    bytes_total: None,
+                },
+                UpdateState::Verifying {
+                    version: "0.2.0".into(),
+                },
+                UpdateState::Applying {
+                    version: "0.2.0".into(),
+                },
+            ] {
+                for (in_flight, shared_in_flight) in [(false, false), (true, false), (false, true)]
+                {
+                    if !in_flight
+                        && !shared_in_flight
+                        && !matches!(
+                            state,
+                            UpdateState::Checking
+                                | UpdateState::Downloading { .. }
+                                | UpdateState::Verifying { .. }
+                                | UpdateState::Applying { .. }
+                        )
+                    {
+                        continue;
+                    }
+                    v.update_ui.state = state.clone();
+                    v.updater.update_in_flight = in_flight;
+                    cx.global_mut::<SharedAppStore>().update_in_flight = shared_in_flight;
+                    v.retry_update(cx);
+                    v.trigger_primary_update_action(cx);
+                    v.trigger_update_check(cx);
+                    assert!(v.execute_update_palette_command(PALETTE_CMD_UPDATE_RESTART, cx));
+                    assert!(matches!(
+                        rx.try_recv(),
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                    ));
+                    assert_eq!(v.update_ui.state, state);
+                }
+            }
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn update_closed_worker_channel_errors_and_retry_stays_recoverable(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            for state in [
+                UpdateState::Idle,
+                UpdateState::Available(sample_release("0.2.0", vec![])),
+                UpdateState::ReadyToRestart(sample_staged("0.2.0", vec![])),
+            ] {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                drop(rx);
+                {
+                    let store = cx.global_mut::<SharedAppStore>();
+                    store.update_action_tx = Some(tx.clone());
+                    store.update_poller_started = true;
+                }
+                v.updater.update_action_tx = Some(tx);
+                v.update_ui.state = state;
+                v.trigger_primary_update_action(cx);
+                for retry in [false, true] {
+                    if retry {
+                        v.retry_update(cx);
+                    }
+                    assert!(matches!(
+                        v.update_ui.state,
+                        UpdateState::Error {
+                            retryable: true,
+                            ..
+                        }
+                    ));
+                    assert!(!v.updater.update_in_flight);
+                    assert!(v.updater.update_action_tx.is_none());
+                    assert!(v.update_ui.pending_action.is_none());
+                    let store = cx.global::<SharedAppStore>();
+                    assert_eq!(store.update_state, v.update_ui.state);
+                    assert!(!store.update_in_flight);
+                    assert!(store.update_action_tx.is_none());
+                }
+            }
+        });
     })
     .unwrap();
 }

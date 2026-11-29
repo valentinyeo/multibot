@@ -102,6 +102,17 @@ pub(crate) fn sanitize_update_error_copy(err: &anyhow::Error) -> String {
     }
 }
 
+fn is_active_update_phase(state: &UpdateState) -> bool {
+    matches!(
+        state,
+        UpdateState::Checking
+            | UpdateState::Downloading { .. }
+            | UpdateState::Verifying { .. }
+            | UpdateState::Applying { .. }
+            | UpdateState::ReadyToRestart(_)
+    )
+}
+
 impl MultibotView {
     // =========================================================================
     // Auto-Updater Background Runtime & Interactive Actions
@@ -111,19 +122,43 @@ impl MultibotView {
         &mut self,
         action: UpdateUiAction,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), &'static str> {
         let tx = self.updater.update_action_tx.clone().or_else(|| {
             cx.try_global::<SharedAppStore>()
                 .and_then(|s| s.update_action_tx.clone())
         });
         if let Some(tx) = tx {
-            self.updater.update_action_tx = Some(tx.clone());
-            self.updater.update_in_flight = true;
-            if cx.has_global::<SharedAppStore>() {
-                cx.global_mut::<SharedAppStore>().update_in_flight = true;
+            if tx.send(action).is_ok() {
+                self.updater.update_action_tx = Some(tx);
+                self.updater.update_in_flight = true;
+                if cx.has_global::<SharedAppStore>() {
+                    cx.global_mut::<SharedAppStore>().update_in_flight = true;
+                }
+                return Ok(());
             }
-            let _ = tx.send(action);
+        } else if !cx
+            .try_global::<SharedAppStore>()
+            .is_some_and(|store| store.update_poller_started)
+        {
+            // Headless views can exercise UI transitions without starting the runtime.
+            return Ok(());
         }
+
+        self.updater.update_action_tx = None;
+        self.updater.update_in_flight = false;
+        if cx.has_global::<SharedAppStore>() {
+            let store = cx.global_mut::<SharedAppStore>();
+            store.update_action_tx = None;
+            store.update_in_flight = false;
+        }
+        self.update_ui.pending_action = None;
+        self.update_ui.state = UpdateState::Error {
+            message: GENERIC_UPDATE_ERROR_COPY.to_string(),
+            retryable: true,
+        };
+        self.sync_update_state_to_shared(cx);
+        cx.notify();
+        Err(GENERIC_UPDATE_ERROR_COPY)
     }
 
     pub(crate) fn start_update_runtime(&mut self, cx: &mut Context<Self>) {
@@ -214,7 +249,7 @@ impl MultibotView {
                     Some((
                         store.settings.auto_check_updates,
                         store.settings.last_update_etag.clone(),
-                        store.update_in_flight,
+                        store.update_in_flight || is_active_update_phase(&store.update_state),
                     ))
                 });
                 let Some((auto_check, etag, in_flight)) = state_opt else {
@@ -452,14 +487,33 @@ impl MultibotView {
         if !cx.has_global::<SharedAppStore>() {
             return;
         }
+        if let UpdateBridgeEvent::CheckCompleted {
+            outcome,
+            manual: false,
+        } = &event
+        {
+            let store = cx.global::<SharedAppStore>();
+            if store.update_in_flight || is_active_update_phase(&store.update_state) {
+                let etag = match outcome {
+                    CheckOutcome::UpToDate { etag }
+                    | CheckOutcome::UpdateAvailable { etag, .. }
+                    | CheckOutcome::RateLimited { etag, .. } => etag,
+                    CheckOutcome::NotModified => &None,
+                };
+                if etag.is_some() && etag != &store.settings.last_update_etag {
+                    let store = cx.global_mut::<SharedAppStore>();
+                    store.settings.last_update_etag = etag.clone();
+                    Self::persist_shared_update_settings(store);
+                }
+                // Polls do not own interactive work or its release, and must not redraw it.
+                return;
+            }
+        }
         match event {
             UpdateBridgeEvent::CheckCompleted { outcome, manual } => match outcome {
                 CheckOutcome::NotModified => {
                     if !manual {
                         // Hard Invariant #4: 304 Not Modified triggers ZERO UI redraws!
-                        if cx.global::<SharedAppStore>().update_in_flight {
-                            cx.global_mut::<SharedAppStore>().update_in_flight = false;
-                        }
                         return;
                     }
                     let store = cx.global_mut::<SharedAppStore>();
@@ -476,7 +530,9 @@ impl MultibotView {
                 }
                 CheckOutcome::UpToDate { etag } => {
                     let store = cx.global_mut::<SharedAppStore>();
-                    store.update_in_flight = false;
+                    if manual {
+                        store.update_in_flight = false;
+                    }
                     if etag.is_some() && etag != store.settings.last_update_etag {
                         store.settings.last_update_etag = etag;
                         Self::persist_shared_update_settings(store);
@@ -503,14 +559,10 @@ impl MultibotView {
                     if !manual {
                         let needs_etag = etag.is_some()
                             && etag != cx.global::<SharedAppStore>().settings.last_update_etag;
-                        let was_in_flight = cx.global::<SharedAppStore>().update_in_flight;
-                        if needs_etag || was_in_flight {
+                        if needs_etag {
                             let store = cx.global_mut::<SharedAppStore>();
-                            store.update_in_flight = false;
-                            if needs_etag {
-                                store.settings.last_update_etag = etag;
-                                Self::persist_shared_update_settings(store);
-                            }
+                            store.settings.last_update_etag = etag;
+                            Self::persist_shared_update_settings(store);
                         }
                         return;
                     }
@@ -534,7 +586,9 @@ impl MultibotView {
                 }
                 CheckOutcome::UpdateAvailable { release, etag } => {
                     let store = cx.global_mut::<SharedAppStore>();
-                    store.update_in_flight = false;
+                    if manual {
+                        store.update_in_flight = false;
+                    }
                     let mut settings_dirty = false;
                     if etag.is_some() && etag != store.settings.last_update_etag {
                         store.settings.last_update_etag = etag;
@@ -576,9 +630,6 @@ impl MultibotView {
             },
             UpdateBridgeEvent::CheckFailed { message, manual } => {
                 if !manual {
-                    if cx.global::<SharedAppStore>().update_in_flight {
-                        cx.global_mut::<SharedAppStore>().update_in_flight = false;
-                    }
                     return;
                 }
                 let store = cx.global_mut::<SharedAppStore>();
