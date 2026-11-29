@@ -74,7 +74,7 @@ pub(super) fn build_claude_args(
         .and_then(|o| o.permission)
         .unwrap_or(PermissionLevel::FullAccess)
     {
-        PermissionLevel::Ask => "default",
+        PermissionLevel::Ask => "manual",
         PermissionLevel::Auto => "acceptEdits",
         PermissionLevel::FullAccess => "bypassPermissions",
     };
@@ -221,11 +221,6 @@ pub(super) fn validate_options(agent: AgentKind, options: Option<&SessionOptions
             || m.chars().any(char::is_control)
     }) {
         return Err(anyhow!("invalid model name"));
-    }
-    if agent == AgentKind::Claude && options.effort == Some(EffortLevel::Max) {
-        return Err(anyhow!(
-            "Max effort is only available for Codex and Antigravity"
-        ));
     }
     Ok(())
 }

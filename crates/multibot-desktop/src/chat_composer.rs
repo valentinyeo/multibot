@@ -306,7 +306,10 @@ impl MultibotView {
         {
             if effort == EffortLevel::Max
                 && active_effort != EffortLevel::Max
-                && !matches!(agent, AgentKind::Codex | AgentKind::Antigravity)
+                && !matches!(
+                    agent,
+                    AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity
+                )
             {
                 continue;
             }

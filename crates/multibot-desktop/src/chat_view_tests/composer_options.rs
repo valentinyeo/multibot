@@ -123,7 +123,7 @@ fn composer_options_clicks_preserve_draft_and_forward_send_queue_and_spawn(
     };
     let expected = SessionOptions {
         model: Some("opus".into()),
-        effort: Some(EffortLevel::High),
+        effort: Some(EffortLevel::Max),
         permission: Some(PermissionLevel::Auto),
     };
     cx.update_window(handle, |_, window, cx| {
@@ -140,9 +140,10 @@ fn composer_options_clicks_preserve_draft_and_forward_send_queue_and_spawn(
         window.click("attach-file-btn", cx);
         window.render_frame(cx);
         assert!(window.find("composer-options").visible());
+        assert_eq!(window.find("composer-effort-3").label(), Some("Max"));
         for (id, default_id) in [
             ("composer-model-0", "composer-model-1"),
-            ("composer-effort-2", "composer-effort-1"),
+            ("composer-effort-3", "composer-effort-1"),
             ("composer-permission-2", "composer-permission-0"),
         ] {
             assert_eq!(window.find(default_id).checked(), Some(true));

@@ -253,7 +253,7 @@ fn composer_options_map_to_provider_flags_before_prompt_separator() {
         }
     }
     for (permission, mode) in [
-        (PermissionLevel::Ask, "default"),
+        (PermissionLevel::Ask, "manual"),
         (PermissionLevel::FullAccess, "bypassPermissions"),
     ] {
         let options = SessionOptions {
@@ -262,6 +262,24 @@ fn composer_options_map_to_provider_flags_before_prompt_separator() {
         };
         let args = build_claude_args("session", "hello", false, Some(&options)).unwrap();
         assert!(args.windows(2).any(|a| a == ["--permission-mode", mode]));
+    }
+}
+
+#[test]
+fn claude_max_effort_and_ask_permission_are_valid_and_forwarded() {
+    let options = SessionOptions {
+        effort: Some(EffortLevel::Max),
+        permission: Some(PermissionLevel::Ask),
+        ..Default::default()
+    };
+    assert!(validate_options(AgentKind::Claude, Some(&options)).is_ok());
+    for is_new in [true, false] {
+        let args = build_claude_args("session", "hello", is_new, Some(&options)).unwrap();
+        assert!(args.windows(2).any(|a| a == ["--effort", "max"]));
+        assert!(
+            args.windows(2)
+                .any(|a| a == ["--permission-mode", "manual"])
+        );
     }
 }
 
@@ -427,7 +445,7 @@ fn antigravity_args_forward_model_effort_permissions_and_conversation() {
         };
         assert!(validate_options(AgentKind::Antigravity, Some(&options)).is_ok());
         assert!(validate_options(AgentKind::Codex, Some(&options)).is_ok());
-        assert!(validate_options(AgentKind::Claude, Some(&options)).is_err());
+        assert!(validate_options(AgentKind::Claude, Some(&options)).is_ok());
         let mut expected = vec![
             "--input-format",
             "stream-json",
