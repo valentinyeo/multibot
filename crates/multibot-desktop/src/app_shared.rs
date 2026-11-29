@@ -70,19 +70,28 @@ impl MultibotView {
 
     pub(crate) fn sync_settings_to_shared(&mut self, cx: &mut Context<Self>) {
         if cx.has_global::<SharedAppStore>() {
-            let rev = {
+            let (rev, was_in_sync) = {
                 let store = cx.global_mut::<SharedAppStore>();
+                let was_in_sync = store.revision == self.sync.last_synced_revision;
+                if !was_in_sync || self.settings.last_update_etag.is_none() {
+                    self.settings.last_update_etag = store.settings.last_update_etag.clone();
+                }
                 store.settings = self.settings.clone();
-                store.bump_revision()
+                (store.bump_revision(), was_in_sync)
             };
-            self.sync.last_synced_revision = rev;
+            if was_in_sync {
+                self.sync.last_synced_revision = rev;
+            } else {
+                self.sync_from_shared_store(cx);
+            }
         }
     }
 
     pub(crate) fn sync_sessions_to_shared(&mut self, cx: &mut Context<Self>) {
         if cx.has_global::<SharedAppStore>() {
-            let rev = {
+            let (rev, was_in_sync) = {
                 let store = cx.global_mut::<SharedAppStore>();
+                let was_in_sync = store.revision == self.sync.last_synced_revision;
                 if !store.host_connections.is_empty() && !self.connection.host_statuses.is_empty() {
                     for (host, entry) in &mut store.host_connections {
                         entry.sessions = self
@@ -98,7 +107,7 @@ impl MultibotView {
                     self.connection.sessions = store.sessions.clone();
                     self.connection.host_statuses = store.host_status_snapshots();
                     self.connection.connection_status = store.connection_status.clone();
-                    store.bump_revision()
+                    (store.bump_revision(), was_in_sync)
                 } else {
                     store.sessions = self.connection.sessions.clone();
                     store.connected_host = self.connection.connected_host.clone();
@@ -106,37 +115,51 @@ impl MultibotView {
                     store.daemon_tx = self.connection.daemon_tx.clone();
                     store.daemon_version = self.connection.daemon_version.clone();
                     store.daemon_binary_hash = self.connection.daemon_binary_hash.clone();
-                    store.bump_revision()
+                    (store.bump_revision(), was_in_sync)
                 }
             };
-            self.sync.last_synced_revision = rev;
+            if was_in_sync {
+                self.sync.last_synced_revision = rev;
+            } else {
+                self.sync_from_shared_store(cx);
+            }
         }
     }
 
     pub(crate) fn sync_workspace_to_shared(&mut self, cx: &mut Context<Self>) {
         if cx.has_global::<SharedAppStore>() {
-            let rev = {
+            let (rev, was_in_sync) = {
                 let store = cx.global_mut::<SharedAppStore>();
+                let was_in_sync = store.revision == self.sync.last_synced_revision;
                 store.workspace_store = self.sidebar_state.workspace_store.clone();
                 store.palette_stats = self.palette_state.stats.clone();
                 store.unread_only = self.sidebar_state.unread_only;
-                store.bump_revision()
+                (store.bump_revision(), was_in_sync)
             };
-            self.sync.last_synced_revision = rev;
+            if was_in_sync {
+                self.sync.last_synced_revision = rev;
+            } else {
+                self.sync_from_shared_store(cx);
+            }
             SharedAppStore::schedule_reminder_timer(cx);
         }
     }
 
     pub(crate) fn sync_update_state_to_shared(&mut self, cx: &mut Context<Self>) {
         if cx.has_global::<SharedAppStore>() {
-            let rev = {
+            let (rev, was_in_sync) = {
                 let store = cx.global_mut::<SharedAppStore>();
+                let was_in_sync = store.revision == self.sync.last_synced_revision;
                 store.update_state = self.update_ui.state.clone();
                 store.update_last_release = self.update_ui.last_release.clone();
                 store.update_in_flight = self.updater.update_in_flight;
-                store.bump_revision()
+                (store.bump_revision(), was_in_sync)
             };
-            self.sync.last_synced_revision = rev;
+            if was_in_sync {
+                self.sync.last_synced_revision = rev;
+            } else {
+                self.sync_from_shared_store(cx);
+            }
         }
     }
 
@@ -182,6 +205,15 @@ impl MultibotView {
             }
             let visible_changed = !settings_visible_eq(&self.settings, &next_settings);
             self.settings = next_settings;
+            #[cfg(any(windows, test))]
+            if !self.browser.browser_split_dragging {
+                self.browser.model.split_ratio = self
+                    .settings
+                    .browser_split_ratio
+                    .map_or(multibot_core::browser_pane::DEFAULT_SPLIT_RATIO, |ratio| {
+                        multibot_core::browser_pane::clamp_split_ratio(ratio, 0.0)
+                    });
+            }
             if visible_changed {
                 self.sidebar_state.set_mode(self.settings.sidebar_mode);
                 self.cleanup_unmounted_surface_state();
@@ -224,8 +256,6 @@ impl MultibotView {
             {
                 changed = true;
             }
-            self.connection.host_sessions = store.host_sessions.clone();
-            self.connection.host_statuses = store.host_status_snapshots();
             self.connection.host_txs = store
                 .host_connections
                 .iter()
@@ -269,7 +299,6 @@ impl MultibotView {
             if connection_gen != self.sync.last_synced_connection_gen
                 && cx.global::<SharedAppStore>().host_connections.is_empty()
             {
-                self.sync.last_synced_connection_gen = connection_gen;
                 self.clear_active_session_view(cx);
                 self.history.pending_switch_tokens.clear();
                 self.history.pending_older_page_before.clear();
@@ -277,6 +306,60 @@ impl MultibotView {
                 self.notice = None;
                 changed = true;
             }
+            let host_gens: HashMap<String, u64> = cx
+                .global::<SharedAppStore>()
+                .host_connections
+                .iter()
+                .map(|(host, entry)| (host.clone(), entry.connection_gen))
+                .collect();
+            let reconnected_hosts: HashSet<&str> = host_gens
+                .iter()
+                .filter(|(host, generation)| {
+                    self.sync
+                        .last_synced_host_gens
+                        .get(*host)
+                        .is_some_and(|previous| *previous != 0 && **generation > *previous)
+                })
+                .map(|(host, _)| host.as_str())
+                .collect();
+            if !reconnected_hosts.is_empty() {
+                let mut stale_session_ids: HashSet<String> = self
+                    .history
+                    .pending_switch_tokens
+                    .iter()
+                    .filter(|(_, token)| reconnected_hosts.contains(token.key.host.as_str()))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                stale_session_ids.extend(
+                    self.connection
+                        .host_sessions
+                        .iter()
+                        .filter(|(host, _)| reconnected_hosts.contains(host.as_str()))
+                        .map(|(_, session)| session.id.clone()),
+                );
+                if reconnected_hosts.contains(self.active_session_host()) {
+                    self.history.pending_switch_tokens.clear();
+                    self.history.pending_older_page_before.clear();
+                } else {
+                    self.history
+                        .pending_switch_tokens
+                        .retain(|_, token| !reconnected_hosts.contains(token.key.host.as_str()));
+                    self.history
+                        .pending_older_page_before
+                        .retain(|id, _| !stale_session_ids.contains(id));
+                }
+                if reconnected_hosts.contains(self.active_session_host()) {
+                    self.selection.pending_spawn_open = false;
+                    self.chat_state.pending_harness_switch = None;
+                    self.notice = None;
+                }
+                changed = true;
+            }
+            self.sync.last_synced_host_gens = host_gens;
+            self.sync.last_synced_connection_gen = connection_gen;
+            let store = cx.global::<SharedAppStore>();
+            self.connection.host_sessions = store.host_sessions.clone();
+            self.connection.host_statuses = store.host_status_snapshots();
             if self.connection.sessions != sessions {
                 self.connection.sessions = sessions;
                 if let Some(ref sel) = self.selection.selected_session.clone()

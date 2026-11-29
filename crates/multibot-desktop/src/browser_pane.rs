@@ -43,9 +43,9 @@ mod windows {
 
     #[derive(Default)]
     pub(crate) struct DesktopBrowserPane {
-        pub(super) model: BrowserPaneState,
+        pub(crate) model: BrowserPaneState,
         pub(super) split_container_bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
-        pub(super) browser_split_dragging: bool,
+        pub(crate) browser_split_dragging: bool,
         tabs: HashMap<String, Tab>,
         shortcuts: Option<native::Shortcuts>,
         clock: Option<Instant>,
@@ -693,9 +693,9 @@ impl MultibotView {
 #[cfg(all(test, not(windows)))]
 #[derive(Default)]
 pub(crate) struct DesktopBrowserPane {
-    model: multibot_core::browser_pane::BrowserPaneState,
+    pub(crate) model: multibot_core::browser_pane::BrowserPaneState,
     split_container_bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
-    browser_split_dragging: bool,
+    pub(crate) browser_split_dragging: bool,
 }
 
 #[cfg(any(windows, test))]
@@ -726,7 +726,7 @@ impl Drop for DesktopBrowserPane {
 
 #[cfg(any(windows, test))]
 impl MultibotView {
-    fn persist_browser_split(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn persist_browser_split(&mut self, cx: &mut Context<Self>) {
         self.settings.browser_split_ratio = Some(self.browser.model.split_ratio);
         self.sync_settings_to_shared(cx);
         if self.is_disk_persistence_enabled(cx) {

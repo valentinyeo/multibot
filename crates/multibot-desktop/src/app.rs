@@ -510,6 +510,12 @@ impl MultibotView {
                 view_id,
                 last_synced_revision: revision,
                 last_synced_connection_gen: connection_gen,
+                last_synced_host_gens: cx
+                    .global::<SharedAppStore>()
+                    .host_connections
+                    .iter()
+                    .map(|(host, entry)| (host.clone(), entry.connection_gen))
+                    .collect(),
                 last_daemon_notice_seq: daemon_notice_seq,
             },
             _subscriptions: ViewSubscriptions {

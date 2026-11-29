@@ -201,3 +201,6 @@ mod terminal;
 mod updates;
 #[path = "app_tests/workspaces.rs"]
 mod workspaces;
+
+#[path = "app_tests/shared.rs"]
+mod shared;

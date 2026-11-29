@@ -8,13 +8,26 @@ impl MultibotView {
         }
     }
 
-    pub(crate) fn persist_update_settings(&self, cx: &mut Context<Self>) {
-        if cx.has_global::<SharedAppStore>() {
-            cx.global_mut::<SharedAppStore>().settings = self.settings.clone();
-        }
+    pub(crate) fn persist_update_settings(&mut self, cx: &mut Context<Self>) {
+        let settings = if cx.has_global::<SharedAppStore>() {
+            let store = cx.global_mut::<SharedAppStore>();
+            let was_in_sync = store.revision == self.sync.last_synced_revision;
+            store.settings.dismissed_update_version =
+                self.settings.dismissed_update_version.clone();
+            let settings = store.settings.clone();
+            let rev = store.bump_revision();
+            if was_in_sync {
+                self.sync.last_synced_revision = rev;
+            } else {
+                self.sync_from_shared_store(cx);
+            }
+            settings
+        } else {
+            self.settings.clone()
+        };
         let _ = match self.update_ui.settings_path_override.as_deref() {
-            Some(path) => self.settings.save_to(path),
-            None if self.is_disk_persistence_enabled(cx) => self.settings.save(),
+            Some(path) => settings.save_to(path),
+            None if self.is_disk_persistence_enabled(cx) => settings.save(),
             None => Ok(()),
         };
     }

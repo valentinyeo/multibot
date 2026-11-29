@@ -62,6 +62,7 @@ pub(crate) struct ViewSyncState {
     pub(crate) view_id: u64,
     pub(crate) last_synced_revision: u64,
     pub(crate) last_synced_connection_gen: u64,
+    pub(crate) last_synced_host_gens: HashMap<String, u64>,
     pub(crate) last_daemon_notice_seq: u64,
 }
 
