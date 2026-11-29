@@ -7,6 +7,7 @@ impl MultibotView {
         self.sidebar_state.recents_collapsed =
             self.sidebar_state.workspace_store.recents_section_collapsed;
         self.sidebar_state.persist_to_disk = true;
+        self.refresh_favicon_paths(cx);
         self.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.to_string();
         self.palette_state.stats = multibot_core::workspaces::PaletteStats::load();
         self.palette_state.persist_to_disk = true;

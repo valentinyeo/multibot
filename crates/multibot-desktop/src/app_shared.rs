@@ -376,6 +376,7 @@ impl MultibotView {
             if self.sidebar_state.workspace_store != workspace_store {
                 self.sidebar_state.recents_collapsed = workspace_store.recents_section_collapsed;
                 self.sidebar_state.workspace_store = workspace_store;
+                self.refresh_favicon_paths(cx);
                 if let Some(session) = &self.selection.selected_session {
                     let full_width = self
                         .sidebar_state

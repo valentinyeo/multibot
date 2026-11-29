@@ -3301,3 +3301,105 @@ fn reactivated_shell_input_promotes_it_to_top_of_all_even_with_stale_archive_fla
     assert_eq!(layout.flat_display_order, vec![key, inputs[0].key.clone()]);
     assert_eq!(layout.recents[0].used_ms, now);
 }
+
+#[test]
+fn workspace_favicon_import_is_bounded_content_addressed_and_basename_only() {
+    use crate::favicons::{import_favicon_to_dir, resolve_cached_favicon_path};
+    let dir = unique_temp_dir("favicons");
+    let cache = dir.join("cache");
+    let source = dir.join("misleading.txt");
+    let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+    image
+        .save_with_format(&source, image::ImageFormat::Png)
+        .unwrap();
+    let filename = import_favicon_to_dir(&source, &cache).unwrap();
+    assert_eq!(filename.len(), 20);
+    assert!(filename.ends_with(".png"));
+    assert_eq!(
+        std::fs::read(cache.join(&filename)).unwrap(),
+        std::fs::read(&source).unwrap()
+    );
+    assert_eq!(import_favicon_to_dir(&source, &cache).unwrap(), filename);
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+    assert_eq!(
+        resolve_cached_favicon_path(&cache, &filename),
+        Some(cache.join(&filename))
+    );
+    for invalid in [
+        "",
+        "../escape.png",
+        "..",
+        "a/b.png",
+        "a\\b.png",
+        "C:icon.png",
+        "/icon.png",
+    ] {
+        assert!(resolve_cached_favicon_path(&cache, invalid).is_none());
+    }
+    assert!(resolve_cached_favicon_path(&cache, "missing.png").is_none());
+    std::fs::write(&source, b"not an image").unwrap();
+    assert!(import_favicon_to_dir(&source, &cache).is_err());
+    std::fs::write(&source, b"\x89PNG\r\n\x1a\ntruncated").unwrap();
+    assert!(import_favicon_to_dir(&source, &cache).is_err());
+    std::fs::write(&source, vec![0; 512 * 1024 + 1]).unwrap();
+    assert!(import_favicon_to_dir(&source, &cache).is_err());
+    assert!(import_favicon_to_dir(&dir, &cache).is_err());
+    assert!(import_favicon_to_dir(&dir.join("missing"), &cache).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_favicon_defaults_overrides_and_harness_switch_survive_reload() {
+    let dir = unique_temp_dir("favicon-persistence");
+    let path = dir.join("workspaces.json");
+    let mut store = WorkspaceStore::new();
+    let ws = store.create_workspace("Icons", None).unwrap();
+    store.assign_session_workspace("old", &ws.id);
+    assert!(store.set_workspace_favicon(&ws.id, Some("workspace.png".into())));
+    assert!(!store.set_workspace_favicon("missing", None));
+    assert_eq!(store.resolve_session_favicon("old"), Some("workspace.png"));
+    store.set_session_favicon("old", Some("session.png".into()));
+    assert_eq!(store.resolve_session_favicon("old"), Some("session.png"));
+    store.replace_session_key("old", "new");
+    store.save_to(&path).unwrap();
+    let mut loaded = WorkspaceStore::load_from(&path).unwrap();
+    assert_eq!(
+        loaded.workspace_by_id(&ws.id).unwrap().favicon.as_deref(),
+        Some("workspace.png")
+    );
+    assert_eq!(loaded.resolve_session_favicon("new"), Some("session.png"));
+    loaded.set_session_favicon("new", None);
+    assert_eq!(loaded.resolve_session_favicon("new"), Some("workspace.png"));
+    loaded.set_workspace_favicon(&ws.id, None);
+    assert_eq!(loaded.resolve_session_favicon("new"), None);
+    loaded.set_session_favicon("new", Some("../escape.png".into()));
+    assert_eq!(loaded.session_meta["new"].favicon, None);
+    let meta: SessionMeta = serde_json::from_str(r#"{"favicon":"../escape.png"}"#).unwrap();
+    assert_eq!(meta.favicon, None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_favicon_import_supports_all_approved_image_formats() {
+    use crate::favicons::import_favicon_to_dir;
+    let dir = unique_temp_dir("favicon-formats");
+    for (format, ext) in [
+        (image::ImageFormat::Png, "png"),
+        (image::ImageFormat::Jpeg, "jpg"),
+        (image::ImageFormat::WebP, "webp"),
+        (image::ImageFormat::Gif, "gif"),
+        (image::ImageFormat::Ico, "ico"),
+        (image::ImageFormat::Bmp, "bmp"),
+    ] {
+        let source = dir.join("source");
+        let image = if format == image::ImageFormat::Jpeg {
+            image::DynamicImage::new_rgb8(16, 16)
+        } else {
+            image::DynamicImage::new_rgba8(16, 16)
+        };
+        image.save_with_format(&source, format).unwrap();
+        let filename = import_favicon_to_dir(&source, &dir.join("cache")).unwrap();
+        assert!(filename.ends_with(&format!(".{ext}")), "{filename}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

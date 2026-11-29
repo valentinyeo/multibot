@@ -241,6 +241,8 @@ pub enum WorkspaceView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Workspace {
+    #[serde(default, deserialize_with = "crate::favicons::deserialize_favicon")]
+    pub favicon: Option<String>,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -284,6 +286,8 @@ pub struct SessionGroup {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMeta {
+    #[serde(default, deserialize_with = "crate::favicons::deserialize_favicon")]
+    pub favicon: Option<String>,
     #[serde(default)]
     pub full_width: bool,
     #[serde(default)]
@@ -332,6 +336,7 @@ pub struct SessionMeta {
 impl Default for SessionMeta {
     fn default() -> Self {
         Self {
+            favicon: None,
             full_width: false,
             hibernate_wake_on_reply: false,
             hibernate_reply_boundary: None,
@@ -748,6 +753,31 @@ pub fn frequent_order_key(visits: &[i64], last_input_ms: Option<i64>, now_ms: i6
 // =============================================================================
 
 impl WorkspaceStore {
+    pub fn set_workspace_favicon(&mut self, workspace_id: &str, filename: Option<String>) -> bool {
+        let Some(workspace) = self.workspaces.iter_mut().find(|w| w.id == workspace_id) else {
+            return false;
+        };
+        workspace.favicon = filename.filter(|name| crate::favicons::valid_favicon_basename(name));
+        true
+    }
+
+    pub fn set_session_favicon(&mut self, session_key: &str, filename: Option<String>) {
+        self.session_meta
+            .entry(session_key.into())
+            .or_default()
+            .favicon = filename.filter(|name| crate::favicons::valid_favicon_basename(name));
+    }
+
+    pub fn resolve_session_favicon(&self, session_key: &str) -> Option<&str> {
+        self.session_meta
+            .get(session_key)
+            .and_then(|m| m.favicon.as_deref())
+            .or_else(|| {
+                self.workspace_by_id(&self.effective_workspace_id(session_key))
+                    .and_then(|w| w.favicon.as_deref())
+            })
+    }
+
     pub fn replace_session_key(&mut self, old: &str, new: &str) {
         if old == new {
             return;
@@ -991,6 +1021,7 @@ impl WorkspaceStore {
             snoozed_until_ms: None,
             position,
             last_active_session: None,
+            favicon: None,
         });
         id
     }
@@ -1175,6 +1206,7 @@ impl WorkspaceStore {
             snoozed_until_ms: None,
             position: next_pos,
             last_active_session: None,
+            favicon: None,
         });
         true
     }
@@ -1275,6 +1307,7 @@ impl WorkspaceStore {
             snoozed_until_ms: None,
             position: self.workspaces.len(),
             last_active_session: None,
+            favicon: None,
         };
         self.workspaces.push(ws.clone());
         Ok(ws)

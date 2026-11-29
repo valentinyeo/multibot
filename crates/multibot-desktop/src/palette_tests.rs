@@ -2109,3 +2109,155 @@ fn palette_server_shell_completion_closes_when_shell_is_unavailable(cx: &mut Tes
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn palette_favicon_upload_and_clear_commands_use_native_dialog(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
+    let dir =
+        std::env::temp_dir().join(format!("multibot-palette-favicons-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("icon.png");
+    std::fs::write(&source, include_bytes!("test_fixtures/favicon-red.png")).unwrap();
+    let (handle, view) = open_view(cx);
+    let key = cx
+        .update_window(handle, |_, _, cx| {
+            view.update(cx, |v, cx| {
+                v.main_surface = MainSurface::Chat;
+                let session = SessionSummary {
+                    id: "favicon".into(),
+                    agent: AgentKind::Claude,
+                    title: "Favicon test".into(),
+                    ..Default::default()
+                };
+                let key = v.session_key_for(&session);
+                v.connection.sessions = vec![session.clone()];
+                v.selection.selected_session = Some(session);
+                v.sidebar_state.active_workspace_id = DEFAULT_WORKSPACE_ID.into();
+                v.sidebar_state.favicon_dir_override = Some(dir.join("cache"));
+                cx.notify();
+                key
+            })
+        })
+        .unwrap();
+    for scope in ["workspace", "session"] {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-k", cx);
+            window.input(&format!("Set {scope} favicon"), cx);
+            window.render_frame(cx);
+            window.click(
+                gpui_kit::ElementId::Name(format!("pal-cmd-set-{scope}-favicon").into()),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files);
+            assert!(!options.directories);
+            assert!(!options.multiple);
+            assert_eq!(
+                options.prompt.as_deref(),
+                Some(format!("Choose {scope} favicon").as_str())
+            );
+            Some(vec![source.clone()])
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.sidebar_state.favicon_paths.len(), 1);
+            assert!(
+                v.sidebar_state
+                    .workspace_store
+                    .workspace_by_id(DEFAULT_WORKSPACE_ID)
+                    .unwrap()
+                    .favicon
+                    .is_some()
+            );
+            if scope == "session" {
+                assert!(
+                    v.sidebar_state.workspace_store.session_meta[&key]
+                        .favicon
+                        .is_some()
+                );
+            }
+        });
+    }
+    for scope in ["session", "workspace"] {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-k", cx);
+            window.input(&format!("Clear {scope} favicon"), cx);
+            window.render_frame(cx);
+            window.click(
+                gpui_kit::ElementId::Name(format!("pal-cmd-clear-{scope}-favicon").into()),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        view.read_with(cx, |v, _| {
+            if scope == "session" {
+                assert!(v.sidebar_state.workspace_store.session_meta[&key].favicon.is_none());
+                assert!(v.sidebar_state.workspace_store.resolve_session_favicon(&key).is_some());
+            } else {
+                assert!(v.sidebar_state.workspace_store.resolve_session_favicon(&key).is_none());
+            }
+            assert!(!v.build_palette_rows("favicon", now_unix_ms()).iter().any(|row| matches!(row, PaletteRow::Command { id, .. } if id == &format!("pal-cmd-clear-{scope}-favicon"))));
+        });
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui_kit::test]
+fn palette_favicon_tab_context_targets_clicked_session_and_its_workspace(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let ws = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Target", None)
+                .unwrap();
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace("target", &ws.id);
+            v.sidebar_state
+                .workspace_store
+                .set_session_favicon("target", Some("session.png".into()));
+            v.sidebar_state
+                .workspace_store
+                .set_workspace_favicon(&ws.id, Some("workspace.png".into()));
+            v.open_palette_tab_context("target".into(), window, cx);
+            assert_eq!(v.favicon_workspace_target(), Some(ws.id.clone()));
+            for (id, scope) in [
+                ("pal-cmd-clear-session-favicon", "session"),
+                ("pal-cmd-clear-workspace-favicon", "workspace"),
+            ] {
+                v.open_palette_tab_context("target".into(), window, cx);
+                let row = v
+                    .build_palette_rows("favicon", now_unix_ms())
+                    .into_iter()
+                    .find(|row| matches!(row, PaletteRow::Command { id: found, .. } if found == id))
+                    .unwrap();
+                v.execute_palette_row(row, now_unix_ms(), Some(window), cx);
+                if scope == "session" {
+                    assert!(
+                        v.sidebar_state.workspace_store.session_meta["target"]
+                            .favicon
+                            .is_none()
+                    );
+                } else {
+                    assert!(
+                        v.sidebar_state
+                            .workspace_store
+                            .workspace_by_id(&ws.id)
+                            .unwrap()
+                            .favicon
+                            .is_none()
+                    );
+                }
+            }
+        });
+    })
+    .unwrap();
+}

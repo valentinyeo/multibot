@@ -711,6 +711,61 @@ impl MultibotView {
             });
         }
 
+        let session_target = self
+            .palette_state
+            .mode
+            .target_session_key()
+            .map(str::to_string)
+            .or_else(|| {
+                self.selection
+                    .selected_session
+                    .as_ref()
+                    .map(|s| self.session_key_for(s))
+            });
+        let workspace_target = self.favicon_workspace_target();
+        let store = &self.sidebar_state.workspace_store;
+        for (id, label, available) in [
+            (
+                "pal-cmd-set-session-favicon",
+                "Set session favicon...",
+                session_target.is_some(),
+            ),
+            (
+                "pal-cmd-clear-session-favicon",
+                "Clear session favicon",
+                session_target
+                    .as_ref()
+                    .and_then(|k| store.session_meta.get(k))
+                    .is_some_and(|m| m.favicon.is_some()),
+            ),
+            (
+                "pal-cmd-set-workspace-favicon",
+                "Set workspace favicon...",
+                workspace_target.is_some(),
+            ),
+            (
+                "pal-cmd-clear-workspace-favicon",
+                "Clear workspace favicon",
+                workspace_target
+                    .as_ref()
+                    .and_then(|id| store.workspace_by_id(id))
+                    .is_some_and(|w| w.favicon.is_some()),
+            ),
+        ] {
+            if available {
+                cmds.push(PaletteCommandSpec {
+                    id: id.into(),
+                    label: label.into(),
+                    chord: String::new(),
+                    category: PaletteCategory::Sessions,
+                    destructive: false,
+                    aliases: vec!["icon".into(), "image".into()],
+                    tab_context: true,
+                    global: true,
+                });
+            }
+        }
+
         // Dynamic "Wake <ws>" commands for snoozed workspaces
         for ws in self
             .sidebar_state

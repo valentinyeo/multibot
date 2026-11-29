@@ -550,6 +550,7 @@ impl MultibotView {
             },
             notice: None,
         };
+        view.refresh_favicon_paths(cx);
         view.start_account_once(cx);
         view
     }

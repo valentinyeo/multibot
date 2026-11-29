@@ -356,6 +356,13 @@ impl MultibotView {
             .clone()
             .or_else(|| self.target_triage_session_key());
 
+        let favicon_session = explicit_tab_target.clone().or_else(|| {
+            self.selection
+                .selected_session
+                .as_ref()
+                .map(|s| self.session_key_for(s))
+        });
+        let favicon_workspace = self.favicon_workspace_target();
         self.close_palette();
 
         match row {
@@ -440,6 +447,26 @@ impl MultibotView {
                 }
 
                 match id.as_str() {
+                    "pal-cmd-set-session-favicon" => {
+                        if let Some(key) = favicon_session {
+                            self.prompt_favicon_file(key, false, cx);
+                        }
+                    }
+                    "pal-cmd-clear-session-favicon" => {
+                        if let Some(key) = favicon_session {
+                            self.clear_session_favicon(&key, cx);
+                        }
+                    }
+                    "pal-cmd-set-workspace-favicon" => {
+                        if let Some(id) = favicon_workspace {
+                            self.prompt_favicon_file(id, true, cx);
+                        }
+                    }
+                    "pal-cmd-clear-workspace-favicon" => {
+                        if let Some(id) = favicon_workspace {
+                            self.clear_workspace_favicon(&id, cx);
+                        }
+                    }
                     "pal-cmd-workspaces" => {
                         if let Some(window) = window {
                             self.open_workspace_switcher(window, cx);

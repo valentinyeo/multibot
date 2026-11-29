@@ -1,3 +1,5 @@
+#[path = "sidebar_favicons.rs"]
+mod favicons;
 #[path = "sidebar_rows.rs"]
 mod rows;
 #[path = "sidebar_workspaces.rs"]
@@ -189,6 +191,9 @@ pub(crate) fn should_show_jump_badges(modifiers: Modifiers) -> bool {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SidebarState {
+    pub hovered_session_key: Option<String>,
+    pub favicon_paths: std::collections::HashMap<String, std::path::PathBuf>,
+    pub favicon_dir_override: Option<std::path::PathBuf>,
     pub mode: SidebarMode,
     pub scroll_handle: gpui_kit::ScrollHandle,
     pub rail_scroll_handle: gpui_kit::ScrollHandle,
@@ -212,6 +217,9 @@ pub(crate) struct SidebarState {
 impl Default for SidebarState {
     fn default() -> Self {
         Self {
+            hovered_session_key: None,
+            favicon_paths: Default::default(),
+            favicon_dir_override: None,
             mode: SidebarMode::Open,
             scroll_handle: gpui_kit::ScrollHandle::new(),
             rail_scroll_handle: gpui_kit::ScrollHandle::new(),

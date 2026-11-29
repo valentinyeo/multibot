@@ -71,9 +71,9 @@ fn draft_session_opens_locally_with_focus_and_inherited_defaults(cx: &mut TestAp
             window.find("sidebar-draft-row").bounds().bottom()
                 <= window.find("session-0").bounds().top()
         );
-        assert_eq!(
-            window.find("sidebar-draft-row").bounds().size.height,
-            window.find("session-0").bounds().size.height
+        assert!(
+            window.find("sidebar-draft-row").bounds().size.height
+                > window.find("session-0").bounds().size.height
         );
         assert!(
             gpui_kit::base::test_support::texts(window)
@@ -485,7 +485,13 @@ fn draft_session_sidebar_returns_to_top_in_both_modes(cx: &mut TestAppContext) {
             };
             assert!(window.find(draft_id).visible());
             let draft_bounds = window.find(draft_id).bounds();
-            assert_eq!(draft_bounds.size, window.find(real_id).bounds().size);
+            let real_bounds = window.find(real_id).bounds();
+            assert_eq!(draft_bounds.size.width, real_bounds.size.width);
+            if mode == SidebarMode::Open {
+                assert!(draft_bounds.size.height > real_bounds.size.height);
+            } else {
+                assert_eq!(draft_bounds.size, real_bounds.size);
+            }
             if mode == SidebarMode::Collapsed {
                 assert_eq!(draft_bounds.size, gpui_kit::size(px(36.0), px(36.0)));
                 assert!(

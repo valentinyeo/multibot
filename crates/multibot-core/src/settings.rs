@@ -170,6 +170,10 @@ impl MultibotSettings {
 
     /// Returns `%APPDATA%\Multibot` on Windows or `~/.config/Multibot` on Linux/macOS.
     /// Completely isolated from legacy `%APPDATA%\ZigShell`.
+    pub fn favicons_dir() -> PathBuf {
+        Self::data_dir().join("favicons")
+    }
+
     pub fn data_dir() -> PathBuf {
         // Windows known-folder APIs can ignore process-local profile overrides.
         #[cfg(target_os = "windows")]

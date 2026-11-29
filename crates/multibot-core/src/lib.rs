@@ -26,3 +26,4 @@ pub mod crash;
 pub mod table;
 pub mod terminal;
 pub mod inbox;
+pub mod favicons;

@@ -31,22 +31,41 @@ pub(super) fn render_jump_badge(
         .child(digit)
 }
 
-pub(super) fn session_monogram(title: &str) -> String {
-    let mut words = title.split_whitespace().filter_map(|word| {
-        let mut letters = word.chars().filter(|ch| ch.is_alphanumeric());
-        letters.next().map(|first| (first, letters.next()))
-    });
-    let Some((first, second)) = words.next() else {
-        return "?".to_string();
-    };
-    let second = words.next().map(|(first, _)| first).or(second);
-    std::iter::once(first)
-        .chain(second)
-        .filter_map(|ch| ch.to_uppercase().next())
-        .collect()
-}
-
 impl MultibotView {
+    fn render_session_favicon(&self, row: &SidebarRow, prefix: &str) -> impl IntoElement {
+        let path = self
+            .sidebar_state
+            .workspace_store
+            .resolve_session_favicon(&row.session_key)
+            .and_then(|name| self.sidebar_state.favicon_paths.get(name));
+        div()
+            .id(format!("{prefix}-icon-{}", row.session_key))
+            .test_support()
+            .flex_shrink_0()
+            .w(px(16.0))
+            .h(px(16.0))
+            .child(if let Some(path) = path {
+                gpui_kit::img(path.clone())
+                    .id(format!("{prefix}-favicon-{}", row.session_key))
+                    .test_support()
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded(px(3.0))
+                    .into_any_element()
+            } else {
+                lucide_icon(
+                    if row.agent == AgentKind::Shell {
+                        icons::TERMINAL
+                    } else {
+                        icons::FOLDER
+                    },
+                    16.0,
+                )
+                .text_color(theme::text_muted())
+                .into_any_element()
+            })
+    }
+
     pub(super) fn render_dev_stats_indicator(
         &self,
         rail: bool,
@@ -192,13 +211,8 @@ impl MultibotView {
             None
         };
         let session = self.find_session_by_key(&row.session_key);
-        let subtitle = session_subtitle(
-            row.agent,
-            row.cwd.as_deref(),
-            session
-                .as_ref()
-                .and_then(|s| s.last_assistant_preview.as_deref()),
-        );
+        let subtitle = session_subtitle(row.agent, row.cwd.as_deref(), None);
+        let key_hover = row.session_key.clone();
 
         div()
             .id(id.clone())
@@ -206,6 +220,7 @@ impl MultibotView {
             .test_support()
             .px_3()
             .py_2()
+            .h(px(36.0))
             .rounded(RADIUS_ROW)
             .bg(if is_selected {
                 theme::bg_active_row()
@@ -214,6 +229,19 @@ impl MultibotView {
             })
             .hover(|s| s.bg(theme::bg_hover()))
             .cursor_pointer()
+            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                let next = if *hovered {
+                    Some(key_hover.clone())
+                } else if this.sidebar_state.hovered_session_key.as_deref() == Some(&key_hover) {
+                    None
+                } else {
+                    return;
+                };
+                if this.sidebar_state.hovered_session_key != next {
+                    this.sidebar_state.hovered_session_key = next;
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -231,62 +259,73 @@ impl MultibotView {
             )
             .child(
                 h_flex()
+                    .h_full()
                     .items_center()
                     .gap_2p5()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(if let Some(draft_text) = rename_draft {
-                                div()
-                                    .id("sidebar-rename-input")
-                                    .test_support()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(6.0))
-                                    .bg(theme::bg_surface())
-                                    .border_1()
-                                    .border_color(theme::accent_blue())
-                                    .text_sm()
-                                    .text_color(theme::text_primary())
-                                    .truncate()
-                                    .child(draft_text)
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .text_sm()
-                                    .font_weight(if row.unread {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if row.muted {
-                                        theme::text_muted()
-                                    } else {
-                                        theme::text_primary()
-                                    })
-                                    .truncate()
-                                    .child(row.title.clone())
-                                    .test_text(row.title.clone())
-                                    .into_any_element()
-                            })
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "sidebar-subtitle-{}",
-                                        row.session_key
-                                    )))
-                                    .test_support()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .truncate()
-                                    .child(Label::new(subtitle)),
-                            ),
-                    )
+                    .child(self.render_session_favicon(row, "sidebar"))
+                    .child(v_flex().flex_1().min_w_0().child(
+                        if let Some(draft_text) = rename_draft {
+                            div()
+                                .id("sidebar-rename-input")
+                                .test_support()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(6.0))
+                                .bg(theme::bg_surface())
+                                .border_1()
+                                .border_color(theme::accent_blue())
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(draft_text)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_sm()
+                                .font_weight(if row.unread {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if row.muted {
+                                    theme::text_muted()
+                                } else {
+                                    theme::text_primary()
+                                })
+                                .truncate()
+                                .child(row.title.clone())
+                                .test_text(row.title.clone())
+                                .into_any_element()
+                        },
+                    ))
                     .child(
                         h_flex()
                             .items_center()
                             .gap_1()
+                            .when(
+                                self.sidebar_state.hovered_session_key.as_deref()
+                                    == Some(row.session_key.as_str()),
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .id(format!("sidebar-hover-meta-{}", row.session_key))
+                                            .test_support()
+                                            .flex_shrink_0()
+                                            .max_w(px(120.0))
+                                            .truncate()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(RADIUS_CHIP)
+                                            .bg(theme::bg_surface())
+                                            .border_1()
+                                            .border_color(theme::border_subtle())
+                                            .text_size(px(10.5))
+                                            .line_height(px(14.0))
+                                            .text_color(theme::text_muted())
+                                            .child(Label::new(subtitle)),
+                                    )
+                                },
+                            )
                             .when_some(
                                 session.as_ref().filter(|s| !s.subworkers.is_empty()),
                                 |el, session| {
@@ -644,8 +683,18 @@ impl MultibotView {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(session_monogram(&row.title))
-                    .test_text(session_monogram(&row.title))
+                    .tooltip({
+                        let label = format!(
+                            "{}\n{}",
+                            row.title,
+                            session_subtitle(row.agent, row.cwd.as_deref(), None)
+                        );
+                        move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(label.clone())
+                                .build(window, cx)
+                        }
+                    })
+                    .child(self.render_session_favicon(row, "rail"))
                     .when_some(badge, |el, digit| {
                         el.child(div().absolute().top_0().right_0().child(render_jump_badge(
                             SharedString::from(format!("rail-session-{idx}-jump-badge")),

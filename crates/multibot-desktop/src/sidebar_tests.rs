@@ -69,26 +69,8 @@ fn open_view(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<Mult
     })
 }
 
-#[test]
-fn sidebar_monograms_are_uppercase_and_unicode_safe() {
-    for (title, expected) in [
-        ("Multi Bot Design", "MB"),
-        ("multibot", "MU"),
-        ("  ...alpha   --beta gamma", "AB"),
-        ("éclair über", "ÉÜ"),
-        ("東京", "東京"),
-        ("ßeta chat", "SC"),
-        ("123 project", "1P"),
-        ("A", "A"),
-        (" 🚀 --- ", "?"),
-        ("", "?"),
-    ] {
-        assert_eq!(rows::session_monogram(title), expected, "{title:?}");
-    }
-}
-
 #[gpui_kit::test]
-fn sidebar_sessions_are_text_rows_with_dark_rail_monograms(cx: &mut TestAppContext) {
+fn sidebar_sessions_are_single_line_with_bare_icons(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {
         let keys = view.update(cx, |v, cx| {
@@ -129,14 +111,21 @@ fn sidebar_sessions_are_text_rows_with_dark_rail_monograms(cx: &mut TestAppConte
                     .is_none()
             );
             let bounds = window.find(id).bounds();
-            let subtitle = window
+            assert!(
+                window
+                    .try_find(gpui_kit::ElementId::Name(
+                        format!("sidebar-subtitle-{key}").into()
+                    ))
+                    .is_none()
+            );
+            let icon = window
                 .find(gpui_kit::ElementId::Name(
-                    format!("sidebar-subtitle-{key}").into(),
+                    format!("sidebar-icon-{key}").into(),
                 ))
                 .bounds();
-            assert_eq!(subtitle.left() - bounds.left(), px(12.0));
-            assert!(subtitle.top() > bounds.top() + px(8.0));
-            assert!(subtitle.bottom() <= bounds.bottom() - px(8.0));
+            assert_eq!(icon.size, gpui_kit::size(px(16.0), px(16.0)));
+            assert_eq!(icon.left() - bounds.left(), px(12.0));
+            assert_eq!(icon.center().y, bounds.center().y);
             let path = window.find(id).path().to_vec();
             assert!(
                 gpui_kit::base::test_support::texts(window)
@@ -168,7 +157,7 @@ fn sidebar_sessions_are_text_rows_with_dark_rail_monograms(cx: &mut TestAppConte
         });
         window.render_frame(cx);
         let rail = window.find("sidebar-rail").bounds();
-        for (idx, expected) in ["PC", "GC", "RR"].iter().enumerate() {
+        for (idx, key) in keys.iter().enumerate() {
             let id = gpui_kit::ElementId::Name(format!("rail-session-{idx}").into());
             let tile = window.find(id.clone());
             assert_eq!(tile.bounds().size, gpui_kit::size(px(36.0), px(36.0)));
@@ -180,13 +169,11 @@ fn sidebar_sessions_are_text_rows_with_dark_rail_monograms(cx: &mut TestAppConte
                     ))
                     .is_none()
             );
-            assert!(
-                gpui_kit::base::test_support::texts(window)
-                    .iter()
-                    .any(|text| {
-                        text.visible() && text.path().contains(&id) && text.text() == *expected
-                    })
-            );
+            let icon = window
+                .find(gpui_kit::ElementId::Name(format!("rail-icon-{key}").into()))
+                .bounds();
+            assert_eq!(icon.size, gpui_kit::size(px(16.0), px(16.0)));
+            assert_eq!(icon.center(), tile.bounds().center());
             let bounds = tile.bounds().scale(window.scale_factor());
             assert!(window.painted_quads().iter().any(|quad| {
                 quad.bounds == bounds
@@ -1341,7 +1328,7 @@ fn session_subtitles_use_cli_and_directory_not_message_previews() {
 }
 
 #[gpui_kit::test]
-fn every_sidebar_agent_paints_cli_and_directory_on_line_two(cx: &mut TestAppContext) {
+fn every_sidebar_agent_reveals_cli_and_directory_only_on_hover(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {
         for pinned in [false, true] {
@@ -1351,7 +1338,7 @@ fn every_sidebar_agent_paints_cli_and_directory_on_line_two(cx: &mut TestAppCont
                 (AgentKind::Antigravity, "agy · repo"),
                 (AgentKind::Pi, "pi · repo"),
                 (AgentKind::Cursor, "cur · repo"),
-                (AgentKind::Shell, "btop · repo"),
+                (AgentKind::Shell, "shl · repo"),
             ] {
                 let key = view.update(cx, |v, cx| {
                     v.sidebar_state.workspace_store = WorkspaceStore::new();
@@ -1379,9 +1366,15 @@ fn every_sidebar_agent_paints_cli_and_directory_on_line_two(cx: &mut TestAppCont
                 });
                 window.render_frame(cx);
                 let id = gpui_kit::ElementId::from(SharedString::from(format!(
-                    "sidebar-subtitle-{key}"
+                    "sidebar-hover-meta-{key}"
                 )));
+                assert!(window.try_find(id.clone()).is_none());
+                let row_id = if pinned { "sidebar-pin-0" } else { "session-0" };
+                let before = window.find(row_id).bounds();
+                window.simulate_mouse_move(before.center(), cx);
+                window.render_frame(cx);
                 assert!(window.find(id.clone()).visible());
+                assert_eq!(window.find(row_id).bounds().size, before.size);
                 let texts = gpui_kit::base::test_support::texts(window);
                 assert!(
                     texts
@@ -1389,6 +1382,9 @@ fn every_sidebar_agent_paints_cli_and_directory_on_line_two(cx: &mut TestAppCont
                         .any(|text| text.text() == expected && text.path().contains(&id)),
                     "{agent:?}, pinned={pinned}: {texts:?}"
                 );
+                window.simulate_mouse_move(gpui_kit::point(px(700.0), px(700.0)), cx);
+                window.render_frame(cx);
+                assert!(window.try_find(id).is_none());
             }
         }
     })
@@ -1919,4 +1915,82 @@ fn sidebar_focus_scroll_follows_keyboard_and_leaves_manual_scroll_free(cx: &mut 
         }
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_favicons_use_workspace_default_session_override_and_rail(cx: &mut TestAppContext) {
+    let dir =
+        std::env::temp_dir().join(format!("multibot-sidebar-favicons-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("red.png");
+    std::fs::write(&source, include_bytes!("test_fixtures/favicon-red.png")).unwrap();
+    let other = dir.join("blue.png");
+    std::fs::write(&other, include_bytes!("test_fixtures/favicon-blue.png")).unwrap();
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let key = view.update(cx, |v, cx| {
+            v.connection.sessions = sample_sessions();
+            v.sidebar_state.favicon_dir_override = Some(dir.join("cache"));
+            let key = v.session_key_for(&v.connection.sessions[0]);
+            v.apply_workspace_favicon_file(DEFAULT_WORKSPACE_ID, &source, cx)
+                .unwrap();
+            key
+        });
+        window.render_frame(cx);
+        let image_id = gpui_kit::ElementId::Name(format!("sidebar-favicon-{key}").into());
+        assert_eq!(
+            window.find(image_id.clone()).bounds().size,
+            gpui_kit::size(px(16.0), px(16.0))
+        );
+        let default_name = view
+            .read(cx)
+            .sidebar_state
+            .workspace_store
+            .resolve_session_favicon(&key)
+            .unwrap()
+            .to_string();
+        view.update(cx, |v, cx| {
+            v.apply_session_favicon_file(&key, &other, cx).unwrap()
+        });
+        assert_ne!(
+            view.read(cx)
+                .sidebar_state
+                .workspace_store
+                .resolve_session_favicon(&key),
+            Some(default_name.as_str())
+        );
+        window.render_frame(cx);
+        assert!(window.find(image_id.clone()).visible());
+        view.update(cx, |v, cx| {
+            v.set_sidebar_mode_synced(SidebarMode::Collapsed, cx)
+        });
+        window.render_frame(cx);
+        let rail_id = gpui_kit::ElementId::Name(format!("rail-favicon-{key}").into());
+        assert_eq!(
+            window.find(rail_id.clone()).bounds().size,
+            gpui_kit::size(px(16.0), px(16.0))
+        );
+        view.update(cx, |v, cx| {
+            v.clear_session_favicon(&key, cx);
+            assert_eq!(
+                v.sidebar_state
+                    .workspace_store
+                    .resolve_session_favicon(&key),
+                Some(default_name.as_str())
+            );
+            v.clear_workspace_favicon(DEFAULT_WORKSPACE_ID, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find(rail_id).is_none());
+        assert!(
+            window
+                .find(gpui_kit::ElementId::Name(format!("rail-icon-{key}").into()))
+                .visible()
+        );
+        view.update(cx, |v, cx| v.set_sidebar_mode_synced(SidebarMode::Open, cx));
+        window.render_frame(cx);
+        assert!(window.try_find(image_id).is_none());
+    })
+    .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
