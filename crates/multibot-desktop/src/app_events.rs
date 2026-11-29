@@ -56,14 +56,23 @@ impl MultibotView {
                 return;
             }
             ServerEvent::HelloAck { .. } => {
+                self.request_project_dirs();
                 self.rebind_browsers(host_label);
                 self.flush_outbox_for_host(host_label);
                 if matches_active_host && let Some(ref sel) = self.selection.selected_session {
                     self.request_daemon_commands(sel.agent, sel.cwd.clone());
                 }
             }
+            ServerEvent::ProjectDirs { directories } => {
+                self.connection
+                    .host_project_dirs
+                    .insert(host_label.into(), directories);
+                changed = self.active_modal == ActiveModal::Palette
+                    && self.palette_state.draft_project_picker;
+            }
             ServerEvent::Sessions { .. } => {
                 if self.selection.selected_session.is_none()
+                    && self.chat_state.draft_session.is_none()
                     && let Some(first) = self
                         .connection
                         .sessions
@@ -132,7 +141,8 @@ impl MultibotView {
                         .pending_spawn_host
                         .as_deref()
                         .is_none_or(|h| h == host_label))
-                    || self.selection.selected_session.is_none()
+                    || (self.selection.selected_session.is_none()
+                        && self.chat_state.draft_session.is_none())
                 {
                     self.selection.pending_spawn_open = false;
                     self.selection.pending_spawn_host = None;
@@ -144,12 +154,18 @@ impl MultibotView {
                 }
             }
             ev @ ServerEvent::History { .. } => {
+                if self.selection.selected_session.is_none() {
+                    return;
+                }
                 changed = self.apply_history_event(ev, is_older_page_hint);
                 if changed {
                     self.auto_backfill_history(cx);
                 }
             }
             ev @ ServerEvent::HistoryAppend { .. } => {
+                if self.selection.selected_session.is_none() {
+                    return;
+                }
                 let (vis, _) = self.apply_history_append_event(ev);
                 changed = vis;
             }

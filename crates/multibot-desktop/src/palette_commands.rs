@@ -25,6 +25,7 @@ impl MultibotView {
         self.active_modal = ActiveModal::Palette;
         self.palette_state.provider_picker = false;
         self.palette_state.permission_picker = false;
+        self.palette_state.draft_project_picker = false;
         self.palette_state.directory_picker = Some(SessionDirectoryPicker { agent, directories });
         self.palette_state.selected_index = 0;
         self.palette_state.scroll_handle.scroll_to_item(0);
@@ -68,6 +69,32 @@ impl MultibotView {
     ) {
         if let PaletteRow::Command { id, .. } = &row {
             multibot_core::crash::record_breadcrumb(&format!("palette:{}", id.split(':').next().unwrap_or("command")));
+        }
+        if self.palette_state.draft_project_picker {
+            if let PaletteRow::Command { id, .. } = row
+                && let Some((host, cwd)) =
+                    id.strip_prefix("pal-draft-project:").and_then(|choice| {
+                        serde_json::from_str::<(String, Option<String>)>(choice).ok()
+                    })
+                && let Some(draft) = &mut self.chat_state.draft_session
+            {
+                draft.host = host.clone();
+                draft.cwd = cwd;
+                draft.open_picker = None;
+                self.selection.selected_session_host = Some(host);
+                let agent = draft.agent;
+                let cwd = draft.cwd.clone();
+                self.request_daemon_commands(agent, cwd);
+                self.palette_state.draft_project_picker = false;
+                self.active_modal = ActiveModal::None;
+                if let Some(window) = window {
+                    self.inputs
+                        .prompt_input
+                        .update(cx, |input, cx| input.focus(window, cx));
+                }
+                cx.notify();
+            }
+            return;
         }
         if self.palette_state.permission_picker {
             if let PaletteRow::Command { id, .. } = row

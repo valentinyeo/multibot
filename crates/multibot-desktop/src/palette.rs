@@ -89,6 +89,7 @@ pub(crate) struct PaletteState {
     pub reminder_query_clock: Option<(String, i64)>,
     pub hibernate_wake_on_reply: bool,
     pub directory_picker: Option<SessionDirectoryPicker>,
+    pub draft_project_picker: bool,
     pub dissolve_workspace_id: Option<String>,
     pub provider_picker: bool,
     pub permission_picker: bool,
@@ -108,6 +109,7 @@ impl PaletteState {
     /// pickers) start their text on the lead line instead.
     fn leads_with_icon_column(&self) -> bool {
         self.mode == PaletteMode::Global
+            && !self.draft_project_picker
             && !self.provider_picker
             && self.directory_picker.is_none()
             && self.reminder_target.is_none()
@@ -126,6 +128,7 @@ impl MultibotView {
         self.active_modal = ActiveModal::Palette;
         self.palette_state.provider_picker = false;
         self.palette_state.permission_picker = false;
+        self.palette_state.draft_project_picker = false;
         self.palette_state.mode = PaletteMode::Global;
         self.palette_state.server_shells = false;
         self.palette_state.shell_kill_target = None;
@@ -141,6 +144,90 @@ impl MultibotView {
             state.focus(window, cx);
         });
         cx.notify();
+    }
+
+    pub(crate) fn request_project_dirs(&self) {
+        if self.connection.host_txs.is_empty() {
+            if let Some(tx) = &self.connection.daemon_tx {
+                let _ = tx.send(ClientRequest::ListProjectDirs);
+            }
+        } else {
+            for tx in self
+                .connection
+                .host_txs
+                .values()
+                .filter(|tx| !tx.is_closed())
+            {
+                let _ = tx.send(ClientRequest::ListProjectDirs);
+            }
+        }
+    }
+
+    pub(crate) fn open_draft_project_palette(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = &mut self.chat_state.draft_session {
+            draft.open_picker = None;
+        } else {
+            return;
+        }
+        self.request_project_dirs();
+        self.open_palette(window, cx);
+        self.palette_state.draft_project_picker = true;
+        self.inputs.palette_input.update(cx, |input, cx| {
+            input.set_placeholder("Choose project or server…", window, cx);
+        });
+    }
+
+    fn draft_project_choices(&self) -> Vec<(String, Option<String>)> {
+        let mut hosts: Vec<_> = self
+            .connection
+            .host_txs
+            .iter()
+            .filter(|(_, tx)| !tx.is_closed())
+            .map(|(host, _)| host.clone())
+            .collect();
+        if hosts.is_empty()
+            && self.connection.host_txs.is_empty()
+            && self
+                .connection
+                .daemon_tx
+                .as_ref()
+                .is_some_and(|tx| !tx.is_closed())
+        {
+            hosts.push(self.current_host_label().to_string());
+        }
+        hosts.sort();
+        let inputs = self.session_inputs();
+        let mut choices = Vec::new();
+        for host in hosts {
+            choices.push((host.clone(), None));
+            let mut directories: Vec<_> = self
+                .connection
+                .host_project_dirs
+                .get(&host)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .chain(
+                    inputs
+                        .iter()
+                        .filter(|input| input.host == host)
+                        .filter_map(|input| input.summary.cwd.clone()),
+                )
+                .filter(|path| !path.trim().is_empty() && path != ".")
+                .collect();
+            directories.sort();
+            directories.dedup();
+            choices.extend(
+                directories
+                    .into_iter()
+                    .map(|path| (host.clone(), Some(path))),
+            );
+        }
+        choices
     }
 
     pub(crate) fn open_workspace_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -186,6 +273,7 @@ impl MultibotView {
         #[cfg(windows)]
         self.hide_browser_pane();
         self.active_modal = ActiveModal::Palette;
+        self.palette_state.draft_project_picker = false;
         self.palette_state.provider_picker = false;
         self.palette_state.permission_picker = false;
         self.palette_state.reminder_target = None;
@@ -282,6 +370,44 @@ impl MultibotView {
     }
 
     pub(crate) fn build_palette_rows(&self, query: &str, now_ms: i64) -> Vec<PaletteRow> {
+        if self.palette_state.draft_project_picker {
+            let query = query.trim().to_lowercase();
+            return self
+                .draft_project_choices()
+                .into_iter()
+                .filter_map(|(host, cwd)| {
+                    let label = cwd
+                        .as_deref()
+                        .map(|path| {
+                            path.rsplit(['/', '\\'])
+                                .find(|part| !part.is_empty())
+                                .unwrap_or(path)
+                        })
+                        .unwrap_or("No project")
+                        .to_string();
+                    let id = format!(
+                        "pal-draft-project:{}",
+                        serde_json::to_string(&(&host, &cwd)).unwrap()
+                    );
+                    let detail = match cwd {
+                        Some(path) => format!("{host} · {path}"),
+                        None => host,
+                    };
+                    if !format!("{label} {detail}").to_lowercase().contains(&query) {
+                        return None;
+                    }
+                    Some(PaletteRow::Command {
+                        id,
+                        label,
+                        chord: detail,
+                        category: PaletteCategory::Sessions,
+                        destructive: false,
+                        match_rank: 0,
+                        frecency: 0,
+                    })
+                })
+                .collect();
+        }
         if self.palette_state.provider_picker {
             return self.provider_picker_rows(query);
         }
@@ -562,6 +688,7 @@ impl MultibotView {
         {
             self.palette_state.provider_picker = false;
             self.palette_state.permission_picker = false;
+            self.palette_state.draft_project_picker = false;
             self.palette_state.mode = PaletteMode::Global;
             self.palette_state.server_shells = false;
             self.palette_state.shell_kill_target = None;
@@ -631,6 +758,7 @@ impl MultibotView {
                     return;
                 }
                 self.active_modal = ActiveModal::None;
+                self.palette_state.draft_project_picker = false;
                 self.palette_state.mode = PaletteMode::Global;
                 self.palette_state.reminder_target = None;
                 self.palette_state.directory_picker = None;
@@ -874,6 +1002,9 @@ impl MultibotView {
                                         .justify_between()
                                         .items_center()
                                         .gap_2()
+                                        .when(self.palette_state.draft_project_picker, |el| {
+                                            el.flex_col().items_start().gap_1()
+                                        })
                                         .child(
                                             h_flex()
                                                 .flex_1()
@@ -906,10 +1037,15 @@ impl MultibotView {
                                         .when(!chord_owned.is_empty(), |el| {
                                             el.child(
                                                 div()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded(RADIUS_CHIP)
-                                                    .bg(theme::bg_hover())
+                                                    .when(
+                                                        !self.palette_state.draft_project_picker,
+                                                        |el| {
+                                                            el.px_2()
+                                                                .py_0p5()
+                                                                .rounded(RADIUS_CHIP)
+                                                                .bg(theme::bg_hover())
+                                                        },
+                                                    )
                                                     .text_xs()
                                                     .text_color(theme::text_muted())
                                                     .child(chord_owned),
@@ -1037,6 +1173,8 @@ impl MultibotView {
                 ),
                 "Enter · Esc",
             )
+        } else if self.palette_state.draft_project_picker {
+            ("Choose project or server…".into(), "Up/Down · Enter · Esc")
         } else if let Some(picker) = &self.palette_state.directory_picker {
             (
                 format!("New {} session directory", picker.agent.label()),
@@ -1076,6 +1214,7 @@ impl MultibotView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.active_modal = ActiveModal::None;
+                    this.palette_state.draft_project_picker = false;
                     this.palette_state.mode = PaletteMode::Global;
                     this.palette_state.reminder_target = None;
                     this.palette_state.directory_picker = None;
@@ -1100,6 +1239,7 @@ impl MultibotView {
                             cx.notify();
                             return;
                         }
+                        this.palette_state.draft_project_picker = false;
                         this.palette_state.mode = PaletteMode::Global;
                         this.palette_state.reminder_target = None;
                         this.palette_state.directory_picker = None;
@@ -1169,6 +1309,7 @@ impl MultibotView {
                             cx.notify();
                             return;
                         }
+                        this.palette_state.draft_project_picker = false;
                         this.palette_state.mode = PaletteMode::Global;
                         this.palette_state.reminder_target = None;
                         this.palette_state.directory_picker = None;

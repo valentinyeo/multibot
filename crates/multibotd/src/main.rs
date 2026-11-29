@@ -4,6 +4,7 @@ mod commands;
 mod continuity;
 mod crash;
 mod process;
+mod project_dirs;
 mod providers;
 mod search;
 mod server_workspaces;
@@ -189,6 +190,14 @@ async fn async_main(
                     nonce,
                     server_time_ms: now_ms(),
                 });
+            }
+            ClientRequest::ListProjectDirs => {
+                let home = home.clone();
+                let tx = out_tx.clone();
+                let _ = disk_tx.send(Box::new(move || {
+                    let directories = project_dirs::list_project_dirs(&home);
+                    let _ = tx.send(ServerEvent::ProjectDirs { directories });
+                }));
             }
             ClientRequest::ListSessions { limit, .. }
             | ClientRequest::ListLifecycleSessions { limit } => {

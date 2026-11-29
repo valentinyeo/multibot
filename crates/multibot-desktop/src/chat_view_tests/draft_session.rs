@@ -1,5 +1,6 @@
 use super::*;
 use multibot_core::SidebarMode;
+use multibot_proto::ServerEvent;
 
 fn seed_draft_sessions(v: &mut MultibotView, agent: AgentKind) {
     v.connection.sessions = vec![
@@ -194,17 +195,19 @@ fn draft_session_pickers_and_options_are_sent_atomically(cx: &mut TestAppContext
         window.render_frame(cx);
         window.click("draft-project-pill", cx);
         window.render_frame(cx);
-        window.click("draft-project-none", cx);
+        window.press("enter", cx);
         window.render_frame(cx);
         assert_eq!(
             view.read(cx).chat_state.draft_session.as_ref().unwrap().cwd,
             None
         );
         assert_draft_subtitle(window, "cdx · No project");
-        assert!(rx.try_recv().is_err());
+        assert_no_spawn(&mut rx);
         window.click("draft-project-pill", cx);
         window.render_frame(cx);
-        window.click("draft-project-option-0", cx);
+        window.input("/projects/b", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
         window.render_frame(cx);
         assert_eq!(
             view.read(cx)
@@ -224,7 +227,7 @@ fn draft_session_pickers_and_options_are_sent_atomically(cx: &mut TestAppContext
                 .focus_handle(cx)
                 .is_focused(window)
         );
-        assert!(rx.try_recv().is_err());
+        assert_no_spawn(&mut rx);
         assert_draft_subtitle(window, "cdx · b");
         window.input("Build it", cx);
         window.press("enter", cx);
@@ -336,7 +339,7 @@ fn draft_session_no_project_resolves_shared_parent_and_inbox_discards(cx: &mut T
         );
         window.click("draft-project-pill", cx);
         window.render_frame(cx);
-        window.click("draft-project-none", cx);
+        window.press("enter", cx);
         window.render_frame(cx);
         let v = view.read(cx);
         assert_eq!(
@@ -499,6 +502,150 @@ fn draft_session_sidebar_returns_to_top_in_both_modes(cx: &mut TestAppContext) {
             assert!(window.try_find(draft_id).is_none());
             assert_no_spawn(&mut rx);
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_session_background_events_never_hijack_draft(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| seed_draft_sessions(v, AgentKind::Codex));
+        window.render_frame(cx);
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            let session = v.connection.sessions[0].clone();
+            let host = v.current_host_label().to_string();
+            for event in [
+                ServerEvent::Sessions {
+                    sessions: v.connection.sessions.clone(),
+                },
+                serde_json::from_value(serde_json::json!({
+                    "event": "history", "session_id": session.id,
+                    "messages": [{"id":"other", "role":"user", "text":"Unrelated"}]
+                }))
+                .unwrap(),
+                serde_json::from_value(serde_json::json!({
+                    "event": "history_append", "session_id": session.id,
+                    "messages": [{"id":"other", "role":"user", "text":"Unrelated"}]
+                }))
+                .unwrap(),
+                ServerEvent::SessionSpawned {
+                    session: session.clone(),
+                },
+            ] {
+                v.handle_daemon_server_event_with_hint(&host, event, false, cx);
+                assert!(v.chat_state.draft_session.is_some());
+                assert!(v.selection.selected_session.is_none());
+                assert!(v.history.messages.is_empty());
+                assert!(
+                    v.inputs
+                        .prompt_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                );
+            }
+            // The draft's own submitted spawn must still open normally.
+            v.selection.pending_spawn_open = true;
+            v.selection.pending_spawn_host = Some(host.clone());
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                ServerEvent::SessionSpawned { session },
+                false,
+                cx,
+            );
+            assert!(v.chat_state.draft_session.is_none());
+            assert!(v.selection.selected_session.is_some());
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_session_project_palette_searches_all_hosts_and_routes_spawn(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.connected_host = Some("vps-a".into());
+            v.connection.host_txs.insert("vps-a".into(), tx_a);
+            v.connection.host_txs.insert("vps-b".into(), tx_b);
+            // Include session-only folders without hiding never-used repos.
+            v.connection.host_sessions = vec![("vps-b".into(), SessionSummary {
+                cwd: Some("/repos/session-only".into()), ..Default::default()
+            })];
+            for (host, directories) in [
+                ("vps-a", vec!["/repos/unused-a".into()]),
+                ("vps-b", vec!["/repos/unused-b".into(), "/repos/unused-b".into()]),
+            ] {
+                v.handle_daemon_server_event_with_hint(host, ServerEvent::ProjectDirs { directories }, false, cx);
+            }
+        });
+        window.render_frame(cx);
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.click("draft-project-pill", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        assert!(window.try_find("draft-project-menu").is_none());
+        assert!(matches!(rx_a.try_recv(), Ok(ClientRequest::ListProjectDirs)));
+        assert!(matches!(rx_b.try_recv(), Ok(ClientRequest::ListProjectDirs)));
+        let rows = view.read(cx).build_palette_rows("", now_unix_ms());
+        assert_eq!(rows.len(), 5);
+        assert_eq!(view.read(cx).build_palette_rows("vps-b", now_unix_ms()).len(), 3);
+        assert_eq!(view.read(cx).build_palette_rows("unused-b", now_unix_ms()).len(), 1);
+        window.input("unused-b", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        let draft = v.chat_state.draft_session.as_ref().unwrap();
+        assert_eq!(draft.host, "vps-b");
+        assert_eq!(draft.cwd.as_deref(), Some("/repos/unused-b"));
+        assert_eq!(v.active_modal, ActiveModal::None);
+        assert!(v.inputs.prompt_input.read(cx).focus_handle(cx).is_focused(window));
+        assert!(matches!(rx_b.try_recv(), Ok(ClientRequest::ListCommands { cwd: Some(cwd), .. }) if cwd == "/repos/unused-b"));
+        window.input("Build it", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(matches!(rx_b.try_recv(), Ok(ClientRequest::SpawnSession { cwd, initial_prompt: Some(prompt), .. }) if cwd == "/repos/unused-b" && prompt == "Build it"));
+        assert_no_spawn(&mut rx_a);
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_session_project_palette_escape_preserves_draft_and_focus(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| v.connection.daemon_tx = Some(tx));
+        window.render_frame(cx);
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.input("Keep this draft", cx);
+        window.click("draft-project-pill", cx);
+        window.render_frame(cx);
+        window.input("not found", cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.active_modal, ActiveModal::None);
+        assert!(v.chat_state.draft_session.is_some());
+        assert!(v.selection.selected_session.is_none());
+        assert_eq!(
+            v.inputs.prompt_input.read(cx).value().as_str(),
+            "Keep this draft"
+        );
+        assert!(
+            v.inputs
+                .prompt_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
     })
     .unwrap();
 }
