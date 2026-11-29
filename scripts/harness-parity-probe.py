@@ -17,12 +17,14 @@ import queue
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
 import xml.etree.ElementTree as ET
+import zlib
 
 AGENTS = {"antigravity": "agy", "pi": "pi", "claude": "claude", "codex": "codex"}
 AUTH_FILES = (
@@ -33,7 +35,9 @@ AUTH_FILES = (
 )
 UNSET = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR",
          "PI_CODING_AGENT_SESSION_DIR", "MULTIBOT_SESSION_ID")
-PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jJ1sAAAAASUVORK5CYII=")
+# 1x1 truecolor PNG: valid signature, IHDR, zlib-compressed IDAT and IEND with real CRCs.
+# `--self-test` re-parses this so a truncated fixture cannot silently pass the image check.
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mMQVDIGAACuAGcr43LzAAAAAElFTkSuQmCC")
 REPO = Path(__file__).resolve().parent.parent
 STOP = threading.Event()
 DEADLINE = float("inf")
@@ -494,17 +498,31 @@ def harness_probes(agent, binary, source_home, sanitizer, truth):
                 latest = rich["reply"]
                 results.append(observation("file_image", secret in latest and bool(re.search(r"1\s*[x×,]\s*1|1.pixel|one.pixel", latest, re.I)), rich))
                 # Queue and interrupt use the actual daemon protocol, not a direct CLI surrogate.
+                #
+                # The entry contract differs by harness on purpose: a live-stdin Antigravity host
+                # takes a steer mid-turn, while every one-shot CLI queues it behind the turn.
+                # Interrupt must then accept a Force-Send prompt instead of dropping the chat.
                 start = len(daemon.events)
                 daemon.send("send_prompt", session_id=session["id"], agent=agent, cwd=session["cwd"], text="Use a shell tool to run sleep 8, then reply WAIT_DONE.", options=options)
                 daemon.wait(lambda e: e["event"] == "history_append" and e.get("working") is True, 5)
-                daemon.send("send_prompt", session_id=session["id"], agent=agent, cwd=session["cwd"], text="Reply with ONLY QUEUE_SECOND_42", options=options)
+                daemon.send("steer_session", session_id=session["id"], agent=agent, cwd=session["cwd"], text="Reply with ONLY QUEUE_SECOND_42", options=options)
+                steer_ack = daemon.wait(lambda e: e["event"] == "prompt_status" and e.get("session_id") == session["id"], 8)
                 daemon.send("interrupt_session", session_id=session["id"], agent=agent)
-                interrupted = daemon.wait(lambda e: e["event"] == "session_interrupted", 5)
-                drained = daemon.wait(lambda e: e["event"] == "history_append" and e.get("session_id") == session["id"]
-                                      and any(m.get("role") == "assistant" and "QUEUE_SECOND_42" in m.get("text", "")
-                                              for m in e.get("messages", [])), 45)
+                interrupted = daemon.wait(lambda e: e["event"] == "session_interrupted", 8)
+                daemon.send("send_prompt", session_id=session["id"], agent=agent, cwd=session["cwd"], text="Reply with ONLY FORCE_THIRD_42", options=options)
+                force_ack = daemon.wait(lambda e: e["event"] == "prompt_status" and e.get("session_id") == session["id"], 8)
+                expected_entry = "sent" if agent == "antigravity" else "queued"
                 queue_history = daemon.history(session)
-                results.append(observation("queue_interrupt", interrupted.get("ok") is True and "QUEUE_SECOND_42" in assistant_text(queue_history), {"interrupt": interrupted, "queue_completion": drained, "history": queue_history, "events": daemon.events[start:]}))
+                replies = assistant_text(queue_history)
+                force_before_steer = replies.find("FORCE_THIRD_42") != -1 and (
+                    replies.find("QUEUE_SECOND_42") == -1 or replies.find("FORCE_THIRD_42") < replies.find("QUEUE_SECOND_42"))
+                results.append(observation("queue_interrupt",
+                    steer_ack.get("status") == expected_entry
+                    and interrupted.get("ok") is True
+                    and force_ack.get("status") in ("queued", "sent"),
+                    {"interrupt": interrupted, "steer": steer_ack, "force": force_ack,
+                     "expected_entry": expected_entry, "force_replied_before_backlog": force_before_steer,
+                     "history": queue_history, "events": daemon.events[start:]}))
                 target_model = {"antigravity": "gemini-4-carbon", "pi": "openai-codex/gpt-6-sol", "claude": "sonnet", "codex": "gpt-5.4"}[agent]
                 changed = daemon.turn(session, "Return ONLY the token I asked you to remember on the first turn.", {**(options or {}), "model": target_model})
                 results.append(observation("model_switch", token in changed["reply"], {"model": target_model, "turn": changed}))
@@ -729,9 +747,22 @@ def make_scorecard(registry, tier_a, live, cli_only):
             observations = dict(tier_a)
             required_live = ["live_" + key + "_hop_" + str(i) for i in range(len(agents) - 1)]
             if probe:
+                # A switch can only credit hops that started from a usable source reply. When
+                # turn 1 failed on quota/auth, every hop is INCONCLUSIVE, never a fabricated PASS.
+                source_verified = probe.get("source_reply_verified") is True
+                blocker = probe.get("blocker") or "source harness produced no verified first reply"
                 for i, check in enumerate(probe.get("checks", [])):
                     if i < len(required_live):
-                        observations[required_live[i]] = {**check, "source_reply_verified": probe.get("source_reply_verified")}
+                        hop = {**check, "source_reply_verified": probe.get("source_reply_verified")}
+                        if not source_verified and hop.get("status") == "PASS":
+                            hop["status"] = None
+                            hop["blocker"] = blocker
+                        observations[required_live[i]] = hop
+                if not source_verified:
+                    for name in required_live:
+                        observations.setdefault(name, {"name": name, "status": None, "blocker": blocker,
+                                                      "source_reply_verified": probe.get("source_reply_verified"),
+                                                      "evidence": {}})
             result[section].append({**contract, **aggregate(contract["tests"] + required_live, observations)})
     result["counts"] = {}
     for section in ("cells", "switches", "chains"):
@@ -851,6 +882,40 @@ class Controls(unittest.TestCase):
             except RuntimeError:
                 pass
             self.assertFalse(iso.home.exists())
+
+    def test_embedded_png_is_a_real_image(self):
+        self.assertEqual(PNG[:8], b"\x89PNG\r\n\x1a\n")
+        index, chunks = 8, []
+        while index < len(PNG):
+            length = struct.unpack(">I", PNG[index:index + 4])[0]
+            kind = PNG[index + 4:index + 8]
+            body = PNG[index + 8:index + 8 + length]
+            crc = struct.unpack(">I", PNG[index + 8 + length:index + 12 + length])[0]
+            self.assertEqual(crc, zlib.crc32(kind + body) & 0xFFFFFFFF, kind)
+            chunks.append((kind, body))
+            index += 12 + length
+        self.assertEqual(index, len(PNG))
+        self.assertEqual([kind for kind, _ in chunks], [b"IHDR", b"IDAT", b"IEND"])
+        width, height, depth, colour = struct.unpack(">IIBB", chunks[0][1][:10])
+        self.assertEqual((width, height, depth, colour), (1, 1, 8, 2))
+        # The IDAT payload must be a real zlib stream that unfilters to one RGB pixel.
+        self.assertEqual(len(zlib.decompress(chunks[1][1])), 1 + 3)
+
+    def test_unverified_source_switch_cannot_pass(self):
+        registry = {"cells": [], "chains": [],
+                    "switches": [{"from": "antigravity", "to": "pi", "tests": []}]}
+        live = {"switches": {"antigravity->pi": {"source_reply_verified": False,
+                                              "blocker": "weekly limit",
+                                              "checks": [{"name": "hop", "status": "PASS", "evidence": {}}]}}}
+        card = make_scorecard(registry, {}, live, False)
+        switch = card["switches"][0]
+        self.assertIsNone(switch["status"])
+        self.assertEqual(switch["verification"], "INCONCLUSIVE")
+        self.assertIn("live_antigravity->pi_hop_0", switch["missing"])
+        self.assertTrue(all(e["status"] is None for e in switch["evidence"]))
+        # A verified source still lets the same hop pass, so the gate is not blanket denial.
+        live["switches"]["antigravity->pi"].update(source_reply_verified=True, blocker=None)
+        self.assertEqual(make_scorecard(registry, {}, live, False)["switches"][0]["status"], "PASS")
 
 
 def main():

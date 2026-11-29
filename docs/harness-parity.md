@@ -16,6 +16,10 @@ negative controls. No live CLI or LLM is invoked by these new checks.
   headless composer, attachments and switch state.
 - Known failures retain their assertions under `#[ignore = "BUG: ..."]`.
   Passing subcontracts stay active even when another part of their cell fails.
+- Two contracts are intentionally shipped as product behaviour, not bugs:
+  a busy Antigravity host with a live stdin takes frames immediately, and an
+  interrupted chat accepts a Force-Send ahead of its backlog while a plain steer
+  appends to the back. Both run actively.
 - The registry checks cardinality, uniqueness and test declarations. Negative
   controls remove and duplicate each contract type and invent a missing test.
 
@@ -75,7 +79,9 @@ makes it BUG, even if unrelated observations are unavailable. UPSTREAM_CEILING
 requires real binary evidence of a capability limit. Account quotas, expired
 credentials, timeouts and missing test results cannot establish that ceiling.
 They remain explicit missing evidence (`status: null`, `verification:
-INCONCLUSIVE`) and make the full runner exit 2. `--cli-only` exits 0 after
+INCONCLUSIVE`) and make the full runner exit 2. A switch or chain is additionally
+INCONCLUSIVE when the source harness never produced a verified first reply: a
+switch that started from a blocked host proves nothing about the switch itself. `--cli-only` exits 0 after
 recording ground truth; it does not claim live conformance.
 
 This deliberate incomplete state is preferable to inventing one of the three

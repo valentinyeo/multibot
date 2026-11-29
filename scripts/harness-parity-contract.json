@@ -45,6 +45,7 @@
       "axis": "permissions",
       "tests": [
         "parity_permission_flags",
+        "parity_antigravity_permission_flags",
         "parity_antigravity_ui_permissions"
       ]
     },
@@ -111,6 +112,7 @@
       "axis": "permissions",
       "tests": [
         "parity_permission_flags",
+        "parity_pi_permission_flags",
         "parity_pi_ui_permissions"
       ]
     },
@@ -177,8 +179,9 @@
       "axis": "permissions",
       "tests": [
         "parity_permission_flags",
-        "parity_claude_ui_permissions",
-        "parity_claude_ask_permission_contract"
+        "parity_claude_permission_flags",
+        "parity_claude_ask_permission_contract",
+        "parity_claude_ui_permissions"
       ]
     },
     {
@@ -244,6 +247,7 @@
       "axis": "permissions",
       "tests": [
         "parity_permission_flags",
+        "parity_codex_permission_flags",
         "parity_codex_ui_permissions"
       ]
     },
