@@ -398,7 +398,7 @@ fn antigravity_composer_chips_and_palette_forward_options(cx: &mut TestAppContex
         assert!(window.find("pal-cmd-permission-mode").visible());
         window.press("enter", cx);
         window.render_frame(cx);
-        assert!(view.read(cx).palette_state.permission_picker);
+        assert!(matches!(view.read(cx).palette_state.mode, crate::palette::PaletteMode::PermissionPicker));
         window.click("pal-permission-ask", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).active_composer_options().permission, Some(PermissionLevel::Ask));

@@ -23,10 +23,9 @@ impl MultibotView {
             return;
         }
         self.active_modal = ActiveModal::Palette;
-        self.palette_state.provider_picker = false;
-        self.palette_state.permission_picker = false;
-        self.palette_state.draft_project_picker = false;
-        self.palette_state.directory_picker = Some(SessionDirectoryPicker { agent, directories });
+
+        self.palette_state.mode =
+            PaletteMode::DirectoryPicker(SessionDirectoryPicker { agent, directories });
         self.palette_state.selected_index = 0;
         self.palette_state.scroll_handle.scroll_to_item(0);
         if let Some(window) = window {
@@ -68,66 +67,244 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         if let PaletteRow::Command { id, .. } = &row {
-            multibot_core::crash::record_breadcrumb(&format!("palette:{}", id.split(':').next().unwrap_or("command")));
+            multibot_core::crash::record_breadcrumb(&format!(
+                "palette:{}",
+                id.split(':').next().unwrap_or("command")
+            ));
         }
-        if self.palette_state.draft_project_picker {
-            if let PaletteRow::Command { id, .. } = row
-                && let Some((host, cwd)) =
-                    id.strip_prefix("pal-draft-project:").and_then(|choice| {
-                        serde_json::from_str::<(String, Option<String>)>(choice).ok()
-                    })
-                && let Some(draft) = &mut self.chat_state.draft_session
-            {
-                draft.host = host.clone();
-                draft.cwd = cwd;
-                draft.open_picker = None;
-                self.selection.selected_session_host = Some(host);
-                let agent = draft.agent;
-                let cwd = draft.cwd.clone();
-                self.request_daemon_commands(agent, cwd);
-                self.palette_state.draft_project_picker = false;
-                self.active_modal = ActiveModal::None;
-                if let Some(window) = window {
-                    self.inputs
-                        .prompt_input
-                        .update(cx, |input, cx| input.focus(window, cx));
+        let mode = self.palette_state.mode.clone();
+        self.palette_state.reset();
+        match mode {
+            PaletteMode::DraftProjectPicker => {
+                self.close_palette();
+                if let PaletteRow::Command { id, .. } = row
+                    && let Some((host, cwd)) =
+                        id.strip_prefix("pal-draft-project:").and_then(|choice| {
+                            serde_json::from_str::<(String, Option<String>)>(choice).ok()
+                        })
+                    && let Some(draft) = &mut self.chat_state.draft_session
+                {
+                    draft.host = host.clone();
+                    draft.cwd = cwd;
+                    draft.open_picker = None;
+                    self.selection.selected_session_host = Some(host);
+                    let agent = draft.agent;
+                    let cwd = draft.cwd.clone();
+                    self.request_daemon_commands(agent, cwd);
+
+                    if let Some(window) = window {
+                        self.inputs
+                            .prompt_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    }
+                    cx.notify();
                 }
                 cx.notify();
+                return;
             }
-            return;
-        }
-        if self.palette_state.permission_picker {
-            if let PaletteRow::Command { id, .. } = row
-                && let Some((_, label, permission, _)) = PERMISSION_CHOICES
-                    .iter()
-                    .find(|(choice, _, _, _)| *choice == id)
-            {
-                self.update_composer_options(|options| options.permission = *permission, cx);
-                self.notice = Some(format!(
-                    "Permission mode: {label}. Applies on the next turn."
-                ));
+            PaletteMode::PermissionPicker => {
+                self.close_palette();
+                if let PaletteRow::Command { id, .. } = row
+                    && let Some((_, label, permission, _)) = PERMISSION_CHOICES
+                        .iter()
+                        .find(|(choice, _, _, _)| *choice == id)
+                {
+                    self.update_composer_options(|options| options.permission = *permission, cx);
+                    self.notice = Some(format!(
+                        "Permission mode: {label}. Applies on the next turn."
+                    ));
+                }
+
+                cx.notify();
+                return;
             }
-            self.palette_state.permission_picker = false;
-            self.active_modal = ActiveModal::None;
-            cx.notify();
-            return;
+            PaletteMode::ProviderPicker => {
+                self.close_palette();
+                if let PaletteRow::Command { id, .. } = row {
+                    if let Some(index) = id
+                        .strip_prefix("pal-provider-")
+                        .and_then(|i| i.parse::<usize>().ok())
+                    {
+                        let choices = self.provider_choices();
+                        if let Some(choice) = choices.get(index) {
+                            self.request_harness_switch(choice.clone(), cx);
+                        }
+                    }
+                }
+
+                cx.notify();
+                return;
+            }
+            PaletteMode::ShellKillConfirm { target: key } => {
+                if matches!(row, PaletteRow::Command { ref id, .. } if id == "pal-shell-kill-confirm")
+                {
+                    self.dissolve_session_key_confirmed(&key, cx);
+                }
+                self.palette_state.mode = PaletteMode::ServerShells;
+                self.palette_state.selected_index = 0;
+                if let Some(window) = window {
+                    self.inputs
+                        .palette_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                cx.notify();
+                return;
+            }
+            PaletteMode::ServerShells => {
+                if let PaletteRow::Session {
+                    ref session_key, ..
+                } = row
+                {
+                    let key = session_key.clone();
+                    if self.reactivate_session_key(&key, cx) {
+                        self.open_session_key_with_tracking(&key, false, cx);
+                    }
+                }
+                self.close_palette();
+                cx.notify();
+                return;
+            }
+            PaletteMode::DissolveWorkspace { workspace_id: id } => {
+                self.close_palette();
+                if matches!(row, PaletteRow::Command { ref id, .. } if id == "workspace.dissolve.confirm")
+                {
+                    self.dissolve_workspace(&id, cx);
+                }
+                cx.notify();
+                return;
+            }
+            PaletteMode::DirectoryPicker(picker) => {
+                self.close_palette();
+                if let PaletteRow::Command { id, .. } = row
+                    && let Some(idx) = id
+                        .strip_prefix("pal-spawn-directory-")
+                        .and_then(|s| s.parse::<usize>().ok())
+                    && let Some(cwd) = picker.directories.get(idx)
+                {
+                    self.spawn_new_session(picker.agent, cwd.clone(), None, None, cx);
+                }
+                return;
+            }
+            PaletteMode::Reminder {
+                target,
+                wake_on_reply,
+                query_clock,
+            } => {
+                let PaletteRow::Command { id, .. } = row else {
+                    self.palette_state.mode = PaletteMode::Reminder {
+                        target,
+                        wake_on_reply,
+                        query_clock,
+                    };
+                    return;
+                };
+                let at = if let Some(timestamp) = id.strip_prefix("pal-reminder-custom:") {
+                    let Ok(timestamp) = timestamp.parse::<i64>() else {
+                        self.palette_state.mode = PaletteMode::Reminder {
+                            target,
+                            wake_on_reply,
+                            query_clock,
+                        };
+                        return;
+                    };
+                    Some(timestamp)
+                } else if id == "pal-reminder-4" {
+                    None
+                } else {
+                    let resolved = HIBERNATE_PRESETS
+                        .iter()
+                        .find(|(preset_id, _)| *preset_id == id)
+                        .and_then(|(_, query)| {
+                            let now = chrono::DateTime::from_timestamp_millis(now_ms)?
+                                .with_timezone(&chrono::Local);
+                            parse_hibernate_query(query, now)
+                        });
+                    let Some(resolved) = resolved else {
+                        self.notice = Some("That time is unavailable; choose another time".into());
+                        self.palette_state.mode = PaletteMode::Reminder {
+                            target,
+                            wake_on_reply,
+                            query_clock,
+                        };
+                        cx.notify();
+                        return;
+                    };
+                    Some(resolved.timestamp_ms)
+                };
+                match target {
+                    ReminderTarget::Session(key) => {
+                        let query = self.inputs.palette_input.read(cx).value().to_string();
+                        let note = if id.starts_with("pal-reminder-custom:") {
+                            None
+                        } else {
+                            Some(query.as_str())
+                        };
+                        if let Some(session) = self.find_session_by_key(&key) {
+                            if session.archived {
+                                self.reactivate_session_key(&key, cx);
+                            }
+                            let advance = at.is_some()
+                                && self.main_surface == MainSurface::Chat
+                                && self
+                                    .selection
+                                    .selected_session
+                                    .as_ref()
+                                    .is_some_and(|s| self.session_key_for(s) == key);
+                            let next = advance
+                                .then(|| {
+                                    self.sidebar_neighbor_after_removal(
+                                        &key,
+                                        ReorderDirection::Down,
+                                    )
+                                })
+                                .flatten();
+                            self.sidebar_state.workspace_store.hibernate_session(
+                                &key,
+                                &session,
+                                at,
+                                note,
+                                wake_on_reply,
+                            );
+                            if advance {
+                                if let Some((host, session)) =
+                                    next.and_then(|key| self.host_for_session_key(&key))
+                                {
+                                    self.select_session_on_host(host, session, cx);
+                                } else {
+                                    self.clear_active_session_view(cx);
+                                }
+                            }
+                            self.cleanup_unmounted_surface_state();
+                        }
+                    }
+                    ReminderTarget::Workspace(id) => {
+                        self.close_palette();
+                        self.set_workspace_snooze(&id, at, cx);
+                        return;
+                    }
+                }
+                self.close_palette();
+                self.persist_workspace_store_if_enabled();
+                self.sync_workspace_to_shared(cx);
+                cx.notify();
+                return;
+            }
+
+            PaletteMode::Global | PaletteMode::Workspaces | PaletteMode::TabContext { .. } => {
+                self.palette_state.mode = mode;
+            }
         }
         if matches!(row, PaletteRow::Command { ref id, .. } if id == "pal-cmd-permission-mode") {
-            if self
-                .selection
-                .selected_session
-                .as_ref()
-                .is_some_and(|s| {
-                    !matches!(
-                        s.agent,
-                        AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity
-                    )
-                })
-            {
+            if self.selection.selected_session.as_ref().is_some_and(|s| {
+                !matches!(
+                    s.agent,
+                    AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity
+                )
+            }) {
                 self.notice = Some(
                     "Permission overrides are supported by Claude, Codex, and Antigravity.".into(),
                 );
-                self.active_modal = ActiveModal::None;
+                self.close_palette();
                 cx.notify();
                 return;
             }
@@ -135,44 +312,15 @@ impl MultibotView {
             if let Some(window) = window {
                 self.open_palette(window, cx);
             }
-            self.palette_state.permission_picker = true;
+            self.palette_state.mode = crate::palette::PaletteMode::PermissionPicker;
             self.palette_state.selected_index = 0;
             self.palette_state.scroll_handle.scroll_to_item(0);
             self.active_modal = ActiveModal::Palette;
             cx.notify();
             return;
         }
-        if self.palette_state.provider_picker {
-            if let PaletteRow::Command { id, .. } = row {
-                if let Some(index) = id
-                    .strip_prefix("pal-provider-")
-                    .and_then(|i| i.parse::<usize>().ok())
-                {
-                    let choices = self.provider_choices();
-                    if let Some(choice) = choices.get(index) {
-                        self.request_harness_switch(choice.clone(), cx);
-                    }
-                }
-            }
-            self.palette_state.provider_picker = false;
-            self.active_modal = ActiveModal::None;
-            return;
-        }
-        if let Some(key) = self.palette_state.shell_kill_target.take() {
-            if matches!(row, PaletteRow::Command { ref id, .. } if id == "pal-shell-kill-confirm") {
-                self.dissolve_session_key_confirmed(&key, cx);
-            }
-            self.palette_state.selected_index = 0;
-            if let Some(window) = window {
-                self.inputs
-                    .palette_input
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-            }
-            cx.notify();
-            return;
-        }
         if matches!(row, PaletteRow::Command { ref id, .. } if id == "pal-cmd-server-shells") {
-            self.palette_state.server_shells = true;
+            self.palette_state.mode = crate::palette::PaletteMode::ServerShells;
             self.palette_state.selected_index = 0;
             self.active_modal = ActiveModal::Palette;
             let hosts: std::collections::HashSet<_> = self
@@ -199,125 +347,6 @@ impl MultibotView {
             cx.notify();
             return;
         }
-        if self.palette_state.server_shells
-            && let PaletteRow::Session {
-                ref session_key, ..
-            } = row
-        {
-            let key = session_key.clone();
-            if self.reactivate_session_key(&key, cx) {
-                self.open_session_key_with_tracking(&key, false, cx);
-            }
-            self.palette_state.server_shells = false;
-            cx.notify();
-            return;
-        }
-        if let Some(id) = self.palette_state.dissolve_workspace_id.take() {
-            self.active_modal = ActiveModal::None;
-            if matches!(row, PaletteRow::Command { ref id, .. } if id == "workspace.dissolve.confirm")
-            {
-                self.dissolve_workspace(&id, cx);
-            }
-            cx.notify();
-            return;
-        }
-        if let Some(picker) = self.palette_state.directory_picker.take() {
-            if let PaletteRow::Command { id, .. } = row
-                && let Some(idx) = id
-                    .strip_prefix("pal-spawn-directory-")
-                    .and_then(|s| s.parse::<usize>().ok())
-                && let Some(cwd) = picker.directories.get(idx)
-            {
-                self.active_modal = ActiveModal::None;
-                self.spawn_new_session(picker.agent, cwd.clone(), None, None, cx);
-            }
-            return;
-        }
-        if let Some(target) = self.palette_state.reminder_target.take() {
-            let PaletteRow::Command { id, .. } = row else {
-                return;
-            };
-            let at = if let Some(timestamp) = id.strip_prefix("pal-reminder-custom:") {
-                let Ok(timestamp) = timestamp.parse::<i64>() else {
-                    self.palette_state.reminder_target = Some(target);
-                    return;
-                };
-                Some(timestamp)
-            } else if id == "pal-reminder-4" {
-                None
-            } else {
-                let resolved = HIBERNATE_PRESETS
-                    .iter()
-                    .find(|(preset_id, _)| *preset_id == id)
-                    .and_then(|(_, query)| {
-                        let now = chrono::DateTime::from_timestamp_millis(now_ms)?
-                            .with_timezone(&chrono::Local);
-                        parse_hibernate_query(query, now)
-                    });
-                let Some(resolved) = resolved else {
-                    self.notice = Some("That time is unavailable; choose another time".into());
-                    self.palette_state.reminder_target = Some(target);
-                    cx.notify();
-                    return;
-                };
-                Some(resolved.timestamp_ms)
-            };
-            match target {
-                ReminderTarget::Session(key) => {
-                    let query = self.inputs.palette_input.read(cx).value().to_string();
-                    let note = if id.starts_with("pal-reminder-custom:") {
-                        None
-                    } else {
-                        Some(query.as_str())
-                    };
-                    if let Some(session) = self.find_session_by_key(&key) {
-                        if session.archived {
-                            self.reactivate_session_key(&key, cx);
-                        }
-                        let advance = at.is_some()
-                            && self.main_surface == MainSurface::Chat
-                            && self
-                                .selection
-                                .selected_session
-                                .as_ref()
-                                .is_some_and(|s| self.session_key_for(s) == key);
-                        let next = advance
-                            .then(|| {
-                                self.sidebar_neighbor_after_removal(&key, ReorderDirection::Down)
-                            })
-                            .flatten();
-                        self.sidebar_state.workspace_store.hibernate_session(
-                            &key,
-                            &session,
-                            at,
-                            note,
-                            self.palette_state.hibernate_wake_on_reply,
-                        );
-                        if advance {
-                            if let Some((host, session)) =
-                                next.and_then(|key| self.host_for_session_key(&key))
-                            {
-                                self.select_session_on_host(host, session, cx);
-                            } else {
-                                self.clear_active_session_view(cx);
-                            }
-                        }
-                        self.cleanup_unmounted_surface_state();
-                    }
-                }
-                ReminderTarget::Workspace(id) => {
-                    self.active_modal = ActiveModal::None;
-                    self.set_workspace_snooze(&id, at, cx);
-                    return;
-                }
-            }
-            self.active_modal = ActiveModal::None;
-            self.persist_workspace_store_if_enabled();
-            self.sync_workspace_to_shared(cx);
-            cx.notify();
-            return;
-        }
-
         let explicit_tab_target = self
             .palette_state
             .mode
@@ -327,11 +356,7 @@ impl MultibotView {
             .clone()
             .or_else(|| self.target_triage_session_key());
 
-        self.active_modal = ActiveModal::None;
-        self.palette_state.mode = PaletteMode::Global;
-        self.palette_state.reminder_target = None;
-        self.palette_state.directory_picker = None;
-        self.palette_state.dissolve_workspace_id = None;
+        self.close_palette();
 
         match row {
             PaletteRow::Header(_) => {}

@@ -70,7 +70,10 @@ fn exercise_provider_switch(cx: &mut TestAppContext, composer: bool) {
                 window.press("enter", cx);
             }
             window.render_frame(cx);
-            assert!(view.read(cx).palette_state.provider_picker);
+            assert!(matches!(
+                view.read(cx).palette_state.mode,
+                crate::palette::PaletteMode::ProviderPicker
+            ));
             for i in 0..choices.len() {
                 assert!(window.find(format!("pal-provider-{i}")).visible());
             }

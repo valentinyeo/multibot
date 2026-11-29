@@ -106,7 +106,10 @@ impl MultibotView {
                     .host_project_dirs
                     .insert(host_label.into(), directories);
                 changed = self.active_modal == ActiveModal::Palette
-                    && self.palette_state.draft_project_picker;
+                    && matches!(
+                        self.palette_state.mode,
+                        crate::palette::PaletteMode::DraftProjectPicker
+                    );
             }
             ServerEvent::Sessions { .. } => {
                 if self.selection.selected_session.is_none()
@@ -165,8 +168,11 @@ impl MultibotView {
                 self.chat_state
                     .harness_choices
                     .insert(host_label.into(), choices);
-                changed =
-                    self.active_modal == ActiveModal::Palette && self.palette_state.provider_picker;
+                changed = self.active_modal == ActiveModal::Palette
+                    && matches!(
+                        self.palette_state.mode,
+                        crate::palette::PaletteMode::ProviderPicker
+                    );
             }
             ServerEvent::HarnessSwitched { previous, session } => {
                 self.apply_harness_switch(host_label, previous, session, cx);

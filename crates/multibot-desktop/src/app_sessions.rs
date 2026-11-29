@@ -231,7 +231,7 @@ impl MultibotView {
         self.apply_session_full_width(full_width);
         self.focus.pending_focus_input = true;
         self.set_main_surface(MainSurface::Chat);
-        self.active_modal = ActiveModal::None;
+        self.close_palette();
         self.history.remote_search_hits.clear();
         self.history.remote_search_truncated = false;
 

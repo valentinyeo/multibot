@@ -9,7 +9,7 @@ impl MultibotView {
     ) {
         self.inbox_state.lifecycle_menu_open = false;
         self.table_modal_state.close();
-        self.active_modal = ActiveModal::None;
+        self.close_palette();
         self.sidebar_state.rename = None;
         self.sidebar_state.new_workspace_draft = None;
         self.inbox_state.rename = None;

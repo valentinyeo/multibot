@@ -35,6 +35,7 @@ impl MultibotView {
         if self.selection.selected_session.is_none() {
             return;
         }
+        self.palette_state.reset();
         self.active_modal = if self.active_modal == ActiveModal::ChatInfo {
             ActiveModal::None
         } else {

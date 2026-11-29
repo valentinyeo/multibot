@@ -99,7 +99,7 @@ impl MultibotView {
                                         this.table_modal_state.close();
                                         this.settings_tab = crate::settings::SettingsTab::Gpu;
                                         this.set_main_surface(MainSurface::Settings);
-                                        this.active_modal = ActiveModal::None;
+                                        this.close_palette();
                                         this.focus_active_surface_default(window, cx);
                                         cx.notify();
                                     })),
@@ -138,6 +138,7 @@ impl MultibotView {
                             this.shell_host.focus_parent();
                             this.focus.root_focus_handle.focus(window, cx);
                             if this.active_gpu_summary().1 {
+                                this.close_palette();
                                 this.active_modal = ActiveModal::Changelog;
                             } else {
                                 this.sidebar_state.dev_stats_expanded =
@@ -740,7 +741,7 @@ impl MultibotView {
                                 if this.table_modal_state.is_open() {
                                     this.table_modal_state.close();
                                 }
-                                this.active_modal = ActiveModal::None;
+                                this.close_palette();
                                 this.set_main_surface(MainSurface::Inbox);
                                 this.focus_inbox(window, cx);
                                 cx.notify();

@@ -30,7 +30,7 @@ impl MultibotView {
         }
         self.chat_state.composer_menu_open = false;
         self.open_palette(window, cx);
-        self.palette_state.provider_picker = true;
+        self.palette_state.mode = crate::palette::PaletteMode::ProviderPicker;
         if let Some(tx) = self.active_session_tx() {
             let _ = tx.send(ClientRequest::ListHarnesses);
         }

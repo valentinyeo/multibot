@@ -33,8 +33,8 @@ use gpui_kit::{
 };
 use multibot_core::SidebarMode;
 use multibot_core::workspaces::{
-    DEFAULT_WORKSPACE_NAME, PaletteCategory, PaletteCommandSpec, PaletteMode, PaletteRow,
-    PaletteStats, STARRED_WORKSPACE_ID, now_unix_ms, rank_palette,
+    DEFAULT_WORKSPACE_NAME, PaletteCategory, PaletteCommandSpec, PaletteRow, PaletteStats,
+    STARRED_WORKSPACE_ID, now_unix_ms, rank_palette,
 };
 use multibot_keys::{ALL_CATEGORIES, by_category};
 use multibot_proto::{AgentKind, ClientRequest, PermissionLevel};
@@ -65,30 +65,78 @@ const PERMISSION_CHOICES: [(&str, &str, Option<PermissionLevel>, &str); 3] = [
 /// List rows reach it through the list's 8px padding plus each row's 12px padding.
 const PALETTE_LEAD_INSET: f32 = 20.0;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionDirectoryPicker {
     agent: AgentKind,
     directories: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReminderTarget {
     Session(String),
     Workspace(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum PaletteMode {
+    #[default]
+    Global,
+    Workspaces,
+    TabContext {
+        target_session_key: String,
+    },
+    DraftProjectPicker,
+    ProviderPicker,
+    PermissionPicker,
+    ServerShells,
+    ShellKillConfirm {
+        target: String,
+    },
+    DissolveWorkspace {
+        workspace_id: String,
+    },
+    DirectoryPicker(SessionDirectoryPicker),
+    Reminder {
+        target: ReminderTarget,
+        wake_on_reply: bool,
+        query_clock: Option<(String, i64)>,
+    },
+}
+
+impl PaletteMode {
+    pub(crate) fn target_session_key(&self) -> Option<&str> {
+        if let Self::TabContext { target_session_key } = self {
+            Some(target_session_key)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn wake_on_reply(&self) -> bool {
+        matches!(
+            self,
+            Self::Reminder {
+                wake_on_reply: true,
+                ..
+            }
+        )
+    }
+
+    fn toggle_wake_on_reply(&mut self) {
+        if let Self::Reminder {
+            target: ReminderTarget::Session(_),
+            wake_on_reply,
+            ..
+        } = self
+        {
+            *wake_on_reply = !*wake_on_reply;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PaletteState {
-    pub server_shells: bool,
-    pub shell_kill_target: Option<String>,
     pub stats: PaletteStats,
-    pub reminder_target: Option<ReminderTarget>,
-    pub reminder_query_clock: Option<(String, i64)>,
-    pub hibernate_wake_on_reply: bool,
-    pub directory_picker: Option<SessionDirectoryPicker>,
-    pub draft_project_picker: bool,
-    pub dissolve_workspace_id: Option<String>,
-    pub provider_picker: bool,
-    pub permission_picker: bool,
     pub selected_index: usize,
     pub mode: PaletteMode,
     pub input_sub: Option<Subscription>,
@@ -96,7 +144,20 @@ pub(crate) struct PaletteState {
     pub scroll_handle: ScrollHandle,
 }
 
+impl PaletteState {
+    pub(crate) fn reset(&mut self) {
+        self.mode = PaletteMode::Global;
+        self.selected_index = 0;
+        self.scroll_handle.scroll_to_item(0);
+    }
+}
+
 impl MultibotView {
+    pub(crate) fn close_palette(&mut self) {
+        self.palette_state.reset();
+        self.active_modal = ActiveModal::None;
+    }
+
     pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.table_modal_state.is_open() {
             self.table_modal_state.close();
@@ -104,17 +165,7 @@ impl MultibotView {
         #[cfg(windows)]
         self.hide_browser_pane();
         self.active_modal = ActiveModal::Palette;
-        self.palette_state.provider_picker = false;
-        self.palette_state.permission_picker = false;
-        self.palette_state.draft_project_picker = false;
-        self.palette_state.mode = PaletteMode::Global;
-        self.palette_state.server_shells = false;
-        self.palette_state.shell_kill_target = None;
-        self.palette_state.reminder_target = None;
-        self.palette_state.directory_picker = None;
-        self.palette_state.dissolve_workspace_id = None;
-        self.palette_state.selected_index = 0;
-        self.palette_state.scroll_handle.scroll_to_item(0);
+        self.palette_state.reset();
         self.ensure_palette_input_subscription(window, cx);
         self.inputs.palette_input.update(cx, |state, cx| {
             state.set_placeholder("Search sessions and commands...", window, cx);
@@ -153,7 +204,7 @@ impl MultibotView {
         }
         self.request_project_dirs();
         self.open_palette(window, cx);
-        self.palette_state.draft_project_picker = true;
+        self.palette_state.mode = PaletteMode::DraftProjectPicker;
         self.inputs.palette_input.update(cx, |input, cx| {
             input.set_placeholder("Choose project or server…", window, cx);
         });
@@ -235,7 +286,7 @@ impl MultibotView {
             return;
         }
         self.open_palette(window, cx);
-        self.palette_state.dissolve_workspace_id = Some(id);
+        self.palette_state.mode = PaletteMode::DissolveWorkspace { workspace_id: id };
         cx.notify();
     }
 
@@ -245,30 +296,10 @@ impl MultibotView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.table_modal_state.is_open() {
-            self.table_modal_state.close();
-        }
-        #[cfg(windows)]
-        self.hide_browser_pane();
-        self.active_modal = ActiveModal::Palette;
-        self.palette_state.draft_project_picker = false;
-        self.palette_state.provider_picker = false;
-        self.palette_state.permission_picker = false;
-        self.palette_state.reminder_target = None;
-        self.palette_state.directory_picker = None;
-        self.palette_state.dissolve_workspace_id = None;
+        self.open_palette(window, cx);
         self.palette_state.mode = PaletteMode::TabContext {
             target_session_key: session_key,
         };
-        self.palette_state.selected_index = 0;
-        self.palette_state.scroll_handle.scroll_to_item(0);
-        self.ensure_palette_input_subscription(window, cx);
-        self.inputs.palette_input.update(cx, |state, cx| {
-            state.set_placeholder("Search sessions and commands...", window, cx);
-            state.set_value("", window, cx);
-            state.focus(window, cx);
-        });
-        cx.notify();
     }
 
     pub(crate) fn open_reminder_picker(
@@ -298,14 +329,14 @@ impl MultibotView {
             target => target,
         };
         self.open_palette(window, cx);
-        self.palette_state.hibernate_wake_on_reply = false;
-        self.palette_state.reminder_query_clock = None;
-        self.palette_state.reminder_target = Some(target);
+        self.palette_state.mode = PaletteMode::Reminder {
+            target,
+            wake_on_reply: false,
+            query_clock: None,
+        };
         self.inputs.palette_input.update(cx, |state, cx| {
             state.set_placeholder("Try: 8 am, 3 days, aug 7", window, cx);
         });
-        self.palette_state.directory_picker = None;
-        self.palette_state.dissolve_workspace_id = None;
     }
 
     fn ensure_palette_input_subscription(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -321,8 +352,10 @@ impl MultibotView {
                 }
                 match event {
                     InputEvent::Change => {
-                        if this.palette_state.reminder_target.is_some() {
-                            this.palette_state.reminder_query_clock = Some((
+                        if let PaletteMode::Reminder { query_clock, .. } =
+                            &mut this.palette_state.mode
+                        {
+                            *query_clock = Some((
                                 this.inputs.palette_input.read(cx).value().to_string(),
                                 now_unix_ms(),
                             ));
@@ -348,229 +381,240 @@ impl MultibotView {
     }
 
     pub(crate) fn build_palette_rows(&self, query: &str, now_ms: i64) -> Vec<PaletteRow> {
-        if self.palette_state.draft_project_picker {
-            let query = query.trim().to_lowercase();
-            return self
-                .draft_project_choices()
-                .into_iter()
-                .filter_map(|(host, cwd)| {
-                    let label = cwd
-                        .as_deref()
-                        .map(|path| {
-                            path.rsplit(['/', '\\'])
-                                .find(|part| !part.is_empty())
-                                .unwrap_or(path)
+        let rank_mode = match &self.palette_state.mode {
+            PaletteMode::DraftProjectPicker => {
+                let query = query.trim().to_lowercase();
+                return self
+                    .draft_project_choices()
+                    .into_iter()
+                    .filter_map(|(host, cwd)| {
+                        let label = cwd
+                            .as_deref()
+                            .map(|path| {
+                                path.rsplit(['/', '\\'])
+                                    .find(|part| !part.is_empty())
+                                    .unwrap_or(path)
+                            })
+                            .unwrap_or("No project")
+                            .to_string();
+                        let id = format!(
+                            "pal-draft-project:{}",
+                            serde_json::to_string(&(&host, &cwd)).unwrap()
+                        );
+                        let detail = match cwd {
+                            Some(path) => format!("{host} · {path}"),
+                            None => host,
+                        };
+                        if !format!("{label} {detail}").to_lowercase().contains(&query) {
+                            return None;
+                        }
+                        Some(PaletteRow::Command {
+                            id,
+                            label,
+                            chord: detail,
+                            category: PaletteCategory::Sessions,
+                            destructive: false,
+                            match_rank: 0,
+                            frecency: 0,
                         })
-                        .unwrap_or("No project")
-                        .to_string();
-                    let id = format!(
-                        "pal-draft-project:{}",
-                        serde_json::to_string(&(&host, &cwd)).unwrap()
-                    );
-                    let detail = match cwd {
-                        Some(path) => format!("{host} · {path}"),
-                        None => host,
-                    };
-                    if !format!("{label} {detail}").to_lowercase().contains(&query) {
-                        return None;
-                    }
-                    Some(PaletteRow::Command {
-                        id,
-                        label,
-                        chord: detail,
+                    })
+                    .collect();
+            }
+            PaletteMode::ProviderPicker => {
+                return self.provider_picker_rows(query);
+            }
+            PaletteMode::PermissionPicker => {
+                let query = query.trim().to_lowercase();
+                let active = self
+                    .active_composer_options()
+                    .permission
+                    .filter(|p| *p != PermissionLevel::FullAccess);
+                return PERMISSION_CHOICES
+                    .into_iter()
+                    .filter(|(_, label, _, description)| {
+                        format!("{label} {description}")
+                            .to_lowercase()
+                            .contains(&query)
+                    })
+                    .map(|(id, label, permission, description)| PaletteRow::Command {
+                        id: id.into(),
+                        label: format!("{label} — {description}"),
+                        chord: if active == permission { "Active" } else { "" }.into(),
                         category: PaletteCategory::Sessions,
                         destructive: false,
                         match_rank: 0,
                         frecency: 0,
                     })
-                })
-                .collect();
-        }
-        if self.palette_state.provider_picker {
-            return self.provider_picker_rows(query);
-        }
-        if self.palette_state.permission_picker {
-            let query = query.trim().to_lowercase();
-            let active = self
-                .active_composer_options()
-                .permission
-                .filter(|p| *p != PermissionLevel::FullAccess);
-            return PERMISSION_CHOICES
+                    .collect();
+            }
+            PaletteMode::ShellKillConfirm { .. } => {
+                return [
+                    ("pal-shell-kill-confirm", "End shell permanently", true),
+                    ("pal-shell-kill-cancel", "Cancel", false),
+                ]
                 .into_iter()
-                .filter(|(_, label, _, description)| {
-                    format!("{label} {description}")
-                        .to_lowercase()
-                        .contains(&query)
-                })
-                .map(|(id, label, permission, description)| PaletteRow::Command {
+                .map(|(id, label, destructive)| PaletteRow::Command {
                     id: id.into(),
-                    label: format!("{label} — {description}"),
-                    chord: if active == permission { "Active" } else { "" }.into(),
+                    label: label.into(),
+                    chord: "Enter · Esc cancels".into(),
                     category: PaletteCategory::Sessions,
-                    destructive: false,
+                    destructive,
                     match_rank: 0,
                     frecency: 0,
                 })
                 .collect();
-        }
-        if self.palette_state.shell_kill_target.is_some() {
-            return [
-                ("pal-shell-kill-confirm", "End shell permanently", true),
-                ("pal-shell-kill-cancel", "Cancel", false),
-            ]
-            .into_iter()
-            .map(|(id, label, destructive)| PaletteRow::Command {
-                id: id.into(),
-                label: label.into(),
-                chord: "Enter · Esc cancels".into(),
-                category: PaletteCategory::Sessions,
-                destructive,
-                match_rank: 0,
-                frecency: 0,
-            })
-            .collect();
-        }
-        if self.palette_state.server_shells {
-            let query = query.trim().to_lowercase();
-            return self
-                .session_inputs()
-                .into_iter()
-                .filter(|input| {
-                    input.summary.agent == AgentKind::Shell
-                        && (!input.summary.archived || input.summary.shell_attached.is_some())
-                        && self.tx_for_host(input.host).is_some()
-                })
-                .filter_map(|input| {
-                    let shell = input.summary;
-                    let title = self
-                        .sidebar_state
-                        .workspace_store
-                        .effective_title(&input.key, &shell.title);
-                    let preview = shell
-                        .last_assistant_preview
-                        .clone()
-                        .or_else(|| shell.cwd.clone())
-                        .unwrap_or_default();
-                    let attached = match shell.shell_attached {
-                        Some(true) => "Active",
-                        Some(false) => "Background",
-                        None => "Live",
-                    };
-                    let title = format!("{title} · {}", shell.id);
-                    let host = format!("{} · {attached}", input.host);
-                    if !format!("{title} {host} {preview}")
-                        .to_lowercase()
-                        .contains(&query)
-                    {
-                        return None;
-                    }
-                    Some(PaletteRow::Session {
-                        session_key: input.key,
-                        title,
-                        agent: AgentKind::Shell,
-                        cwd: Some(preview),
-                        workspace_name: host,
+            }
+            PaletteMode::ServerShells => {
+                let query = query.trim().to_lowercase();
+                return self
+                    .session_inputs()
+                    .into_iter()
+                    .filter(|input| {
+                        input.summary.agent == AgentKind::Shell
+                            && (!input.summary.archived || input.summary.shell_attached.is_some())
+                            && self.tx_for_host(input.host).is_some()
+                    })
+                    .filter_map(|input| {
+                        let shell = input.summary;
+                        let title = self
+                            .sidebar_state
+                            .workspace_store
+                            .effective_title(&input.key, &shell.title);
+                        let preview = shell
+                            .last_assistant_preview
+                            .clone()
+                            .or_else(|| shell.cwd.clone())
+                            .unwrap_or_default();
+                        let attached = match shell.shell_attached {
+                            Some(true) => "Active",
+                            Some(false) => "Background",
+                            None => "Live",
+                        };
+                        let title = format!("{title} · {}", shell.id);
+                        let host = format!("{} · {attached}", input.host);
+                        if !format!("{title} {host} {preview}")
+                            .to_lowercase()
+                            .contains(&query)
+                        {
+                            return None;
+                        }
+                        Some(PaletteRow::Session {
+                            session_key: input.key,
+                            title,
+                            agent: AgentKind::Shell,
+                            cwd: Some(preview),
+                            workspace_name: host,
+                            match_rank: 0,
+                            frecency: 0,
+                        })
+                    })
+                    .collect();
+            }
+            PaletteMode::DissolveWorkspace { .. } => {
+                return vec![PaletteRow::Command {
+                    id: "workspace.dissolve.confirm".into(),
+                    label: "Dissolve workspace and stop agents".into(),
+                    chord: "Enter · Esc cancels".into(),
+                    category: PaletteCategory::WorkspacesAndWindows,
+                    destructive: true,
+                    match_rank: 0,
+                    frecency: 0,
+                }];
+            }
+            PaletteMode::DirectoryPicker(picker) => {
+                let query = query.trim().to_lowercase();
+                return picker
+                    .directories
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cwd)| cwd.to_lowercase().contains(&query))
+                    .map(|(idx, cwd)| PaletteRow::Command {
+                        id: format!("pal-spawn-directory-{idx}"),
+                        label: cwd.clone(),
+                        chord: String::new(),
+                        category: PaletteCategory::Sessions,
+                        destructive: false,
                         match_rank: 0,
                         frecency: 0,
                     })
-                })
-                .collect();
-        }
-        if self.palette_state.dissolve_workspace_id.is_some() {
-            return vec![PaletteRow::Command {
-                id: "workspace.dissolve.confirm".into(),
-                label: "Dissolve workspace and stop agents".into(),
-                chord: "Enter · Esc cancels".into(),
-                category: PaletteCategory::WorkspacesAndWindows,
-                destructive: true,
-                match_rank: 0,
-                frecency: 0,
-            }];
-        }
-        if let Some(picker) = &self.palette_state.directory_picker {
-            let query = query.trim().to_lowercase();
-            return picker
-                .directories
-                .iter()
-                .enumerate()
-                .filter(|(_, cwd)| cwd.to_lowercase().contains(&query))
-                .map(|(idx, cwd)| PaletteRow::Command {
-                    id: format!("pal-spawn-directory-{idx}"),
-                    label: cwd.clone(),
-                    chord: String::new(),
+                    .collect();
+            }
+            PaletteMode::Reminder {
+                target,
+                query_clock,
+                ..
+            } => {
+                let clear = match target {
+                    ReminderTarget::Session(_) => "Move to Inbox",
+                    ReminderTarget::Workspace(_) => "Unsnooze",
+                };
+                let Some(now) = chrono::DateTime::from_timestamp_millis(now_ms)
+                    .map(|now| now.with_timezone(&chrono::Local))
+                else {
+                    return Vec::new();
+                };
+                let command = |id: String, label: String, chord: String| PaletteRow::Command {
+                    id,
+                    label,
+                    chord,
                     category: PaletteCategory::Sessions,
                     destructive: false,
                     match_rank: 0,
                     frecency: 0,
-                })
-                .collect();
-        }
-        if let Some(target) = &self.palette_state.reminder_target {
-            let clear = match target {
-                ReminderTarget::Session(_) => "Move to Inbox",
-                ReminderTarget::Workspace(_) => "Unsnooze",
-            };
-            let Some(now) = chrono::DateTime::from_timestamp_millis(now_ms)
-                .map(|now| now.with_timezone(&chrono::Local))
-            else {
-                return Vec::new();
-            };
-            let command = |id: String, label: String, chord: String| PaletteRow::Command {
-                id,
-                label,
-                chord,
-                category: PaletteCategory::Sessions,
-                destructive: false,
-                match_rank: 0,
-                frecency: 0,
-            };
-            let presets: Vec<_> = HIBERNATE_PRESETS
-                .iter()
-                .filter_map(|(id, label)| {
-                    let resolved = parse_hibernate_query(label, now)?;
-                    Some(command((*id).into(), (*label).into(), resolved.preview))
-                })
-                .chain(std::iter::once(command(
-                    "pal-reminder-4".into(),
-                    clear.into(),
-                    String::new(),
-                )))
-                .collect();
-            // Anchor relative input to its edit, so Enter confirms the displayed timestamp.
-            let query_now = self
-                .palette_state
-                .reminder_query_clock
-                .as_ref()
-                .filter(|(text, _)| text == query)
-                .and_then(|(_, timestamp)| chrono::DateTime::from_timestamp_millis(*timestamp))
-                .map(|time| time.with_timezone(&chrono::Local))
-                .unwrap_or(now);
-            let query = query.trim().to_lowercase();
-            if query.is_empty() {
-                return presets;
-            }
-            let mut rows = Vec::new();
-            if let Some(m) = parse_hibernate_query(&query, query_now) {
-                rows.push(command(
-                    format!("pal-reminder-custom:{}", m.timestamp_ms),
-                    m.label,
-                    m.preview,
-                ));
-            }
-            rows.extend(
-                presets
+                };
+                let presets: Vec<_> = HIBERNATE_PRESETS
                     .iter()
-                    .filter(|row| {
-                        let PaletteRow::Command { label, id, .. } = row else {
-                            return false;
-                        };
-                        label.to_lowercase().contains(&query)
-                            || (id == "pal-reminder-4" && query == "unsnooze")
+                    .filter_map(|(id, label)| {
+                        let resolved = parse_hibernate_query(label, now)?;
+                        Some(command((*id).into(), (*label).into(), resolved.preview))
                     })
-                    .cloned(),
-            );
-            return if rows.is_empty() { presets } else { rows };
-        }
+                    .chain(std::iter::once(command(
+                        "pal-reminder-4".into(),
+                        clear.into(),
+                        String::new(),
+                    )))
+                    .collect();
+                // Anchor relative input to its edit, so Enter confirms the displayed timestamp.
+                let query_now = query_clock
+                    .as_ref()
+                    .filter(|(text, _)| text == query)
+                    .and_then(|(_, timestamp)| chrono::DateTime::from_timestamp_millis(*timestamp))
+                    .map(|time| time.with_timezone(&chrono::Local))
+                    .unwrap_or(now);
+                let query = query.trim().to_lowercase();
+                if query.is_empty() {
+                    return presets;
+                }
+                let mut rows = Vec::new();
+                if let Some(m) = parse_hibernate_query(&query, query_now) {
+                    rows.push(command(
+                        format!("pal-reminder-custom:{}", m.timestamp_ms),
+                        m.label,
+                        m.preview,
+                    ));
+                }
+                rows.extend(
+                    presets
+                        .iter()
+                        .filter(|row| {
+                            let PaletteRow::Command { label, id, .. } = row else {
+                                return false;
+                            };
+                            label.to_lowercase().contains(&query)
+                                || (id == "pal-reminder-4" && query == "unsnooze")
+                        })
+                        .cloned(),
+                );
+                return if rows.is_empty() { presets } else { rows };
+            }
+            PaletteMode::Global => multibot_core::workspaces::PaletteMode::Global,
+            PaletteMode::Workspaces => multibot_core::workspaces::PaletteMode::Workspaces,
+            PaletteMode::TabContext { target_session_key } => {
+                multibot_core::workspaces::PaletteMode::TabContext {
+                    target_session_key: target_session_key.clone(),
+                }
+            }
+        };
         let inputs = self.session_inputs();
         let commands = self.build_palette_command_catalog(now_ms);
         let current_key = self
@@ -585,7 +629,7 @@ impl MultibotView {
             &inputs,
             &commands,
             query,
-            &self.palette_state.mode,
+            &rank_mode,
             current_key.as_deref(),
             self.sidebar_state.previous_session_key.as_deref(),
             now_ms,
@@ -655,26 +699,22 @@ impl MultibotView {
 
     fn palette_try_exit_submenu(&mut self, cx: &mut Context<Self>) -> bool {
         let query = self.inputs.palette_input.read(cx).value().to_string();
-        if query.is_empty()
-            && (self.palette_state.provider_picker
-                || self.palette_state.permission_picker
-                || self.palette_state.server_shells
-                || self.palette_state.reminder_target.is_some()
-                || self.palette_state.directory_picker.is_some()
-                || self.palette_state.dissolve_workspace_id.is_some()
-                || self.palette_state.mode != PaletteMode::Global)
-        {
-            self.palette_state.provider_picker = false;
-            self.palette_state.permission_picker = false;
-            self.palette_state.draft_project_picker = false;
-            self.palette_state.mode = PaletteMode::Global;
-            self.palette_state.server_shells = false;
-            self.palette_state.shell_kill_target = None;
-            self.palette_state.reminder_target = None;
-            self.palette_state.directory_picker = None;
-            self.palette_state.dissolve_workspace_id = None;
-            self.palette_state.selected_index = 0;
-            self.palette_state.scroll_handle.scroll_to_item(0);
+        if query.is_empty() {
+            let next = match &self.palette_state.mode {
+                PaletteMode::Global => return false,
+                PaletteMode::ShellKillConfirm { .. } => PaletteMode::ServerShells,
+                PaletteMode::Workspaces
+                | PaletteMode::TabContext { .. }
+                | PaletteMode::DraftProjectPicker
+                | PaletteMode::ProviderPicker
+                | PaletteMode::PermissionPicker
+                | PaletteMode::ServerShells
+                | PaletteMode::DissolveWorkspace { .. }
+                | PaletteMode::DirectoryPicker(_)
+                | PaletteMode::Reminder { .. } => PaletteMode::Global,
+            };
+            self.palette_state.reset();
+            self.palette_state.mode = next;
             cx.notify();
             return true;
         }
@@ -703,12 +743,14 @@ impl MultibotView {
 
         if key == "tab"
             && matches!(
-                self.palette_state.reminder_target,
-                Some(ReminderTarget::Session(_))
+                self.palette_state.mode,
+                PaletteMode::Reminder {
+                    target: ReminderTarget::Session(_),
+                    ..
+                }
             )
         {
-            self.palette_state.hibernate_wake_on_reply =
-                !self.palette_state.hibernate_wake_on_reply;
+            self.palette_state.mode.toggle_wake_on_reply();
             cx.stop_propagation();
             window.prevent_default();
             cx.notify();
@@ -735,12 +777,7 @@ impl MultibotView {
                     cx.notify();
                     return;
                 }
-                self.active_modal = ActiveModal::None;
-                self.palette_state.draft_project_picker = false;
-                self.palette_state.mode = PaletteMode::Global;
-                self.palette_state.reminder_target = None;
-                self.palette_state.directory_picker = None;
-                self.palette_state.dissolve_workspace_id = None;
+                self.close_palette();
                 self.focus_active_surface_default(window, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -881,43 +918,61 @@ impl MultibotView {
                                                 .text_color(theme::text_muted())
                                                 .child(ws_owned),
                                         )
-                                        .when(self.palette_state.server_shells, |el| {
-                                            el.child(
-                                                Button::new(format!("pal-shell-end-{s_idx}"))
-                                                    .small()
-                                                    .icon(lucide_icon(icons::SQUARE_FILLED, 12.0))
-                                                    .accessibility_label("End shell")
-                                                    .tooltip("Kill shell")
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation()
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.palette_state.shell_kill_target =
-                                                                Some(shell_key.clone());
-                                                            this.palette_state.selected_index = 0;
-                                                            this.inputs.palette_input.update(
-                                                                cx,
-                                                                |input, cx| {
-                                                                    input.set_value("", window, cx);
-                                                                    input.focus(window, cx);
-                                                                },
-                                                            );
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            )
-                                        }),
+                                        .when(
+                                            matches!(
+                                                self.palette_state.mode,
+                                                PaletteMode::ServerShells
+                                            ),
+                                            |el| {
+                                                el.child(
+                                                    Button::new(format!("pal-shell-end-{s_idx}"))
+                                                        .small()
+                                                        .icon(lucide_icon(
+                                                            icons::SQUARE_FILLED,
+                                                            12.0,
+                                                        ))
+                                                        .accessibility_label("End shell")
+                                                        .tooltip("Kill shell")
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.palette_state.mode =
+                                                                    PaletteMode::ShellKillConfirm {
+                                                                        target: shell_key.clone(),
+                                                                    };
+                                                                this.palette_state.selected_index =
+                                                                    0;
+                                                                this.inputs.palette_input.update(
+                                                                    cx,
+                                                                    |input, cx| {
+                                                                        input.set_value(
+                                                                            "", window, cx,
+                                                                        );
+                                                                        input.focus(window, cx);
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            },
+                                        ),
                                 )
-                                .when(self.palette_state.server_shells, |el| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .child(shell_preview),
-                                    )
-                                }),
+                                .when(
+                                    matches!(self.palette_state.mode, PaletteMode::ServerShells),
+                                    |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child(shell_preview),
+                                        )
+                                    },
+                                ),
                         );
                     }
                     PaletteRow::Command {
@@ -965,9 +1020,13 @@ impl MultibotView {
                                         .justify_between()
                                         .items_center()
                                         .gap_2()
-                                        .when(self.palette_state.draft_project_picker, |el| {
-                                            el.flex_col().items_start().gap_1()
-                                        })
+                                        .when(
+                                            matches!(
+                                                self.palette_state.mode,
+                                                PaletteMode::DraftProjectPicker
+                                            ),
+                                            |el| el.flex_col().items_start().gap_1(),
+                                        )
                                         .child(
                                             h_flex()
                                                 .flex_1()
@@ -994,7 +1053,10 @@ impl MultibotView {
                                             el.child(
                                                 div()
                                                     .when(
-                                                        !self.palette_state.draft_project_picker,
+                                                        !matches!(
+                                                            self.palette_state.mode,
+                                                            PaletteMode::DraftProjectPicker
+                                                        ),
                                                         |el| {
                                                             el.px_2()
                                                                 .py_0p5()
@@ -1091,63 +1153,71 @@ impl MultibotView {
         }
 
         let hibernate = matches!(
-            self.palette_state.reminder_target,
-            Some(ReminderTarget::Session(_))
+            self.palette_state.mode,
+            PaletteMode::Reminder {
+                target: ReminderTarget::Session(_),
+                ..
+            }
         );
-        let (title, hint): (String, &str) = if self.palette_state.permission_picker {
-            ("Permission mode".into(), "Up/Down · Enter · Backspace")
-        } else if self.palette_state.provider_picker {
-            (
+        let (title, hint): (String, &str) = match &self.palette_state.mode {
+            PaletteMode::PermissionPicker => {
+                ("Permission mode".into(), "Up/Down · Enter · Backspace")
+            }
+            PaletteMode::ProviderPicker => (
                 "Switch provider / harness".into(),
                 "Up/Down · Enter · Backspace",
-            )
-        } else if self.palette_state.shell_kill_target.is_some() {
-            (
+            ),
+            PaletteMode::ShellKillConfirm { .. } => (
                 "End server shell permanently? Running work will stop.".into(),
                 "Enter · Esc",
-            )
-        } else if self.palette_state.server_shells {
-            ("Server shells".into(), "Enter to attach · End to kill")
-        } else if let Some(id) = &self.palette_state.dissolve_workspace_id {
-            let name = self
-                .sidebar_state
-                .workspace_store
-                .workspace_by_id(id)
-                .map(|w| w.name.as_str())
-                .unwrap_or("workspace");
-            (
-                format!(
-                    "Dissolve {name}? Stop {} live agents; keep chat logs.",
-                    self.workspace_live_session_keys(id).len()
-                ),
-                "Enter · Esc",
-            )
-        } else if self.palette_state.draft_project_picker {
-            ("Choose project or server…".into(), "Up/Down · Enter · Esc")
-        } else if let Some(picker) = &self.palette_state.directory_picker {
-            (
+            ),
+            PaletteMode::ServerShells => ("Server shells".into(), "Enter to attach · End to kill"),
+            PaletteMode::DissolveWorkspace { workspace_id: id } => {
+                let name = self
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(id)
+                    .map(|w| w.name.as_str())
+                    .unwrap_or("workspace");
+                (
+                    format!(
+                        "Dissolve {name}? Stop {} live agents; keep chat logs.",
+                        self.workspace_live_session_keys(id).len()
+                    ),
+                    "Enter · Esc",
+                )
+            }
+            PaletteMode::DraftProjectPicker => {
+                ("Choose project or server…".into(), "Up/Down · Enter · Esc")
+            }
+            PaletteMode::DirectoryPicker(picker) => (
                 format!("New {} session directory", picker.agent.label()),
                 "Up/Down · Enter · Backspace",
-            )
-        } else if hibernate {
-            ("Hibernate".into(), "Tab toggles · Up/Down · Enter")
-        } else if self.palette_state.reminder_target.is_some() {
-            ("Snooze workspace".into(), "Up/Down · Enter · Backspace")
-        } else if self.palette_state.mode == PaletteMode::Workspaces {
-            ("Workspaces".into(), "Up/Down · Enter · Backspace")
-        } else if let Some(key) = self.palette_state.mode.target_session_key() {
-            let title = self
-                .find_session_by_key(key)
-                .map(|s| {
-                    self.sidebar_state
-                        .workspace_store
-                        .effective_title(key, &s.title)
-                        .to_string()
-                })
-                .unwrap_or_else(|| key.to_string());
-            (format!("Session actions: {title}"), "Backspace to return")
-        } else {
-            ("Command palette".into(), "Up/Down · Enter · Esc")
+            ),
+            PaletteMode::Reminder {
+                target: ReminderTarget::Session(_),
+                ..
+            } => ("Hibernate".into(), "Tab toggles · Up/Down · Enter"),
+            PaletteMode::Reminder {
+                target: ReminderTarget::Workspace(_),
+                ..
+            } => ("Snooze workspace".into(), "Up/Down · Enter · Backspace"),
+            PaletteMode::Workspaces => ("Workspaces".into(), "Up/Down · Enter · Backspace"),
+            PaletteMode::TabContext {
+                target_session_key: key,
+            } => {
+                let title = self
+                    .find_session_by_key(key)
+                    .map(|s| {
+                        self.sidebar_state
+                            .workspace_store
+                            .effective_title(key, &s.title)
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| key.to_string());
+                (format!("Session actions: {title}"), "Backspace to return")
+            }
+            PaletteMode::Global => ("Command palette".into(), "Up/Down · Enter · Esc"),
         };
 
         div()
@@ -1162,12 +1232,7 @@ impl MultibotView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.active_modal = ActiveModal::None;
-                    this.palette_state.draft_project_picker = false;
-                    this.palette_state.mode = PaletteMode::Global;
-                    this.palette_state.reminder_target = None;
-                    this.palette_state.directory_picker = None;
-                    this.palette_state.dissolve_workspace_id = None;
+                    this.close_palette();
                     this.focus_active_surface_default(window, cx);
                     cx.notify();
                 }),
@@ -1188,12 +1253,8 @@ impl MultibotView {
                             cx.notify();
                             return;
                         }
-                        this.palette_state.draft_project_picker = false;
-                        this.palette_state.mode = PaletteMode::Global;
-                        this.palette_state.reminder_target = None;
-                        this.palette_state.directory_picker = None;
-                        this.palette_state.dissolve_workspace_id = None;
-                        this.active_modal = ActiveModal::None;
+
+                        this.close_palette();
                         this.focus_active_surface_default(window, cx);
                         cx.notify();
                     }))
@@ -1215,19 +1276,24 @@ impl MultibotView {
                     }))
                     .when(
                         matches!(
-                            self.palette_state.reminder_target,
-                            Some(ReminderTarget::Session(_))
+                            self.palette_state.mode,
+                            PaletteMode::Reminder {
+                                target: ReminderTarget::Session(_),
+                                ..
+                            }
                         ),
                         |el| el.key_context("HibernatePicker"),
                     )
                     .capture_action(cx.listener(
                         |this, _: &crate::app::ToggleHibernateMode, _, cx| {
                             if matches!(
-                                this.palette_state.reminder_target,
-                                Some(ReminderTarget::Session(_))
+                                this.palette_state.mode,
+                                PaletteMode::Reminder {
+                                    target: ReminderTarget::Session(_),
+                                    ..
+                                }
                             ) {
-                                this.palette_state.hibernate_wake_on_reply =
-                                    !this.palette_state.hibernate_wake_on_reply;
+                                this.palette_state.mode.toggle_wake_on_reply();
                                 cx.stop_propagation();
                                 cx.notify();
                             }
@@ -1258,12 +1324,8 @@ impl MultibotView {
                             cx.notify();
                             return;
                         }
-                        this.palette_state.draft_project_picker = false;
-                        this.palette_state.mode = PaletteMode::Global;
-                        this.palette_state.reminder_target = None;
-                        this.palette_state.directory_picker = None;
-                        this.palette_state.dissolve_workspace_id = None;
-                        this.active_modal = ActiveModal::None;
+
+                        this.close_palette();
                         this.focus_active_surface_default(window, cx);
                         cx.stop_propagation();
                         cx.notify();
@@ -1324,12 +1386,11 @@ impl MultibotView {
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(theme::bg_hover()))
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.palette_state.hibernate_wake_on_reply =
-                                                        !this.palette_state.hibernate_wake_on_reply;
+                                                    this.palette_state.mode.toggle_wake_on_reply();
                                                     cx.notify();
                                                 }))
                                                 .child(Label::new(
-                                                    if self.palette_state.hibernate_wake_on_reply {
+                                                    if self.palette_state.mode.wake_on_reply() {
                                                         "Wake on reply"
                                                     } else {
                                                         "Stay hidden"

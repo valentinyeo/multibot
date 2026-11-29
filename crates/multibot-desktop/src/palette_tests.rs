@@ -32,7 +32,9 @@ fn google_signin_is_discoverable_in_ctrl_k(cx: &mut TestAppContext) {
         window.input("Browser: Sign in to Google", cx);
         window.render_frame(cx);
         assert!(window.find("pal-browser-google-signin").visible());
-        let rows = view.read(cx).build_palette_rows("Browser: Sign in to Google", now_unix_ms());
+        let rows = view
+            .read(cx)
+            .build_palette_rows("Browser: Sign in to Google", now_unix_ms());
         assert!(rows.iter().any(|row| matches!(row,
             PaletteRow::Command { id, label, .. }
                 if id == "pal-browser-google-signin" && label == "Browser: Sign in to Google"
@@ -40,9 +42,13 @@ fn google_signin_is_discoverable_in_ctrl_k(cx: &mut TestAppContext) {
         #[cfg(not(windows))]
         {
             window.press("enter", cx);
-            assert_eq!(view.read(cx).notice.as_deref(), Some("The docked Chrome sign-in flow requires Windows."));
+            assert_eq!(
+                view.read(cx).notice.as_deref(),
+                Some("The docked Chrome sign-in flow requires Windows.")
+            );
         }
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -306,7 +312,7 @@ fn hibernate_autocomplete_enter_uses_resolved_timestamp_without_note(cx: &mut Te
             window.render_frame(cx);
             let timestamp = view.read_with(cx, |v, _| {
                 assert_eq!(v.palette_state.selected_index, 0);
-                assert!(!v.palette_state.hibernate_wake_on_reply);
+                assert!(!v.palette_state.mode.wake_on_reply());
                 let rows = v.build_palette_rows("2 days", now_unix_ms());
                 let PaletteRow::Command {
                     id, label, chord, ..
@@ -565,7 +571,7 @@ fn hibernate_displays_alt_h_and_accepts_ctrl_h_fallback(cx: &mut TestAppContext)
             window.press(chord, cx);
             window.render_frame(cx);
             assert!(window.find("pal-reminder-0").visible());
-            assert!(!view.read(cx).palette_state.hibernate_wake_on_reply);
+            assert!(!view.read(cx).palette_state.mode.wake_on_reply());
             let title = window.find("palette-title").bounds();
             let hint = window.find("palette-keyboard-hint").bounds();
             assert!(title.size.height > hint.size.height);
@@ -574,10 +580,10 @@ fn hibernate_displays_alt_h_and_accepts_ctrl_h_fallback(cx: &mut TestAppContext)
             assert!(text.iter().any(|t| t.text() == "Stay hidden"));
             window.press("tab", cx);
             window.render_frame(cx);
-            assert!(view.read(cx).palette_state.hibernate_wake_on_reply);
+            assert!(view.read(cx).palette_state.mode.wake_on_reply());
             window.click("hibernate-wake-mode", cx);
             window.render_frame(cx);
-            assert!(!view.read(cx).palette_state.hibernate_wake_on_reply);
+            assert!(!view.read(cx).palette_state.mode.wake_on_reply());
             window.press("escape", cx);
             window.render_frame(cx);
         }
@@ -1401,7 +1407,10 @@ fn permission_picker_changes_only_active_session_and_defaults_to_full_access(
             assert!(window.find("pal-cmd-permission-mode").visible());
             window.press("enter", cx);
             window.render_frame(cx);
-            assert!(view.read(cx).palette_state.permission_picker);
+            assert!(matches!(
+                view.read(cx).palette_state.mode,
+                crate::palette::PaletteMode::PermissionPicker
+            ));
             assert!(window.find(id).visible());
             window.click(id, cx);
             window.render_frame(cx);
@@ -1423,7 +1432,10 @@ fn permission_picker_changes_only_active_session_and_defaults_to_full_access(
         window.render_frame(cx);
         window.press("backspace", cx);
         window.render_frame(cx);
-        assert!(!view.read(cx).palette_state.permission_picker);
+        assert!(!matches!(
+            view.read(cx).palette_state.mode,
+            crate::palette::PaletteMode::PermissionPicker
+        ));
         assert!(window.find("pal-cmd-permission-mode").visible());
         window.press("escape", cx);
         view.update(cx, |v, cx| {
@@ -1481,7 +1493,7 @@ fn palette_attach_reactivates_shells_and_promotes_them_in_all(cx: &mut TestAppCo
                     }
                     let workspace = store.effective_workspace_id(&key);
                     store.snooze_workspace(&workspace, before + 60_000, before).unwrap();
-                    v.palette_state.server_shells = server_shells;
+                    v.palette_state.mode = if server_shells { PaletteMode::ServerShells } else { PaletteMode::Global };
                     v.active_modal = ActiveModal::Palette;
                     key
                 });
@@ -1532,7 +1544,7 @@ fn server_shell_labels_distinguish_active_background_and_live(cx: &mut TestAppCo
                     ..Default::default()
                 })
                 .collect();
-            v.palette_state.server_shells = true;
+            v.palette_state.mode = crate::palette::PaletteMode::ServerShells;
             let rows = v.build_palette_rows("", now_unix_ms());
             assert_eq!(rows.len(), 3);
             for (i, label) in ["Active", "Background", "Live"].into_iter().enumerate() {
@@ -1862,9 +1874,15 @@ fn palette_search_breadcrumb_headers_and_labels_share_one_leading_edge(cx: &mut 
             .into_iter()
             .filter(|text| text.visible() && text.path().contains(&session_row))
             .collect();
-        assert!(session_texts.iter().any(|text| text.text() == "Recent Session"));
         assert!(
-            session_texts.iter().all(|text| text.text() != AgentKind::Claude.glyph()),
+            session_texts
+                .iter()
+                .any(|text| text.text() == "Recent Session")
+        );
+        assert!(
+            session_texts
+                .iter()
+                .all(|text| text.text() != AgentKind::Claude.glyph()),
             "session rows must not render an agent icon"
         );
 
@@ -1906,7 +1924,7 @@ fn palette_search_breadcrumb_headers_and_labels_share_one_leading_edge(cx: &mut 
         view.update(cx, |v, cx| {
             v.connection.daemon_tx = Some(tx);
             v.open_palette(window, cx);
-            v.palette_state.draft_project_picker = true;
+            v.palette_state.mode = crate::palette::PaletteMode::DraftProjectPicker;
             cx.notify();
         });
         window.render_frame(cx);
@@ -1914,6 +1932,180 @@ fn palette_search_breadcrumb_headers_and_labels_share_one_leading_edge(cx: &mut 
             (palette_text_lead(window, "No project").as_f32() - header.as_f32()).abs() <= 1.0,
             "project labels must start on the palette lead line"
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn palette_server_shells_escape_then_tab_context_does_not_leak(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        let key = view.update(cx, |v, cx| {
+            let chat = SessionSummary {
+                id: "palette-leak-chat".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            let key = v.session_key_for(&chat);
+            v.connection.sessions = vec![
+                chat.clone(),
+                SessionSummary {
+                    id: "palette-leak-shell".into(),
+                    agent: AgentKind::Shell,
+                    ..Default::default()
+                },
+            ];
+            v.connection.daemon_tx = Some(tx);
+            v.selection.selected_session = Some(chat);
+            v.open_palette(window, cx);
+            key
+        });
+        window.render_frame(cx);
+        window.input("Server shells", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::ServerShells);
+        window.press("escape", cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::Global);
+        view.update(cx, |v, cx| {
+            v.open_palette_tab_context(key.clone(), window, cx)
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode.target_session_key(),
+            Some(key.as_str())
+        );
+        let rows = view.read(cx).build_palette_rows("", now_unix_ms());
+        assert!(
+            rows.iter().any(
+                |row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-copy-id")
+            )
+        );
+        assert!(!rows.iter().any(|row| matches!(
+            row,
+            PaletteRow::Session {
+                agent: AgentKind::Shell,
+                ..
+            }
+        )));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn palette_escape_clears_every_submode_before_ctrl_k(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        for mode in [
+            PaletteMode::ProviderPicker, PaletteMode::PermissionPicker,
+            PaletteMode::DraftProjectPicker, PaletteMode::ServerShells,
+            PaletteMode::ShellKillConfirm { target: "shell".into() },
+            PaletteMode::Workspaces,
+            PaletteMode::TabContext { target_session_key: "chat".into() },
+            PaletteMode::DissolveWorkspace { workspace_id: "workspace".into() },
+            PaletteMode::DirectoryPicker(SessionDirectoryPicker { agent: AgentKind::Claude, directories: vec!["/repo".into()] }),
+            PaletteMode::Reminder { target: ReminderTarget::Session("chat".into()), wake_on_reply: true, query_clock: Some(("tomorrow".into(), 1)) },
+        ] {
+            view.update(cx, |v, cx| {
+                v.open_palette(window, cx);
+                v.palette_state.mode = mode.clone();
+                v.palette_state.selected_index = 7;
+            });
+            window.render_frame(cx);
+            window.press("escape", cx);
+            assert_eq!(view.read(cx).active_modal, ActiveModal::None, "{mode:?}");
+            assert_eq!(view.read(cx).palette_state.mode, PaletteMode::Global, "{mode:?}");
+            assert_eq!(view.read(cx).palette_state.selected_index, 0);
+            window.press("ctrl-k", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+            assert_eq!(view.read(cx).palette_state.mode, PaletteMode::Global);
+            assert!(view.read(cx).inputs.palette_input.read(cx).value().is_empty());
+            assert!(view.read(cx).build_palette_rows("", now_unix_ms()).iter().any(|row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-server-shells")));
+        }
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn palette_backspace_exits_draft_picker_and_shell_confirmation(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        for (mode, expected) in [
+            (PaletteMode::DraftProjectPicker, PaletteMode::Global),
+            (
+                PaletteMode::ShellKillConfirm {
+                    target: "shell".into(),
+                },
+                PaletteMode::ServerShells,
+            ),
+        ] {
+            view.update(cx, |v, cx| {
+                v.open_palette(window, cx);
+                v.palette_state.mode = mode;
+            });
+            window.render_frame(cx);
+            window.press("backspace", cx);
+            assert_eq!(view.read(cx).palette_state.mode, expected);
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn palette_draft_project_completion_closes_when_draft_disappears(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_palette(window, cx);
+            v.palette_state.mode = PaletteMode::DraftProjectPicker;
+            v.chat_state.draft_session = None;
+            v.execute_palette_row(
+                PaletteRow::Command {
+                    id: "pal-draft-project:[\"host\",null]".into(),
+                    label: "host".into(),
+                    chord: String::new(),
+                    category: PaletteCategory::Sessions,
+                    destructive: false,
+                    match_rank: 0,
+                    frecency: 0,
+                },
+                now_unix_ms(),
+                Some(window),
+                cx,
+            );
+            assert_eq!(v.active_modal, ActiveModal::None);
+            assert_eq!(v.palette_state.mode, PaletteMode::Global);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn palette_server_shell_completion_closes_when_shell_is_unavailable(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_palette(window, cx);
+            v.palette_state.mode = PaletteMode::ServerShells;
+            v.execute_palette_row(
+                PaletteRow::Session {
+                    session_key: "missing-shell".into(),
+                    title: "Shell".into(),
+                    agent: AgentKind::Shell,
+                    cwd: None,
+                    workspace_name: "host".into(),
+                    match_rank: 0,
+                    frecency: 0,
+                },
+                now_unix_ms(),
+                Some(window),
+                cx,
+            );
+            assert_eq!(v.active_modal, ActiveModal::None);
+            assert_eq!(v.palette_state.mode, PaletteMode::Global);
+        });
     })
     .unwrap();
 }

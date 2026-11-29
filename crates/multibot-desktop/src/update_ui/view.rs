@@ -522,6 +522,7 @@ impl MultibotView {
                 true
             }
             PALETTE_CMD_UPDATE_CHANGELOG => {
+                self.close_palette();
                 self.active_modal = crate::state::ActiveModal::Changelog;
                 cx.notify();
                 true

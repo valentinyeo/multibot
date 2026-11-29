@@ -201,12 +201,12 @@ fn lifecycle_done_hibernate_modes_peek_reply_and_timer(cx: &mut TestAppContext) 
         for wake in [false, true] {
             window.press("ctrl-h", cx);
             window.render_frame(cx);
-            assert!(!view.read(cx).palette_state.hibernate_wake_on_reply);
+            assert!(!view.read(cx).palette_state.mode.wake_on_reply());
             if wake {
                 window.press("tab", cx);
                 window.render_frame(cx);
             }
-            assert_eq!(view.read(cx).palette_state.hibernate_wake_on_reply, wake);
+            assert_eq!(view.read(cx).palette_state.mode.wake_on_reply(), wake);
             window.click("pal-reminder-0", cx);
             window.render_frame(cx);
             window.press("alt-shift-h", cx);
@@ -1268,6 +1268,28 @@ fn lifecycle_open_refreshes_hosts_and_dissolved_survives_watch_refresh(cx: &mut 
             let rows = v.compute_inbox_rows(now_unix_ms());
             assert_eq!(rows.len(), 1);
         });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn palette_surface_switch_closes_and_resets_submode(cx: &mut TestAppContext) {
+    use crate::palette::PaletteMode;
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_main_surface(MainSurface::Chat);
+            v.open_palette(window, cx);
+            v.palette_state.mode = PaletteMode::ServerShells;
+            v.set_main_surface(MainSurface::Inbox);
+            assert_eq!(v.active_modal, ActiveModal::None);
+            assert_eq!(v.palette_state.mode, PaletteMode::Global);
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::Global);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
     })
     .unwrap();
 }

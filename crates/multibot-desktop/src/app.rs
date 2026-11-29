@@ -676,7 +676,7 @@ impl MultibotView {
                                 if this.table_modal_state.is_open() {
                                     this.table_modal_state.close();
                                 }
-                                this.active_modal = ActiveModal::None;
+                                this.close_palette();
                                 this.set_main_surface(MainSurface::Inbox);
                                 this.inbox_state.select_all_split();
                                 this.focus_inbox(window, cx);

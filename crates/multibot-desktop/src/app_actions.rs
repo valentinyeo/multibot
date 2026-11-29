@@ -128,7 +128,7 @@ impl MultibotView {
                 && !this.table_modal_state.is_open()
                 && ev.keystroke.key == "escape"
             {
-                this.active_modal = ActiveModal::None;
+                this.close_palette();
                 this.focus_active_surface_default(window, cx);
                 cx.stop_propagation();
                 window.prevent_default();
@@ -195,7 +195,7 @@ impl MultibotView {
             if this.table_modal_state.is_open() {
                 this.table_modal_state.close();
             }
-            this.active_modal = ActiveModal::None;
+            this.close_palette();
             this.sidebar_state.rename = None;
             this.sidebar_state.new_workspace_draft = None;
             this.set_main_surface(MainSurface::Inbox);
@@ -229,7 +229,7 @@ impl MultibotView {
             if this.table_modal_state.is_open() {
                 this.table_modal_state.close();
             }
-            this.active_modal = ActiveModal::None;
+            this.close_palette();
             if this.main_surface == MainSurface::Inbox {
                 this.set_main_surface(MainSurface::Chat);
                 this.focus_active_surface_default(window, cx);
@@ -243,7 +243,7 @@ impl MultibotView {
             if this.table_modal_state.is_open() {
                 this.table_modal_state.close();
             }
-            this.active_modal = ActiveModal::None;
+            this.close_palette();
             let next = if this.main_surface == MainSurface::Settings {
                 MainSurface::Chat
             } else {
@@ -304,6 +304,7 @@ impl MultibotView {
             if this.table_modal_state.is_open() {
                 this.table_modal_state.close();
             }
+            this.palette_state.reset();
             this.active_modal = match this.active_modal {
                 ActiveModal::Shortcuts => ActiveModal::None,
                 _ => ActiveModal::Shortcuts,
@@ -357,7 +358,7 @@ impl MultibotView {
             } else if this.sidebar_state.pending_shell_dissolve.take().is_some() {
                 this.notice = None;
             } else if this.active_modal == ActiveModal::ChatInfo {
-                this.active_modal = ActiveModal::None;
+                this.close_palette();
                 this.focus_active_surface_default(window, cx);
             } else if this.voice.phase != multibot_core::voice::DictationPhase::Off {
                 this.voice.cancel();
@@ -367,10 +368,7 @@ impl MultibotView {
                 this.focus_active_surface_default(window, cx);
             } else if this.active_modal != ActiveModal::None {
                 // 2. Modal dialogs (Command Palette / F1 Shortcuts)
-                this.active_modal = ActiveModal::None;
-                this.palette_state.mode = multibot_core::workspaces::PaletteMode::Global;
-                this.palette_state.reminder_target = None;
-                this.palette_state.dissolve_workspace_id = None;
+                this.close_palette();
                 this.focus_active_surface_default(window, cx);
             } else if this.chat_state.composer_menu_open {
                 this.chat_state.composer_menu_open = false;

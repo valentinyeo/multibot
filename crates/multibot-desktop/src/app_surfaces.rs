@@ -170,6 +170,9 @@ impl MultibotView {
         }
         self.chat_state.composer_menu_open = false;
         if self.main_surface != next {
+            if self.active_modal == ActiveModal::Palette {
+                self.close_palette();
+            }
             if self.main_surface == MainSurface::Chat {
                 self.clear_chat_images = true;
                 self.chat_state.image_viewer = None;
