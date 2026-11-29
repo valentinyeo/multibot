@@ -441,18 +441,20 @@ fn header_action_buttons_paint_matching_pill_outlines(cx: &mut TestAppContext) {
         let assert_pill = |window: &gpui_kit::Window, id: &'static str, background| {
             let bounds = window.find(id).bounds().scale(window.scale_factor());
             let border_width = px(1.0).scale(window.scale_factor());
-            assert!(
-                window.painted_quads().iter().any(|q| {
-                    q.bounds == bounds
-                        && q.background == gpui_kit::Background::from(background)
-                        && q.border_color == theme::border_subtle()
-                        && q.border_widths.top == border_width
-                        && q.border_widths.right == border_width
-                        && q.border_widths.bottom == border_width
-                        && q.border_widths.left == border_width
-                }),
-                "{id} must paint the pill fill and 1px outline"
-            );
+            let quads = window.painted_quads();
+            let has_fill = quads.iter().any(|q| {
+                q.bounds == bounds && q.background == gpui_kit::Background::from(background)
+            });
+            let has_outline = quads.iter().any(|q| {
+                q.bounds == bounds
+                    && q.border_color == theme::border_subtle()
+                    && q.border_widths.top == border_width
+                    && q.border_widths.right == border_width
+                    && q.border_widths.bottom == border_width
+                    && q.border_widths.left == border_width
+            });
+            assert!(has_fill, "{id} must paint the pill fill");
+            assert!(has_outline, "{id} must paint the 1px outline");
         };
         for id in ["header-title-pill", "toggle-inbox", "chat-menu"] {
             assert_pill(window, id, theme::bg_surface());
