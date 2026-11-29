@@ -656,11 +656,15 @@ impl MultibotView {
                             .rounded(RADIUS_CHIP)
                             .custom(
                                 ButtonCustomVariant::new(cx)
-                                    .color(theme::bg_surface())
+                                    // Custom uses color for borders in every state.
+                                    .color(theme::border_subtle())
                                     .foreground(theme::text_primary())
                                     .hover(theme::bg_hover())
                                     .active(theme::bg_active_row()),
                             )
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
                             .icon(lucide_icon(icons::INBOX, 16.0))
                             .accessibility_label("Inbox")
                             .tooltip(crate::icons::shortcut_tooltip("Inbox", "inbox.open"))
@@ -682,11 +686,14 @@ impl MultibotView {
                             .rounded(RADIUS_CHIP)
                             .custom(
                                 ButtonCustomVariant::new(cx)
-                                    .color(theme::bg_surface())
+                                    .color(theme::border_subtle())
                                     .foreground(theme::text_primary())
                                     .hover(theme::bg_hover())
                                     .active(theme::bg_active_row()),
                             )
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
                             .icon(lucide_icon(icons::MORE_HORIZONTAL, 16.0))
                             .accessibility_label("Chat menu")
                             .tooltip(crate::icons::shortcut_tooltip("Chat menu", "palette.open"))
