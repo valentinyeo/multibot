@@ -96,6 +96,7 @@ pub(super) fn build_codex_args(
         }
         args.extend(["resume".into(), session_id.into()]);
     }
+    args.push("--skip-git-repo-check".into());
     if let Some(options) = options {
         if let Some(model) = &options.model {
             args.extend(["--model".into(), model.clone()]);

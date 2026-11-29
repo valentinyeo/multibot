@@ -131,11 +131,16 @@ impl ProcessManager {
                 let source_path = self.resolve_session_source_path(session_id, agent, cwd);
                 let owned = source_path.starts_with(self.home.join(".multibot"));
                 let metadata = MetadataStore::load(&self.home);
-                let native = metadata
+                let native_id = metadata
                     .get(session_id)
-                    .and_then(|m| m.native_session_id.as_deref())
-                    .unwrap_or(session_id);
-                let mut args = build_codex_args(native, text, is_new_session, options)?;
+                    .and_then(|m| m.native_session_id.as_deref());
+                let effective_is_new = is_new_session || (owned && native_id.is_none());
+                let mut args = build_codex_args(
+                    native_id.unwrap_or(session_id),
+                    text,
+                    effective_is_new,
+                    options,
+                )?;
                 if owned {
                     args.insert(1, "--json".into());
                 }
@@ -144,7 +149,7 @@ impl ProcessManager {
                 cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(if owned { Stdio::piped() } else { Stdio::null() })
-                    .stderr(Stdio::null());
+                    .stderr(if owned { Stdio::piped() } else { Stdio::null() });
                 if let Some(dir) = cwd
                     && !dir.trim().is_empty()
                 {
@@ -155,7 +160,7 @@ impl ProcessManager {
                 let pid = child.id().unwrap_or(0);
                 let source_path = self.resolve_session_source_path(session_id, agent, cwd);
                 if owned {
-                    if is_new_session {
+                    if effective_is_new && !source_path.exists() {
                         append_history_record(
                             &source_path,
                             &json!({"type":"session_meta", "payload":{"id":session_id, "cwd":cwd}}),
@@ -166,6 +171,7 @@ impl ProcessManager {
                         &json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":text}]}}),
                     )?;
                     let stdout = child.stdout.take().expect("piped Codex stdout");
+                    let stderr = child.stderr.take().expect("piped Codex stderr");
                     let mgr = Arc::clone(self);
                     let sid = session_id.to_string();
                     let sink = source_path.clone();
@@ -186,9 +192,43 @@ impl ProcessManager {
                             },
                         );
                     tokio::spawn(async move {
-                        read_harness_output(stdout, &mgr.home, &sid, &sink, true, AgentKind::Codex)
-                            .await;
-                        let _ = child.wait().await;
+                        let (summary, stderr_error) = tokio::join!(
+                            read_harness_output(
+                                stdout,
+                                &mgr.home,
+                                &sid,
+                                &sink,
+                                true,
+                                AgentKind::Codex
+                            ),
+                            stream::read_codex_stderr(stderr),
+                        );
+                        let status = child.wait().await;
+                        let interrupted = mgr
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .active
+                            .get(&sid)
+                            .is_some_and(|p| p.pid == pid && p.interrupted);
+                        if !summary.wrote_reply
+                            && !status.as_ref().ok().is_some_and(|s| s.success())
+                            && !interrupted
+                        {
+                            let detail = summary.last_error.or(stderr_error).unwrap_or_else(|| {
+                                let code = match &status {
+                                    Ok(status) => status
+                                        .code()
+                                        .map_or_else(|| status.to_string(), |c| c.to_string()),
+                                    Err(error) => error.to_string(),
+                                };
+                                format!("Codex exited with status {code}")
+                            });
+                            let _ = append_history_record(
+                                &sink,
+                                &json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "id":format!("codex-err-{pid}"), "content":[{"type":"output_text", "text":format!("Codex error: {detail}")}]}}),
+                            );
+                        }
                         mgr.on_process_exit(&sid, pid);
                     });
                     return Ok(format!("dispatched codex (pid {pid})"));

@@ -41,6 +41,11 @@ async fn switch_harness_delivers_handover_to_target_only_on_first_prompt() {
 {{ printf '%s\n' "$@"; if [ "$1" = --input-format ]; then IFS= read -r input; printf '%s\n' "$input"; fi; }} > '{}.tmp'
 mv '{}.tmp' '{}'
 "#, captured.display(), captured.display(), captured.display())).unwrap();
+            if target.agent == AgentKind::Codex {
+                use std::io::Write;
+                writeln!(fs::OpenOptions::new().append(true).open(&script).unwrap(),
+                    "printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"native-thread\"}}'").unwrap();
+            }
             if target.agent == AgentKind::Antigravity && turn == 1 {
                 let second = home.join("arguments-2");
                 fs::write(
@@ -96,6 +101,23 @@ mv '{}.tmp' '{}'
             })
             .await
             .unwrap();
+            if target.agent == AgentKind::Codex {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while let Some(event) = rx.recv().await {
+                        if matches!(
+                            event,
+                            ServerEvent::HistoryAppend {
+                                working: Some(false),
+                                ..
+                            }
+                        ) {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+            }
             let args = fs::read_to_string(&captured).unwrap();
             assert!(args.contains("Continue now"), "{target:?}: {args}");
             assert_eq!(
@@ -311,4 +333,257 @@ async fn every_chat_client_reports_exit_without_a_transcript_write() {
         assert_eq!(events, [true, false], "{agent:?}");
         fs::remove_dir_all(home).unwrap();
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn owned_codex_recovers_failed_handover_then_resumes_native_thread() {
+    use multibot_proto::{HandoverContext, HandoverTurn, HarnessChoice, MessageRole};
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("codex-recover");
+    let original = home.join("original.jsonl");
+    fs::write(&original, "").unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.switch_harness(
+        SessionSummary {
+            id: "original".into(),
+            agent: AgentKind::Claude,
+            cwd: Some(home.to_string_lossy().into()),
+            source_path: original.to_string_lossy().into(),
+            ..Default::default()
+        },
+        HarnessChoice::defaults()
+            .into_iter()
+            .find(|h| h.agent == AgentKind::Codex)
+            .unwrap(),
+        HandoverContext {
+            turns: vec![HandoverTurn {
+                role: MessageRole::User,
+                text: "Keep the GPU rule".into(),
+            }],
+        },
+    )
+    .unwrap();
+    let ServerEvent::HarnessSwitched { session, .. } = rx.try_recv().unwrap() else {
+        unreachable!()
+    };
+    let mut handover = crate::continuity::load(&home, &session.id)
+        .unwrap()
+        .unwrap();
+    handover.started = true;
+    crate::continuity::save(&home, &session.id, &handover).unwrap();
+    let sink = Path::new(&session.source_path);
+    append_history_record(
+        sink,
+        &json!({"type":"session_meta", "payload":{"id":session.id}}),
+    )
+    .unwrap();
+    for turn in 1..=2 {
+        let captured = home.join(format!("args-{turn}"));
+        let script = home.join(format!("codex-{turn}"));
+        fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"native-thread\"}}'\n", captured.display())).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        mgr.set_test_bin_override(Some(script));
+        mgr.dispatch_prompt_internal(
+            &session.id,
+            AgentKind::Codex,
+            session.cwd.as_deref(),
+            "Continue",
+            false,
+            None,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                if matches!(
+                    event,
+                    ServerEvent::HistoryAppend {
+                        working: Some(false),
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let args = fs::read_to_string(captured).unwrap();
+        assert_eq!(args.lines().any(|s| s == "resume"), turn == 2, "{args}");
+        assert_eq!(args.contains("[Multibot handover]"), turn == 1, "{args}");
+        assert_eq!(args.contains("Keep the GPU rule"), turn == 1, "{args}");
+        if turn == 2 {
+            assert!(args.contains("native-thread"), "{args}");
+        }
+        assert_eq!(
+            MetadataStore::load(&home)
+                .get(&session.id)
+                .unwrap()
+                .native_session_id
+                .as_deref(),
+            Some("native-thread")
+        );
+    }
+    let rows: Vec<serde_json::Value> = fs::read_to_string(sink)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(
+        rows.iter().filter(|r| r["type"] == "session_meta").count(),
+        1
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn owned_codex_failures_are_visible_and_replies_are_not_duplicated() {
+    use std::os::unix::fs::PermissionsExt;
+    for (output, expected) in [
+        (
+            "printf '%s\\n' '{\"type\":\"error\",\"message\":\"early error\"}' '{\"type\":\"turn.failed\",\"error\":{\"message\":\"Quota exhausted\"}}' '{\"type\":\"error\",\"message\":\"late error\"}'; exit 1",
+            Some("Quota exhausted"),
+        ),
+        (
+            "printf '%s\\n' 'Not inside a trusted directory' 'Reading additional input from stdin...' '2026-01-01 ERROR noisy trace' >&2; exit 1",
+            Some("Not inside a trusted directory"),
+        ),
+        (
+            "printf '%s\\n' '{\"type\":\"error\",\"message\":\"Authentication failed\"}'; exit 1",
+            Some("Authentication failed"),
+        ),
+        ("exit 7", Some("Codex exited with status 7")),
+        (
+            "head -c 65536 /dev/zero | tr '\\000' x >&2; printf '\\nÉchec authentification\\n' >&2; exit 1",
+            Some("Échec authentification"),
+        ),
+        (
+            "printf '%s\\n' '2026-01-01 ERROR trace only' >&2; exit 1",
+            Some("2026-01-01 ERROR trace only"),
+        ),
+        (
+            "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"id\":\"reply\",\"text\":\"A real reply\"}}'; exit 1",
+            None,
+        ),
+        ("exit 0", None),
+    ] {
+        let home = temp_home("codex-errors");
+        let sink = home.join(".multibot/codex/session.jsonl");
+        let mut meta = MetadataStore::default();
+        meta.sessions.insert(
+            "session".into(),
+            SessionMetaEntry {
+                agent: Some(AgentKind::Codex),
+                source_path: Some(sink.to_string_lossy().into()),
+                ..Default::default()
+            },
+        );
+        meta.save(&home).unwrap();
+        let script = home.join("fake-codex");
+        fs::write(&script, format!("#!/bin/sh\n{output}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.set_test_bin_override(Some(script));
+        mgr.dispatch_prompt_internal(
+            "session",
+            AgentKind::Codex,
+            Some(home.to_str().unwrap()),
+            "Hello",
+            false,
+            None,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                if matches!(
+                    event,
+                    ServerEvent::HistoryAppend {
+                        working: Some(false),
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let page = read_history_page(AgentKind::Codex, &sink, None, None, None, None).unwrap();
+        let replies: Vec<_> = page
+            .messages
+            .iter()
+            .filter(|m| m.role == multibot_proto::MessageRole::Assistant)
+            .collect();
+        if let Some(detail) = expected {
+            assert_eq!(replies.len(), 1, "{output}: {replies:?}");
+            assert_eq!(replies[0].text, format!("Codex error: {detail}"));
+        } else {
+            assert!(replies.iter().all(|m| !m.text.starts_with("Codex error:")));
+            if output.contains("A real reply") {
+                assert_eq!(replies.len(), 1);
+            }
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn owned_codex_interrupted_exit_does_not_write_an_error() {
+    let home = temp_home("codex-interrupted");
+    let sink = home.join(".multibot/codex/session.jsonl");
+    let mut meta = MetadataStore::default();
+    meta.sessions.insert(
+        "session".into(),
+        SessionMetaEntry {
+            agent: Some(AgentKind::Codex),
+            source_path: Some(sink.to_string_lossy().into()),
+            ..Default::default()
+        },
+    );
+    meta.save(&home).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(PathBuf::from("/bin/false")));
+    mgr.dispatch_prompt_internal(
+        "session",
+        AgentKind::Codex,
+        Some(home.to_str().unwrap()),
+        "Hello",
+        false,
+        None,
+    )
+    .unwrap();
+    mgr.state
+        .lock()
+        .unwrap()
+        .active
+        .get_mut("session")
+        .unwrap()
+        .interrupted = true;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            if matches!(
+                event,
+                ServerEvent::HistoryAppend {
+                    working: Some(false),
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let page = read_history_page(AgentKind::Codex, &sink, None, None, None, None).unwrap();
+    assert!(
+        page.messages
+            .iter()
+            .all(|m| m.role != multibot_proto::MessageRole::Assistant)
+    );
+    fs::remove_dir_all(home).unwrap();
 }

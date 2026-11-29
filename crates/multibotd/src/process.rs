@@ -231,8 +231,17 @@ impl ProcessManager {
         options: Option<&SessionOptions>,
     ) -> Result<String> {
         let mut handover = crate::continuity::load(&self.home, session_id)?;
-        let first_turn = handover.as_ref().is_some_and(|h| !h.started);
-        let enriched = if let Some(h) = handover.as_ref().filter(|h| !h.started) {
+        let codex_needs_thread = agent == AgentKind::Codex
+            && self
+                .resolve_session_source_path(session_id, agent, cwd)
+                .starts_with(self.home.join(".multibot"))
+            && MetadataStore::load(&self.home)
+                .get(session_id)
+                .is_none_or(|m| m.native_session_id.is_none());
+        let first_turn = handover
+            .as_ref()
+            .is_some_and(|h| !h.started || codex_needs_thread);
+        let enriched = if let Some(h) = handover.as_ref().filter(|_| first_turn) {
             crate::continuity::prompt(&h.context, text)?
         } else {
             text.to_string()

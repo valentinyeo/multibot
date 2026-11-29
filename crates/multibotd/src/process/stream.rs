@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Default)]
+pub(super) struct HarnessOutputSummary {
+    pub wrote_reply: bool,
+    pub last_error: Option<String>,
+}
+
 pub(super) async fn read_harness_output(
     stdout: tokio::process::ChildStdout,
     home: &Path,
@@ -7,7 +13,9 @@ pub(super) async fn read_harness_output(
     sink: &Path,
     owned: bool,
     agent: AgentKind,
-) {
+) -> HarnessOutputSummary {
+    let mut summary = HarnessOutputSummary::default();
+    let mut turn_failed = false;
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     let mut oversized = false;
@@ -46,14 +54,26 @@ pub(super) async fn read_harness_output(
                             let _ = meta.save(home);
                         }
                     }
+                    let error = match kind {
+                        Some("turn.failed") => value.pointer("/error/message"),
+                        Some("error") if !turn_failed => value.get("message"),
+                        _ => None,
+                    };
+                    if let Some(message) = error
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        summary.last_error = Some(message.chars().take(2048).collect());
+                        turn_failed |= kind == Some("turn.failed");
+                    }
                     if kind == Some("item.completed") {
                         if let Some(item) = value.get("item").filter(|i| {
                             i.get("type").and_then(|v| v.as_str()) == Some("agent_message")
                         }) {
-                            let _ = append_history_record(
+                            summary.wrote_reply |= append_history_record(
                                 sink,
                                 &json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "id":item.get("id"), "content":[{"type":"output_text", "text":item.get("text")} ]}}),
-                            );
+                            ).is_ok();
                         }
                     }
                 }
@@ -78,6 +98,29 @@ pub(super) async fn read_harness_output(
         line.clear();
         oversized = false;
     }
+    summary
+}
+
+pub(super) async fn read_codex_stderr(mut stderr: tokio::process::ChildStderr) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: usize = 16 * 1024;
+    let mut tail = Vec::with_capacity(LIMIT);
+    let mut chunk = [0; 4096];
+    while let Ok(count) = stderr.read(&mut chunk).await {
+        if count == 0 {
+            break;
+        }
+        let excess = (tail.len() + count).saturating_sub(LIMIT);
+        tail.drain(..excess);
+        tail.extend_from_slice(&chunk[..count]);
+    }
+    let text = String::from_utf8_lossy(&tail);
+    let lines = || text.lines().map(str::trim).filter(|s| !s.is_empty());
+    lines()
+        .filter(|s| !s.starts_with("Reading additional input from stdin") && !s.contains(" ERROR "))
+        .next_back()
+        .or_else(|| lines().next_back())
+        .map(|s| s.chars().take(2048).collect())
 }
 
 pub(super) fn append_agy_user_row(

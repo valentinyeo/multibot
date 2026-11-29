@@ -332,6 +332,8 @@ fn cli_arg_builders_insert_double_dash_and_reject_leading_dash_session_id() {
 
     let x_res = build_codex_args("codex-1", "--version", false, None).unwrap();
     assert_eq!(&x_res[..3], ["exec", "resume", "codex-1"]);
+    assert!(x_new.contains(&"--skip-git-repo-check".into()));
+    assert!(x_res.contains(&"--skip-git-repo-check".into()));
     assert_eq!(&x_res[x_res.len() - 2..], ["--", "--version"]);
 
     assert!(build_codex_args("--evil", "hello", false, None).is_err());
