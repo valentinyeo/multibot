@@ -251,15 +251,22 @@ fn extract_claude_input_diff(name: &str, input: &Value) -> Option<DiffBlock> {
             build_diff_block(path, lines)
         }
         "edit" => {
-            let old = input
-                .get("old_string")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let new = input
-                .get("new_string")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let lines = compute_unified_diff_lines(old, new, 1);
+            let edits = match input.get("edits") {
+                Some(edits) => edits.as_array()?.as_slice(),
+                None => std::slice::from_ref(input),
+            };
+            let mut lines = Vec::new();
+            for edit in edits {
+                let old = edit
+                    .get("old_string")
+                    .or_else(|| edit.get("oldText"))
+                    .and_then(Value::as_str)?;
+                let new = edit
+                    .get("new_string")
+                    .or_else(|| edit.get("newText"))
+                    .and_then(Value::as_str)?;
+                lines.extend(compute_unified_diff_lines(old, new, 1));
+            }
             build_diff_block(path, lines)
         }
         "multiedit" => {

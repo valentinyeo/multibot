@@ -110,7 +110,33 @@ pub fn list_commands(home: &Path, agent: AgentKind, cwd: Option<&Path>) -> Vec<S
                 );
             }
         }
-        AgentKind::Pi | AgentKind::Cursor => {}
+        AgentKind::Pi => {
+            for root in [home.join(".pi/agent/skills"), home.join(".agents/skills")] {
+                scan_skills_dir(&root, "/", "", "user_skill", PREC_USER, &mut map);
+            }
+            scan_markdown_commands_dir(
+                &home.join(".pi/agent/prompts"),
+                "/",
+                "",
+                "user_prompt",
+                PREC_USER,
+                &mut map,
+            );
+            for anc in &ancestors {
+                for root in [anc.join(".pi/skills"), anc.join(".agents/skills")] {
+                    scan_skills_dir(&root, "/", "", "project_skill", PREC_PROJECT, &mut map);
+                }
+                scan_markdown_commands_dir(
+                    &anc.join(".pi/prompts"),
+                    "/",
+                    "",
+                    "project_prompt",
+                    PREC_PROJECT,
+                    &mut map,
+                );
+            }
+        }
+        AgentKind::Cursor => {}
         AgentKind::Antigravity => {
             for user_dir in [
                 home.join(".gemini/config/skills"),

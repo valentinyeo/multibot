@@ -150,3 +150,94 @@ fn pages_history_and_tails_complete_lines_only() {
     assert_eq!(messages[0].text, "live reply");
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn renders_edit_and_write_diffs() {
+    for (name, arguments, added, removed, expected) in [
+        (
+            "edit",
+            json!({"path":"src/app.rs","oldText":"fn old() {}\n","newText":"fn new() {}\n"}),
+            1,
+            1,
+            vec!["-fn old() {}", "+fn new() {}"],
+        ),
+        (
+            "edit",
+            json!({"path":"src/app.rs","edits":[{"oldText":"a","newText":"b"},{"oldText":"c","newText":"d"}]}),
+            2,
+            2,
+            vec!["-a", "+b", "-c", "+d"],
+        ),
+        (
+            "edit",
+            json!({"file_path":"src/app.rs","old_string":"a","new_string":"b"}),
+            1,
+            1,
+            vec!["-a", "+b"],
+        ),
+        (
+            "edit",
+            json!({"path":"src/app.rs","edits":[{"old_string":"a","new_string":"b"}]}),
+            1,
+            1,
+            vec!["-a", "+b"],
+        ),
+        (
+            "write",
+            json!({"path":"src/app.rs","content":"hello\nworld\n"}),
+            2,
+            0,
+            vec!["+hello", "+world"],
+        ),
+    ] {
+        let row = json!({"type":"message","id":"a1","message":{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":name,"arguments":arguments}]}});
+        let parsed = PiProvider.parse_slice(format!("{row}\n").as_bytes(), 0);
+        let block = parsed
+            .messages
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .find(|b| matches!(b, multibot_proto::MessageBlock::ToolUse { .. }))
+            .unwrap();
+        let multibot_proto::MessageBlock::ToolUse {
+            diff: Some(diff), ..
+        } = block
+        else {
+            panic!("missing diff for {arguments}")
+        };
+        assert_eq!(diff.path.as_deref(), Some("src/app.rs"));
+        assert_eq!(diff.added, added);
+        assert_eq!(diff.removed, removed);
+        for line in expected {
+            assert!(diff.lines.iter().any(|l| l == line), "{diff:?}");
+        }
+    }
+}
+
+#[test]
+fn malformed_edit_arguments_preserve_tool_step_without_diff() {
+    for arguments in [
+        json!(null),
+        json!("bad"),
+        json!({}),
+        json!({"path":"src/app.rs"}),
+        json!({"oldText":"a"}),
+        json!({"newText":"b"}),
+        json!({"edits":[{"oldText":"a"}]}),
+        json!({"edits":"bad"}),
+    ] {
+        let row = json!({"type":"message","id":"a1","message":{"role":"assistant","content":[{"type":"toolCall","id":"t1","name":"edit","arguments":arguments}]}});
+        let parsed = PiProvider.parse_slice(format!("{row}\n").as_bytes(), 0);
+        let tools: Vec<_> = parsed
+            .messages
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .filter_map(|b| match b {
+                multibot_proto::MessageBlock::ToolUse { name, diff, .. } => Some((name, diff)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].0, "edit");
+        assert!(tools[0].1.is_none(), "{arguments}");
+    }
+}

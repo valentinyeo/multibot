@@ -543,3 +543,87 @@ fn json_str(path: &Path) -> String {
         .replace('"', "\\\"");
     format!("\"{escaped}\"")
 }
+
+#[test]
+fn pi_discovers_user_project_skills_and_prompts() {
+    let home = temp_home("pi-skills");
+    let repo = home.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for (root, name, body) in [
+        (".pi/agent/skills", "shared", "User skill"),
+        (".agents/skills", "common", "Common skill"),
+        ("repo/.pi/skills", "shared", "Project override"),
+        ("repo/.agents/skills", "project", "Project skill"),
+        (
+            "repo/.pi/skills",
+            "manual",
+            "---\ndisable-model-invocation: true\n---\nManual skill",
+        ),
+        (
+            ".pi/agent/skills",
+            "hidden",
+            "---\nuser-invocable: false\n---\nHidden skill",
+        ),
+        (".pi/agent/skills", "bad", "---\nname: /\n---\nBad skill"),
+    ] {
+        write(&home.join(root).join(name).join("SKILL.md"), body);
+    }
+    write(
+        &home.join(".pi/agent/skills/invalid-utf8/SKILL.md"),
+        "placeholder",
+    );
+    fs::write(home.join(".pi/agent/skills/invalid-utf8/SKILL.md"), [0xff]).unwrap();
+    write(
+        &home.join(".pi/agent/prompts/user-prompt.md"),
+        "User prompt",
+    );
+    write(
+        &repo.join(".pi/prompts/project-prompt.md"),
+        "Project prompt",
+    );
+    let commands = list_commands(&home, AgentKind::Pi, Some(&repo.join("src")));
+    for (name, source) in [
+        ("shared", "project_skill"),
+        ("common", "user_skill"),
+        ("project", "project_skill"),
+        ("manual", "project_skill"),
+        ("user-prompt", "user_prompt"),
+        ("project-prompt", "project_prompt"),
+    ] {
+        let item = commands.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(item.source, source);
+        assert_eq!(item.trigger, "/");
+    }
+    assert_eq!(commands.iter().filter(|c| c.name == "shared").count(), 1);
+    assert_eq!(
+        commands
+            .iter()
+            .find(|c| c.name == "shared")
+            .unwrap()
+            .description,
+        "Project override"
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|c| matches!(c.name.as_str(), "hidden" | "bad"))
+    );
+    assert!(commands.iter().any(|c| c.name == "invalid-utf8"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_discovers_symlinked_user_skill() {
+    let home = temp_home("pi-linked");
+    let outside = home.join("checkout/linked-skill");
+    write(&outside.join("SKILL.md"), "Linked skill");
+    let skills = home.join(".pi/agent/skills");
+    fs::create_dir_all(&skills).unwrap();
+    std::os::unix::fs::symlink(&outside, skills.join("linked-skill")).unwrap();
+    let commands = list_commands(&home, AgentKind::Pi, None);
+    let item = commands.iter().find(|c| c.name == "linked-skill").unwrap();
+    assert_eq!(item.source, "user_skill");
+    assert_eq!(item.trigger, "/");
+    fs::remove_dir_all(home).unwrap();
+}
