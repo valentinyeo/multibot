@@ -306,6 +306,14 @@ pub struct BrowserPaneRect {
     pub height: i32,
 }
 
+pub fn browser_placement_unchanged(
+    cached: Option<BrowserPaneRect>,
+    requested: Option<BrowserPaneRect>,
+    currently_visible: bool,
+) -> bool {
+    cached == requested && (requested.is_none() || currently_visible)
+}
+
 impl BrowserPaneRect {
     pub fn split_width(width: f32, ratio: f32) -> f32 {
         width.max(0.) * clamp_split_ratio(ratio, width)
@@ -327,6 +335,41 @@ impl BrowserPaneRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_placement_retries_hidden_windows_but_deduplicates_visible_ones() {
+        let rect = Some(BrowserPaneRect {
+            x: 10,
+            y: 20,
+            width: 400,
+            height: 600,
+        });
+        assert!(!browser_placement_unchanged(rect, rect, false));
+        assert!(browser_placement_unchanged(rect, rect, true));
+        assert!(!browser_placement_unchanged(None, rect, false));
+        assert!(!browser_placement_unchanged(
+            rect,
+            Some(BrowserPaneRect {
+                x: 11,
+                ..rect.unwrap()
+            }),
+            true,
+        ));
+    }
+
+    #[test]
+    fn browser_placement_hides_once_and_deduplicates_hidden_rects() {
+        let rect = Some(BrowserPaneRect {
+            x: 10,
+            y: 20,
+            width: 400,
+            height: 600,
+        });
+        for visible in [false, true] {
+            assert!(browser_placement_unchanged(None, None, visible));
+            assert!(!browser_placement_unchanged(rect, None, visible));
+        }
+    }
 
     #[test]
     fn split_pointer_direction_and_minimum_widths() {
