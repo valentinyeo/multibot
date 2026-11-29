@@ -785,16 +785,7 @@ impl MultibotView {
                                                     .text_color(theme::accent_amber()),
                                             )
                                         })
-                                        .when(row.working, |el| {
-                                            el.child(
-                                                div()
-                                                    .w(px(5.0))
-                                                    .h(px(5.0))
-                                                    .rounded(RADIUS_CHIP)
-                                                    .bg(theme::accent_green()),
-                                            )
-                                        })
-                                        .when(row.unread, |el| {
+                                        .when(row.working || row.unread, |el| {
                                             el.child(
                                                 div()
                                                     .w(px(5.0))
