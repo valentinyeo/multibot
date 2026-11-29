@@ -56,13 +56,11 @@ fn wave1_general_preferences_control_send_key_and_queue_delivery(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn dev_stats_start_compact_and_toggle_by_click_and_escape_in_both_sidebar_modes(
-    cx: &mut TestAppContext,
-) {
+fn dev_stats_warning_starts_compact_and_toggles_in_both_sidebar_modes(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, _| {
-            v.gpu_report = multibot_gpu::parse_gpu_report("MODE\tauto_integrated\nACTIVE\t00000000:00012345\t8086\t9a49\t128\t0\tIntel(R) Arc(TM) Pro Graphics\n");
+            v.gpu_report = multibot_gpu::parse_gpu_report("MODE\tauto_integrated\nACTIVE\t00000000:00012345\t10de\t2684\t128\t0\tNVIDIA Test GPU\n");
             v.footprint_label = "120.5 MB · 2.2% CPU".into();
             v.connection.connection_status = "3/3 hosts · 106 sessions".into();
         });
@@ -78,7 +76,7 @@ fn dev_stats_start_compact_and_toggle_by_click_and_escape_in_both_sidebar_modes(
                 assert!(window.try_find(id).is_some(), "missing {id}");
             }
             let text = gpui_kit::base::test_support::texts(window).iter().map(|t| t.text().to_string()).collect::<Vec<_>>().join(" ");
-            assert!(text.contains("GPU: Intel(R) Arc(TM) Pro Graphics (iGPU · 0% NVIDIA)"));
+            assert!(text.contains("GPU: NVIDIA Test GPU (NVIDIA — Manual)"));
             assert!(text.contains("120.5 MB"));
             assert!(text.contains("2.2% CPU"));
             assert!(text.contains("3/3 hosts"));

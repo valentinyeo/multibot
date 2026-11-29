@@ -146,14 +146,8 @@ fn wave1_clean_chrome_keeps_status_and_keyboard_entry_points(cx: &mut TestAppCon
         }
         window.click("gpu-status-card", cx);
         window.render_frame(cx);
-        assert!(window.try_find("dev-stats-details").is_some());
-        window.click("dev-stats-gpu-settings", cx);
-        window.render_frame(cx);
-        assert_eq!(
-            view.read(cx).settings_tab,
-            crate::settings::SettingsTab::Gpu
-        );
-        assert!(window.try_find("gpu-mode-auto").is_some());
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Changelog);
+        assert!(window.try_find("changelog-modal").is_some());
         window.press("escape", cx);
         window.render_frame(cx);
         window.press("ctrl-k", cx);

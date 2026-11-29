@@ -333,8 +333,11 @@ fn shell_fullscreen_defaults_to_regular_width_on_initial_load(cx: &mut TestAppCo
 
 #[gpui_kit::test]
 fn renders_dark_shell_and_toggles_gpu_settings(cx: &mut TestAppContext) {
-    let handle = open_test_view(cx);
+    let (handle, view) = open_test_view_with_entity(cx);
     cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.gpu_report = multibot_gpu::parse_gpu_report("MODE\tauto_integrated\nACTIVE\t00000000:00012345\t10de\t2684\t128\t0\tNVIDIA Test GPU\n");
+        });
         window.render_frame(cx);
         window.click("gpu-status-card", cx);
         window.render_frame(cx);

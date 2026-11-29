@@ -112,7 +112,11 @@ impl MultibotView {
                 h_flex()
                     .id("gpu-status-card")
                     .role(Role::Button)
-                    .aria_label("Developer stats")
+                    .aria_label(if gpu_safe {
+                        "Changelog"
+                    } else {
+                        "Developer stats"
+                    })
                     .aria_expanded(self.sidebar_state.dev_stats_expanded)
                     .test_support()
                     .h(px(26.0))
@@ -133,24 +137,32 @@ impl MultibotView {
                             cx.stop_propagation();
                             this.shell_host.focus_parent();
                             this.focus.root_focus_handle.focus(window, cx);
-                            this.sidebar_state.dev_stats_expanded =
-                                !this.sidebar_state.dev_stats_expanded;
+                            if this.active_gpu_summary().1 {
+                                this.active_modal = ActiveModal::Changelog;
+                            } else {
+                                this.sidebar_state.dev_stats_expanded =
+                                    !this.sidebar_state.dev_stats_expanded;
+                            }
                             cx.notify();
                         }),
                     )
-                    .child(
-                        div()
-                            .w(px(4.0))
-                            .h(px(4.0))
-                            .rounded(RADIUS_CHIP)
-                            .bg(if gpu_safe {
-                                theme::accent_green()
-                            } else {
-                                theme::accent_amber()
-                            }),
-                    )
+                    .when(!gpu_safe, |el| {
+                        el.child(
+                            div()
+                                .id("version-gpu-warning")
+                                .test_support()
+                                .w(px(4.0))
+                                .h(px(4.0))
+                                .rounded(RADIUS_CHIP)
+                                .bg(theme::accent_amber()),
+                        )
+                    })
+                    .when(rail && gpu_safe, |el| el.child(Label::new("v")))
                     .when(!rail, |el| {
-                        el.child(format!("v{}", multibot_proto::build_version()))
+                        el.child(
+                            Label::new(format!("v{}", multibot_proto::build_version()))
+                                .id("sidebar-version-text"),
+                        )
                     }),
             )
     }

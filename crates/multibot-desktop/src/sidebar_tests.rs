@@ -408,6 +408,83 @@ fn sidebar_working_dot_is_blue_and_deduplicated_with_unread(cx: &mut TestAppCont
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn sidebar_version_pill_is_monochrome_clickable_and_preserves_gpu_warning(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        for warning in [false, true] {
+            for mode in [SidebarMode::Open, SidebarMode::Collapsed] {
+                view.update(cx, |v, cx| {
+                    v.active_modal = ActiveModal::None;
+                    v.sidebar_state.dev_stats_expanded = false;
+                    v.gpu_report.active = Some(multibot_gpu::GpuAdapterInfo {
+                        luid: "test".into(),
+                        vendor_id: if warning {
+                            multibot_gpu::VENDOR_NVIDIA
+                        } else {
+                            multibot_gpu::VENDOR_INTEL
+                        },
+                        device_id: 0,
+                        dedicated_vram_mb: 0,
+                        is_software: false,
+                        name: "Test GPU".into(),
+                    });
+                    v.set_sidebar_mode_synced(mode, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let pill = window.find("gpu-status-card");
+                let bounds = pill.bounds().scale(window.scale_factor());
+                assert!(pill.visible());
+                assert!(bounds.size.width > px(16.0).scale(window.scale_factor()));
+                let text = gpui_kit::base::test_support::texts(window);
+                let version_text: Vec<_> = text
+                    .iter()
+                    .filter(|text| text.visible() && text.path().starts_with(pill.path()))
+                    .collect();
+                if mode == SidebarMode::Open {
+                    assert_eq!(version_text.len(), 1);
+                    assert_eq!(
+                        version_text[0].text(),
+                        format!("v{}", multibot_proto::build_version())
+                    );
+                } else {
+                    if warning {
+                        assert!(version_text.is_empty());
+                    } else {
+                        assert_eq!(version_text.len(), 1);
+                        assert_eq!(version_text[0].text(), "v");
+                    }
+                }
+                assert!(!window.painted_quads().iter().any(|quad| {
+                    quad.bounds.is_contained_within(&bounds)
+                        && quad.background == gpui_kit::Background::from(theme::accent_green())
+                }));
+                assert_eq!(window.try_find("version-gpu-warning").is_some(), warning);
+                if warning {
+                    let dot = window
+                        .find("version-gpu-warning")
+                        .bounds()
+                        .scale(window.scale_factor());
+                    assert!(window.painted_quads().iter().any(|quad| {
+                        quad.bounds == dot
+                            && quad.background == gpui_kit::Background::from(theme::accent_amber())
+                    }));
+                }
+                window.click("gpu-status-card", cx);
+                window.render_frame(cx);
+                if warning {
+                    assert!(window.find("dev-stats-details").visible());
+                } else {
+                    assert_eq!(view.read(cx).active_modal, ActiveModal::Changelog);
+                    assert!(window.find("changelog-modal").visible());
+                }
+            }
+        }
+    })
+    .unwrap();
+}
+
 #[test]
 fn shell_confirmation_is_single_use_session_scoped_and_expires() {
     let mut state = SidebarState::default();
