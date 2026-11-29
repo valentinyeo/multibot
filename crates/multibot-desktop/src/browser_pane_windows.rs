@@ -1,8 +1,8 @@
 use anyhow::{Context as _, Result, bail};
 use multibot_core::browser_pane::{
-    BrowserPaneRect, beacon_url, browser_profile_root, client_to_screen_rect, discover_browser,
-    launch_args_with_bounds, locked_popup_style, shared_profile, signin_launch_args,
-    toolwindow_ex_style, window_matches_beacon,
+    BrowserPaneRect, beacon_url, browser_placement_unchanged, browser_profile_root,
+    client_to_screen_rect, discover_browser, launch_args_with_bounds, locked_popup_style,
+    shared_profile, signin_launch_args, toolwindow_ex_style, window_matches_beacon,
 };
 use std::{
     cell::RefCell,
@@ -375,7 +375,15 @@ impl Browser {
             if self.window.hwnd.load(Ordering::SeqCst) != window || IsWindow(hwnd) == 0 {
                 bail!("Browser window closed before docking");
             }
-            ShowWindowAsync(hwnd, SW_HIDE);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             set_window_long(
                 hwnd,
                 GWL_STYLE,
@@ -417,7 +425,12 @@ impl Browser {
 
     pub(super) fn place(&mut self, rect: Option<BrowserPaneRect>) {
         let rect = rect.filter(|rect| rect.width > 0 && rect.height > 0);
-        if self.rect == rect {
+        if browser_placement_unchanged(
+            self.rect,
+            rect,
+            self.hwnd
+                .is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd as HWND) != 0 }),
+        ) {
             return;
         }
         let Some(hwnd) = self.hwnd else { return };
@@ -618,15 +631,27 @@ fn position(parent: usize, browser: usize, rect: BrowserPaneRect) {
         if IsZoomed(browser as HWND) != 0 {
             ShowWindowAsync(browser as HWND, SW_RESTORE);
         }
+        // Stay above our owner without jumping over unrelated foreground windows.
+        let mut insert_after = GetWindow(parent as HWND, GW_HWNDPREV);
+        if insert_after == browser as HWND {
+            insert_after = GetWindow(browser as HWND, GW_HWNDPREV);
+        }
         SetWindowPos(
             browser as HWND,
-            null_mut(),
+            if insert_after.is_null() {
+                HWND_TOP
+            } else {
+                insert_after
+            },
             screen.x,
             screen.y,
             screen.width,
             screen.height,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
         );
+        if IsWindowVisible(browser as HWND) == 0 {
+            ShowWindowAsync(browser as HWND, SW_SHOWNOACTIVATE);
+        }
     }
 }
 

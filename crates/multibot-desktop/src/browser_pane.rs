@@ -456,6 +456,23 @@ mod windows {
                             Err(err) => Tab::Failed(err.to_string()),
                         };
                         view.browser.tabs.insert(key.clone(), tab);
+                        if view.browser.shown.as_deref() == Some(key.as_str())
+                            && let Some(rect) = view.browser.pane_rect
+                        {
+                            view.browser.place(&key, Some(rect));
+                            let key = key.clone();
+                            let timer = cx.background_executor().timer(Duration::from_millis(150));
+                            cx.spawn(async move |this, cx| {
+                                timer.await;
+                                let _ = this.update(cx, |view, _| {
+                                    if view.browser.shown.as_deref() == Some(key.as_str())
+                                        && matches!(view.browser.tabs.get(&key), Some(Tab::Ready(id, _)) if *id == generation)
+                                    {
+                                        view.browser.place(&key, view.browser.pane_rect);
+                                    }
+                                });
+                            }).detach();
+                        }
                         cx.notify();
                     });
                 }
