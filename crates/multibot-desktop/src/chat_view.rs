@@ -248,7 +248,7 @@ impl MultibotView {
     pub(crate) fn render_chat_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_chat_interaction_session(cx);
         let header_title = match &self.selection.selected_session {
-            Some(s) => format!("{}  {}", s.agent.glyph(), s.title),
+            Some(s) => s.title.clone(),
             None => "Multibot · Ready".to_string(),
         };
         let is_working = self.is_active_chat_working();

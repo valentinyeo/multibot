@@ -53,6 +53,7 @@ use crate::table_modal::TableModalState;
 use crate::terminal_pane::TerminalPaneState;
 use crate::theme::{self, RADIUS_CHIP};
 use crate::update_ui::{UpdateUiAction, UpdateUiState};
+use gpui_kit::base::TestTextExt;
 use gpui_kit::{
     App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ModifiersChangedEvent, ParentElement, Render,
@@ -580,21 +581,30 @@ impl MultibotView {
                     .items_center()
                     .gap_1()
                     .child(if let Some(draft) = header_rename_draft {
-                        div()
+                        h_flex()
                             .id("header-rename-input")
                             .test_support()
                             .h(px(32.0))
                             .px_4()
-                            .py_1p5()
+                            .items_center()
+                            .justify_center()
                             .rounded(RADIUS_CHIP)
                             .bg(theme::bg_surface())
                             .border_1()
                             .border_color(theme::accent_blue())
-                            .text_sm()
-                            .text_color(theme::text_primary())
-                            .child(draft)
+                            .max_w_full()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .line_height(px(18.0))
+                                    .text_center()
+                                    .text_color(theme::text_primary())
+                                    .child(draft),
+                            )
                     } else {
-                        div()
+                        h_flex()
                             .id("header-title-pill")
                             .test_support()
                             .h(px(32.0))
@@ -610,16 +620,25 @@ impl MultibotView {
                                 }),
                             )
                             .px_4()
-                            .py_1p5()
+                            .items_center()
+                            .justify_center()
                             .rounded(RADIUS_CHIP)
                             .bg(theme::bg_surface())
                             .border_1()
                             .border_color(theme::border_subtle())
-                            .text_sm()
-                            .text_color(theme::text_primary())
                             .max_w_full()
-                            .truncate()
-                            .child(title)
+                            .child(
+                                div()
+                                    .id("header-title-text")
+                                    .test_support()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .line_height(px(18.0))
+                                    .text_center()
+                                    .text_color(theme::text_primary())
+                                    .child(title.clone().test_text(title)),
+                            )
                     })
                     .when_some(self.render_update_pill(cx), |el, pill| el.child(pill)),
             )
