@@ -201,11 +201,10 @@ impl MultibotView {
                 }
             }
             ev @ ServerEvent::HistoryAppend { .. } => {
-                if self.selection.selected_session.is_none() {
-                    return;
+                if self.selection.selected_session.is_some() {
+                    let (vis, _) = self.apply_history_append_event(ev);
+                    changed = vis;
                 }
-                let (vis, _) = self.apply_history_append_event(ev);
-                changed = vis;
             }
             ServerEvent::Commands {
                 agent,

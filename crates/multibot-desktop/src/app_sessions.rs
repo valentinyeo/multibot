@@ -378,6 +378,12 @@ impl MultibotView {
             .is_ok();
         if ok {
             let key = self.session_key_for(sess);
+            let outbox_key =
+                ChatOutbox::session_key(self.active_session_host(), sess.agent, &sess.id);
+            if let Ok(mut shared) = self.outbox.shared_chat_outbox.lock() {
+                shared.outbox.clear_dispatch(&outbox_key);
+                self.outbox.chat_outbox = shared.outbox.clone();
+            }
             self.finish_turn_without_reply(&key, "Stopped");
             self.sync_busy_dots_timer(cx);
         }

@@ -26,7 +26,12 @@ pub(crate) fn parse_outbox_session_key(key: &str) -> Option<(&str, AgentKind, &s
 }
 
 impl MultibotView {
-    fn is_session_turn_busy(&self, key: &str, session: &SessionSummary, host: &str) -> bool {
+    pub(crate) fn is_session_turn_busy(
+        &self,
+        key: &str,
+        session: &SessionSummary,
+        host: &str,
+    ) -> bool {
         if session.working
             || self
                 .history
@@ -53,7 +58,7 @@ impl MultibotView {
         {
             cached.messages.as_slice()
         } else {
-            return false;
+            return true;
         };
         let pending = self.history.pending_sent_messages.get(key);
         let end = messages

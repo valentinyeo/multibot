@@ -832,3 +832,233 @@ fn antigravity_background_worker_sends_directly_and_force_send_never_interrupts(
         });
     }).unwrap();
 }
+
+#[gpui_kit::test]
+fn outbox_send_failure_before_working_releases_next_send(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("failed-dispatch", AgentKind::Claude, "Failure", false);
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            while rx.try_recv().is_ok() {}
+            v.send_or_queue_prompt(&session, "failed".into(), "first".into());
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { .. })));
+            let host = v.active_session_host().to_string();
+            v.handle_daemon_server_event_with_hint(&host, ServerEvent::Error {
+                code: "send_failed".into(), message: "delivery failed".into(),
+            }, false, cx);
+            v.send_or_queue_prompt(&session, "next".into(), "next".into());
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "next"));
+            assert!(v.outbox.chat_outbox.entries.is_empty());
+            assert!(rx.try_recv().is_err());
+        });
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn outbox_background_idle_flushes_while_blank_draft_is_open(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("draft-background", AgentKind::Claude, "Background", false);
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            while rx.try_recv().is_ok() {}
+            v.send_or_queue_prompt(&session, "first".into(), "first".into());
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { .. })));
+            v.send_or_queue_prompt(&session, "next".into(), "next".into());
+            let host = v.active_session_host().to_string();
+            v.selection.selected_session = None;
+            for working in [true, false] {
+                let event = ServerEvent::HistoryAppend {
+                    session_id: session.id.clone(), messages: vec![], latest_offset: None,
+                    working: Some(working), todos: vec![], probe_sha256: None,
+                };
+                v.outbox.shared_chat_outbox.lock().unwrap().outbox.observe_server_event(&host, &event);
+                v.handle_daemon_server_event_with_hint(&host, event, false, cx);
+            }
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "next"));
+            assert!(v.selection.selected_session.is_none());
+            assert!(v.outbox.chat_outbox.entries.is_empty());
+        });
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn outbox_evicted_awaiting_session_remains_busy(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, _| {
+            let session = make_session("evicted", AgentKind::Claude, "Evicted", false);
+            let host = v.active_session_host().to_string();
+            v.record_pending_sent_message(&host, &session, "sent".into(), "first".into());
+            let key = canonical_session_key(&host, session.agent, &session.id);
+            v.history.pending_sent_messages.clear();
+            v.selection.selected_session = None;
+            assert!(v.is_session_turn_busy(&key, &session, &host));
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn outbox_host_disconnect_before_working_allows_reconnected_queue_to_drain(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    let (mut rx, _shutdown) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let session = make_session("reconnect-dispatch", AgentKind::Claude, "Reconnect", false);
+    cx.update(|cx| {
+        MultibotView::apply_host_bridge_event_to_app(
+            "host-a",
+            1,
+            UiBridgeEvent::Server(ServerEvent::Sessions {
+                sessions: vec![session.clone()],
+            }),
+            &rt,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            v.select_session_on_host("host-a".into(), session.clone(), cx);
+            while rx.try_recv().is_ok() {}
+            v.send_or_queue_prompt_on_host("host-a", &session, "first".into(), "first".into());
+            v.send_or_queue_prompt_on_host("host-a", &session, "next".into(), "next".into());
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "first"));
+            let key = ChatOutbox::session_key("host-a", session.agent, &session.id);
+            assert!(!v.outbox.shared_chat_outbox.lock().unwrap().outbox.dispatching[&key].seen_working);
+        });
+    }).unwrap();
+    cx.update(|cx| {
+        assert!(MultibotView::apply_host_bridge_event_to_app(
+            "host-a",
+            1,
+            UiBridgeEvent::Disconnected("lost connection".into()),
+            &rt,
+            cx
+        ));
+        let key = ChatOutbox::session_key("host-a", session.agent, &session.id);
+        assert!(
+            !cx.global::<SharedAppStore>()
+                .shared_chat_outbox
+                .lock()
+                .unwrap()
+                .outbox
+                .dispatching
+                .contains_key(&key)
+        );
+        let (tx, new_rx) = mpsc::unbounded_channel();
+        rx = new_rx;
+        MultibotView::apply_host_bridge_event_to_app(
+            "host-a",
+            1,
+            UiBridgeEvent::Connected {
+                host_label: "host-a".into(),
+                req_tx: tx,
+            },
+            &rt,
+            cx,
+        );
+        MultibotView::apply_host_bridge_event_to_app(
+            "host-a",
+            1,
+            UiBridgeEvent::Server(ServerEvent::Sessions {
+                sessions: vec![session.clone()],
+            }),
+            &rt,
+            cx,
+        );
+        // Reconcile the old awaiting turn from the reconnected daemon's idle history.
+        MultibotView::apply_host_bridge_event_to_app(
+            "host-a",
+            1,
+            UiBridgeEvent::Server(ServerEvent::HistoryAppend {
+                session_id: session.id.clone(),
+                messages: vec![],
+                latest_offset: None,
+                working: Some(false),
+                todos: vec![],
+                probe_sha256: None,
+            }),
+            &rt,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let prompts: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|req| {
+            if let ClientRequest::SendPrompt { text, .. } = req {
+                Some(text)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(prompts, ["next"]);
+    cx.update_window(handle, |_, _, cx| {
+        assert!(
+            view.read(cx)
+                .outbox
+                .shared_chat_outbox
+                .lock()
+                .unwrap()
+                .outbox
+                .entries
+                .is_empty()
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn outbox_retry_queues_behind_dispatch_and_provider_switch_waits(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("retry-busy", AgentKind::Claude, "Retry", false);
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            while rx.try_recv().is_ok() {}
+            v.send_or_queue_prompt(&session, "failed".into(), "retry me".into());
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { .. })));
+            v.record_send_failure("failed".into(), "retry me".into(), "failed".into(), cx);
+            v.send_or_queue_prompt(&session, "active".into(), "active".into());
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { .. })));
+            assert!(v.retry_failed_send("failed", cx));
+            assert!(rx.try_recv().is_err(), "retry must wait for the active turn");
+            assert_eq!(v.outbox.chat_outbox.entries.len(), 1);
+            assert_eq!(v.outbox.chat_outbox.entries[0].text, "retry me");
+            let target = multibot_proto::HarnessChoice::defaults().into_iter()
+                .find(|choice| choice.agent != session.agent).unwrap();
+            v.request_harness_switch(target.clone(), cx);
+            assert!(rx.try_recv().is_err());
+            assert!(v.chat_state.pending_harness_switch.is_none());
+            // Dispatch alone must block switching, even without a pending bubble.
+            let key = v.session_key_for(&session);
+            v.finish_turn_without_reply(&key, "Stopped");
+            v.request_harness_switch(target, cx);
+            assert!(rx.try_recv().is_err());
+            assert!(v.chat_state.pending_harness_switch.is_none());
+            for working in [true, false] {
+                v.handle_bridge_event(UiBridgeEvent::Server(ServerEvent::HistoryAppend {
+                    session_id: session.id.clone(), messages: vec![], latest_offset: None,
+                    working: Some(working), todos: vec![], probe_sha256: None,
+                }), cx);
+            }
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "retry me"));
+            assert!(rx.try_recv().is_err());
+        });
+    }).unwrap();
+}

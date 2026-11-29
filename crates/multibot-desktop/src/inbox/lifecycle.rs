@@ -199,6 +199,13 @@ impl MultibotView {
         {
             return;
         }
+        let outbox_key =
+            multibot_core::outbox::ChatOutbox::session_key(&host, session.agent, &session.id);
+        if let Ok(mut shared) = self.outbox.shared_chat_outbox.lock() {
+            shared.outbox.clear_dispatch(&outbox_key);
+            self.outbox.chat_outbox = shared.outbox.clone();
+        }
+        self.finish_turn_without_reply(key, "Stopped");
         let next = self.sidebar_neighbor_after_removal(key, ReorderDirection::Up);
         self.notice = None;
         self.selection

@@ -2,6 +2,7 @@ use crate::app::MultibotView;
 use crate::state::SharedAppStore;
 use gpui_kit::{Context, Window};
 use multibot_core::cache::{CacheKey, CachedSession};
+use multibot_core::outbox::ChatOutbox;
 use multibot_core::workspaces::{PaletteCategory, PaletteRow, canonical_session_key};
 use multibot_proto::{
     AgentKind, ClientRequest, HandoverContext, HarnessChoice, SessionOptions, SessionSummary,
@@ -58,7 +59,19 @@ impl MultibotView {
         let Some(mut session) = self.selection.selected_session.clone() else {
             return;
         };
-        if session.working || self.chat_state.pending_harness_switch.is_some() {
+        let host = self.active_session_host();
+        let key = self.session_key_for(&session);
+        let outbox_key = ChatOutbox::session_key(host, session.agent, &session.id);
+        let dispatching = self
+            .outbox
+            .shared_chat_outbox
+            .lock()
+            .map(|shared| shared.outbox.dispatching.contains_key(&outbox_key))
+            .unwrap_or(true);
+        if self.is_session_turn_busy(&key, &session, host)
+            || dispatching
+            || self.chat_state.pending_harness_switch.is_some()
+        {
             self.notice = Some("Wait for the current turn before switching.".into());
             cx.notify();
             return;
@@ -66,7 +79,6 @@ impl MultibotView {
         if target.agent == session.agent && target.model == self.active_composer_options().model {
             return;
         }
-        let key = self.session_key_for(&session);
         session.title = self
             .sidebar_state
             .workspace_store

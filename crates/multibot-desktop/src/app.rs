@@ -1,7 +1,6 @@
 pub(crate) use actions::*;
 use focus::FocusLayoutSignature;
-#[cfg(test)]
-use outbox::parse_outbox_session_key;
+pub(crate) use outbox::parse_outbox_session_key;
 use shared::backfill_zigshel_workspaces;
 #[cfg(test)]
 #[path = "app_test_support.rs"]

@@ -186,6 +186,15 @@ impl ChatOutbox {
         );
     }
 
+    pub fn clear_dispatch(&mut self, session_key: &str) {
+        self.dispatching.remove(session_key);
+    }
+
+    pub fn clear_dispatch_for_host(&mut self, host: &str) {
+        let prefix = format!("{}:{host}|", host.len());
+        self.dispatching.retain(|key, _| !key.starts_with(&prefix));
+    }
+
     pub fn observe_working(&mut self, session_key: &str, working: bool) {
         if let Some(dispatch) = self.dispatching.get_mut(session_key) {
             if working {
@@ -229,7 +238,29 @@ impl ChatOutbox {
                     self.observe_working(&Self::session_key(host, agent, session_id), *working);
                 }
             }
+            ServerEvent::PromptStatus {
+                session_id, status, ..
+            } if matches!(status.as_str(), "failed" | "cancelled") => {
+                self.clear_dispatch_for_session(host, session_id);
+            }
+            ServerEvent::SessionInterrupted { session_id, .. }
+            | ServerEvent::SessionArchived { session_id, .. } => {
+                self.clear_dispatch_for_session(host, session_id);
+            }
             _ => {}
+        }
+    }
+
+    fn clear_dispatch_for_session(&mut self, host: &str, session_id: &str) {
+        for agent in [
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Antigravity,
+            AgentKind::Shell,
+            AgentKind::Pi,
+            AgentKind::Cursor,
+        ] {
+            self.clear_dispatch(&Self::session_key(host, agent, session_id));
         }
     }
 
@@ -282,11 +313,13 @@ impl ChatOutbox {
     pub fn clear_session(&mut self, session_key: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain(|e| e.session_key != session_key);
+        self.clear_dispatch(session_key);
         before - self.entries.len()
     }
 
     pub fn clear_all(&mut self) {
         self.entries.clear();
+        self.dispatching.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -445,6 +478,80 @@ fn quarantine_outbox(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbox_terminal_events_release_only_matching_dispatches() {
+        let events = [
+            ServerEvent::PromptStatus {
+                session_id: "sid|:1".into(),
+                message_id: String::new(),
+                status: "failed".into(),
+                detail: String::new(),
+            },
+            ServerEvent::PromptStatus {
+                session_id: "sid|:1".into(),
+                message_id: String::new(),
+                status: "cancelled".into(),
+                detail: String::new(),
+            },
+            ServerEvent::SessionInterrupted {
+                session_id: "sid|:1".into(),
+                ok: true,
+                detail: String::new(),
+            },
+            ServerEvent::SessionArchived {
+                session_id: "sid|:1".into(),
+                archived: true,
+            },
+        ];
+        for event in events {
+            let mut outbox = ChatOutbox::default();
+            let keys = [
+                ChatOutbox::session_key("host|:1", AgentKind::Claude, "sid|:1"),
+                ChatOutbox::session_key("host|:1", AgentKind::Codex, "sid|:1"),
+                ChatOutbox::session_key("other", AgentKind::Claude, "sid|:1"),
+                ChatOutbox::session_key("host|:1", AgentKind::Claude, "other"),
+            ];
+            for key in &keys {
+                outbox.mark_dispatched(key, "sent".into());
+                outbox.enqueue(key, "next", 1).unwrap();
+            }
+            outbox.observe_server_event("host|:1", &event);
+            for key in &keys[..2] {
+                assert!(
+                    outbox.take_next_for_dispatch(key, false).is_some(),
+                    "{event:?}"
+                );
+            }
+            for key in &keys[2..] {
+                assert!(outbox.take_next_for_dispatch(key, false).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn outbox_explicit_cleanup_releases_dispatch_without_dropping_other_chats() {
+        let mut outbox = ChatOutbox::default();
+        let a = ChatOutbox::session_key("host|:1", AgentKind::Claude, "a");
+        let b = ChatOutbox::session_key("host|:1", AgentKind::Codex, "b");
+        let c = ChatOutbox::session_key("host|:1-extra", AgentKind::Claude, "c");
+        for key in [&a, &b, &c] {
+            outbox.mark_dispatched(key, "sent".into());
+            outbox.enqueue(key, "next", 1).unwrap();
+        }
+        outbox.clear_dispatch(&a);
+        assert!(outbox.take_next_for_dispatch(&a, false).is_some());
+        outbox.clear_dispatch_for_host("host|:1");
+        assert!(!outbox.dispatching.contains_key(&a));
+        assert!(outbox.take_next_for_dispatch(&b, false).is_some());
+        assert!(outbox.take_next_for_dispatch(&c, false).is_none());
+        assert_eq!(outbox.clear_session(&b), 0);
+        assert!(!outbox.dispatching.contains_key(&b));
+        assert!(outbox.dispatching.contains_key(&c));
+        outbox.clear_all();
+        assert!(outbox.entries.is_empty());
+        assert!(outbox.dispatching.is_empty());
+    }
 
     #[test]
     fn dispatch_waits_for_a_new_turn_and_duplicate_idle_events_do_not_drain_fifo() {

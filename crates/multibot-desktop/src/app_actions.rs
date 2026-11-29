@@ -424,17 +424,9 @@ impl MultibotView {
                 // 12. Return from Inbox / Settings surface to Chat
                 this.set_main_surface(MainSurface::Chat);
                 this.focus_active_surface_default(window, cx);
-            } else if let Some(ref sess) = this.selection.selected_session
-                && sess.working
-            {
-                // 13. Interrupt working agent on Esc in Chat View
-                if let Some(tx) = this.active_session_tx() {
-                    let _ = tx.send(ClientRequest::InterruptSession {
-                        session_id: sess.id.clone(),
-                        agent: sess.agent,
-                    });
-                    this.notice = Some(format!("Stop requested for {}.", sess.title));
-                }
+            } else if this.is_active_chat_replying() {
+                // 13. Interrupt the current turn, including delivery before working starts.
+                this.interrupt_active_session(cx);
             }
             cx.notify();
         }))

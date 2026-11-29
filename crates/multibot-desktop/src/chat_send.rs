@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::parse_outbox_session_key;
 
 impl MultibotView {
     /// Records an asynchronous daemon send failure (wired in M6).
@@ -9,13 +10,37 @@ impl MultibotView {
         reason: String,
         cx: &mut Context<Self>,
     ) {
-        let keys: Vec<_> = self
+        let keys: HashSet<_> = self
             .chat_state
             .awaiting_reply_sessions
             .iter()
             .filter(|(_, turn)| turn.message_id == msg_id)
             .map(|(key, _)| key.clone())
+            .chain(
+                self.history
+                    .pending_sent_messages
+                    .iter()
+                    .filter(|(_, pending)| pending.iter().any(|sent| sent.message.id == msg_id))
+                    .map(|(key, _)| key.clone()),
+            )
             .collect();
+        if let Ok(mut shared) = self.outbox.shared_chat_outbox.lock() {
+            let dispatch_keys: Vec<_> = shared
+                .outbox
+                .dispatching
+                .keys()
+                .filter(|key| {
+                    parse_outbox_session_key(key).is_some_and(|(host, agent, sid)| {
+                        keys.contains(&canonical_session_key(host, agent, sid))
+                    })
+                })
+                .cloned()
+                .collect();
+            for key in dispatch_keys {
+                shared.outbox.clear_dispatch(&key);
+            }
+            self.outbox.chat_outbox = shared.outbox.clone();
+        }
         for key in keys {
             self.finish_turn_without_reply(&key, "Message delivery failed");
         }
@@ -53,24 +78,12 @@ impl MultibotView {
         {
             return false;
         }
-        let Some(tx) = self.active_session_tx() else {
-            return false;
-        };
-        let sent = tx
-            .send(ClientRequest::SendPrompt {
-                client_request_id: None,
-                options: self.composer_options_for(&session),
-                session_id: session.id.clone(),
-                agent: session.agent,
-                cwd: session.cwd.clone(),
-                text: failed.text.clone(),
-            })
-            .is_ok();
+        self.chat_state.failed_sends.remove(msg_id);
+        self.history.messages.retain(|m| m.id != msg_id);
+        let host = self.active_session_host().to_string();
+        self.send_or_queue_prompt_on_host(&host, &session, msg_id.into(), failed.text);
+        let sent = !self.chat_state.failed_sends.contains_key(msg_id);
         if sent {
-            self.chat_state.failed_sends.remove(msg_id);
-            self.history.messages.retain(|m| m.id != msg_id);
-            let host = self.active_session_host().to_string();
-            self.record_pending_sent_message(&host, &session, msg_id.into(), failed.text);
             self.sidebar_state
                 .workspace_store
                 .record_session_input(&key, now_unix_ms());

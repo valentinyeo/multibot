@@ -434,3 +434,33 @@ fn pending_delivery_identical_sends_survive_refresh_tail_shift_and_older_page(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn delivery_escape_before_working_releases_dispatch_for_next_send(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "escape-delivery".into(), agent: AgentKind::Claude, ..Default::default()
+            };
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session.clone());
+            v.send_or_queue_prompt(&session, "first".into(), "first".into());
+            v.selection.selected_session.as_mut().unwrap().working = false;
+            v.focus_chat_panel(window, cx);
+        });
+        while rx.try_recv().is_ok() {}
+        window.render_frame(cx);
+        window.press("escape", cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::InterruptSession { session_id, .. }) if session_id == "escape-delivery"));
+        view.update(cx, |v, _| {
+            let session = v.selection.selected_session.clone().unwrap();
+            assert!(!v.is_active_chat_replying());
+            v.send_or_queue_prompt(&session, "next".into(), "next".into());
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "next"));
+            assert!(v.outbox.chat_outbox.entries.is_empty());
+        });
+    }).unwrap();
+}

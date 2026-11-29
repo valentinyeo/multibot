@@ -47,6 +47,9 @@ impl MultibotView {
     pub(crate) fn disconnect_host_on_app(host_label: &str, cx: &mut App) {
         crate::crash_capture::disconnected(host_label);
         let store = cx.global_mut::<SharedAppStore>();
+        if let Ok(mut shared) = store.shared_chat_outbox.lock() {
+            shared.outbox.clear_dispatch_for_host(host_label);
+        }
         if let Some(entry) = store.host_connections.get_mut(host_label) {
             entry.manually_disconnected = true;
             entry.connection_gen = entry.connection_gen.wrapping_add(1);
@@ -170,6 +173,9 @@ impl MultibotView {
         crate::crash_capture::disconnected(&label);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let store = cx.global_mut::<SharedAppStore>();
+        if let Ok(mut shared) = store.shared_chat_outbox.lock() {
+            shared.outbox.clear_dispatch_for_host(&label);
+        }
         let entry = store
             .host_connections
             .entry(label.clone())

@@ -37,6 +37,9 @@ impl MultibotView {
             UiBridgeEvent::Disconnected(reason) => {
                 crate::crash_capture::disconnected(host_label);
                 let store = cx.global_mut::<SharedAppStore>();
+                if let Ok(mut shared) = store.shared_chat_outbox.lock() {
+                    shared.outbox.clear_dispatch_for_host(host_label);
+                }
                 let entry = store.host_connections.get_mut(host_label).unwrap();
                 if !entry.connected && entry.shutdown_tx.is_none() {
                     return false;
