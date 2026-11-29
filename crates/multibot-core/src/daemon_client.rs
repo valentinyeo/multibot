@@ -512,22 +512,34 @@ fn remote_symlink_expr() -> String {
 
 pub fn build_remote_check_command(binary_name: &str) -> Result<String> {
     validate_remote_binary_name(binary_name)?;
-    let dir = remote_dir_expr();
     let symlink = remote_symlink_expr();
-    Ok(format!(
-        r#"test -f "{dir}/{binary_name}" && test -x "{dir}/{binary_name}" && ln -sfn "{dir}/{binary_name}" "{symlink}""#
-    ))
+    Ok(format!(r#"test -f "{symlink}" && test -x "{symlink}""#))
 }
 
 pub fn build_remote_install_command(binary_name: &str, expected_bytes: usize) -> Result<String> {
+    build_remote_install_command_inner(binary_name, expected_bytes, true)
+}
+
+fn build_remote_install_command_inner(
+    binary_name: &str,
+    expected_bytes: usize,
+    force_upload: bool,
+) -> Result<String> {
     validate_remote_binary_name(binary_name)?;
     if expected_bytes == 0 {
         bail!("expected_bytes must be > 0");
     }
     let dir = remote_dir_expr();
     let symlink = remote_symlink_expr();
+    let activate = format!(r#"ln -sfn "{dir}/{binary_name}" "{symlink}""#);
+    let activate = if force_upload {
+        activate
+    } else {
+        // Another client may have bootstrapped while this upload was in flight.
+        format!(r#"if [ ! -x "{symlink}" ]; then {activate}; fi"#)
+    };
     Ok(format!(
-        r#"umask 077 && mkdir -p "{dir}" && tmp="{dir}/{binary_name}.tmp.$$" && trap 'rm -f "$tmp"' EXIT INT TERM HUP && cat > "$tmp" && [ "$(wc -c < "$tmp")" -eq {expected_bytes} ] && chmod +x "$tmp" && mv -f "$tmp" "{dir}/{binary_name}" && ln -sfn "{dir}/{binary_name}" "{symlink}" && trap - EXIT INT TERM HUP"#
+        r#"umask 077 && mkdir -p "{dir}" && tmp="{dir}/{binary_name}.tmp.$$" && trap 'rm -f "$tmp"' EXIT INT TERM HUP && cat > "$tmp" && [ "$(wc -c < "$tmp")" -eq {expected_bytes} ] && chmod +x "$tmp" && mv -f "$tmp" "{dir}/{binary_name}" && {activate} && trap - EXIT INT TERM HUP"#
     ))
 }
 
@@ -574,20 +586,31 @@ where
         let mut conn = connect_once().await?;
         let mut pre_events = VecDeque::new();
         let deadline = tokio::time::Instant::now() + ack_timeout;
-        let mut ack_event: Option<ServerEvent> = None;
-
-        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, conn.rx.recv()).await {
-            if matches!(ev, ServerEvent::HelloAck { .. }) {
-                ack_event = Some(ev);
-                break;
+        let ack = loop {
+            match tokio::time::timeout_at(deadline, conn.rx.recv()).await {
+                Ok(Some(ev @ ServerEvent::HelloAck { .. })) => break ev,
+                Ok(Some(ev)) => pre_events.push_back(ev),
+                result => {
+                    let reason = if result.is_err() {
+                        "Timed out waiting for daemon HelloAck"
+                    } else {
+                        "Daemon connection closed before HelloAck"
+                    };
+                    let details = pre_events
+                        .iter()
+                        .filter_map(|ev| match ev {
+                            ServerEvent::Error { code, message } => {
+                                Some(format!("{code}: {message}"))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if details.is_empty() {
+                        bail!("{reason}");
+                    }
+                    bail!("{reason}: {}", details.join("; "));
+                }
             }
-            pre_events.push_back(ev);
-        }
-
-        let Some(ack) = ack_event else {
-            // Did not receive HelloAck before EOF/timeout; preserve any buffered events and return.
-            conn.buffered_events = pre_events;
-            return Ok(conn);
         };
 
         if attempt < MAX_REMOTE_UPGRADE_ATTEMPTS
@@ -655,7 +678,12 @@ pub fn build_ssh_daemon_args(host: &SshHostConfig) -> Result<Vec<String>> {
 /// Appends `-i <identity_file>` before `--` when configured and valid (never shell-interpolated).
 pub fn build_ssh_exec_args(host: &SshHostConfig, remote_cmd: &str) -> Result<Vec<String>> {
     validate_ssh_host(host)?;
-    let mut args = vec!["-o".to_string(), "BatchMode=yes".to_string()];
+    let mut args = vec![
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=10".to_string(),
+    ];
     if let Some(identity) = host.validated_identity_file()? {
         args.push("-i".to_string());
         args.push(identity.to_string());
@@ -698,36 +726,57 @@ async fn ensure_remote_daemon_deployed(
         cmd.args(&check_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         apply_no_window(&mut cmd);
-        if cmd.status().await.is_ok_and(|s| s.success()) {
+        let status = tokio::time::timeout(Duration::from_secs(30), cmd.status())
+            .await
+            .context("Timed out checking remote daemon")?
+            .context("checking remote daemon via ssh")?;
+        if status.success() {
             return Ok(());
+        }
+        if status.code() != Some(1) {
+            bail!("Remote daemon check failed: {status}");
         }
     }
 
-    let install_cmd = build_remote_install_command(binary_name, bytes.len())?;
+    let install_cmd = build_remote_install_command_inner(binary_name, bytes.len(), force_upload)?;
     let install_args = build_ssh_exec_args(host, &install_cmd)?;
     let mut cmd = Command::new("ssh");
     cmd.args(&install_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     apply_no_window(&mut cmd);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning ssh upload for multibotd on {}", host.ssh_target()))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(bytes).await?;
-        stdin.shutdown().await?;
+    let upload = tokio::time::timeout(Duration::from_secs(90), async {
+        let mut stdin = child.stdin.take().context("missing ssh upload stdin")?;
+        stdin
+            .write_all(bytes)
+            .await
+            .context("writing daemon upload")?;
+        stdin.shutdown().await.context("closing daemon upload")?;
+        drop(stdin);
+        let status = child.wait().await.context("waiting for daemon upload")?;
+        if !status.success() {
+            bail!("failed to deploy {binary_name} to {}", host.ssh_target());
+        }
+        Ok(())
+    })
+    .await;
+    let result = upload
+        .context("Timed out uploading remote daemon")
+        .and_then(|result| result);
+    if result.is_err() {
+        // Kill and reap even when writing stdin failed before we could wait.
+        let _ = child.kill().await;
     }
-    let upload_status = child.wait().await?;
-    if !upload_status.success() {
-        return Err(anyhow!(
-            "failed to deploy {binary_name} to {}",
-            host.ssh_target()
-        ));
-    }
+    result?;
     Ok(())
 }
 
@@ -923,6 +972,11 @@ mod tests {
         let exec_none = build_ssh_exec_args(&base, "true").unwrap();
         assert!(!daemon_none.contains(&"-i".to_string()));
         assert!(!exec_none.contains(&"-i".to_string()));
+        assert!(
+            exec_none
+                .windows(2)
+                .any(|args| args == ["-o", "ConnectTimeout=10"])
+        );
 
         let with_key = SshHostConfig {
             identity_file: Some(
@@ -971,8 +1025,7 @@ mod tests {
 
         assert!(check_cmd.contains("test -f"));
         assert!(check_cmd.contains("test -x"));
-        assert!(check_cmd.contains("$HOME/.multibot/multibotd-0.1.9-2cf24dba5fb0"));
-        assert!(check_cmd.contains("ln -sfn"));
+        assert!(!check_cmd.contains("ln -sfn"));
         assert!(check_cmd.contains("$HOME/.multibot/multibotd"));
 
         assert!(install_cmd.contains("umask 077"));
@@ -1227,6 +1280,200 @@ mod tests {
             conn.try_next_event(),
             Some(ServerEvent::HelloAck { daemon_version, .. }) if daemon_version == "0.1.0"
         ));
+    }
+
+    #[tokio::test]
+    async fn hello_ack_eof_and_timeout_fail_closed() {
+        for (keep_open, detail) in [(false, false), (false, true), (true, false)] {
+            let (req_tx, _req_rx) = mpsc::unbounded_channel();
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            if detail {
+                ev_tx
+                    .send(ServerEvent::Error {
+                        code: "startup_failed".into(),
+                        message: "daemon could not start".into(),
+                    })
+                    .unwrap();
+            }
+            let _sender = if keep_open {
+                Some(ev_tx)
+            } else {
+                drop(ev_tx);
+                None
+            };
+            let mut connection = Some(DaemonConnection::from_channels_for_test(req_tx, ev_rx));
+            let result = connect_with_upgrade_loop(
+                "0.1.235",
+                "abcdef012345",
+                Duration::from_millis(20),
+                || std::future::ready(Ok(connection.take().unwrap())),
+                || async { panic!("failed handshake must not deploy") },
+            )
+            .await;
+            let err = result
+                .err()
+                .expect("missing HelloAck must fail")
+                .to_string();
+            if keep_open {
+                assert!(
+                    err.contains("Timed out waiting for daemon HelloAck"),
+                    "{err}"
+                );
+            } else {
+                assert!(
+                    err.contains("Daemon connection closed before HelloAck"),
+                    "{err}"
+                );
+                if detail {
+                    assert!(err.contains("startup_failed"), "{err}");
+                    assert!(err.contains("daemon could not start"), "{err}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preconnect_check_preserves_newer_active_daemon() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let home = temp_dir("no-downgrade");
+        let dir = home.join(".multibot");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = "multibotd-0.1.220-aaaaaaaaaaaa";
+        let new = "multibotd-0.1.235-bbbbbbbbbbbb";
+        for name in [old, new] {
+            let path = dir.join(name);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        symlink(dir.join(new), dir.join("multibotd")).unwrap();
+        for cached in [true, false] {
+            if !cached {
+                std::fs::remove_file(dir.join(old)).unwrap();
+            }
+            let status = Command::new("sh")
+                .args(["-c", &build_remote_check_command(old).unwrap()])
+                .env("HOME", &home)
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success(), "active daemon needs no bootstrap");
+            assert_eq!(
+                std::fs::read_link(dir.join("multibotd")).unwrap(),
+                dir.join(new)
+            );
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_bootstrap_and_handshake_only_activate_eligible_versions() {
+        async fn install(home: &Path, name: &str, payload: &[u8], force: bool) {
+            let command = build_remote_install_command_inner(name, payload.len(), force).unwrap();
+            let mut child = Command::new("sh")
+                .args(["-c", &command])
+                .env("HOME", home)
+                .stdin(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload)
+                .await
+                .unwrap();
+            assert!(child.wait().await.unwrap().success());
+        }
+
+        fn payload(version: &str, hash: &str) -> Vec<u8> {
+            let ack = encode_line(&ServerEvent::HelloAck {
+                protocol_version: 1,
+                daemon_version: version.into(),
+                hostname: "vps".into(),
+                pid: 42,
+                binary_hash: hash.into(),
+            })
+            .unwrap();
+            format!("#!/bin/sh\nread -r hello\nprintf '%s' '{ack}'\n").into_bytes()
+        }
+
+        for (local, remote, upgrades) in [("0.1.220", "0.1.235", 0), ("0.1.235", "0.1.220", 1)] {
+            let home = temp_dir("bootstrap-handshake");
+            let local_name = remote_versioned_binary_name(local, "aaaaaaaaaaaa");
+            let remote_name = remote_versioned_binary_name(remote, "bbbbbbbbbbbb");
+            let local_bytes = payload(local, "aaaaaaaaaaaa");
+            let remote_bytes = payload(remote, "bbbbbbbbbbbb");
+
+            // Missing and non-executable active binaries must both bootstrap.
+            install(&home, &local_name, &local_bytes, false).await;
+            let active = home.join(".multibot/multibotd");
+            std::fs::remove_file(&active).unwrap();
+            std::fs::write(&active, b"not executable").unwrap();
+            install(&home, &local_name, &local_bytes, false).await;
+            assert_eq!(
+                std::fs::read_link(&active).unwrap(),
+                home.join(".multibot").join(&local_name)
+            );
+
+            install(&home, &remote_name, &remote_bytes, true).await;
+            // A bootstrap upload already in flight must leave an active daemon alone.
+            install(&home, &local_name, &local_bytes, false).await;
+            assert_eq!(
+                std::fs::read_link(&active).unwrap(),
+                home.join(".multibot").join(&remote_name)
+            );
+            assert!(
+                Command::new("sh")
+                    .args(["-c", &build_remote_check_command(&local_name).unwrap()])
+                    .env("HOME", &home)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+
+            let deploys = AtomicUsize::new(0);
+            let mut conn = connect_with_upgrade_loop(
+                local,
+                "aaaaaaaaaaaa",
+                Duration::from_secs(1),
+                || {
+                    let mut command = Command::new("sh");
+                    command
+                        .args(["-c", build_remote_launch_command()])
+                        .env("HOME", &home)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .kill_on_drop(true);
+                    std::future::ready(DaemonConnection::from_child(command.spawn().unwrap()))
+                },
+                || async {
+                    deploys.fetch_add(1, Ordering::SeqCst);
+                    install(&home, &local_name, &local_bytes, true).await;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(deploys.load(Ordering::SeqCst), upgrades);
+            let expected = if upgrades == 1 { local } else { remote };
+            assert!(matches!(conn.next_event().await,
+                Some(ServerEvent::HelloAck { daemon_version, .. }) if daemon_version == expected));
+            let expected_name = if upgrades == 1 {
+                &local_name
+            } else {
+                &remote_name
+            };
+            assert_eq!(
+                std::fs::read_link(&active).unwrap(),
+                home.join(".multibot").join(expected_name)
+            );
+            drop(conn);
+            std::fs::remove_dir_all(home).unwrap();
+        }
     }
 
     #[test]

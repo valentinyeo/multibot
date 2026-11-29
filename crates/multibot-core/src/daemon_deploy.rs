@@ -664,6 +664,18 @@ mod tests {
     #[test]
     fn newer_remote_daemon_is_not_downgraded() {
         assert!(!needs_remote_upgrade(
+            "0.1.235",
+            "bbbbbbbbbbbb",
+            "0.1.220",
+            "aaaaaaaaaaaa"
+        ));
+        assert!(!needs_remote_upgrade(
+            "0.1.235",
+            "bbbbbbbbbbbb",
+            "0.1.230",
+            "aaaaaaaaaaaa"
+        ));
+        assert!(!needs_remote_upgrade(
             "0.1.48",
             "aaaaaaaaaaaa",
             "0.1.47",
@@ -673,6 +685,12 @@ mod tests {
 
     #[test]
     fn older_remote_daemon_is_upgraded_even_with_matching_hash() {
+        assert!(needs_remote_upgrade(
+            "0.1.220",
+            "aaaaaaaaaaaa",
+            "0.1.235",
+            "aaaaaaaaaaaa"
+        ));
         assert!(needs_remote_upgrade(
             "0.1.46",
             "2cf24dba5fb0",
