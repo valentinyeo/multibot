@@ -312,6 +312,9 @@ impl ProcessManager {
         is_new: bool,
         options: Option<&SessionOptions>,
     ) -> Result<(String, Option<String>)> {
+        if ArchiveStore::load(&self.home).is_archived(session_id) {
+            return Err(anyhow!("Session is archived; unarchive it before sending"));
+        }
         validate_options(agent, options)?;
         let prepared = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());

@@ -560,9 +560,23 @@ async fn async_main(
                 target,
                 context,
             } => {
-                if let Err(err) = process_mgr.switch_harness(session, target, context) {
+                let previous_id = session.id.clone();
+                if let Err(err) = process_mgr.switch_harness(session, target, context).await {
                     let _ = out_tx.send(ServerEvent::Error {
                         code: "switch_harness_failed".into(),
+                        message: err.to_string(),
+                    });
+                } else if let Err(err) = sessions
+                    .forward_user_operation(
+                        &previous_id,
+                        sessions::UserOperation::ArchiveStop {
+                            session_id: previous_id.clone(),
+                        },
+                    )
+                    .await
+                {
+                    let _ = out_tx.send(ServerEvent::Error {
+                        code: "switch_harness_stop_failed".into(),
                         message: err.to_string(),
                     });
                 }

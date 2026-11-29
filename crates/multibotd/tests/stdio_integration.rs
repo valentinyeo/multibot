@@ -2574,3 +2574,90 @@ async fn one_shot_cli_failure_reports_nonzero_status_and_stderr() {
     daemon.stop().await;
     fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test]
+async fn unarchive_immediately_before_send_accepts_every_harness() {
+    use std::os::unix::fs::PermissionsExt;
+    for agent in [
+        AgentKind::Antigravity,
+        AgentKind::Pi,
+        AgentKind::Claude,
+        AgentKind::Codex,
+    ] {
+        let home = temp_home("unarchive-send");
+        let bins = home.join(".local/bin");
+        fs::create_dir_all(&bins).unwrap();
+        for name in ["agy", "pi", "claude", "codex"] {
+            let bin = bins.join(name);
+            fs::write(
+                &bin,
+                "#!/bin/sh\nprintf '%s' accepted > \"$HOME/receipt\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut daemon = FeatureDaemon::start(&home).await;
+        daemon
+            .send(ClientRequest::SpawnSession {
+                agent,
+                cwd: home.to_string_lossy().into(),
+                title: None,
+                initial_prompt: None,
+                options: None,
+            })
+            .await;
+        let ServerEvent::SessionSpawned { session } = daemon.reply().await else {
+            panic!("spawn failed")
+        };
+        daemon
+            .send(ClientRequest::ArchiveSession {
+                session_id: session.id.clone(),
+                agent,
+                source_path: session.source_path.clone(),
+                kill_process: false,
+            })
+            .await;
+        daemon
+            .send(ClientRequest::SendPrompt {
+                client_request_id: None,
+                session_id: session.id.clone(),
+                agent,
+                cwd: session.cwd.clone(),
+                text: "blocked".into(),
+                options: None,
+            })
+            .await;
+        loop {
+            if let ServerEvent::Error { message, .. } = daemon.next().await {
+                assert!(message.contains("Session is archived"), "{message}");
+                break;
+            }
+        }
+        assert!(!home.join("receipt").exists());
+        daemon
+            .send(ClientRequest::UnarchiveSession {
+                session_id: session.id.clone(),
+            })
+            .await;
+        daemon
+            .send(ClientRequest::SendPrompt {
+                client_request_id: None,
+                session_id: session.id,
+                agent,
+                cwd: session.cwd,
+                text: "accepted".into(),
+                options: None,
+            })
+            .await;
+        loop {
+            match daemon.next().await {
+                ServerEvent::SendAccepted { .. } => break,
+                ServerEvent::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        wait_for_feature_receipt(&home.join("receipt"), "accepted").await;
+        daemon.stop().await;
+        fs::remove_dir_all(home).unwrap();
+    }
+}

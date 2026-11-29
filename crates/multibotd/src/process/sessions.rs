@@ -1,7 +1,7 @@
 use super::*;
 
 impl ProcessManager {
-    pub(crate) fn switch_harness(
+    pub(crate) async fn switch_harness(
         self: &Arc<Self>,
         previous: SessionSummary,
         target: multibot_proto::HarnessChoice,
@@ -121,6 +121,7 @@ impl ProcessManager {
             rollback?;
             return Err(err);
         }
+        self.stop_session(&previous.id).await;
         let _ = self
             .out_tx
             .send(ServerEvent::HarnessSwitched { previous, session });

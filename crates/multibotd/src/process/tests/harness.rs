@@ -30,6 +30,7 @@ async fn switch_harness_delivers_handover_to_target_only_on_first_prompt() {
                 }],
             },
         )
+        .await
         .unwrap();
         let ServerEvent::HarnessSwitched { session, .. } = rx.try_recv().unwrap() else {
             unreachable!()
@@ -136,8 +137,8 @@ mv '{}.tmp' '{}'
     }
 }
 
-#[test]
-fn switch_harness_preserves_metadata_history_and_rejects_busy_sessions() {
+#[tokio::test]
+async fn switch_harness_preserves_metadata_history_and_rejects_busy_sessions() {
     use multibot_proto::{ChatMessage, HandoverContext, HarnessChoice};
     for target in HarnessChoice::defaults() {
         let home = temp_home("switch-harness");
@@ -166,10 +167,12 @@ fn switch_harness_preserves_metadata_history_and_rejects_busy_sessions() {
         busy.working = true;
         assert!(
             mgr.switch_harness(busy, target.clone(), context.clone())
+                .await
                 .is_err()
         );
         assert!(!ArchiveStore::load(&home).is_archived(&previous.id));
         mgr.switch_harness(previous.clone(), target.clone(), context.clone())
+            .await
             .unwrap();
         let ServerEvent::HarnessSwitched {
             previous: old,
@@ -364,6 +367,7 @@ async fn owned_codex_recovers_failed_handover_then_resumes_native_thread() {
             }],
         },
     )
+    .await
     .unwrap();
     let ServerEvent::HarnessSwitched { session, .. } = rx.try_recv().unwrap() else {
         unreachable!()
@@ -590,8 +594,8 @@ async fn owned_codex_interrupted_exit_does_not_write_an_error() {
     fs::remove_dir_all(home).unwrap();
 }
 
-#[test]
-fn switch_harness_rolls_back_handover_on_storage_failure() {
+#[tokio::test]
+async fn switch_harness_rolls_back_handover_on_storage_failure() {
     use multibot_proto::{HandoverContext, HarnessChoice};
     for corrupt_metadata in [true, false] {
         let home = temp_home("switch-storage-failure");
@@ -619,6 +623,7 @@ fn switch_harness_rolls_back_handover_on_storage_failure() {
                 HarnessChoice::defaults()[0].clone(),
                 HandoverContext { turns: Vec::new() }
             )
+            .await
             .is_err()
         );
         assert!(rx.try_recv().is_err());
@@ -632,6 +637,118 @@ fn switch_harness_rolls_back_handover_on_storage_failure() {
         if !corrupt_metadata {
             assert!(MetadataStore::load(&home).sessions.is_empty());
         }
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn switch_harness_stops_idle_antigravity_host() {
+    use multibot_proto::{HandoverContext, HarnessChoice};
+    for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Pi] {
+        let home = temp_home("switch-idle-agy");
+        let (bin, _) = fake_agy(&home);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.set_test_bin_override(Some(bin));
+        mgr.send_prompt(
+            "old",
+            AgentKind::Antigravity,
+            Some(home.to_str().unwrap()),
+            "hello",
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    rx.recv().await.unwrap(),
+                    ServerEvent::HistoryAppend {
+                        working: Some(false),
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!mgr.is_session_busy("old"));
+        let pid = mgr.active_session_pids()["old"];
+        assert!(
+            mgr.state.lock().unwrap().active["old"]
+                .running()
+                .unwrap()
+                .stdin_tx
+                .is_some()
+        );
+        mgr.switch_harness(
+            SessionSummary {
+                id: "old".into(),
+                agent: AgentKind::Antigravity,
+                cwd: Some(home.to_string_lossy().into()),
+                source_path: hosted_history_path(&home, "old").to_string_lossy().into(),
+                ..Default::default()
+            },
+            HarnessChoice::defaults()
+                .into_iter()
+                .find(|h| h.agent == agent)
+                .unwrap(),
+            HandoverContext { turns: vec![] },
+        )
+        .await
+        .unwrap();
+        assert!(!mgr.connected_session_ids().contains("old"));
+        assert!(!mgr.active_session_pids().contains_key("old"));
+        assert!(
+            !Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn archived_sessions_reject_send_and_steer_for_every_harness() {
+    for agent in [
+        AgentKind::Antigravity,
+        AgentKind::Pi,
+        AgentKind::Claude,
+        AgentKind::Codex,
+    ] {
+        let home = temp_home("archived-prompt");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.archive_session("archived".into(), agent, "unused".into(), false)
+            .await;
+        let err = mgr
+            .send_prompt("archived", agent, Some(home.to_str().unwrap()), "no", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Session is archived"));
+        let event = mgr
+            .steer_session(
+                "archived".into(),
+                agent,
+                Some(home.to_string_lossy().into()),
+                "no".into(),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(event, ServerEvent::PromptStatus { status, detail, .. } if status == "failed" && detail.contains("Session is archived"))
+        );
+        let state = mgr.state.lock().unwrap();
+        assert!(state.active.is_empty());
+        assert!(state.queues.is_empty());
+        drop(state);
         fs::remove_dir_all(home).unwrap();
     }
 }
