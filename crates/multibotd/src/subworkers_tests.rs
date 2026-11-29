@@ -6,6 +6,7 @@ fn process(pid: u32, ppid: u32, cmdline: &str, cwd: &str) -> ProcInfo {
         pid,
         ppid,
         cmdline: cmdline.into(),
+        session_id: None,
         cwd: Some(cwd.into()),
         started_at_ms: Some(i64::from(pid) * 1000),
     }
@@ -570,4 +571,78 @@ fn stat_handles_parentheses_and_clock_ticks() {
         parse_stat(&format!("7 (process) {fields}"), None, 100),
         Some((42, None))
     );
+}
+
+#[test]
+fn environ_session_id_parsing() {
+    assert_eq!(
+        parse_multibot_session_id_from_environ(
+            b"FOO_MULTIBOT_SESSION_ID=wrong\0OTHER=x\0MULTIBOT_SESSION_ID=owner\0TAIL=y\0"
+        ),
+        Some("owner".into())
+    );
+    for raw in [
+        b"FOO_MULTIBOT_SESSION_ID=wrong".to_vec(),
+        b"MULTIBOT_SESSION_ID=".to_vec(),
+        format!("MULTIBOT_SESSION_ID={}", "x".repeat(129)).into_bytes(),
+        b"MULTIBOT_SESSION_ID=bad\nvalue".to_vec(),
+        b"MULTIBOT_SESSION_ID=bad\x7fvalue".to_vec(),
+        b"MULTIBOT_SESSION_ID=\xff".to_vec(),
+    ] {
+        assert_eq!(parse_multibot_session_id_from_environ(&raw), None);
+    }
+    assert_eq!(
+        parse_multibot_session_id_from_environ(
+            format!("MULTIBOT_SESSION_ID={}", "x".repeat(128)).as_bytes()
+        ),
+        Some("x".repeat(128))
+    );
+}
+
+#[test]
+fn new_agent_environ_owns_workers_after_daemon_restart() {
+    let id = "61d2820a-0000-0000-0000-000000000001";
+    for (command, agent) in [
+        (
+            "agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions --print=",
+            AgentKind::Antigravity,
+        ),
+        ("codex exec", AgentKind::Codex),
+    ] {
+        let mut snapshot = vec![
+            process(10, 1, command, "/repo"),
+            process(20, 10, "lease MBRU-180 run -- plan-pick --run", "/repo"),
+            process(21, 20, "plan-pick --run", "/repo"),
+            process(22, 21, "hax --provider=codex", "/repo"),
+        ];
+        snapshot[0].session_id = Some(id.into());
+        let session = discover(&snapshot, id, agent, HashMap::new(), HashMap::new());
+        assert_eq!(session.subworkers.len(), 1);
+        assert_eq!(session.subworkers[0].pid, 20);
+
+        snapshot[0].cmdline = "agy --conversation argv-owner".into();
+        assert!(
+            discover(
+                &snapshot,
+                id,
+                AgentKind::Antigravity,
+                HashMap::new(),
+                HashMap::new()
+            )
+            .subworkers
+            .is_empty()
+        );
+        assert_eq!(
+            discover(
+                &snapshot,
+                "argv-owner",
+                AgentKind::Antigravity,
+                HashMap::new(),
+                HashMap::new()
+            )
+            .subworkers
+            .len(),
+            1
+        );
+    }
 }

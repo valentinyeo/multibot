@@ -10,8 +10,18 @@ pub(crate) struct ProcInfo {
     pub pid: u32,
     pub ppid: u32,
     pub cmdline: String,
+    pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub started_at_ms: Option<i64>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_multibot_session_id_from_environ(raw: &[u8]) -> Option<String> {
+    raw.split(|byte| *byte == 0).find_map(|entry| {
+        let value = std::str::from_utf8(entry.strip_prefix(b"MULTIBOT_SESSION_ID=")?).ok()?;
+        (!value.is_empty() && value.chars().count() <= 128 && !value.chars().any(char::is_control))
+            .then(|| value.to_owned())
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -33,7 +43,7 @@ pub(crate) fn read_proc_snapshot() -> Vec<ProcInfo> {
     unsafe extern "C" {
         fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
     }
-    // Linux's _SC_CLK_TCK is 2. No child process or per-process status/environ reads.
+    // Linux's _SC_CLK_TCK is 2. No child process or per-process status reads.
     let ticks = unsafe { sysconf(2) } as i64;
     let ticks = if ticks > 0 { ticks } else { 100 };
     let boot_ms = fs::File::open("/proc/stat").ok().and_then(|file| {
@@ -69,6 +79,16 @@ pub(crate) fn read_proc_snapshot() -> Vec<ProcInfo> {
             if cmdline.is_empty() {
                 return None;
             }
+            let argv = args(&cmdline);
+            let session_id = if runtime(executable(&argv)).is_some() && owner_id(&argv).is_none() {
+                fs::File::open(path.join("environ")).ok().and_then(|file| {
+                    let mut raw = Vec::new();
+                    file.take(64 * 1024).read_to_end(&mut raw).ok()?;
+                    parse_multibot_session_id_from_environ(&raw)
+                })
+            } else {
+                None
+            };
             let cwd = fs::read_link(path.join("cwd"))
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned());
@@ -76,6 +96,7 @@ pub(crate) fn read_proc_snapshot() -> Vec<ProcInfo> {
                 pid,
                 ppid,
                 cmdline,
+                session_id,
                 cwd,
                 started_at_ms,
             })
@@ -360,7 +381,7 @@ pub(crate) fn populate_from_snapshot(
     let tree = ProcessTree::new(snapshot);
     let mut owners: HashMap<&str, Vec<u32>> = HashMap::new();
     for p in snapshot {
-        if let Some(id) = owner_id(&args(&p.cmdline)) {
+        if let Some(id) = owner_id(&args(&p.cmdline)).or(p.session_id.as_deref()) {
             owners.entry(id).or_default().push(p.pid);
         }
     }
