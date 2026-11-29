@@ -7,6 +7,7 @@ pub(super) fn build_pi_cursor_args(
     native_id: Option<&str>,
     text: &str,
     is_new: bool,
+    options: Option<&SessionOptions>,
 ) -> Result<Vec<String>> {
     if session_id.is_empty() || session_id.starts_with('-') {
         return Err(anyhow!("invalid session id"));
@@ -36,6 +37,27 @@ pub(super) fn build_pi_cursor_args(
         }
         _ => return Err(anyhow!("expected Pi or Cursor")),
     };
+    validate_options(agent, options)?;
+    if agent == AgentKind::Pi {
+        if let Some(model) = options.and_then(|o| o.model.as_ref()) {
+            args.extend(["--model".into(), model.clone()]);
+        }
+        if let Some(effort) = options.and_then(|o| o.effort) {
+            args.extend(["--thinking".into(), effort_value(effort, false).into()]);
+        }
+        match options.and_then(|o| o.permission) {
+            Some(PermissionLevel::Ask) => {
+                args.extend(["--exclude-tools".into(), "edit,write,bash".into()])
+            }
+            Some(PermissionLevel::Auto) => args.extend(["--exclude-tools".into(), "bash".into()]),
+            None | Some(PermissionLevel::FullAccess) => {}
+        }
+    } else if matches!(
+        options.and_then(|o| o.permission),
+        None | Some(PermissionLevel::FullAccess)
+    ) {
+        args.insert(0, "--force".into());
+    }
     args.extend(["--".into(), text.into()]);
     Ok(args)
 }
@@ -206,8 +228,11 @@ pub(super) fn validate_options(agent: AgentKind, options: Option<&SessionOptions
     let Some(options) = options.filter(|o| !o.is_default()) else {
         return Ok(());
     };
-    if (agent == AgentKind::Cursor && (options.model.is_some() || options.effort.is_some()))
-        || (agent == AgentKind::Pi && options.effort.is_some())
+    let caps = agent.capabilities();
+    if (!caps.model && options.model.is_some())
+        || (!caps.effort && options.effort.is_some())
+        || (!caps.max_effort && options.effort == Some(EffortLevel::Max))
+        || (!caps.permission && options.permission.is_some())
     {
         return Err(anyhow!(
             "{} does not support composer overrides; use agent defaults",

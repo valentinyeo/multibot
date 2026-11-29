@@ -9,6 +9,7 @@ fn pi_and_cursor_dispatch_use_explicit_sessions_and_safe_prompt_separators() {
         None,
         "--prompt",
         false,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -22,6 +23,7 @@ fn pi_and_cursor_dispatch_use_explicit_sessions_and_safe_prompt_separators() {
         None,
         "hi",
         false,
+        None,
     )
     .unwrap();
     assert!(cursor.windows(2).any(|a| a == ["--resume", "session"]));
@@ -32,6 +34,7 @@ fn pi_and_cursor_dispatch_use_explicit_sessions_and_safe_prompt_separators() {
         None,
         "hi",
         true,
+        None,
     )
     .unwrap();
     assert!(!new_cursor.iter().any(|a| a == "--resume"));
@@ -42,6 +45,7 @@ fn pi_and_cursor_dispatch_use_explicit_sessions_and_safe_prompt_separators() {
         Some("native-session"),
         "hi",
         false,
+        None,
     )
     .unwrap();
     assert!(
@@ -56,7 +60,8 @@ fn pi_and_cursor_dispatch_use_explicit_sessions_and_safe_prompt_separators() {
             Path::new("/repo/session.jsonl"),
             Some("--bad"),
             "hi",
-            false
+            false,
+            None
         )
         .is_err()
     );
@@ -78,7 +83,7 @@ fn pi_and_cursor_dispatch_use_explicit_sessions_and_safe_prompt_separators() {
                 ..Default::default()
             })
         )
-        .is_err()
+        .is_ok()
     );
     for agent in [AgentKind::Cursor] {
         assert!(
@@ -140,7 +145,7 @@ fn permission_overrides_are_accepted_for_all_agent_harnesses() {
             );
         }
     }
-    for agent in [AgentKind::Pi, AgentKind::Cursor] {
+    for agent in [AgentKind::Cursor] {
         let options = SessionOptions {
             effort: Some(EffortLevel::High),
             permission: Some(PermissionLevel::FullAccess),
@@ -460,5 +465,49 @@ fn antigravity_args_forward_model_effort_permissions_and_conversation() {
             build_antigravity_args(Some("conv-id"), Some(&options)),
             expected
         );
+    }
+}
+
+#[test]
+fn pi_options_map_to_cli_flags() {
+    for (effort, value) in [
+        (EffortLevel::Low, "low"),
+        (EffortLevel::Medium, "medium"),
+        (EffortLevel::High, "high"),
+        (EffortLevel::Max, "max"),
+    ] {
+        for (permission, excluded) in [
+            (None, None),
+            (Some(PermissionLevel::FullAccess), None),
+            (Some(PermissionLevel::Ask), Some("edit,write,bash")),
+            (Some(PermissionLevel::Auto), Some("bash")),
+        ] {
+            let options = SessionOptions {
+                model: Some("custom/fast".into()),
+                effort: Some(effort),
+                permission,
+            };
+            assert!(validate_options(AgentKind::Pi, Some(&options)).is_ok());
+            let args = build_pi_cursor_args(
+                AgentKind::Pi,
+                "pi-options",
+                Path::new("/repo/pi.jsonl"),
+                None,
+                "--prompt",
+                false,
+                Some(&options),
+            )
+            .unwrap();
+            assert!(args.windows(2).any(|a| a == ["--model", "custom/fast"]));
+            assert!(args.windows(2).any(|a| a == ["--thinking", value]));
+            assert_eq!(
+                args.iter()
+                    .position(|a| a == "--exclude-tools")
+                    .map(|i| args[i + 1].as_str()),
+                excluded
+            );
+            assert_eq!(&args[args.len() - 2..], ["--", "--prompt"]);
+            assert!(validate_options(AgentKind::Cursor, Some(&options)).is_err());
+        }
     }
 }

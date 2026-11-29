@@ -1,5 +1,6 @@
 use super::*;
 use gpui_kit::base::TestTextExt;
+use multibot_proto::HarnessChoice;
 
 fn composer_models(agent: AgentKind) -> &'static [(&'static str, &'static str)] {
     match agent {
@@ -166,11 +167,9 @@ impl MultibotView {
             }
             None => None,
         };
-        options.filter(|options| {
-            matches!(
-                agent,
-                AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity
-            ) && !options.is_default()
+        options.and_then(|options| {
+            let (options, _) = agent.carry_options_to(&options);
+            (!options.is_default()).then_some(options)
         })
     }
 
@@ -213,10 +212,7 @@ impl MultibotView {
             |s| s.agent,
         );
         let options = self.active_composer_options();
-        let supported = matches!(
-            agent,
-            AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity
-        );
+        let caps = agent.capabilities();
         let mut menu = v_flex()
             .id("composer-options")
             .test_support()
@@ -256,6 +252,21 @@ impl MultibotView {
             .iter()
             .map(|(label, id)| (label.to_string(), id.to_string()))
             .collect();
+        if agent == AgentKind::Pi {
+            for choice in self
+                .provider_choices()
+                .into_iter()
+                .chain(HarnessChoice::defaults())
+            {
+                if choice.agent == AgentKind::Pi {
+                    if let Some(model) = choice.model {
+                        if !models.iter().any(|(_, id)| id == &model) {
+                            models.push((choice.label, model));
+                        }
+                    }
+                }
+            }
+        }
         if !models.iter().any(|(_, id)| id == active_model) {
             models.push((
                 composer_model_label(agent, active_model),
@@ -273,10 +284,13 @@ impl MultibotView {
                     .selected(selected)
                     .toggled(selected)
                     .when(selected, |b| b.primary())
-                    .disabled(!supported)
+                    .disabled(!caps.model)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !selected {
-                            this.update_composer_options(|o| o.model = Some(model.clone()), cx);
+                            this.update_composer_options(
+                                |o| o.model = (model != "System default").then(|| model.clone()),
+                                cx,
+                            );
                         }
                     })),
             );
@@ -304,13 +318,7 @@ impl MultibotView {
         .into_iter()
         .enumerate()
         {
-            if effort == EffortLevel::Max
-                && active_effort != EffortLevel::Max
-                && !matches!(
-                    agent,
-                    AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity
-                )
-            {
+            if effort == EffortLevel::Max && !caps.max_effort {
                 continue;
             }
             let selected = active_effort == effort;
@@ -322,7 +330,7 @@ impl MultibotView {
                     .selected(selected)
                     .toggled(selected)
                     .when(selected, |b| b.primary())
-                    .disabled(!supported)
+                    .disabled(!caps.effort)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !selected {
                             this.update_composer_options(|o| o.effort = Some(effort), cx);
@@ -357,7 +365,7 @@ impl MultibotView {
                     .selected(selected)
                     .toggled(selected)
                     .when(selected, |b| b.primary())
-                    .disabled(!supported)
+                    .disabled(!caps.permission)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.update_composer_options(|o| o.permission = permission, cx);
                     })),
@@ -368,12 +376,14 @@ impl MultibotView {
                 div()
                     .text_xs()
                     .text_color(theme::text_muted())
-                    .child(if !supported {
+                    .child(if !caps.permission {
                         "This agent uses defaults; overrides are not supported."
                     } else if options.permission.is_none()
                         || options.permission == Some(PermissionLevel::FullAccess)
                     {
                         "Full access (default) bypasses approval checks."
+                    } else if agent == AgentKind::Pi {
+                        "Applies on the next turn. Ask limits Pi to read-only tools; Auto allows file edits, without shell commands."
                     } else {
                         "Applies on the next turn. Auto allows workspace edits."
                     }),
@@ -881,6 +891,14 @@ impl MultibotView {
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.chat_state.composer_menu_open = !this.chat_state.composer_menu_open;
+                                        if this.chat_state.composer_menu_open
+                                            && this.selection.selected_session.as_ref().map(|s| s.agent)
+                                                .or_else(|| this.chat_state.draft_session.as_ref().map(|s| s.agent)) == Some(AgentKind::Pi)
+                                        {
+                                            if let Some(tx) = this.active_session_tx() {
+                                                let _ = tx.send(ClientRequest::ListHarnesses);
+                                            }
+                                        }
                                         cx.notify();
                                     }),
                                 )

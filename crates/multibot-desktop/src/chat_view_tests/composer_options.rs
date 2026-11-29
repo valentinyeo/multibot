@@ -79,7 +79,7 @@ fn composer_options_highlight_reported_values_without_creating_overrides(cx: &mu
 fn composer_options_unsupported_agents_show_disabled_reported_model(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);
     cx.update_window(handle, |_, window, cx| {
-        for agent in [AgentKind::Pi, AgentKind::Cursor] {
+        for agent in [AgentKind::Cursor] {
             for model in [Some("custom-model"), None] {
                 view.update(cx, |v, cx| {
                     v.selection.selected_session = Some(SessionSummary {
@@ -389,6 +389,78 @@ fn antigravity_composer_chips_and_palette_forward_options(cx: &mut TestAppContex
         view.update(cx, |v, _| {
             assert_eq!(v.active_composer_options(), expected);
             assert_eq!(v.spawn_composer_options(AgentKind::Antigravity), Some(expected.clone()));
+        });
+        window.click("attach-file-btn", cx);
+        window.click("send-prompt", cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { options: Some(ref o), .. }) if o == &expected));
+        window.press("ctrl-k", cx);
+        window.input("Change permission mode", cx);
+        window.render_frame(cx);
+        assert!(window.find("pal-cmd-permission-mode").visible());
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(matches!(view.read(cx).palette_state.mode, crate::palette::PaletteMode::PermissionPicker));
+        window.click("pal-permission-ask", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_composer_options().permission, Some(PermissionLevel::Ask));
+        window.press("ctrl-k", cx);
+        window.press("escape", cx);
+        window.click("attach-file-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("composer-permission-1").checked(), Some(true));
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_options_pi_chips_and_palette_forward_options(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let session = SessionSummary {
+        id: "pi-switch-controls".into(),
+        agent: AgentKind::Pi,
+        model: Some("custom/reported".into()),
+        ..Default::default()
+    };
+    let expected = SessionOptions {
+        model: Some("custom/fast".into()),
+        effort: Some(EffortLevel::Max),
+        permission: Some(PermissionLevel::Auto),
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.daemon_tx = Some(tx);
+            v.chat_state.harness_choices.insert("local".into(), vec![
+                multibot_proto::HarnessChoice { agent: AgentKind::Pi, model: Some("custom/fast".into()), label: "Fast".into() },
+                multibot_proto::HarnessChoice { agent: AgentKind::Pi, model: Some("custom/deep".into()), label: "Deep".into() },
+                multibot_proto::HarnessChoice { agent: AgentKind::Pi, model: Some("custom/fast".into()), label: "Duplicate".into() },
+            ]);
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session);
+            v.inputs.prompt_input.update(cx, |input, cx| input.set_value("use these settings", window, cx));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("attach-file-btn", cx);
+        window.render_frame(cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::ListHarnesses)));
+        assert!(window.try_find("composer-model-3").is_none(), "Duplicate models must not be listed");
+        for (prefix, count) in [("model", 3), ("effort", 4), ("permission", 3)] {
+            for index in 0..count {
+                let chip = window.find(format!("composer-{prefix}-{index}"));
+                assert_ne!(chip.disabled(), Some(true));
+                let menu = window.find("composer-options").bounds();
+                assert!(chip.bounds().left() >= menu.left());
+                assert!(chip.bounds().right() <= menu.right());
+            }
+        }
+        for id in ["composer-model-0", "composer-effort-3", "composer-permission-2"] {
+            window.click(id, cx);
+            window.render_frame(cx);
+            assert_eq!(window.find(id).checked(), Some(true));
+        }
+        view.update(cx, |v, _| {
+            assert_eq!(v.active_composer_options(), expected);
+            assert_eq!(v.spawn_composer_options(AgentKind::Pi), Some(expected.clone()));
         });
         window.click("attach-file-btn", cx);
         window.click("send-prompt", cx);

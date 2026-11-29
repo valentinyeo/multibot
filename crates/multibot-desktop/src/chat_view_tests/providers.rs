@@ -156,3 +156,150 @@ fn provider_switch_palette_preserves_chat_and_workspace(cx: &mut TestAppContext)
 fn provider_switch_composer_preserves_chat_and_workspace(cx: &mut TestAppContext) {
     exercise_provider_switch(cx, true);
 }
+
+#[gpui_kit::test]
+fn providers_switch_preserves_options_on_next_turn(cx: &mut TestAppContext) {
+    let agents = [
+        AgentKind::Antigravity,
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Pi,
+    ];
+    for source in agents {
+        for target in agents.into_iter().chain([AgentKind::Cursor]) {
+            for effort in [EffortLevel::High, EffortLevel::Max] {
+                for permission in [PermissionLevel::Ask, PermissionLevel::Auto] {
+                    let (handle, view) = open_test_chat_window(cx);
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    cx.update_window(handle, |_, window, cx| {
+                        let previous = SessionSummary {
+                            id: format!("old-{source:?}-{target:?}-{effort:?}-{permission:?}"),
+                            agent: source,
+                            model: Some("old-model".into()),
+                            ..Default::default()
+                        };
+                        let next = SessionSummary {
+                            id: format!("new-{source:?}-{target:?}-{effort:?}-{permission:?}"),
+                            agent: target,
+                            model: target.capabilities().model.then(|| "target-model".into()),
+                            ..Default::default()
+                        };
+                        let expected = SessionOptions {
+                            model: next.model.clone(),
+                            effort: target.capabilities().effort.then_some(effort),
+                            permission: Some(permission),
+                        };
+                        view.update(cx, |v, cx| {
+                            v.connection.daemon_tx = Some(tx);
+                            v.connection.sessions = vec![previous.clone()];
+                            v.selection.selected_session = Some(previous.clone());
+                            v.update_composer_options(
+                                |o| {
+                                    *o = SessionOptions {
+                                        model: previous.model.clone(),
+                                        effort: Some(effort),
+                                        permission: Some(permission),
+                                    }
+                                },
+                                cx,
+                            );
+                            v.sync_sessions_to_shared(cx);
+                            v.handle_daemon_server_event(
+                                multibot_proto::ServerEvent::HarnessSwitched {
+                                    previous: previous.clone(),
+                                    session: next.clone(),
+                                },
+                                cx,
+                            );
+                            assert_eq!(v.composer_options_for(&next), Some(expected.clone()));
+                            assert!(
+                                !v.chat_state
+                                    .composer_options
+                                    .contains_key(&v.session_key_for(&previous))
+                            );
+                            if target == AgentKind::Cursor {
+                                assert!(
+                                    v.notice
+                                        .as_deref()
+                                        .unwrap()
+                                        .contains("Effort reset (not supported by Cursor)")
+                                );
+                            } else {
+                                assert_eq!(
+                                    v.notice.as_deref(),
+                                    Some(
+                                        format!(
+                                            "Switched to {}. Conversation preserved.",
+                                            target.label()
+                                        )
+                                        .as_str()
+                                    )
+                                );
+                            }
+                            v.apply_pending_draft(window, cx);
+                            v.inputs.prompt_input.update(cx, |input, cx| {
+                                input.set_value("keep my options", window, cx)
+                            });
+                            v.send_current_prompt(window, cx);
+                        });
+                        let mut sent = false;
+                        while let Ok(request) = rx.try_recv() {
+                            if let ClientRequest::SendPrompt {
+                                session_id,
+                                options,
+                                ..
+                            } = request
+                            {
+                                assert_eq!(session_id, next.id);
+                                assert_eq!(options, Some(expected.clone()));
+                                sent = true;
+                            }
+                        }
+                        assert!(sent, "{source:?} -> {target:?}, {effort:?}, {permission:?}; notice={:?}; input={:?}", view.read(cx).notice, view.read(cx).inputs.prompt_input.read(cx).value());
+                    })
+                    .unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn providers_background_switch_carries_reported_effort_without_forcing_defaults(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            for effort in [None, Some(EffortLevel::Max)] {
+                let previous = SessionSummary {
+                    id: "background-old".into(),
+                    agent: AgentKind::Pi,
+                    effort,
+                    ..Default::default()
+                };
+                let next = SessionSummary {
+                    id: "background-new".into(),
+                    agent: AgentKind::Claude,
+                    model: Some("sonnet".into()),
+                    ..Default::default()
+                };
+                v.selection.selected_session = Some(SessionSummary {
+                    id: "other".into(),
+                    ..Default::default()
+                });
+                v.apply_harness_switch("local", previous, next.clone(), cx);
+                assert_eq!(
+                    v.composer_options_for(&next),
+                    Some(SessionOptions {
+                        model: next.model.clone(),
+                        effort,
+                        permission: None
+                    })
+                );
+                assert_eq!(v.selection.selected_session.as_ref().unwrap().id, "other");
+            }
+        });
+    })
+    .unwrap();
+}

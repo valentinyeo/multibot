@@ -185,27 +185,15 @@ impl ProcessManager {
                 let native_id = metadata
                     .get(session_id)
                     .and_then(|m| m.native_session_id.as_deref());
-                let mut args = build_pi_cursor_args(
+                let args = build_pi_cursor_args(
                     agent,
                     session_id,
                     &source_path,
                     native_id,
                     text,
                     is_new_session,
+                    options,
                 )?;
-                if agent == AgentKind::Cursor
-                    && matches!(
-                        options.and_then(|o| o.permission),
-                        None | Some(PermissionLevel::FullAccess)
-                    )
-                {
-                    args.insert(0, "--force".into());
-                }
-                if agent == AgentKind::Pi {
-                    if let Some(model) = options.and_then(|o| o.model.as_ref()) {
-                        args.splice(0..0, ["--model".into(), model.clone()]);
-                    }
-                }
                 let mut cmd = Command::new(&bin_path);
                 cmd.kill_on_drop(true);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)

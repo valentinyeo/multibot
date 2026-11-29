@@ -4,9 +4,7 @@ use gpui_kit::{Context, Window};
 use multibot_core::cache::{CacheKey, CachedSession};
 use multibot_core::outbox::ChatOutbox;
 use multibot_core::workspaces::{PaletteCategory, PaletteRow, canonical_session_key};
-use multibot_proto::{
-    AgentKind, ClientRequest, HandoverContext, HarnessChoice, SessionOptions, SessionSummary,
-};
+use multibot_proto::{AgentKind, ClientRequest, HandoverContext, HarnessChoice, SessionSummary};
 
 impl MultibotView {
     pub(crate) fn provider_choices(&self) -> Vec<HarnessChoice> {
@@ -120,6 +118,18 @@ impl MultibotView {
     ) {
         let old = canonical_session_key(host, previous.agent, &previous.id);
         let new = canonical_session_key(host, session.agent, &session.id);
+        let mut previous_options = self
+            .chat_state
+            .composer_options
+            .remove(&old)
+            .unwrap_or_default();
+        previous_options.effort = previous_options.effort.or(previous.effort);
+        // The target model belongs to the new harness, not the old one.
+        previous_options.model = session.model.clone();
+        let (carried, dropped) = session.agent.carry_options_to(&previous_options);
+        self.chat_state
+            .composer_options
+            .insert(new.clone(), carried);
         self.sidebar_state
             .workspace_store
             .replace_session_key(&old, &new);
@@ -170,17 +180,17 @@ impl MultibotView {
                 self.chat_state.quoted_snippets = draft.quoted_snippets;
                 self.chat_state.pending_attachments = draft.pending_attachments;
             }
-            self.chat_state.composer_options.insert(
-                new.clone(),
-                SessionOptions {
-                    model: session.model.clone(),
-                    ..Default::default()
-                },
-            );
-            self.notice = Some(format!(
+            let mut notice = format!(
                 "Switched to {}. Conversation preserved.",
                 session.agent.label()
-            ));
+            );
+            for option in dropped {
+                notice.push_str(&format!(
+                    " {option} reset (not supported by {}).",
+                    session.agent.label()
+                ));
+            }
+            self.notice = Some(notice);
         }
         if let Some(draft) = self.chat_state.session_drafts.remove(&old) {
             self.chat_state.session_drafts.insert(new, draft);

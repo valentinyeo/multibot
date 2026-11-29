@@ -96,7 +96,62 @@ pub enum AgentKind {
     Cursor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessCapabilities {
+    pub model: bool,
+    pub effort: bool,
+    pub max_effort: bool,
+    pub permission: bool,
+}
+
 impl AgentKind {
+    pub const fn capabilities(self) -> HarnessCapabilities {
+        match self {
+            Self::Claude | Self::Codex | Self::Antigravity | Self::Pi => HarnessCapabilities {
+                model: true,
+                effort: true,
+                max_effort: true,
+                permission: true,
+            },
+            Self::Cursor => HarnessCapabilities {
+                model: false,
+                effort: false,
+                max_effort: false,
+                permission: true,
+            },
+            Self::Shell => HarnessCapabilities {
+                model: false,
+                effort: false,
+                max_effort: false,
+                permission: false,
+            },
+        }
+    }
+
+    pub fn carry_options_to(self, options: &SessionOptions) -> (SessionOptions, Vec<&'static str>) {
+        let caps = self.capabilities();
+        let mut carried = options.clone();
+        let mut dropped = Vec::new();
+        if !caps.model {
+            carried.model = None;
+        }
+        if !caps.effort || (!caps.max_effort && carried.effort == Some(EffortLevel::Max)) {
+            if carried.effort.take().is_some() {
+                dropped.push("Effort");
+            }
+        }
+        if !caps.permission {
+            if carried
+                .permission
+                .take()
+                .is_some_and(|p| p != PermissionLevel::FullAccess)
+            {
+                dropped.push("Permission");
+            }
+        }
+        (carried, dropped)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
@@ -1582,5 +1637,82 @@ mod correlation_tests {
         assert!(
             matches!(decode_line::<ServerEvent>(&wire).unwrap(), ServerEvent::SendAccepted { queue_id: Some(q), client_request_id: Some(r), .. } if q == "q1" && r == "r1")
         );
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_and_option_carry_cover_all_harness_pairs() {
+        let agents = [
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Antigravity,
+            AgentKind::Pi,
+            AgentKind::Cursor,
+            AgentKind::Shell,
+        ];
+        for source in agents {
+            let caps = source.capabilities();
+            assert_eq!(
+                caps.model,
+                !matches!(source, AgentKind::Cursor | AgentKind::Shell)
+            );
+            assert_eq!(caps.effort, caps.model);
+            assert_eq!(caps.max_effort, caps.effort);
+            assert_eq!(caps.permission, source != AgentKind::Shell);
+            for target in agents {
+                for effort in [None, Some(EffortLevel::High), Some(EffortLevel::Max)] {
+                    for permission in [
+                        None,
+                        Some(PermissionLevel::Ask),
+                        Some(PermissionLevel::Auto),
+                        Some(PermissionLevel::FullAccess),
+                    ] {
+                        let original = SessionOptions {
+                            model: Some("source-model".into()),
+                            effort,
+                            permission,
+                        };
+                        let (source_options, _) = source.carry_options_to(&original);
+                        let (carried, dropped) = target.carry_options_to(&source_options);
+                        let caps = target.capabilities();
+                        assert_eq!(
+                            carried.model,
+                            caps.model.then(|| source_options.model.clone()).flatten()
+                        );
+                        assert_eq!(
+                            carried.effort,
+                            if caps.effort {
+                                source_options.effort
+                            } else {
+                                None
+                            }
+                        );
+                        assert_eq!(
+                            carried.permission,
+                            if caps.permission {
+                                source_options.permission
+                            } else {
+                                None
+                            }
+                        );
+                        assert_eq!(
+                            dropped.contains(&"Effort"),
+                            !caps.effort && source_options.effort.is_some()
+                        );
+                        assert_eq!(
+                            dropped.contains(&"Permission"),
+                            !caps.permission
+                                && source_options
+                                    .permission
+                                    .is_some_and(|p| p != PermissionLevel::FullAccess)
+                        );
+                    }
+                }
+            }
+        }
     }
 }

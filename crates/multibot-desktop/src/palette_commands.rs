@@ -295,15 +295,13 @@ impl MultibotView {
             }
         }
         if matches!(row, PaletteRow::Command { ref id, .. } if id == "pal-cmd-permission-mode") {
-            if self.selection.selected_session.as_ref().is_some_and(|s| {
-                !matches!(
-                    s.agent,
-                    AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity
-                )
-            }) {
-                self.notice = Some(
-                    "Permission overrides are supported by Claude, Codex, and Antigravity.".into(),
-                );
+            if self
+                .selection
+                .selected_session
+                .as_ref()
+                .is_some_and(|s| !s.agent.capabilities().permission)
+            {
+                self.notice = Some("This harness does not support permission overrides.".into());
                 self.close_palette();
                 cx.notify();
                 return;
