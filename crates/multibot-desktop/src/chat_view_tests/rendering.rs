@@ -438,7 +438,7 @@ fn header_action_buttons_paint_matching_pill_outlines(cx: &mut TestAppContext) {
             cx.notify();
         });
         window.render_frame(cx);
-        let assert_pill = |window: &gpui_kit::Window, id: &str, background| {
+        let assert_pill = |window: &gpui_kit::Window, id: &'static str, background| {
             let bounds = window.find(id).bounds().scale(window.scale_factor());
             let border_width = px(1.0).scale(window.scale_factor());
             assert!(
