@@ -1068,3 +1068,36 @@ fn session_mentions_route_to_each_target_host_and_keep_same_host_sender_id(
         });
     }).unwrap();
 }
+
+#[gpui_kit::test]
+fn session_mentions_show_delivery_feedback_without_normal_send_notices(cx: &mut TestAppContext) {
+    use multibot_proto::ServerEvent;
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let source = SessionSummary { id: "source".into(), title: "Source".into(), ..Default::default() };
+            let target = SessionSummary { id: "postbox".into(), title: "Postbox".into(), agent: AgentKind::Antigravity, ..Default::default() };
+            v.connection.host_sessions = vec![("host-a".into(), source.clone()), ("host-b".into(), target)];
+            v.connection.host_txs.insert("host-b".into(), tx);
+            v.selection.selected_session = Some(source.clone());
+            v.selection.selected_session_host = Some("host-a".into());
+            v.dispatch_text_prompt_for_session("host-a", source, "@Postbox hello".into(), None, cx);
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendCrossSession { target_session_id, .. }) if target_session_id == "postbox"));
+            v.notice = None;
+            v.handle_daemon_server_event_with_hint("host-b", ServerEvent::SendAccepted {
+                session_id: "postbox".into(), detail: "cross_session: dispatched agy".into(),
+            }, false, cx);
+            assert_eq!(v.notice.as_deref(), Some("Sent to Postbox."));
+            v.handle_daemon_server_event_with_hint("host-b", ServerEvent::Error {
+                code: "cross_session_failed".into(), message: "postbox: session busy".into(),
+            }, false, cx);
+            assert_eq!(v.notice.as_deref(), Some("Could not deliver to Postbox: session busy"));
+            v.notice = None;
+            v.handle_daemon_server_event_with_hint("host-a", ServerEvent::SendAccepted {
+                session_id: "source".into(), detail: "dispatched claude".into(),
+            }, false, cx);
+            assert!(v.notice.is_none());
+        });
+    }).unwrap();
+}

@@ -493,3 +493,58 @@ async fn spawn_session_antigravity_failure_cleans_up_orphaned_history_file() {
 
     let _ = fs::remove_dir_all(&home);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_shutdown_terminates_only_owned_idle_hosts() {
+    let home = temp_home("session-shutdown");
+    let (out, _) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), out);
+    let mut idle = Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut busy = Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut one_shot = Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (stdin_tx, _stdin_rx) = mpsc::unbounded_channel();
+    for (id, child, is_busy, stdin) in [
+        ("idle", &idle, false, Some(stdin_tx.clone())),
+        ("busy", &busy, true, Some(stdin_tx)),
+        ("one-shot", &one_shot, false, None),
+    ] {
+        mgr.state.lock().unwrap().active.insert(
+            id.into(),
+            ActiveProcess {
+                options: Default::default(),
+                pid: child.id().unwrap(),
+                cwd: None,
+                source_path: home.join(id),
+                stdin_tx: stdin,
+                busy: is_busy,
+                interrupted: false,
+            },
+        );
+    }
+    mgr.shutdown_idle_hosts();
+    let status = tokio::time::timeout(Duration::from_secs(5), idle.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.success());
+    assert!(busy.try_wait().unwrap().is_none());
+    assert!(one_shot.try_wait().unwrap().is_none());
+    assert!(!mgr.connected_session_ids().contains("idle"));
+    assert_eq!(mgr.connected_session_ids().len(), 2);
+    busy.kill().await.unwrap();
+    one_shot.kill().await.unwrap();
+    fs::remove_dir_all(home).unwrap();
+}

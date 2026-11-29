@@ -136,7 +136,7 @@ impl MultibotView {
                 && delivered.insert(target.session_key.clone())
                 && let Some(tx) = self.tx_for_host(&target_host)
             {
-                let _ = tx.send(ClientRequest::SendCrossSession {
+                let result = tx.send(ClientRequest::SendCrossSession {
                     from_session_id: if target_host == host {
                         session.id.clone()
                     } else {
@@ -145,6 +145,12 @@ impl MultibotView {
                     target_session_id: target.session_id,
                     text: text.clone(),
                 });
+                if result.is_err() {
+                    self.notice = Some(format!(
+                        "Could not deliver to {}: connection closed",
+                        target.name
+                    ));
+                }
             }
         }
         self.send_or_queue_prompt_on_host(host, &session, msg_id.clone(), text);

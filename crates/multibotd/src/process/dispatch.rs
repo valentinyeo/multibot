@@ -105,7 +105,8 @@ impl ProcessManager {
             AgentKind::Claude => {
                 let args = build_claude_args(session_id, text, is_new_session, options)?;
                 let mut cmd = Command::new(&bin_path);
-                cmd.env("MULTIBOT_SESSION_ID", session_id);
+                cmd.env("MULTIBOT_SESSION_ID", session_id)
+                    .env("MULTIBOT_BIN", self.multibot_bin());
                 cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -145,7 +146,8 @@ impl ProcessManager {
                     args.insert(1, "--json".into());
                 }
                 let mut cmd = Command::new(&bin_path);
-                cmd.env("MULTIBOT_SESSION_ID", session_id);
+                cmd.env("MULTIBOT_SESSION_ID", session_id)
+                    .env("MULTIBOT_BIN", self.multibot_bin());
                 cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(if owned { Stdio::piped() } else { Stdio::null() })
@@ -276,7 +278,8 @@ impl ProcessManager {
                     }
                 }
                 let mut cmd = Command::new(&bin_path);
-                cmd.env("MULTIBOT_SESSION_ID", session_id);
+                cmd.env("MULTIBOT_SESSION_ID", session_id)
+                    .env("MULTIBOT_BIN", self.multibot_bin());
                 cmd.args(&args).stdin(Stdio::null()).stderr(Stdio::null());
                 if agent == AgentKind::Cursor {
                     cmd.stdout(Stdio::piped());
@@ -371,7 +374,8 @@ impl ProcessManager {
                 }))? + "\n";
 
                 let mut cmd = Command::new(&bin_path);
-                cmd.env("MULTIBOT_SESSION_ID", session_id);
+                cmd.env("MULTIBOT_SESSION_ID", session_id)
+                    .env("MULTIBOT_BIN", self.multibot_bin());
                 cmd.args(&args)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())

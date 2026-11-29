@@ -60,15 +60,27 @@ fn paths(home: &Path) -> Vec<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "sock"))
-        .take(128)
         .collect();
     paths.sort();
     paths
 }
 
+async fn connect(path: &Path) -> std::io::Result<UnixStream> {
+    let result = UnixStream::connect(path).await;
+    if let Err(error) = &result
+        && matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+        )
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
 async fn rpc(path: &Path, request: &Request) -> Result<Reply> {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut stream = UnixStream::connect(path).await?;
+        let mut stream = connect(path).await?;
         let mut wire = serde_json::to_vec(request)?;
         wire.push(b'\n');
         ensure!(wire.len() as u64 <= MAX_REQUEST_BYTES, "Request too large");
@@ -86,7 +98,7 @@ async fn rpc(path: &Path, request: &Request) -> Result<Reply> {
 }
 
 impl Sessions {
-    pub(crate) fn listen(&self) -> Result<SocketGuard> {
+    pub(crate) async fn listen(&self) -> Result<SocketGuard> {
         for directory in [self.home.join(".multibot"), root(&self.home)] {
             match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
                 Ok(()) => {}
@@ -100,6 +112,9 @@ impl Sessions {
             }
         }
         std::fs::set_permissions(root(&self.home), std::fs::Permissions::from_mode(0o700))?;
+        for path in paths(&self.home) {
+            let _ = tokio::time::timeout(Duration::from_millis(100), connect(&path)).await;
+        }
         let path = root(&self.home).join(format!("{}.sock", std::process::id()));
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
@@ -142,7 +157,11 @@ impl Sessions {
                                         router
                                             .deliver(
                                                 &from,
-                                                resolve(&sessions, &target)?,
+                                                resolve(
+                                                    &sessions,
+                                                    &target,
+                                                    &providers::MetadataStore::load(&router.home),
+                                                )?,
                                                 &text,
                                                 depth,
                                             )
@@ -278,12 +297,20 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                     } else {
                         std::env::var("MULTIBOT_SESSION_ID").unwrap_or_else(|_| "CLI".into())
                     };
-                    let from = if sessions.iter().any(|s| s.id == from || s.title == from) {
-                        resolve(&sessions, &from)?.id.clone()
+                    let metadata = providers::MetadataStore::load(&home);
+                    let from = if sessions.iter().any(|s| {
+                        s.id == from
+                            || s.title.eq_ignore_ascii_case(&from)
+                            || metadata
+                                .get(&s.id)
+                                .and_then(|m| m.native_session_id.as_deref())
+                                == Some(from.as_str())
+                    }) {
+                        resolve(&sessions, &from, &metadata)?.id.clone()
                     } else {
                         from
                     };
-                    let target = resolve(&sessions, &args[1])?;
+                    let target = resolve(&sessions, &args[1], &metadata)?;
                     // The sender's daemon owns the inherited depth, even when the target is elsewhere.
                     let server = servers
                         .iter()
@@ -310,4 +337,39 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
             }
             Ok(())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_socket_scan_prunes_stale_sockets_and_guard_removes_own() {
+        let home =
+            std::env::temp_dir().join(format!("multibot-socket-prune-{}", std::process::id()));
+        std::fs::create_dir_all(root(&home)).unwrap();
+        // Refused connections are stale even if the filename's PID is still alive.
+        let stale = root(&home).join(format!("{}.sock", std::process::id()));
+        drop(UnixListener::bind(&stale).unwrap());
+        for pid in 1..=130 {
+            let path = root(&home).join(format!("dead-{pid}.sock"));
+            drop(UnixListener::bind(path).unwrap());
+        }
+        let (out, _) = tokio::sync::mpsc::unbounded_channel();
+        let (disk, _) = std::sync::mpsc::channel();
+        let router = Sessions::new(home.clone(), ProcessManager::new(home.clone(), out), disk);
+        let guard = router.listen().await.unwrap();
+        assert!(stale.exists());
+        assert_eq!(paths(&home).len(), 1);
+        let dead = root(&home).join("2147483647.sock");
+        drop(UnixListener::bind(&dead).unwrap());
+        assert!(rpc(&dead, &Request::List).await.is_err());
+        assert!(!dead.exists());
+        let live = connect(&stale).await.unwrap();
+        assert!(stale.exists());
+        drop(live);
+        drop(guard);
+        assert!(!stale.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

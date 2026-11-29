@@ -356,3 +356,43 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
         .unwrap();
     fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test]
+async fn cross_session_send_preserves_busy_antigravity_host_options() {
+    let home = temp_home("cross-session-agy-options");
+    let (out, _) = mpsc::unbounded_channel();
+    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), out);
+    let options = SessionOptions {
+        model: Some("existing-model".into()),
+        ..Default::default()
+    };
+    mgr.state.lock().unwrap().active.insert(
+        "hosted".into(),
+        ActiveProcess {
+            options: options.clone(),
+            pid: 999_998,
+            cwd: None,
+            source_path: hosted_history_path(&home, "hosted"),
+            stdin_tx: Some(stdin_tx),
+            busy: true,
+            interrupted: false,
+        },
+    );
+    mgr.send_prompt(
+        "hosted",
+        AgentKind::Antigravity,
+        None,
+        "Incoming message",
+        None,
+    )
+    .await
+    .unwrap();
+    let frame: serde_json::Value = serde_json::from_str(&stdin_rx.try_recv().unwrap()).unwrap();
+    assert_eq!(frame["message"]["content"], "Incoming message");
+    let state = mgr.state.lock().unwrap();
+    assert_eq!(state.active["hosted"].pid, 999_998);
+    assert_eq!(state.active["hosted"].options, options);
+    assert!(!state.queues.contains_key("hosted"));
+    fs::remove_dir_all(home).unwrap();
+}

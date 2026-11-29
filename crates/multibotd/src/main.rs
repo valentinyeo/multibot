@@ -30,6 +30,13 @@ use watcher::{DiskJob, WatchManager};
 
 fn main() -> Result<()> {
     #[cfg(unix)]
+    if let Some(home) = dirs::home_dir()
+        && std::env::current_exe().ok().as_deref()
+            == Some(home.join(".multibot/multibotd").as_path())
+    {
+        ensure_cli_alias(&home);
+    }
+    #[cfg(unix)]
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().is_some_and(|arg| arg == "sessions") {
@@ -87,6 +94,31 @@ fn main() -> Result<()> {
     res
 }
 
+#[cfg(unix)]
+fn ensure_cli_alias(home: &std::path::Path) {
+    let bin = home.join(".local/bin");
+    if !bin.is_dir() {
+        return;
+    }
+    let alias = bin.join("multibot");
+    match std::fs::symlink_metadata(&alias) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if std::fs::read_link(&alias).ok().as_deref()
+                == Some(home.join(".multibot/multibotd").as_path())
+            {
+                return;
+            }
+            if std::fs::remove_file(&alias).is_err() {
+                return;
+            }
+        }
+        Ok(_) => return,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    let _ = std::os::unix::fs::symlink(home.join(".multibot/multibotd"), alias);
+}
+
 async fn async_main(
     out_tx: mpsc::UnboundedSender<ServerEvent>,
     disk_tx: std::sync::mpsc::Sender<DiskJob>,
@@ -123,7 +155,7 @@ async fn async_main(
     let process_mgr = ProcessManager::new(home.clone(), out_tx.clone());
     let sessions = sessions::Sessions::new(home.clone(), Arc::clone(&process_mgr), disk_tx.clone());
     #[cfg(unix)]
-    let _session_socket = sessions.listen()?;
+    let _session_socket = sessions.listen().await?;
     let mut watch_mgr = WatchManager::with_disk_worker(
         home.clone(),
         out_tx.clone(),
@@ -349,13 +381,13 @@ async fn async_main(
                     Ok(detail) => {
                         let _ = out_tx.send(ServerEvent::SendAccepted {
                             session_id: target_session_id,
-                            detail,
+                            detail: format!("cross_session: {detail}"),
                         });
                     }
                     Err(err) => {
                         let _ = out_tx.send(ServerEvent::Error {
                             code: "cross_session_failed".into(),
-                            message: err.to_string(),
+                            message: format!("{target_session_id}: {err}"),
                         });
                     }
                 }
@@ -474,6 +506,7 @@ async fn async_main(
     // Clean shutdown: stop and await all watchers, drop senders, and join stdin reader.
     watch_mgr.shutdown().await;
     drop(watch_mgr);
+    process_mgr.shutdown_idle_hosts();
     drop(process_mgr);
     drop(disk_tx);
     drop(out_tx);
@@ -525,6 +558,26 @@ fn read_hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn sessions_cli_alias_preserves_real_files_and_repairs_symlinks() {
+        let home = std::env::temp_dir().join(format!("multibot-cli-alias-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let alias = home.join(".local/bin/multibot");
+        std::fs::write(&alias, "user binary").unwrap();
+        ensure_cli_alias(&home);
+        assert_eq!(std::fs::read_to_string(&alias).unwrap(), "user binary");
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink("missing", &alias).unwrap();
+        ensure_cli_alias(&home);
+        assert_eq!(
+            std::fs::read_link(&alias).unwrap(),
+            home.join(".multibot/multibotd")
+        );
+        ensure_cli_alias(&home);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn compute_binary_hash_returns_12_lowercase_hex_chars() {
