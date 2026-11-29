@@ -62,6 +62,7 @@ impl MultibotView {
             Some(EffortLevel::Max) => "Max",
             None => "Default",
         };
+        let session_id = session.map(|s| s.id.clone()).filter(|id| !id.is_empty());
         let cwd = session.and_then(|s| s.cwd.clone());
         let runtime = match session.map(|s| s.agent) {
             Some(AgentKind::Claude) => "Claude Code",
@@ -89,7 +90,7 @@ impl MultibotView {
             (
                 "chat-info-id",
                 "Session ID",
-                session.map(|s| s.id.clone()).unwrap_or_default(),
+                session_id.clone().unwrap_or_default(),
             ),
             (
                 "chat-info-cwd",
@@ -202,6 +203,21 @@ impl MultibotView {
                                                 .on_click(move |_, _, cx| {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(cwd.clone()),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .when(id == "chat-info-id" && session_id.is_some(), |el| {
+                                        let session_id = session_id.clone().unwrap_or_default();
+                                        el.child(
+                                            Button::new("copy-chat-id")
+                                                .xsmall()
+                                                .icon(lucide_icon(icons::COPY, 14.0))
+                                                .accessibility_label("Copy session ID")
+                                                .tooltip("Copy session ID")
+                                                .on_click(move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(session_id.clone()),
                                                     )
                                                 }),
                                         )

@@ -86,6 +86,11 @@ fn chat_info_palette_title_copy_and_escape(cx: &mut TestAppContext) {
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("/srv/multibot")
         );
+        window.click("copy-chat-id", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("info-session")
+        );
         window.press("escape", cx);
         window.render_frame(cx);
         assert!(window.try_find("chat-info-panel").is_none());
