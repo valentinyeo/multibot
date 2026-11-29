@@ -14,6 +14,8 @@ impl MultibotView {
         if outgoing == incoming && incoming.is_some() {
             return;
         }
+        self.clear_chat_images = true;
+        self.chat_state.image_fetch_state = HashMap::new();
         if let Some(key) = outgoing {
             // A second switch may arrive before render has applied the first restore.
             let mut draft = SessionDraft {
@@ -76,9 +78,10 @@ impl MultibotView {
         self.selection.selected_session_host = None;
         self.sidebar_state.rename = None;
         self.history.active_switch_token = None;
-        self.history.messages.clear();
+        self.history.messages = Vec::new();
+        self.history.chat_cache.trim_inactive_to_tail(None);
         self.history.auto_backfill_pages = 0;
-        self.history.pending_older_page_before.clear();
+        self.history.pending_older_page_before = HashMap::new();
         self.chat_state.close_find();
         self.slash_picker_state.close();
         self.mention_picker_state.close();
@@ -134,7 +137,7 @@ impl MultibotView {
             self.chat_state.session_todos.clear();
         }
         self.history.auto_backfill_pages = 0;
-        self.history.pending_older_page_before.clear();
+        self.history.pending_older_page_before = HashMap::new();
         self.chat_state.scroll.open_visit(UnreadVisit::Read);
         self.chat_state.scroll_handle = gpui_kit::ScrollHandle::default();
         self.chat_state.prepend_scroll_anchor = None;
@@ -154,6 +157,8 @@ impl MultibotView {
         self.chat_state.message_action_index = 0;
 
         let key = CacheKey::new(&host, session.agent, &session.id);
+
+        self.history.chat_cache.trim_inactive_to_tail(Some(&key));
 
         // Frame-0 synchronous switch: Tier 1 memory (<1ms) -> Tier 2 bounded disk (<5ms)
         let (token, mem_hit) = self.history.chat_cache.switch_memory(key.clone());
@@ -188,6 +193,34 @@ impl MultibotView {
             .insert(session.id.clone(), token);
         self.selection.selected_session_host = Some(host.clone());
         self.selection.selected_session = Some(session.clone());
+        let known_sessions: HashSet<&str> = self
+            .connection
+            .sessions
+            .iter()
+            .chain(
+                self.connection
+                    .host_sessions
+                    .iter()
+                    .map(|(_, session)| session),
+            )
+            .chain(
+                self.selection
+                    .closed_sessions
+                    .iter()
+                    .map(|(_, session)| session),
+            )
+            .chain(self.selection.selected_session.iter())
+            .map(|session| session.id.as_str())
+            .collect();
+        self.chat_state
+            .session_todos
+            .retain(|key, _| known_sessions.contains(key.as_str()));
+        self.chat_state
+            .todo_drawer_open
+            .retain(|key, _| known_sessions.contains(key.as_str()));
+        self.chat_state.session_todos.shrink_to_fit();
+        self.chat_state.todo_drawer_open.shrink_to_fit();
+
         self.sync_busy_dots_timer(cx);
         let full_width = self
             .sidebar_state

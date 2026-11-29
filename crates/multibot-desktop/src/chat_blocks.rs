@@ -627,7 +627,7 @@ impl MultibotView {
             card = card
                 .w(px(width))
                 .h(px(height))
-                .child(img(path).w(px(width)).h(px(height)));
+                .child(visible_chat_image(path, width, height));
         } else {
             let caption = if !alt.trim().is_empty() {
                 alt.to_string()
@@ -1073,6 +1073,7 @@ impl MultibotView {
     ) -> Option<AnyElement> {
         let viewer = self.chat_state.image_viewer.as_ref()?;
         let mut content = v_flex()
+            .image_cache(self.chat_image_cache.clone())
             .id("image-viewer-content")
             .test_support()
             .items_center()

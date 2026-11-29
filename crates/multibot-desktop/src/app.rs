@@ -122,6 +122,8 @@ pub struct MultibotView {
     pub(crate) inbox_state: InboxState,
     pub(crate) palette_state: PaletteState,
     pub(crate) chat_state: ChatViewState,
+    pub(crate) chat_image_cache: Entity<crate::chat_view::BoundedImageCache>,
+    pub(crate) clear_chat_images: bool,
     pub(crate) update_ui: UpdateUiState,
     pub(crate) slash_picker_state: SlashPickerState,
     pub(crate) mention_picker_state: crate::mention_picker::MentionPickerState,
@@ -451,6 +453,8 @@ impl MultibotView {
             active_modal: ActiveModal::None,
             sidebar_state,
             inbox_state: InboxState::default(),
+            chat_image_cache: crate::chat_view::BoundedImageCache::new(cx),
+            clear_chat_images: false,
             palette_state,
             chat_state,
             update_ui,
@@ -716,6 +720,11 @@ impl MultibotView {
 
 impl Render for MultibotView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Transitions may lack a Window; clear here so drop_image includes this window's atlas.
+        if std::mem::take(&mut self.clear_chat_images) {
+            self.chat_image_cache
+                .update(cx, |cache, cx| cache.clear(Some(window), cx));
+        }
         self.apply_pending_draft(window, cx);
         self.sync_busy_dots_timer(cx);
         if self.active_modal == ActiveModal::None

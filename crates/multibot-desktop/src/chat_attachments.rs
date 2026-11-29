@@ -1,4 +1,100 @@
 use super::*;
+use gpui_kit::{
+    App, AppContext, Entity, ImageCache, ImageCacheError, ImageCacheItem, RenderImage, Resource,
+};
+use std::sync::Arc;
+
+pub(crate) const MAX_CACHED_IMAGES: usize = 16;
+const MAX_CACHED_IMAGE_BYTES: usize = 48 * 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct BoundedImageCache {
+    entries: std::collections::VecDeque<(Resource, ImageCacheItem)>,
+}
+
+impl BoundedImageCache {
+    pub(crate) fn new(cx: &mut App) -> Entity<Self> {
+        let cache = cx.new(|_| Self::default());
+        cx.observe_release(&cache, |cache, cx| cache.clear(None, cx))
+            .detach();
+        cache
+    }
+
+    pub(crate) fn clear(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        for (_, item) in std::mem::take(&mut self.entries) {
+            if let Some(Ok(image)) = item.get() {
+                cx.drop_image(image, window.as_deref_mut());
+            }
+        }
+    }
+
+    fn decoded_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .filter_map(|(_, item)| item.get().and_then(Result::ok))
+            .map(|image| {
+                (0..image.frame_count())
+                    .map(|frame| image.as_bytes(frame).map_or(0, <[u8]>::len))
+                    .sum::<usize>()
+            })
+            .sum()
+    }
+}
+
+impl ImageCache for BoundedImageCache {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        let entry = self
+            .entries
+            .iter()
+            .position(|(source, _)| source == resource)
+            .and_then(|index| self.entries.remove(index))
+            .unwrap_or_else(|| (resource.clone(), ImageCacheItem::new(resource, cx)));
+        let result = entry.1.use_image(window);
+        self.entries.push_back(entry);
+        // A single large image must remain readable, including in the fullscreen viewer.
+        while self.entries.len() > 1
+            && (self.entries.len() > MAX_CACHED_IMAGES
+                || self.decoded_bytes() > MAX_CACHED_IMAGE_BYTES)
+        {
+            let (_, item) = self.entries.pop_front().unwrap();
+            if let Some(Ok(image)) = item.get() {
+                cx.drop_image(image, Some(window));
+            }
+        }
+        result
+    }
+}
+
+/// Fixed header dimensions let offscreen images skip decoding entirely.
+pub(crate) fn visible_chat_image(path: PathBuf, width: f32, height: f32) -> impl IntoElement {
+    gpui_kit::canvas(
+        move |bounds, window, cx| {
+            if !bounds.intersects(&window.content_mask().bounds) {
+                return None;
+            }
+            let mut image = img(path).w(px(width)).h(px(height)).into_any_element();
+            image.layout_as_root(
+                bounds.size.map(gpui_kit::AvailableSpace::Definite),
+                window,
+                cx,
+            );
+            image.prepaint_at(bounds.origin, window, cx);
+            Some(image)
+        },
+        |_, image, window, cx| {
+            if let Some(mut image) = image {
+                image.paint(window, cx);
+            }
+        },
+    )
+    .w(px(width))
+    .h(px(height))
+}
 
 pub(crate) fn fit_image_size(width: u32, height: u32, max_w: f32, max_h: f32) -> (f32, f32) {
     if width == 0 || height == 0 {
@@ -777,8 +873,10 @@ impl MultibotView {
                 ImageFetchState::Failed
             };
             let _ = this.update(cx, |view, cx| {
-                view.chat_state.image_fetch_state.insert(url, state);
-                cx.notify();
+                if let Some(current) = view.chat_state.image_fetch_state.get_mut(&url) {
+                    *current = state;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -822,6 +920,85 @@ mod remote_image_tests {
             let _ = stream.write_all(&body);
         });
         (url, thread)
+    }
+
+    #[gpui_kit::test]
+    fn bounded_image_cache_evicts_lru_decoded_images_and_clears(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Render, WindowOptions, test::TestWindowExt};
+        struct ImageTestView {
+            cache: Entity<BoundedImageCache>,
+            resources: Vec<Resource>,
+        }
+        impl Render for ImageTestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let cache = self.cache.clone();
+                let resources = self.resources.clone();
+                gpui_kit::canvas(
+                    move |_, window, cx| {
+                        cache.update(cx, |cache, cx| {
+                            for resource in resources {
+                                cache.load(&resource, window, cx);
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full()
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("multibot-image-lru-{}", now_unix_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let resources: Vec<Resource> = (0..=MAX_CACHED_IMAGES)
+            .map(|i| {
+                let path = dir.join(format!("{i}.png"));
+                std::fs::write(&path, PNG).unwrap();
+                path.into()
+            })
+            .collect();
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                let cache = BoundedImageCache::new(cx);
+                cx.new(|_| ImageTestView {
+                    cache,
+                    resources: resources[..MAX_CACHED_IMAGES].to_vec(),
+                })
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        let cache = view.read_with(cx, |view, _| view.cache.clone());
+        let evicted = cache.read_with(cx, |cache, _| {
+            assert_eq!(cache.entries.len(), MAX_CACHED_IMAGES);
+            assert_eq!(cache.decoded_bytes(), MAX_CACHED_IMAGES * 4);
+            Arc::downgrade(&cache.entries[1].1.get().unwrap().unwrap())
+        });
+        view.update(cx, |view, cx| {
+            view.resources = vec![resources[0].clone(), resources[MAX_CACHED_IMAGES].clone()];
+            cx.notify();
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        cache.read_with(cx, |cache, _| {
+            assert_eq!(cache.entries.len(), MAX_CACHED_IMAGES);
+            assert!(cache.entries.iter().any(|(r, _)| r == &resources[0]));
+            assert!(!cache.entries.iter().any(|(r, _)| r == &resources[1]));
+        });
+        assert!(
+            evicted.upgrade().is_none(),
+            "eviction releases the decoded bitmap"
+        );
+        cx.update_window(handle, |_, window, cx| {
+            cache.update(cx, |cache, cx| cache.clear(Some(window), cx));
+        })
+        .unwrap();
+        cache.read_with(cx, |cache, _| {
+            assert!(cache.entries.is_empty());
+            assert_eq!(cache.decoded_bytes(), 0);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -939,6 +1116,7 @@ mod remote_image_tests {
             assert!(window.find("image-viewer-modal").visible());
             window.click("image-viewer-open-browser", cx);
             assert_eq!(crate::external_url::take_opened_urls(), vec![url.clone()]);
+            assert!(!view.read(cx).chat_image_cache.read(cx).entries.is_empty());
             window.click("image-viewer-close", cx);
             window.render_frame(cx);
             assert!(view.read(cx).chat_state.image_viewer.is_none());
@@ -947,6 +1125,73 @@ mod remote_image_tests {
             window.press("escape", cx);
             window.render_frame(cx);
             assert!(view.read(cx).chat_state.image_viewer.is_none());
+            view.update(cx, |v, cx| {
+                v.set_main_surface(MainSurface::Inbox);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(view.read(cx).chat_image_cache.read(cx).entries.is_empty());
+            view.update(cx, |v, cx| {
+                v.set_main_surface(MainSurface::Chat);
+                v.chat_state.image_viewer = Some(ImageViewerState {
+                    local_path: Some(path.clone()),
+                    url: None,
+                    alt: "test".into(),
+                });
+                v.connection.sessions.push(SessionSummary {
+                    id: "open-chat".into(),
+                    ..Default::default()
+                });
+                v.selection.closed_sessions.push((
+                    "local".into(),
+                    SessionSummary {
+                        id: "closed-chat".into(),
+                        ..Default::default()
+                    },
+                ));
+                for key in ["open-chat", "closed-chat", "next-chat", "stale-chat"] {
+                    v.chat_state.todo_drawer_open.insert(key.into(), true);
+                    v.chat_state.session_todos.insert(
+                        key.into(),
+                        vec![TodoItem {
+                            content: key.into(),
+                            ..Default::default()
+                        }],
+                    );
+                }
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(!view.read(cx).chat_image_cache.read(cx).entries.is_empty());
+            view.update(cx, |v, cx| {
+                v.select_session(
+                    SessionSummary {
+                        id: "next-chat".into(),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert!(view.read(cx).chat_image_cache.read(cx).entries.is_empty());
+            for key in ["open-chat", "closed-chat", "next-chat"] {
+                assert!(view.read(cx).chat_state.todo_drawer_open.contains_key(key));
+                assert!(view.read(cx).chat_state.session_todos.contains_key(key));
+            }
+            assert!(
+                !view
+                    .read(cx)
+                    .chat_state
+                    .todo_drawer_open
+                    .contains_key("stale-chat")
+            );
+            assert!(
+                !view
+                    .read(cx)
+                    .chat_state
+                    .session_todos
+                    .contains_key("stale-chat")
+            );
         })
         .unwrap();
         std::fs::remove_file(path).unwrap();

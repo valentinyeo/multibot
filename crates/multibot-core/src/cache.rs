@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow};
-use multibot_proto::{AgentKind, ChatMessage, ServerEvent, TodoItem};
+use multibot_proto::{AgentKind, ChatMessage, MessageBlock, ServerEvent, TodoItem};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -14,7 +14,8 @@ pub const CACHE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_SESSION_CACHE_BYTES: usize = 512 * 1024;
 pub const MAX_CACHE_DIR_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_LOAD_FILE_BYTES: u64 = 16 * 1024 * 1024;
-pub const DEFAULT_MEMORY_LRU_CAPACITY: usize = 64;
+pub const DEFAULT_MEMORY_LRU_CAPACITY: usize = 8;
+pub const DEFAULT_MEMORY_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -121,6 +122,95 @@ pub struct CachedSession {
     pub messages: Vec<ChatMessage>,
 }
 
+impl CachedSession {
+    pub fn estimated_ram_bytes(&self) -> usize {
+        use std::mem::size_of;
+        fn todos_bytes(todos: &Vec<TodoItem>) -> usize {
+            todos.capacity() * size_of::<TodoItem>()
+                + todos
+                    .iter()
+                    .map(|todo| todo.content.capacity())
+                    .sum::<usize>()
+        }
+        let mut bytes = size_of::<Self>()
+            + self.source_path.capacity()
+            + self.probe_sha256.as_ref().map_or(0, String::capacity)
+            + todos_bytes(&self.todos)
+            + self.messages.capacity() * size_of::<ChatMessage>();
+        for message in &self.messages {
+            bytes += message.id.capacity()
+                + message.text.capacity()
+                + message
+                    .quoted_message_id
+                    .as_ref()
+                    .map_or(0, String::capacity)
+                + todos_bytes(&message.todos)
+                + message.blocks.capacity() * size_of::<MessageBlock>();
+            for block in &message.blocks {
+                bytes += match block {
+                    MessageBlock::Text { text } => text.capacity(),
+                    MessageBlock::ToolUse {
+                        call_id,
+                        name,
+                        summary,
+                        detail,
+                        diff,
+                        output,
+                        ..
+                    } => {
+                        call_id.capacity()
+                            + name.capacity()
+                            + summary.capacity()
+                            + detail.capacity()
+                            + output.as_ref().map_or(0, String::capacity)
+                            + diff.as_ref().map_or(0, |diff| {
+                                diff.path.as_ref().map_or(0, String::capacity)
+                                    + diff.lines.capacity() * size_of::<String>()
+                                    + diff.lines.iter().map(String::capacity).sum::<usize>()
+                            })
+                    }
+                    MessageBlock::Image {
+                        url,
+                        local_path,
+                        alt,
+                    } => {
+                        url.as_ref().map_or(0, String::capacity)
+                            + local_path.as_ref().map_or(0, String::capacity)
+                            + alt.capacity()
+                    }
+                    MessageBlock::QuestionPrompt {
+                        prompt_id,
+                        provider,
+                        questions,
+                    } => {
+                        prompt_id.capacity()
+                            + provider.capacity()
+                            + questions.capacity() * size_of::<multibot_proto::PromptQuestion>()
+                            + questions
+                                .iter()
+                                .map(|question| {
+                                    question.question.capacity()
+                                        + question.header.capacity()
+                                        + question.options.capacity()
+                                            * size_of::<multibot_proto::PromptOption>()
+                                        + question
+                                            .options
+                                            .iter()
+                                            .map(|option| {
+                                                option.label.capacity()
+                                                    + option.description.capacity()
+                                            })
+                                            .sum::<usize>()
+                                })
+                                .sum::<usize>()
+                    }
+                };
+            }
+        }
+        bytes
+    }
+}
+
 /// Backward-compatible alias for the M1 cache stub name.
 pub type CachedSessionSnapshot = CachedSession;
 
@@ -178,6 +268,7 @@ pub struct EvictionReport {
 struct MemoryEntry {
     session: CachedSession,
     last_used_tick: u64,
+    ram_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -185,6 +276,7 @@ pub struct ChatCache {
     pub dir: Option<PathBuf>,
     entries: HashMap<CacheKey, MemoryEntry>,
     max_memory_entries: usize,
+    memory_bytes_cap: usize,
     max_session_bytes: usize,
     max_dir_bytes: u64,
     lru_clock: u64,
@@ -226,6 +318,7 @@ impl ChatCache {
             dir,
             entries: HashMap::new(),
             max_memory_entries,
+            memory_bytes_cap: DEFAULT_MEMORY_MAX_BYTES,
             max_session_bytes,
             max_dir_bytes,
             lru_clock: 0,
@@ -237,12 +330,24 @@ impl ChatCache {
         }
     }
 
+    pub fn with_memory_limits(dir: Option<PathBuf>, capacity: usize, max_bytes: usize) -> Self {
+        Self {
+            memory_bytes_cap: max_bytes,
+            ..Self::with_limits(
+                dir,
+                capacity,
+                MAX_SESSION_CACHE_BYTES,
+                MAX_CACHE_DIR_BYTES as u64,
+            )
+        }
+    }
+
     pub fn memory_len(&self) -> usize {
         self.entries.len()
     }
 
     pub fn clear_memory(&mut self) {
-        self.entries.clear();
+        self.entries = HashMap::new();
     }
 
     pub fn active_token(&self) -> Option<SwitchToken> {
@@ -278,25 +383,51 @@ impl ChatCache {
         }
         self.lru_clock = self.lru_clock.saturating_add(1);
         let tick = self.lru_clock;
+        let ram_bytes = session.estimated_ram_bytes()
+            + key.host.capacity()
+            + key.session_id.capacity()
+            + std::mem::size_of::<CacheKey>()
+            + std::mem::size_of::<MemoryEntry>()
+            - std::mem::size_of::<CachedSession>();
         self.entries.insert(
-            key,
+            key.clone(),
             MemoryEntry {
                 session,
                 last_used_tick: tick,
+                ram_bytes,
             },
         );
-        while self.entries.len() > self.max_memory_entries {
+        let protected = self
+            .active_key
+            .as_ref()
+            .filter(|key| self.entries.contains_key(*key))
+            .unwrap_or(&key);
+        let mut bytes: usize = self.entries.values().map(|entry| entry.ram_bytes).sum();
+        while self.entries.len() > 1
+            && (self.entries.len() > self.max_memory_entries || bytes > self.memory_bytes_cap)
+        {
             let oldest_key = self
                 .entries
                 .iter()
+                .filter(|(key, _)| *key != protected)
                 .min_by_key(|(_, entry)| entry.last_used_tick)
                 .map(|(k, _)| k.clone());
             if let Some(evict_key) = oldest_key {
-                self.entries.remove(&evict_key);
+                bytes -= self.entries.remove(&evict_key).unwrap().ram_bytes;
             } else {
                 break;
             }
         }
+    }
+
+    /// Keep disk snapshots untouched: their tail offsets and probes remain authoritative.
+    pub fn trim_inactive_to_tail(&mut self, active_key: Option<&CacheKey>) {
+        self.entries.retain(|key, entry| {
+            Some(key) == active_key
+                || (entry.ram_bytes <= MAX_SESSION_CACHE_BYTES
+                    && entry.session.messages.len() <= 200)
+        });
+        self.entries.shrink_to_fit();
     }
 
     pub fn remove_memory(&mut self, key: &CacheKey) -> Option<CachedSession> {
@@ -1065,6 +1196,142 @@ mod tests {
     }
 
     #[test]
+    fn cache_memory_count_and_bytes_evict_lru_but_preserve_active() {
+        assert_eq!(DEFAULT_MEMORY_LRU_CAPACITY, 8);
+        assert_eq!(DEFAULT_MEMORY_MAX_BYTES, 16 * 1024 * 1024);
+        let key = |id: usize| CacheKey::new("h", AgentKind::Claude, id.to_string());
+        let mut cache = ChatCache::default();
+        for id in 0..8 {
+            cache.put(key(id), CachedSession::default());
+        }
+        cache.get_memory(&key(0));
+        cache.put(key(8), CachedSession::default());
+        assert_eq!(cache.memory_len(), 8);
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(1)).is_none());
+
+        let mut cache = ChatCache::with_memory_limits(None, 8, 4096);
+        cache.put(key(0), CachedSession::default());
+        let token = cache.begin_switch(key(1));
+        let huge = CachedSession {
+            messages: vec![ChatMessage {
+                text: "x".repeat(5000),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cache.reconcile_history(&token, huge);
+        assert_eq!(cache.memory_len(), 1);
+        assert!(cache.get(&key(1)).unwrap().estimated_ram_bytes() > 4096);
+        cache.put(key(2), CachedSession::default());
+        assert!(
+            cache.get(&key(1)).is_some(),
+            "background writes cannot evict the active chat"
+        );
+        assert_eq!(cache.memory_len(), 1);
+        cache.reconcile_append(&token, vec![make_rich_message(0)], None, vec![], None);
+        assert_eq!(cache.get(&key(1)).unwrap().messages.len(), 2);
+
+        let mut cache = ChatCache::default();
+        for id in 0..3 {
+            cache.put(
+                key(id),
+                CachedSession {
+                    messages: vec![ChatMessage {
+                        text: "x".repeat(9 * 1024 * 1024),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            cache.memory_len(),
+            1,
+            "default byte limit applies before count limit"
+        );
+        assert!(cache.get(&key(2)).is_some());
+    }
+
+    #[test]
+    fn cache_estimator_counts_nested_allocations_and_spare_capacity() {
+        let mut session = CachedSession {
+            messages: vec![make_rich_message(1)],
+            ..Default::default()
+        };
+        let before = session.estimated_ram_bytes();
+        let old_capacity = session.messages[0].text.capacity();
+        session.messages[0].text.reserve(4096);
+        let after = session.estimated_ram_bytes();
+        assert_eq!(
+            after - before,
+            session.messages[0].text.capacity() - old_capacity
+        );
+        let MessageBlock::ToolUse {
+            diff: Some(diff),
+            output: Some(output),
+            ..
+        } = &mut session.messages[0].blocks[1]
+        else {
+            panic!()
+        };
+        diff.lines.push("d".repeat(2000));
+        output.push_str(&"o".repeat(3000));
+        assert!(session.estimated_ram_bytes() >= after + 4500);
+        let MessageBlock::QuestionPrompt { questions, .. } = &mut session.messages[0].blocks[3]
+        else {
+            panic!()
+        };
+        questions[0].options[0]
+            .description
+            .push_str(&"q".repeat(4000));
+        assert!(session.estimated_ram_bytes() >= after + 8000);
+    }
+
+    #[test]
+    fn cache_inactive_scrollback_eviction_reloads_exact_disk_tail() {
+        let tmp = TempDir::new("inactive-tail");
+        let mut cache = ChatCache::new(tmp.path().to_path_buf());
+        let key = CacheKey::new("h", AgentKind::Claude, "scrollback");
+        let token = cache.begin_switch(key.clone());
+        let session = CachedSession {
+            oldest_offset: 123,
+            consumed_offset: 1000000,
+            probe_sha256: Some("original-probe".into()),
+            messages: (0..1000).map(make_rich_message).collect(),
+            ..Default::default()
+        };
+        cache.reconcile_history(&token, session);
+        let bytes = fs::read(key.disk_path(tmp.path())).unwrap();
+        let DiskLoadResult::Hit(tail) = cache.load_from_disk(&key) else {
+            panic!()
+        };
+        cache.put(
+            key.clone(),
+            CachedSession {
+                messages: (0..2000).map(make_rich_message).collect(),
+                ..tail.clone()
+            },
+        );
+        cache.trim_inactive_to_tail(Some(&key));
+        assert_eq!(cache.get(&key).unwrap().messages.len(), 2000);
+        cache.trim_inactive_to_tail(None);
+        assert!(cache.get(&key).is_none());
+        assert_eq!(fs::read(key.disk_path(tmp.path())).unwrap(), bytes);
+        assert_eq!(cache.get_or_load(&key), Some(&tail));
+        // A separate count eviction also leaves Tier 2 available.
+        let mut small =
+            ChatCache::with_memory_limits(Some(tmp.path().to_path_buf()), 1, 1024 * 1024);
+        small.get_or_load(&key).unwrap();
+        small.put(
+            CacheKey::new("h", AgentKind::Claude, "other"),
+            CachedSession::default(),
+        );
+        assert!(small.get(&key).is_none());
+        assert_eq!(small.get_or_load(&key), Some(&tail));
+    }
+
+    #[test]
     fn sha256_hex_matches_known_vector() {
         assert_eq!(
             sha256_hex(b"hello"),
@@ -1640,6 +1907,7 @@ mod tests {
 
         // Evict B from Tier 1 memory (remains intact on Tier 2 disk).
         cache.put(ka, CachedSession::default());
+        cache.begin_switch(kc.clone());
         cache.put(kc, CachedSession::default());
         assert!(cache.get(&kb).is_none());
 

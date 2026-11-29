@@ -1267,6 +1267,7 @@ impl MultibotView {
         .size_full();
         let header_view = cx.entity().downgrade();
         let panel = v_flex()
+            .image_cache(self.chat_image_cache.clone())
             .id("chat-panel-root")
             .when_some(self.chat_state.focus_handle.as_ref(), |el, fh| {
                 el.track_focus(fh)
