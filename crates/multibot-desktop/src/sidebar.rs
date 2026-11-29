@@ -7,6 +7,7 @@ use crate::app::{CloseOverlay, MultibotView};
 use crate::icons::{self, lucide_icon};
 use crate::state::{ActiveModal, MainSurface};
 use crate::theme::{self, RADIUS_CHIP, RADIUS_ROW};
+use gpui_kit::base::TestTextExt;
 use gpui_kit::{
     Context, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Point, Role, SharedString,
@@ -674,6 +675,70 @@ impl MultibotView {
             .px_3()
             .pt(px(top_inset))
             .pb(px(bottom_inset));
+
+        if let Some(draft) = self.chat_state.draft_session.as_ref() {
+            let subtitle = session_subtitle(draft.agent, draft.cwd.as_deref(), None);
+            let subtitle = if draft.cwd.is_none() {
+                format!("{subtitle} · No project")
+            } else {
+                subtitle
+            };
+            let icon = crate::verticons::resolve_verticon(
+                "New chat",
+                draft.cwd.as_deref(),
+                "",
+                draft.agent,
+                "draft",
+                None,
+                None,
+            );
+            sessions_content = sessions_content.child(
+                div()
+                    .id("sidebar-draft-row")
+                    .test_support()
+                    .role(Role::Button)
+                    .px_2p5()
+                    .py_2()
+                    .rounded(RADIUS_ROW)
+                    .bg(theme::bg_active_row())
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.inputs
+                            .prompt_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(crate::verticons::render_verticon(icon, 24.0, 34.0))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_color(theme::text_primary())
+                                            .truncate()
+                                            .child("New chat")
+                                            .test_text("New chat"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sidebar-draft-subtitle")
+                                            .test_support()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .truncate()
+                                            .child(Label::new(subtitle)),
+                                    ),
+                            ),
+                    ),
+            );
+            child_idx += 1;
+        }
 
         // 1. Pinned avatar tile grid
         if !layout.pinned_tiles.is_empty() {

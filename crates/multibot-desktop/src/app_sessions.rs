@@ -233,6 +233,9 @@ impl MultibotView {
     }
 
     pub(crate) fn open_blank_draft_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let top = gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0));
+        self.sidebar_state.scroll_handle.set_offset(top);
+        self.sidebar_state.rail_scroll_handle.set_offset(top);
         if self.chat_state.draft_session.is_some() {
             self.inputs
                 .prompt_input

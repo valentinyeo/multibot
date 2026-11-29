@@ -1,4 +1,5 @@
 use super::*;
+use multibot_core::SidebarMode;
 
 fn seed_draft_sessions(v: &mut MultibotView, agent: AgentKind) {
     v.connection.sessions = vec![
@@ -28,6 +29,18 @@ fn assert_no_spawn(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientRequest>)
     }
 }
 
+fn assert_draft_subtitle(window: &Window, expected: &str) {
+    assert!(window.find("sidebar-draft-subtitle").visible());
+    assert!(
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .any(|text| {
+                text.path().contains(&"sidebar-draft-subtitle".into()) && text.text() == expected
+            }),
+        "expected draft subtitle {expected}"
+    );
+}
+
 #[gpui_kit::test]
 fn draft_session_opens_locally_with_focus_and_inherited_defaults(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);
@@ -47,6 +60,34 @@ fn draft_session_opens_locally_with_focus_and_inherited_defaults(cx: &mut TestAp
         assert!(v.selection.selected_session.is_none());
         assert!(
             v.inputs
+                .prompt_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        assert!(window.find("sidebar-draft-row").visible());
+        assert!(
+            window.find("sidebar-draft-row").bounds().bottom()
+                <= window.find("session-0").bounds().top()
+        );
+        assert_eq!(
+            window.find("sidebar-draft-row").bounds().size.height,
+            window.find("session-0").bounds().size.height
+        );
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|text| {
+                    text.path().contains(&"sidebar-draft-row".into()) && text.text() == "New chat"
+                })
+        );
+        assert_draft_subtitle(window, "agy · a");
+        window.click("sidebar-draft-row", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.draft_session.is_some());
+        assert!(
+            view.read(cx)
+                .inputs
                 .prompt_input
                 .read(cx)
                 .focus_handle(cx)
@@ -110,6 +151,7 @@ fn draft_session_escape_closes_picker_then_restores_unsent_prompt(cx: &mut TestA
             v.inputs.prompt_input.read(cx).value().as_str(),
             "Unsent original"
         );
+        assert!(window.try_find("sidebar-draft-row").is_none());
         assert_no_spawn(&mut rx);
     })
     .unwrap();
@@ -140,6 +182,8 @@ fn draft_session_pickers_and_options_are_sent_atomically(cx: &mut TestAppContext
                 .agent,
             AgentKind::Codex
         );
+        assert_draft_subtitle(window, "cdx · a");
+        assert!(rx.try_recv().is_err());
         window.click("attach-file-btn", cx);
         window.render_frame(cx);
         window.click("composer-model-1", cx);
@@ -156,6 +200,8 @@ fn draft_session_pickers_and_options_are_sent_atomically(cx: &mut TestAppContext
             view.read(cx).chat_state.draft_session.as_ref().unwrap().cwd,
             None
         );
+        assert_draft_subtitle(window, "cdx · No project");
+        assert!(rx.try_recv().is_err());
         window.click("draft-project-pill", cx);
         window.render_frame(cx);
         window.click("draft-project-option-0", cx);
@@ -179,6 +225,7 @@ fn draft_session_pickers_and_options_are_sent_atomically(cx: &mut TestAppContext
                 .is_focused(window)
         );
         assert!(rx.try_recv().is_err());
+        assert_draft_subtitle(window, "cdx · b");
         window.input("Build it", cx);
         window.press("enter", cx);
         window.render_frame(cx);
@@ -200,6 +247,7 @@ fn draft_session_pickers_and_options_are_sent_atomically(cx: &mut TestAppContext
             request => panic!("unexpected request: {request:?}"),
         }
         assert!(view.read(cx).chat_state.draft_session.is_none());
+        assert!(window.try_find("sidebar-draft-row").is_none());
         assert!(rx.try_recv().is_err());
     })
     .unwrap();
@@ -226,10 +274,12 @@ fn draft_session_switching_real_session_discards_without_spawn(cx: &mut TestAppC
                 .agent,
             AgentKind::Codex
         );
-        window.press("ctrl-2", cx);
+        assert!(window.find("sidebar-draft-row").visible());
+        window.click("session-0", cx);
         window.render_frame(cx);
         assert!(view.read(cx).chat_state.draft_session.is_none());
         assert!(view.read(cx).selection.selected_session.is_some());
+        assert!(window.try_find("sidebar-draft-row").is_none());
         assert_no_spawn(&mut rx);
     })
     .unwrap();
@@ -384,6 +434,71 @@ fn draft_session_empty_ai_is_local_and_attachment_only_spawns_once(cx: &mut Test
                 .agent,
             AgentKind::Antigravity
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_session_sidebar_returns_to_top_in_both_modes(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.connection.daemon_tx = Some(tx);
+            seed_draft_sessions(v, AgentKind::Codex);
+            for index in 0..60 {
+                v.connection.sessions.push(SessionSummary {
+                    id: format!("scroll-{index}"),
+                    title: format!("Chat {index}"),
+                    ..v.connection.sessions[0].clone()
+                });
+            }
+        });
+        for mode in [SidebarMode::Open, SidebarMode::Collapsed] {
+            view.update(cx, |v, cx| v.set_sidebar_mode_synced(mode, cx));
+            window.render_frame(cx);
+            view.update(cx, |v, _| {
+                let scroll = if mode == SidebarMode::Open {
+                    &v.sidebar_state.scroll_handle
+                } else {
+                    &v.sidebar_state.rail_scroll_handle
+                };
+                scroll.set_offset(gpui_kit::point(px(0.0), px(-800.0)));
+            });
+            window.render_frame(cx);
+            let scroll = if mode == SidebarMode::Open {
+                view.read(cx).sidebar_state.scroll_handle.clone()
+            } else {
+                view.read(cx).sidebar_state.rail_scroll_handle.clone()
+            };
+            assert!(scroll.offset().y < px(0.0));
+            window.press("ctrl-t", cx);
+            window.render_frame(cx);
+            assert_eq!(scroll.offset().y, px(0.0));
+            let (draft_id, real_id) = if mode == SidebarMode::Open {
+                ("sidebar-draft-row", "session-0")
+            } else {
+                ("sidebar-rail-draft", "rail-session-0")
+            };
+            assert!(window.find(draft_id).visible());
+            assert!(window.find(draft_id).bounds().bottom() <= window.find(real_id).bounds().top());
+            window.click(draft_id, cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).chat_state.draft_session.is_some());
+            assert!(
+                view.read(cx)
+                    .inputs
+                    .prompt_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert!(rx.try_recv().is_err());
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.try_find(draft_id).is_none());
+            assert_no_spawn(&mut rx);
+        }
     })
     .unwrap();
 }

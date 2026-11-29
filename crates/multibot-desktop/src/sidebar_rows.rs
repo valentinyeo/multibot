@@ -542,6 +542,43 @@ impl MultibotView {
             .test_support()
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_state.rail_scroll_handle);
+        if let Some(draft) = self.chat_state.draft_session.as_ref() {
+            let icon = crate::verticons::resolve_verticon(
+                "New chat",
+                draft.cwd.as_deref(),
+                "",
+                draft.agent,
+                "draft",
+                None,
+                None,
+            );
+            avatars = avatars.child(
+                div()
+                    .id("sidebar-rail-draft")
+                    .test_support()
+                    .role(Role::Button)
+                    .w(px(34.0))
+                    .h(px(38.0))
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
+                    .bg(theme::bg_active_row())
+                    .border_1()
+                    .border_color(theme::text_primary())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("New chat").build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.inputs
+                            .prompt_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    }))
+                    .child(crate::verticons::render_verticon(icon, 24.0, 34.0)),
+            );
+        }
         for (idx, row) in rail_rows.iter().enumerate() {
             let is_selected = active_key.as_deref() == Some(row.session_key.as_str());
             let key_left = row.session_key.clone();
