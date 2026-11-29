@@ -81,8 +81,9 @@ credentials, timeouts and missing test results cannot establish that ceiling.
 They remain explicit missing evidence (`status: null`, `verification:
 INCONCLUSIVE`) and make the full runner exit 2. A switch or chain is additionally
 INCONCLUSIVE when the source harness never produced a verified first reply: a
-switch that started from a blocked host proves nothing about the switch itself. `--cli-only` exits 0 after
-recording ground truth; it does not claim live conformance.
+switch that started from a blocked host proves nothing about the switch itself.
+`--cli-only` exits 0 after recording ground truth; it does not claim live
+conformance.
 
 This deliberate incomplete state is preferable to inventing one of the three
 conformance verdicts when the required observation could not be made.

@@ -370,6 +370,20 @@ def new_reply(before, after):
                      if m.get("role") == "assistant" and (m.get("id"), m.get("text")) not in prior)
 
 
+def force_send_ack(daemon, session, timeout=8):
+    """Force-Send acknowledgement.
+
+    A one-shot CLI answers with `prompt_status` (queued or sent). A live-stdin
+    Antigravity host that resumed its own process answers with `send_accepted` only,
+    so that event counts as `sent` instead of timing out into a false BUG.
+    """
+    event = daemon.wait(lambda e: e["event"] in ("prompt_status", "send_accepted")
+                        and e.get("session_id") == session["id"], timeout)
+    if event["event"] == "send_accepted":
+        return {**event, "status": "sent"}
+    return event
+
+
 def observation(name, passed, evidence, ceiling=False):
     text = json.dumps(evidence).lower()
     blocked = any(s in text for s in ("weekly limit", "insufficient balance", "refresh_token_reused",
@@ -510,7 +524,7 @@ def harness_probes(agent, binary, source_home, sanitizer, truth):
                 daemon.send("interrupt_session", session_id=session["id"], agent=agent)
                 interrupted = daemon.wait(lambda e: e["event"] == "session_interrupted", 8)
                 daemon.send("send_prompt", session_id=session["id"], agent=agent, cwd=session["cwd"], text="Reply with ONLY FORCE_THIRD_42", options=options)
-                force_ack = daemon.wait(lambda e: e["event"] == "prompt_status" and e.get("session_id") == session["id"], 8)
+                force_ack = force_send_ack(daemon, session)
                 expected_entry = "sent" if agent == "antigravity" else "queued"
                 queue_history = daemon.history(session)
                 replies = assistant_text(queue_history)
