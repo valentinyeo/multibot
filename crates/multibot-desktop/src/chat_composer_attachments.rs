@@ -5,7 +5,7 @@ use crate::theme::{self, RADIUS_CHIP};
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, TestSupportExt,
-    base::{ElementExt, TestTextExt},
+    base::TestTextExt,
     component::{h_flex, v_flex},
     div, img, px, rgb,
 };

@@ -357,6 +357,10 @@ fn lifecycle_dissolved_peek_keeps_workspace_and_reactivates_exact_history(cx: &m
                 v.handle_bridge_event(UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }), cx);
             }
         });
+        view.update(cx, |v, cx| v.handle_bridge_event(UiBridgeEvent::Server(ServerEvent::HistoryAppend {
+            session_id: "saved".into(), messages: vec![], latest_offset: None,
+            working: Some(false), todos: vec![], probe_sha256: None,
+        }), cx));
         assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { ref session_id, ref text, .. }) if session_id == "saved" && text == "Continue saved chat"));
         assert!(!view.read(cx).selection.selected_session.as_ref().unwrap().archived);
 

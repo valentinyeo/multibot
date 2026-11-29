@@ -893,25 +893,18 @@ fn pending_delivery_followup_waits_without_hiding_confirmed_activity(cx: &mut Te
                 "followup".into(),
                 "Second prompt".into(),
             );
-            let key = v.session_key_for(&session);
-            v.history.pending_sent_messages.get_mut(&key).unwrap()[0].sent_at_ms =
-                now_unix_ms() - 60_000;
             v.chat_state.live_activity_expanded = true;
             cx.notify();
         });
         window.render_frame(cx);
         let texts = gpui_kit::base::test_support::texts(window);
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.text() == "Waiting for current turn…")
-        );
         assert!(texts.iter().any(|t| t.text() == "Reading main.rs"));
         assert!(!texts.iter().any(|t| matches!(
             t.text(),
             "Not received yet · Resend" | "Sending to agent…" | "Waiting for agent to receive…"
         )));
-        assert!(window.find("pending-delivery-2").visible());
+        assert!(window.try_find("pending-delivery-2").is_none());
+        assert!(window.find("msg-bubble-2").visible());
         assert!(window.find("tool-row-1-0").visible());
         view.update(cx, |v, cx| {
             v.history.messages[1].blocks = vec![activity_tool(
@@ -925,11 +918,11 @@ fn pending_delivery_followup_waits_without_hiding_confirmed_activity(cx: &mut Te
         window.render_frame(cx);
         let texts = gpui_kit::base::test_support::texts(window);
         assert!(texts.iter().any(|t| t.text() == "Thinking"));
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.text() == "Waiting for current turn…")
-        );
+        assert!(!texts.iter().any(|t| matches!(
+            t.text(),
+            "Sending…" | "Waiting for current turn…" | "Not received yet · Resend"
+        )));
+
         view.update(cx, |v, cx| {
             v.history.messages[1].blocks.clear();
             cx.notify();
@@ -937,62 +930,12 @@ fn pending_delivery_followup_waits_without_hiding_confirmed_activity(cx: &mut Te
         window.render_frame(cx);
         let texts = gpui_kit::base::test_support::texts(window);
         assert!(texts.iter().any(|t| t.text() == "Thinking"));
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.text() == "Waiting for current turn…")
-        );
-        view.update(cx, |v, cx| {
-            v.selection.selected_session.as_mut().unwrap().working = false;
-            cx.notify();
-        });
-        window.render_frame(cx);
-        assert!(
-            gpui_kit::base::test_support::texts(window)
-                .iter()
-                .any(|t| t.text() == "Sending…")
-        );
-        view.update(cx, |v, cx| {
-            v.selection.selected_session.as_mut().unwrap().working = true;
-            cx.notify();
-        });
-        window.render_frame(cx);
-        assert!(
-            gpui_kit::base::test_support::texts(window)
-                .iter()
-                .any(|t| t.text() == "Waiting for current turn…")
-        );
-        view.update(cx, |v, cx| {
-            v.selection.selected_session.as_mut().unwrap().working = false;
-            v.history.messages[1].text = "Finished".into();
-            cx.notify();
-        });
-        window.render_frame(cx);
-        let texts = gpui_kit::base::test_support::texts(window);
-        assert!(texts.iter().any(|t| t.text() == "Sending…"));
-        assert!(
-            !texts
-                .iter()
-                .any(|t| t.text() == "Not received yet · Resend")
-        );
-        view.update(cx, |v, cx| {
-            let key = v.session_key_for(v.selection.selected_session.as_ref().unwrap());
-            v.history.pending_sent_messages.get_mut(&key).unwrap()[0].idle_since_ms =
-                Some(now_unix_ms() - 10_001);
-            cx.notify();
-        });
-        window.render_frame(cx);
-        let texts = gpui_kit::base::test_support::texts(window);
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.text() == "Not received yet · Resend")
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.text() == "Waiting for agent to receive…")
-        );
+        assert!(!texts.iter().any(|t| matches!(
+            t.text(),
+            "Sending…" | "Waiting for current turn…" | "Not received yet · Resend"
+        )));
+
+        assert!(window.find("msg-bubble-2").visible());
     })
     .unwrap();
 }

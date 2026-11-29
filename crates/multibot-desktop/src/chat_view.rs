@@ -253,29 +253,15 @@ impl MultibotView {
         };
         let is_working = self.is_active_chat_working();
         let mut confirmed_end = self.history.messages.len();
-        let mut earlier_turn_active = false;
         if let Some(session) = self.selection.selected_session.as_ref() {
             let key = self.session_key_for(session);
-            if let Some(pending) = self.history.pending_sent_messages.get_mut(&key) {
+            if let Some(pending) = self.history.pending_sent_messages.get(&key) {
                 confirmed_end = self
                     .history
                     .messages
                     .iter()
                     .position(|m| pending.iter().any(|p| p.message.id == m.id))
                     .unwrap_or(confirmed_end);
-                earlier_turn_active = confirmed_turn_is_active(
-                    &self.history.messages[..confirmed_end],
-                    session.working,
-                );
-                for sent in pending.iter_mut().filter(|p| p.sent_behind_active_turn) {
-                    if earlier_turn_active {
-                        sent.idle_since_ms = None;
-                    } else {
-                        sent.idle_since_ms.get_or_insert_with(now_unix_ms);
-                    }
-                }
-                // Local optimistic working must not turn an unreceived first send into a queue.
-                earlier_turn_active &= pending.iter().any(|p| p.sent_behind_active_turn);
             }
         }
         self.sync_remote_image_fetches(cx);
@@ -950,63 +936,6 @@ impl MultibotView {
                     );
                 }
 
-                if is_user
-                    && failed_send.is_none()
-                    && let Some(pending) = self
-                        .selection
-                        .selected_session
-                        .as_ref()
-                        .and_then(|session| {
-                            self.history
-                                .pending_sent_messages
-                                .get(&self.session_key_for(session))
-                        })
-                        .and_then(|pending| pending.iter().find(|p| p.message.id == msg.id))
-                {
-                    let waiting = pending.sent_behind_active_turn && earlier_turn_active;
-                    let overdue = !waiting
-                        && now_unix_ms() - pending.idle_since_ms.unwrap_or(pending.sent_at_ms)
-                            >= 10_000;
-                    let resend_id = msg.id.clone();
-                    msg_wrapper = msg_wrapper.child(
-                        h_flex().w_full().justify_end().child(
-                            div()
-                                .id(SharedString::from(format!("pending-delivery-{orig_idx}")))
-                                .test_support()
-                                .when(overdue, |el| {
-                                    el.role(Role::Button)
-                                        .px_3()
-                                        .py_1()
-                                        .rounded(RADIUS_CHIP)
-                                        .bg(rgba(0xD9A44118))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.resend_pending_message(&resend_id, cx);
-                                            }),
-                                        )
-                                })
-                                .child(
-                                    Label::new(if waiting {
-                                        "Waiting for current turn…"
-                                    } else if overdue {
-                                        "Not received yet · Resend"
-                                    } else {
-                                        "Sending…"
-                                    })
-                                    .text_xs()
-                                    .text_color(if overdue {
-                                        rgb(0xD9A441).into()
-                                    } else {
-                                        theme::text_muted()
-                                    }),
-                                ),
-                        ),
-                    );
-                }
-
                 msg_col = msg_col.child(msg_wrapper);
             }
         }
@@ -1030,25 +959,7 @@ impl MultibotView {
                     .iter()
                     .any(|block| matches!(block, MessageBlock::ToolUse { .. }))
             });
-            let pending = self
-                .selection
-                .selected_session
-                .as_ref()
-                .and_then(|session| {
-                    self.history
-                        .pending_sent_messages
-                        .get(&self.session_key_for(session))
-                })
-                .and_then(|pending| pending.last());
-            let parent_label = if let Some(pending) = pending.filter(|_| !earlier_turn_active) {
-                if now_unix_ms() - pending.idle_since_ms.unwrap_or(pending.sent_at_ms) >= 10_000 {
-                    "Waiting for agent to receive…".into()
-                } else {
-                    "Sending to agent…".into()
-                }
-            } else {
-                activity_label(confirmed_messages)
-            };
+            let parent_label = activity_label(confirmed_messages);
             let workers = format!(
                 "{} {}",
                 subworkers.len(),

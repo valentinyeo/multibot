@@ -57,6 +57,9 @@ fn dispatched_messages_survive_history_until_each_echo(cx: &mut TestAppContext) 
             assert!(v.history.messages.is_empty());
             v.select_session(session.clone(), cx);
             assert_eq!(v.history.messages.len(), 1, "switch erased pending message");
+            // A completed turn without an echo must retain its local bubble.
+            let key = v.session_key_for(&session);
+            v.finish_turn_without_reply(&key, "No reply received");
             // A second identical dispatch must not consume the first prompt's echo.
             v.selection.selected_session.as_mut().unwrap().working = false;
             v.outbox
@@ -331,6 +334,10 @@ fn queued_message_edit_remove_and_force_send_are_clickable(cx: &mut TestAppConte
                 v.handle_bridge_event(UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }), cx);
             }
         });
+        view.update(cx, |v, cx| v.handle_bridge_event(UiBridgeEvent::Server(ServerEvent::HistoryAppend {
+            session_id: "queue-actions".into(), messages: vec![], latest_offset: None,
+            working: Some(false), todos: vec![], probe_sha256: None,
+        }), cx));
         assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "after forced turn"));
         assert!(rx.try_recv().is_err());
         window.render_frame(cx);
@@ -436,6 +443,17 @@ fn offline_send_queues_in_outbox_and_flushes_fifo_on_hello_ack(cx: &mut TestAppC
                 cx,
             );
             assert_eq!(v.outbox.chat_outbox.entries.len(), 1);
+            v.handle_bridge_event(
+                UiBridgeEvent::Server(ServerEvent::HistoryAppend {
+                    session_id: sess.id.clone(),
+                    messages: vec![],
+                    latest_offset: None,
+                    working: Some(false),
+                    todos: vec![],
+                    probe_sha256: None,
+                }),
+                cx,
+            );
             for working in [true, false] {
                 let mut session = sess.clone();
                 session.working = working;
@@ -565,6 +583,21 @@ fn multi_window_hello_ack_flushes_shared_chat_outbox_exactly_once(cx: &mut TestA
                 );
             });
         }
+        cx.update(|cx| {
+            MultibotView::apply_daemon_bridge_event_to_app(
+                1,
+                UiBridgeEvent::Server(ServerEvent::HistoryAppend {
+                    session_id: sess.id.clone(),
+                    messages: vec![],
+                    latest_offset: None,
+                    working: Some(false),
+                    todos: vec![],
+                    probe_sha256: None,
+                }),
+                &rt,
+                cx,
+            );
+        });
         cx.run_until_parked();
         assert_eq!(
             cx.update(|cx| cx
@@ -766,7 +799,9 @@ fn force_send_accepts_attachment_or_reply_without_typed_text(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn antigravity_background_worker_sends_directly_and_force_send_never_interrupts(cx: &mut TestAppContext) {
+fn antigravity_background_worker_sends_directly_and_force_send_never_interrupts(
+    cx: &mut TestAppContext,
+) {
     let (handle, view) = open_test_view_with_entity(cx);
     let (tx, mut rx) = mpsc::unbounded_channel();
     cx.update_window(handle, |_, _, cx| {

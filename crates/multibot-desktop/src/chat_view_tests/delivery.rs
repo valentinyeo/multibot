@@ -46,9 +46,9 @@ fn composer_enter_sends_text_and_staged_attachment_on_local_session(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn pending_delivery_shows_resend_until_server_echo(cx: &mut TestAppContext) {
+fn pending_delivery_stays_calm_until_server_echo(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
             let session = SessionSummary {
@@ -64,32 +64,40 @@ fn pending_delivery_shows_resend_until_server_echo(cx: &mut TestAppContext) {
             cx.notify();
         });
         window.render_frame(cx);
-        let texts = gpui_kit::base::test_support::texts(window);
-        assert!(texts.iter().any(|t| t.text() == "Sending…"));
-        assert!(texts.iter().any(|t| t.text() == "Sending to agent…"));
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(11));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
-            let key = v.session_key_for(v.selection.selected_session.as_ref().unwrap());
-            v.history.pending_sent_messages.get_mut(&key).unwrap()[0].sent_at_ms =
-                now_unix_ms() - 10_001;
-            cx.notify();
+            v.handle_daemon_server_event(
+                multibot_proto::ServerEvent::History {
+                    session_id: "delivery".into(),
+                    messages: vec![],
+                    oldest_offset: None,
+                    latest_offset: None,
+                    has_more: false,
+                    file_size: None,
+                    file_mtime_ms: None,
+                    probe_sha256: None,
+                    todos: vec![],
+                },
+                cx,
+            );
         });
         window.render_frame(cx);
         let texts = gpui_kit::base::test_support::texts(window);
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.text() == "Not received yet · Resend")
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.text() == "Waiting for agent to receive…")
-        );
-        window.click("pending-delivery-0", cx);
-        window.render_frame(cx);
-        assert!(
-            matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "hello")
-        );
+        assert!(texts.iter().any(|t| t.text() == "Thinking"));
+        assert!(!texts.iter().any(|t| matches!(
+            t.text(),
+            "Sending…"
+                | "Waiting for current turn…"
+                | "Not received yet · Resend"
+                | "Sending to agent…"
+                | "Waiting for agent to receive…"
+        )));
+        assert!(window.find("msg-bubble-0").visible());
         view.update(cx, |v, cx| {
             let session = v.selection.selected_session.clone().unwrap();
             let key = v.session_key_for(&session);
@@ -170,15 +178,23 @@ fn pending_delivery_awaiting_confirmed_turn_queues_despite_stale_idle_session(
                 text: "First prompt".into(),
                 ..Default::default()
             }];
-            v.send_or_queue_prompt(&session, "second".into(), "Second prompt".into());
-            assert_eq!(v.outbox.chat_outbox.entries.len(), 1);
+            for text in ["Second prompt", "Third prompt", "Fourth prompt"] {
+                v.send_or_queue_prompt(&session, text.into(), text.into());
+            }
+            assert_eq!(v.outbox.chat_outbox.entries.len(), 3);
+            for _ in 0..3 {
+                v.handle_bridge_event(crate::state::UiBridgeEvent::Server(multibot_proto::ServerEvent::Sessions {
+                    sessions: vec![session.clone()],
+                }), cx);
+            }
+            assert_eq!(v.outbox.chat_outbox.entries.len(), 3);
             assert_eq!(v.flush_outbox_for_current_host(), 0);
             assert!(rx.try_recv().is_err());
             cx.notify();
         });
         window.render_frame(cx);
         assert!(window.find("queued-messages-bar").visible());
-        view.update(cx, |v, _| {
+        view.update(cx, |v, cx| {
             let session = v.selection.selected_session.clone().unwrap();
             let key = v.session_key_for(&session);
             let reply = ChatMessage {
@@ -191,6 +207,44 @@ fn pending_delivery_awaiting_confirmed_turn_queues_despite_stale_idle_session(
             v.history.messages.push(reply);
             assert_eq!(v.flush_outbox_for_current_host(), 1);
             assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "Second prompt"));
+            assert_eq!(v.outbox.chat_outbox.entries.len(), 2);
+            let mut working_session = session.clone();
+            working_session.working = true;
+            v.handle_bridge_event(crate::state::UiBridgeEvent::Server(multibot_proto::ServerEvent::SessionUpdated {
+                session: working_session,
+            }), cx);
+            for _ in 0..3 {
+                v.handle_bridge_event(crate::state::UiBridgeEvent::Server(multibot_proto::ServerEvent::Sessions {
+                    sessions: vec![session.clone()],
+                }), cx);
+            }
+            assert_eq!(v.outbox.chat_outbox.entries.len(), 2);
+            assert!(rx.try_recv().is_err());
+            cx.notify();
         });
+        window.render_frame(cx);
+        assert!(window.find("queued-messages-bar").visible());
     }).unwrap();
+}
+
+#[gpui_kit::test]
+fn pending_delivery_hard_failure_keeps_red_retry_strip(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "hard-failure".into(),
+                ..Default::default()
+            };
+            v.selection.selected_session = Some(session.clone());
+            let host = v.active_session_host().to_string();
+            v.record_pending_sent_message(&host, &session, "failed".into(), "hello".into());
+            v.record_send_failure("failed".into(), "hello".into(), "offline".into(), cx);
+        });
+        window.render_frame(cx);
+        assert!(window.find("msg-bubble-0").visible());
+        assert!(window.find("retry-send-0").visible());
+        assert!(window.try_find("pending-delivery-0").is_none());
+    })
+    .unwrap();
 }

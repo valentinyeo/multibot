@@ -237,6 +237,13 @@ fn multi_host_composer_options_follow_prompt_queue_and_spawn(cx: &mut TestAppCon
                     UiBridgeEvent::Server(event.clone()), &v.runtime, cx);
                 v.handle_daemon_server_event_with_hint("host-a", event, false, cx);
             }
+            let event = ServerEvent::HistoryAppend {
+                session_id: session.id.clone(), messages: vec![], latest_offset: None,
+                working: Some(false), todos: vec![], probe_sha256: None,
+            };
+            MultibotView::apply_host_bridge_event_to_app("host-a", 1,
+                UiBridgeEvent::Server(event.clone()), &v.runtime, cx);
+            v.handle_daemon_server_event_with_hint("host-a", event, false, cx);
             assert!(matches!(rx_a.try_recv(), Ok(ClientRequest::SendPrompt { options: Some(ref o), .. }) if o == &options_a));
             assert!(rx_b.try_recv().is_err());
 

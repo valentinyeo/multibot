@@ -26,10 +26,19 @@ pub(crate) fn parse_outbox_session_key(key: &str) -> Option<(&str, AgentKind, &s
 }
 
 impl MultibotView {
-    fn awaiting_confirmed_turn(&self, key: &str, session: &SessionSummary, host: &str) -> bool {
-        let Some(turn) = self.chat_state.awaiting_reply_sessions.get(key) else {
+    fn is_session_turn_busy(&self, key: &str, session: &SessionSummary, host: &str) -> bool {
+        if session.working
+            || self
+                .history
+                .pending_sent_messages
+                .get(key)
+                .is_some_and(|pending| pending.iter().any(|sent| sent.awaiting_reply))
+        {
+            return true;
+        }
+        if !self.chat_state.awaiting_reply_sessions.contains_key(key) {
             return false;
-        };
+        }
         let messages = if self
             .selection
             .selected_session
@@ -54,13 +63,7 @@ impl MultibotView {
             })
             .unwrap_or(messages.len());
         let confirmed = &messages[..end];
-        // An optimistic, unechoed send alone must not override a completed server lifecycle.
-        confirmed
-            .iter()
-            .rev()
-            .find(|m| m.role == MessageRole::User)
-            .is_some_and(|m| m.text.trim() == turn.prompt_text.trim())
-            && confirmed_turn_is_active(confirmed, true)
+        confirmed_turn_is_active(confirmed, true)
     }
 
     /// Sends an idle session's prompt, or persists it in the shared FIFO while busy or offline.
@@ -92,8 +95,7 @@ impl MultibotView {
         let outbox_key = ChatOutbox::session_key(host, session.agent, &session.id);
         let shared_outbox = self.outbox.shared_chat_outbox.clone();
         if let Ok(mut shared) = shared_outbox.lock() {
-            let busy = session.working
-                || self.awaiting_confirmed_turn(&key, session, host)
+            let busy = self.is_session_turn_busy(&key, session, host)
                 || shared.outbox.dispatching.contains_key(&outbox_key);
             if !busy
                 && shared.outbox.count_for_session(&outbox_key) == 0
@@ -245,7 +247,7 @@ impl MultibotView {
             }
             let Some(entry) = shared.outbox.take_next_for_dispatch(
                 &outbox_key,
-                session.working || self.awaiting_confirmed_turn(&key, session, host),
+                self.is_session_turn_busy(&key, session, host),
             ) else {
                 continue;
             };
