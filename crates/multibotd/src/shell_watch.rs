@@ -1,7 +1,8 @@
 //! Tmux lifecycle events plus a low-frequency process check for quiet background workers.
 use crate::process::ProcessManager;
 use crate::providers::{
-    ArchiveStore, DiscoveryContext, LiveActivity, MetadataStore, discover_live_sessions_with_ctx,
+    ArchiveStore, DiscoveryContext, LiveActivity, MetadataStore,
+    discover_lifecycle_sessions_with_ctx,
 };
 use crate::watcher::DiskJob;
 use multibot_proto::ServerEvent;
@@ -132,10 +133,10 @@ pub fn start(
                                 metadata: &metadata,
                                 archive: &archive,
                                 live: &live,
-                                include_archived: false,
+                                include_archived: true,
                                 server_workspaces: &index,
                             };
-                            let sessions = discover_live_sessions_with_ctx(&home, 500, &ctx);
+                            let sessions = discover_lifecycle_sessions_with_ctx(&home, 500, &ctx);
                             if sessions != old {
                                 let _ = out.send(ServerEvent::Sessions {
                                     sessions: sessions.clone(),
@@ -154,7 +155,7 @@ pub fn start(
                     if lines.is_none()
                         && (previous
                             .iter()
-                            .any(|s| s.agent == multibot_proto::AgentKind::Shell)
+                            .any(|s| s.agent == multibot_proto::AgentKind::Shell && !s.archived)
                             || (dir.is_dir() && attach_retries < 5))
                     {
                         tokio::time::sleep(std::time::Duration::from_millis(25 << attach_retries))
@@ -209,4 +210,85 @@ pub fn start(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::{ArchivedEntry, SessionMetaEntry};
+    use multibot_proto::AgentKind;
+
+    #[tokio::test]
+    async fn shell_watch_preserves_dissolved_sessions_alongside_live_sessions() {
+        let home = std::env::temp_dir().join(format!(
+            "shell-watch-{}-{}",
+            std::process::id(),
+            crate::providers::now_ms()
+        ));
+        let mut metadata = MetadataStore::default();
+        let mut archive = ArchiveStore::default();
+        for sid in ["watch-live", "watch-dissolved"] {
+            let path = crate::providers::antigravity::hosted_history_path(&home, sid);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{{\"type\":\"multibot_meta\",\"session_id\":\"{sid}\",\"agent\":\"antigravity\",\"title\":\"{sid}\"}}\n")).unwrap();
+            metadata.sessions.insert(
+                sid.into(),
+                SessionMetaEntry {
+                    agent: Some(AgentKind::Antigravity),
+                    source_path: Some(path.to_string_lossy().into()),
+                    ..Default::default()
+                },
+            );
+            if sid == "watch-dissolved" {
+                archive.archived.insert(
+                    sid.into(),
+                    ArchivedEntry {
+                        archived_at_ms: 1,
+                        kill_process: true,
+                        agent: Some(AgentKind::Antigravity),
+                        source_path: Some(path.to_string_lossy().into()),
+                    },
+                );
+            }
+        }
+        archive.archived.insert(
+            "watch-killed-shell".into(),
+            ArchivedEntry {
+                archived_at_ms: 1,
+                kill_process: true,
+                agent: Some(AgentKind::Shell),
+                source_path: Some("tmux:watch-killed-shell".into()),
+            },
+        );
+        metadata.save(&home).unwrap();
+        archive.save(&home).unwrap();
+        let (out, mut events) = mpsc::unbounded_channel();
+        let process = ProcessManager::new(home.clone(), out.clone());
+        let (disk, jobs) = std::sync::mpsc::channel::<DiskJob>();
+        let worker = std::thread::spawn(move || {
+            while let Ok(job) = jobs.recv() {
+                job();
+            }
+        });
+        let watch = start(home.clone(), out, process, disk);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        watch.abort();
+        let _ = watch.await;
+        worker.join().unwrap();
+        let ServerEvent::Sessions { sessions } = event else {
+            panic!("expected sessions")
+        };
+        assert!(sessions.iter().any(|s| s.id == "watch-live" && !s.archived));
+        for sid in ["watch-dissolved", "watch-killed-shell"] {
+            let session = sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .expect("watch must retain dissolved sessions");
+            assert!(session.archived && session.archive_kill_process);
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

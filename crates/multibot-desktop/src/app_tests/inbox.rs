@@ -312,6 +312,7 @@ fn lifecycle_dissolved_peek_keeps_workspace_and_reactivates_exact_history(cx: &m
         window.press("alt-shift-d", cx);
         window.render_frame(cx);
         assert!(window.find("inbox-row-0").visible());
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::ListLifecycleSessions { limit: Some(500) })));
         window.click("inbox-row-0", cx);
         window.render_frame(cx);
         assert!(window.find("move-chat-to-inbox").visible());
@@ -1222,6 +1223,51 @@ fn inbox_lifecycle_dropdown_counts_selection_dismissal_and_narrow_layout(cx: &mu
         window.render_frame(cx);
         view.update(cx, |v, _| v.set_main_surface(MainSurface::Chat));
         assert!(!view.read(cx).inbox_state.lifecycle_menu_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn lifecycle_open_refreshes_hosts_and_dissolved_survives_watch_refresh(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::SessionLifecycle;
+    use multibot_proto::ClientRequest;
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.host_txs.insert("host-a".into(), tx_a);
+            v.connection.host_txs.insert("host-b".into(), tx_b);
+            let mut dissolved =
+                make_session("dissolved-watch", AgentKind::Claude, "Saved chat", false);
+            dissolved.archived = true;
+            dissolved.archive_kill_process = true;
+            let live = make_session("live-watch", AgentKind::Claude, "Live chat", false);
+            v.connection.sessions = vec![live.clone(), dissolved.clone()];
+            v.sync_sessions_to_shared(cx);
+            for lifecycle in [SessionLifecycle::Dissolved, SessionLifecycle::Done] {
+                v.open_lifecycle_view(lifecycle, window, cx);
+                for rx in [&mut rx_a, &mut rx_b] {
+                    assert!(matches!(
+                        rx.try_recv(),
+                        Ok(ClientRequest::ListLifecycleSessions { limit: Some(500) })
+                    ));
+                }
+            }
+            v.open_lifecycle_view(SessionLifecycle::Dissolved, window, cx);
+            assert_eq!(v.compute_inbox_rows(now_unix_ms()).len(), 1);
+            v.handle_bridge_event(
+                UiBridgeEvent::Server(ServerEvent::Sessions {
+                    sessions: vec![live, dissolved],
+                }),
+                cx,
+            );
+            let rows = v.compute_inbox_rows(now_unix_ms());
+            assert_eq!(rows.len(), 1);
+            v.open_lifecycle_view(SessionLifecycle::Active, window, cx);
+            let rows = v.compute_inbox_rows(now_unix_ms());
+            assert_eq!(rows.len(), 1);
+        });
     })
     .unwrap();
 }

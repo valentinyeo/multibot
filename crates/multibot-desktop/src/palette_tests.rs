@@ -113,6 +113,7 @@ fn dissolve_workspace_confirms_stops_agents_keeps_split_and_restores_on_reactiva
         window.render_frame(cx);
         assert!(view.read(cx).inbox_visible_splits(now_unix_ms()).contains(&InboxSplit::Workspace(workspace_id.clone())));
         assert!(window.find("inbox-split-ws-0").visible());
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::ListLifecycleSessions { limit: Some(500) })));
         window.click("inbox-split-ws-0", cx);
         window.render_frame(cx);
         view.read_with(cx, |v, _| {

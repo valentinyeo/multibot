@@ -14,6 +14,12 @@ impl MultibotView {
         self.sidebar_state.new_workspace_draft = None;
         self.inbox_state.rename = None;
         self.inbox_state.lifecycle = lifecycle;
+        if matches!(
+            lifecycle,
+            SessionLifecycle::Done | SessionLifecycle::Dissolved
+        ) {
+            self.refresh_all_hosts();
+        }
         self.inbox_state.selected_row = 0;
         self.set_main_surface(MainSurface::Inbox);
         self.focus_inbox(window, cx);
