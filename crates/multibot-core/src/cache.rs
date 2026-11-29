@@ -473,6 +473,21 @@ impl ChatCache {
         if self.is_stale_for_key(token) {
             return ReconcileOutcome::UpdatedBackgroundOnly;
         }
+        if let Some(existing) = self.get_or_load(&token.key) {
+            let is_truncated = session.file_size != 0 && session.file_size < existing.file_size;
+            let probe_changed = matches!(
+                (&existing.probe_sha256, &session.probe_sha256),
+                (Some(old), Some(new)) if old != new
+            );
+            if !session.source_path.is_empty()
+                && session.source_path == existing.source_path
+                && existing.consumed_offset > session.consumed_offset
+                && !is_truncated
+                && !probe_changed
+            {
+                return ReconcileOutcome::UpdatedBackgroundOnly;
+            }
+        }
         let _ = self.persist_best_effort(&token.key, &session);
         self.put(token.key.clone(), session);
         if self.is_token_current(token) {
@@ -503,12 +518,16 @@ impl ChatCache {
         } else if self.dir.is_some() {
             match self.load_from_disk(&token.key) {
                 DiskLoadResult::Hit(s) => s,
-                DiskLoadResult::Miss | DiskLoadResult::Quarantined { .. } => {
-                    CachedSession::default()
-                }
+                DiskLoadResult::Miss | DiskLoadResult::Quarantined { .. } => CachedSession {
+                    has_more: true,
+                    ..Default::default()
+                },
             }
         } else {
-            CachedSession::default()
+            CachedSession {
+                has_more: true,
+                ..Default::default()
+            }
         };
 
         for msg in new_messages {
@@ -522,7 +541,7 @@ impl ChatCache {
         }
 
         if let Some(offset) = latest_offset {
-            session.consumed_offset = offset;
+            session.consumed_offset = session.consumed_offset.max(offset);
         }
         if let Some(probe) = probe_sha256 {
             session.probe_sha256 = Some(probe);
@@ -676,25 +695,29 @@ impl ChatCache {
             }
         }
 
-        if trimmed_older && !header.has_more {
+        if trimmed_older {
             header.has_more = true;
-            header_line = serialize_jsonl_line(&header)?;
-            if header_line.len() > max_session_bytes {
-                header.todos.clear();
+            loop {
+                header.oldest_offset = session.oldest_offset;
+                if !kept_rev.is_empty()
+                    && let Some((start, _)) =
+                        session.messages[session.messages.len() - kept_rev.len()].source_byte_range
+                {
+                    header.oldest_offset = start;
+                }
                 header_line = serialize_jsonl_line(&header)?;
                 if header_line.len() > max_session_bytes {
-                    return Err(anyhow!(
-                        "cache header ({} bytes) exceeds session byte cap ({} bytes)",
-                        header_line.len(),
-                        max_session_bytes
-                    ));
+                    if !header.todos.is_empty() {
+                        header.todos.clear();
+                        continue;
+                    }
+                    return Err(anyhow!("cache header exceeds session byte cap"));
                 }
-            }
-            while header_line.len() + used_bytes > max_session_bytes {
+                if header_line.len() + used_bytes <= max_session_bytes {
+                    break;
+                }
                 if let Some(oldest_kept) = kept_rev.pop() {
                     used_bytes = used_bytes.saturating_sub(oldest_kept.len());
-                } else {
-                    break;
                 }
             }
         }
@@ -739,14 +762,7 @@ impl ChatCache {
 
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return DiskLoadResult::Miss,
-            Err(_) => {
-                let quarantined_path = quarantine_file(&path);
-                return DiskLoadResult::Quarantined {
-                    reason: QuarantineReason::NotAFile,
-                    quarantined_path,
-                };
-            }
+            Err(_) => return DiskLoadResult::Miss,
         };
 
         if !meta.file_type().is_file() {
@@ -779,13 +795,7 @@ impl ChatCache {
 
         let bytes = match fs::read(&path) {
             Ok(b) => b,
-            Err(_) => {
-                let quarantined_path = quarantine_file(&path);
-                return DiskLoadResult::Quarantined {
-                    reason: QuarantineReason::CorruptHeader,
-                    quarantined_path,
-                };
-            }
+            Err(_) => return DiskLoadResult::Miss,
         };
 
         if bytes.len() as u64 > MAX_LOAD_FILE_BYTES {
@@ -912,7 +922,7 @@ impl ChatCache {
 
     /// Evicts oldest `.jsonl` cache files in `self.dir` until total bytes `<= max_dir_bytes`.
     /// Never removes subdirectories, symlinks, hidden/temp files, or non-`.jsonl` files.
-    pub fn evict_disk_lru(&self) -> Result<EvictionReport> {
+    pub fn evict_disk_lru(&mut self) -> Result<EvictionReport> {
         self.evict_disk_lru_protecting(None)
     }
 
@@ -923,7 +933,7 @@ impl ChatCache {
         Ok(())
     }
 
-    fn evict_disk_lru_protecting(&self, protect: Option<&Path>) -> Result<EvictionReport> {
+    fn evict_disk_lru_protecting(&mut self, protect: Option<&Path>) -> Result<EvictionReport> {
         let Some(ref dir) = self.dir else {
             return Ok(EvictionReport::default());
         };
@@ -976,6 +986,8 @@ impl ChatCache {
             });
         }
 
+        self.disk_access_order.retain(|path, _| path.is_file());
+
         if total_bytes <= self.max_dir_bytes {
             return Ok(EvictionReport {
                 files_evicted: 0,
@@ -1002,6 +1014,7 @@ impl ChatCache {
                 continue;
             }
             if fs::remove_file(&candidate.path).is_ok() {
+                self.disk_access_order.remove(&candidate.path);
                 total_bytes = total_bytes.saturating_sub(candidate.size);
                 bytes_freed = bytes_freed.saturating_add(candidate.size);
                 files_evicted += 1;
@@ -1192,6 +1205,145 @@ mod tests {
             }],
             source_byte_range: Some((i as u64 * 100, (i as u64 + 1) * 100)),
             quoted_message_id: (i > 0).then(|| format!("msg-{:04}", i - 1)),
+        }
+    }
+
+    #[test]
+    fn cache_trim_tracks_first_kept_source_offset() {
+        let key = CacheKey::new("h", AgentKind::Claude, "trim");
+        for has_more in [false, true] {
+            for known_offsets in [false, true] {
+                let session = CachedSession {
+                    oldest_offset: 7,
+                    has_more,
+                    messages: (0..10)
+                        .map(|i| ChatMessage {
+                            text: "x".repeat(200),
+                            source_byte_range: known_offsets
+                                .then_some((10000 + i * 100, 10100 + i * 100)),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                let bytes = ChatCache::encode_session_jsonl(&key, &session, 1000).unwrap();
+                assert!(bytes.len() <= 1000);
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let mut lines = text.lines();
+                let header: CacheHeader = serde_json::from_str(lines.next().unwrap()).unwrap();
+                let kept: Vec<ChatMessage> = lines
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert!(!kept.is_empty() && kept.len() < session.messages.len());
+                assert!(header.has_more);
+                assert_eq!(
+                    header.oldest_offset,
+                    kept[0].source_byte_range.map_or(7, |range| range.0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cache_late_history_preserves_append_unless_source_replaced() {
+        for disk_only in [false, true] {
+            for replacement in ["none", "unknown-size", "truncated", "probe"] {
+                let tmp = TempDir::new("cache-late-history");
+                let mut cache = ChatCache::new(tmp.path().to_path_buf());
+                let key = CacheKey::new("h", AgentKind::Claude, "late");
+                let token = cache.begin_switch(key.clone());
+                let initial = CachedSession {
+                    source_path: "/history".into(),
+                    file_size: 200,
+                    consumed_offset: 200,
+                    probe_sha256: Some("old".into()),
+                    messages: vec![make_rich_message(0)],
+                    ..Default::default()
+                };
+                cache.reconcile_history(&token, initial.clone());
+                cache.reconcile_append(&token, vec![make_rich_message(1)], Some(300), vec![], None);
+                cache.reconcile_append(&token, vec![], Some(250), vec![], None);
+                assert_eq!(cache.get(&key).unwrap().consumed_offset, 300);
+                if disk_only {
+                    cache.clear_memory();
+                }
+                let mut late = initial;
+                match replacement {
+                    "unknown-size" => late.file_size = 0,
+                    "truncated" => late.file_size = 100,
+                    "probe" => late.probe_sha256 = Some("new".into()),
+                    _ => {}
+                }
+                cache.reconcile_history(&token, late.clone());
+                let DiskLoadResult::Hit(disk) = cache.load_from_disk(&key) else {
+                    panic!("disk miss")
+                };
+                if matches!(replacement, "truncated" | "probe") {
+                    assert_eq!(disk, late);
+                    assert_eq!(cache.get(&key), Some(&late));
+                } else {
+                    assert_eq!(disk.messages.len(), 2);
+                    assert_eq!(disk.consumed_offset, 300);
+                    if let Some(memory) = cache.get(&key) {
+                        assert_eq!(memory, &disk);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cache_missing_append_is_incomplete_on_disk() {
+        let tmp = TempDir::new("cache-missing-append");
+        let mut cache = ChatCache::new(tmp.path().to_path_buf());
+        let key = CacheKey::new("h", AgentKind::Claude, "missing");
+        let token = cache.begin_switch(key.clone());
+        cache.reconcile_append(&token, vec![make_rich_message(1)], Some(200), vec![], None);
+        let DiskLoadResult::Hit(session) = cache.load_from_disk(&key) else {
+            panic!("disk miss")
+        };
+        assert!(session.has_more);
+        assert_eq!(session.consumed_offset, 200);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_transient_read_error_preserves_valid_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new("cache-read-error");
+        let mut cache = ChatCache::new(tmp.path().to_path_buf());
+        let key = CacheKey::new("h", AgentKind::Claude, "unreadable");
+        let session = CachedSession {
+            messages: vec![make_rich_message(0)],
+            ..Default::default()
+        };
+        let path = cache.save_to_disk(&key, &session).unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let result = cache.load_from_disk(&key);
+        fs::set_permissions(&path, permissions).unwrap();
+        assert!(matches!(result, DiskLoadResult::Miss));
+        assert!(path.exists());
+        assert!(!path.with_extension("jsonl.corrupt").exists());
+        assert!(
+            matches!(cache.load_from_disk(&key), DiskLoadResult::Hit(loaded) if loaded == session)
+        );
+    }
+
+    #[test]
+    fn cache_disk_eviction_prunes_access_order() {
+        let tmp = TempDir::new("cache-access-order");
+        let mut cache = ChatCache::with_limits(Some(tmp.path().to_path_buf()), 8, 1024, 300);
+        for i in 0..20 {
+            let key = CacheKey::new("h", AgentKind::Claude, i.to_string());
+            cache.save_to_disk(&key, &CachedSession::default()).unwrap();
+            assert!(cache.disk_access_order.len() <= 2);
+            assert!(cache.disk_access_order.keys().all(|path| path.exists()));
         }
     }
 
