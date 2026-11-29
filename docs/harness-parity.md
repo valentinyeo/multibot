@@ -63,9 +63,11 @@ model listing without sending prompts. Phase 2 drives `multibotd --stdio` using
 its actual newline-delimited JSON protocol. The history request is
 `read_history`, not `get_history` or JSON-RPC. Direct CLI diagnostics retain
 exit codes and sanitized stderr when the daemon discards them. Pi's empty
-prepaid default is retried with a listed Codex model, preferring `gpt-6.1-sol`
-then `gpt-5.4`. The runner never logs in, rotates credentials or copies refreshed
-authentication back to the real HOME.
+prepaid default is retried with the first ready authenticated provider
+(`pi auth check`, tried in openai, openai-codex, anthropic, vercel-ai-gateway
+order): `openai/gpt-5.4` drives fallback spawns and cross-harness targets, and
+`openai/gpt-5.4-mini` proves mid-session model switches. The runner never logs
+in, rotates credentials or copies refreshed authentication back to the real HOME.
 
 Artifacts:
 

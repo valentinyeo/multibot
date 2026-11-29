@@ -461,17 +461,73 @@ def direct_args(agent, binary, iso, prompt, options):
     return args + ["--", prompt], None
 
 
-def pi_fallback(truth):
-    text = (truth.get("models") or {}).get("stdout", "")
-    available = []
+PI_PROVIDER_ORDER = ("openai", "openai-codex", "anthropic", "vercel-ai-gateway")
+PI_PREFERRED_MODELS = {
+    "openai": ("openai/gpt-5.4", "openai/gpt-5.4-mini"),
+    "openai-codex": ("openai-codex/gpt-6.1-sol", "openai-codex/gpt-5.4"),
+}
+
+
+def pi_provider_models(provider, listed):
+    """Ordered candidate ids for one provider; openai is restricted to gpt-* ids."""
+    models = list(listed.get(provider) or [])
+    if provider == "openai":
+        models = [m for m in models if m.startswith("openai/gpt-")]
+    preferred = [m for m in PI_PREFERRED_MODELS.get(provider, ()) if m in models]
+    return preferred + [m for m in models if m not in preferred]
+
+
+def pick_pi_models(candidates, ready, listed):
+    """First ready candidate with two distinct listed models -> (primary, secondary)."""
+    for provider in candidates:
+        if provider not in ready:
+            continue
+        picks = pi_provider_models(provider, listed)[:2]
+        if len(picks) == 2:
+            return picks[0], picks[1]
+    return None, None
+
+
+def pi_model_selection(iso, truth):
+    """First ready provider (`pi auth check` in the isolated env) with two listed models.
+
+    Candidates run in PI_PROVIDER_ORDER, then any further provider that appears in
+    both the model listing and the isolated auth.json. Returns (primary, secondary,
+    checks) where primary drives fallback/spawn/target switches and secondary drives
+    mid-session model switches.
+    """
+    if not truth.get("binary"):
+        return None, None, []
+    listed = pi_models_by_provider((truth.get("models") or {}).get("stdout", ""))
+    candidates = list(PI_PROVIDER_ORDER)
+    try:
+        configured = list(json.loads((iso.home / ".pi/agent/auth.json").read_text()))
+    except (OSError, ValueError):
+        configured = []
+    candidates += [p for p in listed if p not in candidates and p in configured]
+    checks, ready = [], set()
+    for provider in candidates:
+        result = run_command([truth["binary"], "auth", "check", "--provider", provider], iso.env, iso.git, timeout=20)
+        checks.append({"provider": provider, "exit_code": result["exit_code"],
+                       "stdout": result["stdout"][:200], "stderr": result["stderr"][:200]})
+        if result["exit_code"] != 0 or "ready" not in result["stdout"].lower():
+            continue
+        ready.add(provider)
+        if len(pi_provider_models(provider, listed)) >= 2:
+            break  # First ready provider with two listed models wins.
+    primary, secondary = pick_pi_models(candidates, ready, listed)
+    return primary, secondary, checks
+
+
+def pi_models_by_provider(text):
+    """Ordered provider -> [provider/model] rows parsed from `pi --list-models` output."""
+    models = {}
     for line in text.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[0] == "openai-codex" and re.match(r"gpt-", parts[1]):
-            available.append(parts[0] + "/" + parts[1])
-    for preferred in ("openai-codex/gpt-6.1-sol", "openai-codex/gpt-5.4"):
-        if preferred in available:
-            return preferred
-    return available[0] if available else None
+        if len(parts) >= 2 and parts[0] != "provider" and not parts[1].startswith("-") \
+                and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", parts[0]):
+            models.setdefault(parts[0], []).append(parts[0] + "/" + parts[1])
+    return models
 
 
 def harness_probes(agent, binary, source_home, sanitizer, truth):
@@ -482,11 +538,15 @@ def harness_probes(agent, binary, source_home, sanitizer, truth):
         with iso, Daemon(binary, iso, sanitizer) as daemon:
             token = "PONG_42_" + agent.upper()
             prompt = f"Remember {token}. Reply with ONLY the exact token {token}"
+            pi_primary, pi_secondary = None, None
+            if agent == "pi":
+                pi_primary, pi_secondary, pi_checks = pi_model_selection(iso, truth)
+                evidence["pi_model_selection"] = {"primary": pi_primary, "secondary": pi_secondary, "checks": pi_checks}
             session, initial = daemon.spawn(agent, prompt)
             options = None
             initial_ok = spawned_contract(initial, token)
             if agent == "pi" and not initial_ok:
-                fallback = pi_fallback(truth)
+                fallback = pi_primary
                 argv, stdin = direct_args(agent, truth["binary"], iso, prompt, {})
                 initial["default_direct_diagnostic"] = run_command(argv, iso.env, iso.git, timeout=55, input_text=stdin)
                 if fallback:
@@ -537,7 +597,7 @@ def harness_probes(agent, binary, source_home, sanitizer, truth):
                     {"interrupt": interrupted, "steer": steer_ack, "force": force_ack,
                      "expected_entry": expected_entry, "force_replied_before_backlog": force_before_steer,
                      "history": queue_history, "events": daemon.events[start:]}))
-                target_model = {"antigravity": "gemini-4-carbon", "pi": "openai-codex/gpt-6-sol", "claude": "sonnet", "codex": "gpt-5.4"}[agent]
+                target_model = {"antigravity": "gemini-4-carbon", "pi": pi_secondary or pi_primary, "claude": "sonnet", "codex": "gpt-5.4"}[agent]
                 changed = daemon.turn(session, "Return ONLY the token I asked you to remember on the first turn.", {**(options or {}), "model": target_model})
                 results.append(observation("model_switch", token in changed["reply"], {"model": target_model, "turn": changed}))
                 for effort in ("low", "high", "max"):
@@ -619,7 +679,11 @@ def switch_probe(agents, binary, source_home, sanitizer, truth):
     try:
         with iso, Daemon(binary, iso, sanitizer) as daemon:
             token = "SWITCH_MEMORY_" + "_".join(agents).upper() + "_42"
-            models = {"antigravity": "gemini-4-neon", "claude": "sonnet", "codex": "gpt-6.1-sol", "pi": pi_fallback(truth["pi"])}
+            pi_primary, pi_secondary = None, None
+            if "pi" in agents:
+                pi_primary, pi_secondary, pi_checks = pi_model_selection(iso, truth["pi"])
+                evidence["pi_model_selection"] = {"primary": pi_primary, "secondary": pi_secondary, "checks": pi_checks}
+            models = {"antigravity": "gemini-4-neon", "claude": "sonnet", "codex": "gpt-6.1-sol", "pi": pi_primary}
             session, initial = daemon.spawn(agents[0], f"Remember {token}. Reply with ONLY {token}", options={"model": models[agents[0]]})
             evidence["source_reply_verified"] = spawned_contract(initial, token)
             evidence["initial"] = initial
@@ -641,7 +705,7 @@ def switch_probe(agents, binary, source_home, sanitizer, truth):
                                 old_agy.append(pid)
                 model = models[target_agent]
                 if session["agent"] == target_agent:
-                    model = {"antigravity": "gemini-4-carbon", "claude": "opus", "codex": "gpt-5.4", "pi": "openai-codex/gpt-6-sol"}[target_agent]
+                    model = {"antigravity": "gemini-4-carbon", "claude": "opus", "codex": "gpt-5.4", "pi": pi_secondary or pi_primary}[target_agent]
                 daemon.send("switch_harness", session={**session, "working": False}, target={"agent": target_agent, "model": model, "label": target_agent}, context=context)
                 ack = daemon.wait(lambda e: e["event"] == "harness_switched", 8)
                 if ack["event"] != "harness_switched":
@@ -866,6 +930,20 @@ class Controls(unittest.TestCase):
         result = observation("auth", False, {"stderr": "refresh_token_reused"})
         self.assertIsNone(result["status"])
         self.assertEqual(aggregate(["auth"], {"auth": result})["verification"], "INCONCLUSIVE")
+
+    def test_pi_selection_prefers_ready_openai_and_skips_unready_codex(self):
+        listed = {"openai": ["openai/gpt-5.4", "openai/gpt-5.4-mini"],
+                  "openai-codex": ["openai-codex/gpt-6.1-sol", "openai-codex/gpt-5.4"]}
+        self.assertEqual(pick_pi_models(PI_PROVIDER_ORDER, {"openai"}, listed),
+                         ("openai/gpt-5.4", "openai/gpt-5.4-mini"))
+        # openai is ready but lists no gpt models; the unready codex pair stays unpicked.
+        self.assertEqual(pick_pi_models(PI_PROVIDER_ORDER, {"openai"}, {"openai": []}), (None, None))
+
+    def test_pi_selection_falls_back_to_codex_pair_then_none(self):
+        listed = {"openai-codex": ["openai-codex/gpt-5.4", "openai-codex/gpt-6.1-sol"]}
+        self.assertEqual(pick_pi_models(PI_PROVIDER_ORDER, {"openai-codex"}, listed),
+                         ("openai-codex/gpt-6.1-sol", "openai-codex/gpt-5.4"))
+        self.assertEqual(pick_pi_models(PI_PROVIDER_ORDER, set(), listed), (None, None))
 
     def test_auth_allowlist_is_private_and_source_is_read_only(self):
         with tempfile.TemporaryDirectory() as source:
