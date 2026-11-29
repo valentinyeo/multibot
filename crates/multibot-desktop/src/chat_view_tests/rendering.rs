@@ -850,6 +850,65 @@ fn chat_column_and_bubbles_keep_their_approved_widths(cx: &mut TestAppContext) {
     }
 }
 
+#[test]
+fn chat_code_theme_uses_slate_blue_and_preserves_syntax_theme() {
+    let style = super::super::blocks::chat_markdown_style();
+    assert_eq!(theme::code_inline_text(), rgb(0x93B8E8).into());
+    assert_ne!(theme::code_inline_text(), rgb(0xE5E5E5).into());
+    assert_ne!(theme::code_inline_text(), theme::accent_blue());
+    assert_eq!(style.inline_code.color, Some(theme::code_inline_text()));
+    assert_eq!(
+        style.inline_code.background_color,
+        Some(theme::code_inline_bg())
+    );
+    assert_eq!(theme::code_inline_bg(), rgb(0x242830).into());
+    for background in [
+        theme::bg_surface(),
+        theme::bg_canvas(),
+        theme::bg_user_bubble(),
+    ] {
+        assert_ne!(theme::code_inline_bg(), background);
+    }
+    assert_eq!(theme::code_block_text(), rgb(0xB4C6DF).into());
+    assert_eq!(style.code_block.text.color, Some(theme::code_block_text()));
+    assert_eq!(
+        style.highlight_theme,
+        gpui_kit::component::highlighter::HighlightTheme::default_dark()
+    );
+}
+
+#[gpui_kit::test]
+fn slate_blue_inline_plain_and_rust_code_paint_together(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        for role in [MessageRole::User, MessageRole::Assistant] {
+            view.update(cx, |v, cx| {
+                v.history.messages = vec![ChatMessage {
+                    id: format!("slate-code-{role:?}"),
+                    role,
+                    text: "Before `inline_code` after.\n\n```\nplain_code\n```\n\n```rust\nlet x = 1;\n```".into(),
+                    ..Default::default()
+                }];
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let painted = gpui_kit::base::test_support::texts(window);
+            for code in ["inline_code", "plain_code", "let x = 1;"] {
+                assert!(painted.iter().any(|t| t.visible() && t.text().contains(code)), "missing visible {code}");
+            }
+            assert!(window.painted_quads().iter().any(|q| {
+                q.background == gpui_kit::Background::from(theme::code_inline_bg())
+                    && q.bounds.size.width > px(0.0).scale(window.scale_factor())
+                    && q.bounds.size.height > px(0.0).scale(window.scale_factor())
+            }));
+            for code in ["plain_code", "let x = 1;"] {
+                window.click(format!("copy-code-0-{:016x}", fnv1a_64(code.as_bytes())), cx);
+                assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some(code));
+            }
+        }
+    }).unwrap();
+}
+
 #[gpui_kit::test]
 fn standalone_chat_skill_and_code_tokens_use_rich_text_without_a_url(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);

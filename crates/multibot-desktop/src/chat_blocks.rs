@@ -9,6 +9,28 @@ use gpui_kit::component::{
 };
 use gpui_kit::{App, ClickEvent, FontWeight, HighlightStyle, StyleRefinement, WeakEntity};
 
+pub(super) fn chat_markdown_style() -> TextViewStyle {
+    TextViewStyle {
+        highlight_theme: HighlightTheme::default_dark(),
+        is_dark: true,
+        ..Default::default()
+    }
+    .inline_code(HighlightStyle {
+        color: Some(theme::code_inline_text()),
+        background_color: Some(theme::code_inline_bg()),
+        ..Default::default()
+    })
+    .code_block(
+        StyleRefinement::default()
+            .bg(rgb(0x111111))
+            .border_1()
+            .border_color(theme::border_subtle())
+            .rounded(RADIUS_ROW)
+            .font_family("monospace")
+            .text_color(theme::code_block_text()),
+    )
+}
+
 struct ChatTokenPlugin {
     view: WeakEntity<MultibotView>,
 }
@@ -185,30 +207,15 @@ impl MultibotView {
         let text = crate::mention_picker::render_mentions(&text, &targets);
         let text = crate::slash_picker::render_skills(&text);
         let weak_mention = cx.entity().downgrade();
-        let style = TextViewStyle {
-            highlight_theme: HighlightTheme::default_dark(),
-            is_dark: true,
-            ..Default::default()
-        }
-        .inline_code(HighlightStyle {
-            color: Some(rgb(0xE5E5E5).into()),
-            background_color: Some(theme::bg_surface()),
-            ..Default::default()
-        })
-        .code_block(
-            StyleRefinement::default()
-                .bg(rgb(0x111111))
-                .border_1()
-                .border_color(theme::border_subtle())
-                .rounded(RADIUS_ROW)
-                .font_family("monospace")
-                .text_color(rgb(0xE5E5E5)),
-        );
+        let style = chat_markdown_style();
         let md_view = TextView::markdown(id.clone(), text)
             .style(style)
             .inline_code_style(
                 StyleRefinement::default()
                     .border_0()
+                    .bg(theme::code_inline_bg())
+                    .rounded(px(4.0))
+                    .px(px(3.0))
                     .font_family("monospace"),
             )
             .markdown_extensions(MarkdownExtensions::default().plugin(ChatTokenPlugin {

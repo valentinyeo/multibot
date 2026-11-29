@@ -22,6 +22,18 @@ pub fn bg_surface() -> Hsla {
     rgb(0x1A1A1A).into()
 }
 
+pub fn code_inline_text() -> Hsla {
+    rgb(0x93B8E8).into()
+}
+
+pub fn code_inline_bg() -> Hsla {
+    rgb(0x242830).into()
+}
+
+pub fn code_block_text() -> Hsla {
+    rgb(0xB4C6DF).into()
+}
+
 pub fn bg_user_bubble() -> Hsla {
     rgb(0x2B2B2B).into()
 }
