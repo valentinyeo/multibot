@@ -768,13 +768,25 @@ impl MultibotView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self.inputs.prompt_input.read(cx).value().to_string();
-        let trigger = trigger.unwrap_or(SlashTrigger {
+        let (current, caret) = {
+            let input = self.inputs.prompt_input.read(cx);
+            let current = input.value().to_string();
+            let caret = clamp_char_boundary(&current, input.cursor());
+            (current, caret)
+        };
+        let mut trigger = trigger.unwrap_or(SlashTrigger {
             mode: TriggerMode::Browse,
             start_byte: current.len(),
             end_byte: current.len(),
             query: String::new(),
         });
+        let end = clamp_char_boundary(&current, trigger.end_byte);
+        if trigger.mode != TriggerMode::Browse
+            && caret > end
+            && !current[end..caret].chars().any(char::is_whitespace)
+        {
+            trigger.end_byte = caret;
+        }
         let (next_text, caret) = insert_slash_command(&current, &trigger, &item);
         let mut start = clamp_char_boundary(&current, trigger.start_byte);
         let mut end = clamp_char_boundary(&current, trigger.end_byte).max(start);

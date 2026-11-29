@@ -14,6 +14,7 @@ fn mid_sentence_slash_and_codex_dollar_triggers_open_slash_picker(cx: &mut TestA
             });
             v.inputs.prompt_input.update(cx, |input, cx| {
                 input.set_value("run $ve", window, cx);
+                input.set_selected_range(7..7, cx);
                 input.focus(window, cx);
             });
             cx.notify();
@@ -37,6 +38,7 @@ fn mid_sentence_slash_and_codex_dollar_triggers_open_slash_picker(cx: &mut TestA
             });
             v.inputs.prompt_input.update(cx, |input, cx| {
                 input.set_value("please /p", window, cx);
+                input.set_selected_range(9..9, cx);
                 input.focus(window, cx);
             });
             cx.notify();
@@ -817,6 +819,108 @@ fn chat_tokens_render_for_both_roles_and_keep_copy_and_mention_actions(cx: &mut 
             }
         }
     }).unwrap();
+}
+
+#[gpui_kit::test]
+fn slash_picker_syncs_input_changes_without_key_events(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    for (agent, prefix) in [(AgentKind::Claude, "/"), (AgentKind::Codex, "$")] {
+        let item = multibot_proto::SlashCommandItem {
+            name: "valentin-mode".into(),
+            trigger: prefix.into(),
+            description: String::new(),
+            source: "skill".into(),
+            opens_in_terminal: false,
+        };
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.selection.selected_session = Some(SessionSummary {
+                    id: "input-change".into(),
+                    agent,
+                    ..Default::default()
+                });
+                v.slash_picker_state
+                    .set_daemon_commands(agent, vec![item.clone()]);
+                v.inputs.prompt_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                    input.replace(format!("{prefix}val"), window, cx);
+                });
+            });
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .slash_picker_state
+                    .trigger
+                    .as_ref()
+                    .map(|t| t.end_byte),
+                Some(4)
+            );
+            view.update(cx, |v, cx| {
+                v.inputs.prompt_input.update(cx, |input, cx| {
+                    input.replace("e", window, cx);
+                });
+            });
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let trigger = view.read(cx).slash_picker_state.trigger.as_ref().unwrap();
+            assert_eq!((trigger.start_byte, trigger.end_byte), (0, 5));
+            assert_eq!(trigger.query, "vale");
+            view.update(cx, |v, cx| v.accept_slash_command(item, window, cx));
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let v = view.read(cx);
+            let input = v.inputs.prompt_input.read(cx);
+            assert_eq!(input.value().as_ref(), format!("{prefix}valentin-mode "));
+            assert_eq!(input.tokens().len(), 1);
+            assert_eq!(input.tokens()[0].token().id().as_ref(), "skill:valentin-mode");
+            assert!(!v.slash_picker_state.is_open());
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn slash_picker_accept_extends_stale_trigger_to_live_caret(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("/valh", window, cx);
+                input.set_selected_range(5..5, cx);
+            });
+            v.accept_slash_command_with_trigger(
+                multibot_proto::SlashCommandItem {
+                    name: "valentin-mode".into(),
+                    trigger: "/".into(),
+                    description: String::new(),
+                    source: "skill".into(),
+                    opens_in_terminal: false,
+                },
+                Some(crate::slash_picker::SlashTrigger {
+                    mode: crate::slash_picker::TriggerMode::Slash,
+                    start_byte: 0,
+                    end_byte: 4,
+                    query: "val".into(),
+                }),
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let v = view.read(cx);
+        let input = v.inputs.prompt_input.read(cx);
+        assert_eq!(input.value().as_ref(), "/valentin-mode ");
+        assert_eq!(input.tokens().len(), 1);
+        assert!(!v.slash_picker_state.is_open());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

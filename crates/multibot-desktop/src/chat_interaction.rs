@@ -132,8 +132,33 @@ impl MultibotView {
         false
     }
 
-    pub(super) fn sync_slash_picker_from_composer(&mut self, cx: &mut Context<Self>) {
-        let composer_val = self.inputs.prompt_input.read(cx).value().to_string();
+    pub(crate) fn sync_slash_picker_from_composer(&mut self, cx: &mut Context<Self>) {
+        if self.main_surface != crate::state::MainSurface::Chat
+            || self.chat_state.find_open
+            || self.has_higher_priority_modal()
+        {
+            self.slash_picker_state.close();
+            self.mention_picker_state.close();
+            return;
+        }
+        let (composer_val, caret, inside_token) = {
+            let input = self.inputs.prompt_input.read(cx);
+            let composer_val = input.value().to_string();
+            let caret = input.cursor();
+            let inside_token = input
+                .tokens()
+                .iter()
+                .any(|s| s.range().start < caret && caret <= s.range().end);
+            (composer_val, caret, inside_token)
+        };
+        if inside_token {
+            if self.slash_picker_state.is_open() {
+                self.slash_picker_state.close();
+                cx.notify();
+            }
+            self.sync_mention_picker(cx);
+            return;
+        }
         if composer_val.contains('/')
             || composer_val.contains('$')
             || self.slash_picker_state.is_open()
@@ -147,7 +172,7 @@ impl MultibotView {
                 .map(|s| s.agent)
                 .unwrap_or(multibot_proto::AgentKind::Claude);
             self.slash_picker_state
-                .sync_from_composer(&composer_val, composer_val.len(), agent);
+                .sync_from_composer(&composer_val, caret, agent);
             if self.slash_picker_state.is_open() != was_open
                 || self.slash_picker_state.trigger != prev_trigger
             {
