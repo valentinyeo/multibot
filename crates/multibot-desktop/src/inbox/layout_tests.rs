@@ -72,12 +72,9 @@ fn inbox_element_left(window: &gpui_kit::Window, id: &'static str) -> gpui_kit::
     window.find(id).bounds().origin.x
 }
 
-/// The Inbox has one leading edge. The label that opens the lifecycle tab row
-/// (`Inbox`), the label that opens the split chip row (`Frequent`), and the agent
-/// icon of every session card all start on the same vertical line, so no header
-/// label sits a pixel or two off the line its own cards are built on.
+/// Workspace split labels and session cards share one leading edge.
 #[gpui_kit::test]
-fn inbox_tab_chip_and_card_show_one_leading_edge(cx: &mut TestAppContext) {
+fn inbox_split_chip_and_card_show_one_leading_edge(cx: &mut TestAppContext) {
     let (handle, _view) = render_inbox_rows(cx, &[("lead-s1", "Leading Session", 2_000)], |v| {
         let key = v.session_key_for(&v.connection.sessions[0]);
         v.sidebar_state.workspace_store.toggle_favorite(&key);
@@ -88,13 +85,6 @@ fn inbox_tab_chip_and_card_show_one_leading_edge(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let icon_lead = inbox_element_left(window, "inbox-row-agent-0");
-        // Only the opening label of each header row can sit on the shared line;
-        // the rest of the row continues to its right.
-        assert_eq!(
-            inbox_text_lead(window, "Inbox"),
-            icon_lead,
-            "the Inbox tab label must start on the session card leading line"
-        );
         // `Frequent` opens the split row and carries no leading star icon.
         assert_eq!(
             inbox_text_lead(window, "Frequent  1"),

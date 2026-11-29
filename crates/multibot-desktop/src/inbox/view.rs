@@ -20,10 +20,34 @@ impl MultibotView {
             .selected_row
             .min(filtered_rows.len().saturating_sub(1));
 
-        let mut lifecycle_tabs = h_flex().gap_2().items_center();
+        let inputs = self.session_inputs();
+        let lifecycle_count = |lifecycle| {
+            inputs
+                .iter()
+                .filter(|input| {
+                    self.sidebar_state.workspace_store.session_lifecycle(
+                        &input.key,
+                        input.summary,
+                        now,
+                    ) == lifecycle
+                })
+                .count()
+        };
+        let mut lifecycle_menu = v_flex()
+            .id("inbox-lifecycle-menu")
+            .test_support()
+            .w(px(180.0))
+            .p_1()
+            .rounded(RADIUS_ROW)
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .shadow_lg()
+            .occlude();
         for lifecycle in SessionLifecycle::ALL {
             let active = self.inbox_state.lifecycle == lifecycle;
-            lifecycle_tabs = lifecycle_tabs.child(
+            let label = format!("{}  {}", lifecycle.label(), lifecycle_count(lifecycle));
+            lifecycle_menu = lifecycle_menu.child(
                 div()
                     .id(SharedString::from(format!(
                         "inbox-view-{}",
@@ -31,33 +55,89 @@ impl MultibotView {
                     )))
                     .role(Role::Button)
                     .test_support()
-                    .pl(px(INBOX_BORDERLESS_LEAD_PADDING))
-                    .pr_3p5()
+                    .px_3()
                     .py_2()
-                    .rounded(RADIUS_CHIP)
+                    .rounded(RADIUS_ROW)
                     .bg(if active {
                         theme::bg_active_row()
                     } else {
                         theme::bg_surface()
                     })
-                    .text_color(if active {
-                        theme::text_primary()
-                    } else {
-                        theme::text_muted()
-                    })
+                    .text_xs()
+                    .text_color(theme::text_primary())
+                    .hover(|s| s.bg(theme::bg_hover()))
                     .cursor_pointer()
-                    .child(lifecycle.label().test_text(lifecycle.label()))
+                    .child(label.clone().test_text(label))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             this.open_lifecycle_view(lifecycle, window, cx);
+                            cx.stop_propagation();
                         }),
                     ),
             );
         }
+        let label = format!(
+            "{}  {}",
+            self.inbox_state.lifecycle.label(),
+            lifecycle_count(self.inbox_state.lifecycle)
+        );
+        let lifecycle_pill = div()
+            .relative()
+            .flex_shrink_0()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.inbox_state.lifecycle_menu_open {
+                    this.inbox_state.lifecycle_menu_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(
+                h_flex()
+                    .id("inbox-lifecycle-pill")
+                    .role(Role::Button)
+                    .test_support()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(RADIUS_CHIP)
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .text_xs()
+                    .text_color(theme::text_primary())
+                    .cursor_pointer()
+                    .child(label.clone().test_text(label))
+                    .child(lucide_icon(icons::CHEVRON_DOWN, 12.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.inbox_state.lifecycle_menu_open =
+                                !this.inbox_state.lifecycle_menu_open;
+                            this.focus_inbox(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .when(self.inbox_state.lifecycle_menu_open, |el| {
+                el.child(gpui_kit::deferred(
+                    div()
+                        .absolute()
+                        .top_full()
+                        .right_0()
+                        .pt_2()
+                        .child(lifecycle_menu),
+                ))
+            });
 
         // 1. Canonical Workspace Splits Row (Frequent, All, Favorites, per-workspace)
-        let mut split_row = h_flex().flex_wrap().gap_1p5().items_center();
+        let mut split_row = h_flex()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .gap_1p5()
+            .items_center();
         let mut ws_split_counter = 0usize;
         for split in splits {
             let active = active_split == split;
@@ -543,8 +623,14 @@ impl MultibotView {
                             .mx_auto()
                             .p_5()
                             .gap_3()
-                            .child(lifecycle_tabs)
-                            .child(split_row)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_start()
+                                    .gap_3()
+                                    .child(split_row)
+                                    .child(lifecycle_pill),
+                            )
                             .when_some(filter_bar, |el, bar| el.child(bar))
                             .child(rows_el),
                     ),

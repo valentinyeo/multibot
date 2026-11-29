@@ -96,6 +96,12 @@ impl MultibotView {
             this.handle_modifiers_changed(ev, cx);
         }))
         .capture_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
+            if this.inbox_state.lifecycle_menu_open {
+                this.inbox_state.lifecycle_menu_open = false;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             if this.sidebar_state.dev_stats_expanded
                 && this.active_modal == ActiveModal::None
                 && !this.table_modal_state.is_open()

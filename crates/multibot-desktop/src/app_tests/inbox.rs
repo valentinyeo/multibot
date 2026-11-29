@@ -105,6 +105,11 @@ fn lifecycle_single_chords_and_removed_leader_preserve_composer(cx: &mut TestApp
                 view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
                 "draft"
             );
+            assert!(window.find("inbox-lifecycle-pill").visible());
+            assert!(window.try_find("inbox-view-inbox").is_none());
+            window.click("inbox-lifecycle-pill", cx);
+            window.render_frame(cx);
+            assert!(window.find("inbox-lifecycle-menu").visible());
             for id in [
                 "inbox-view-inbox",
                 "inbox-view-done",
@@ -113,6 +118,10 @@ fn lifecycle_single_chords_and_removed_leader_preserve_composer(cx: &mut TestApp
             ] {
                 assert!(window.find(id).visible());
             }
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inbox-lifecycle-menu").is_none());
+            assert_eq!(view.read(cx).main_surface, MainSurface::Inbox);
         }
         view.update(cx, |v, cx| {
             v.set_main_surface(MainSurface::Chat);
@@ -1118,6 +1127,101 @@ fn test_round7_minimal_inbox_hides_sidebar_and_restores_it_on_leave(cx: &mut Tes
             window.try_find("sidebar-rail").is_some(),
             "Leaving Inbox must restore the Collapsed sidebar rail"
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn inbox_lifecycle_dropdown_counts_selection_dismissal_and_narrow_layout(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::SessionLifecycle;
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            gpui_kit::point(px(0.0), px(0.0)),
+            size(px(520.0), px(700.0)),
+        ))),
+        ..Default::default()
+    };
+    let (handle, view) = open_test_view_with_settings(cx, MultibotSettings::default(), options);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.sidebar_state.mode = SidebarMode::Hidden;
+            v.settings.sidebar_mode = SidebarMode::Hidden;
+            let now = now_unix_ms();
+            for i in 0..4 {
+                let mut session =
+                    make_session(&format!("pill-{i}"), AgentKind::Claude, "Pill", false);
+                let key = v.session_key_for(&session);
+                match i {
+                    1 => v
+                        .sidebar_state
+                        .workspace_store
+                        .archive_to_waiting_session(&key, now, &session),
+                    2 => v.sidebar_state.workspace_store.hibernate_session(
+                        &key,
+                        &session,
+                        Some(now + 60_000),
+                        None,
+                        true,
+                    ),
+                    3 => {
+                        v.sidebar_state.workspace_store.dissolve_session(&key, now);
+                        session.archived = true;
+                        session.archive_kill_process = true;
+                    }
+                    _ => {}
+                }
+                v.connection.sessions.push(session);
+            }
+            v.sync_sessions_to_shared(cx);
+            v.sync_workspace_to_shared(cx);
+            v.open_lifecycle_view(SessionLifecycle::Active, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.find("inbox-lifecycle-pill").visible());
+        assert!(window.try_find("inbox-view-inbox").is_none());
+        assert!(
+            window.find("inbox-tab-all").bounds().right()
+                <= window.find("inbox-lifecycle-pill").bounds().left()
+        );
+        for lifecycle in SessionLifecycle::ALL {
+            window.click("inbox-lifecycle-pill", cx);
+            window.render_frame(cx);
+            assert!(window.find("inbox-lifecycle-menu").visible());
+            for option in SessionLifecycle::ALL {
+                let id = format!("inbox-view-{}", option.label().to_lowercase());
+                let path = window.find(gpui_kit::SharedString::from(id)).path().to_vec();
+                let expected = format!("{}  1", option.label());
+                assert!(
+                    gpui_kit::base::test_support::texts(window)
+                        .iter()
+                        .any(|text| {
+                            text.visible()
+                                && text.path().starts_with(&path)
+                                && text.text() == expected
+                        })
+                );
+            }
+            let id = format!("inbox-view-{}", lifecycle.label().to_lowercase());
+            window.click(gpui_kit::SharedString::from(id), cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).inbox_state.lifecycle, lifecycle);
+            assert!(window.try_find("inbox-lifecycle-menu").is_none());
+        }
+        window.click("inbox-lifecycle-pill", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("inbox-lifecycle-menu").is_none());
+        assert_eq!(view.read(cx).main_surface, MainSurface::Inbox);
+        window.click("inbox-lifecycle-pill", cx);
+        window.render_frame(cx);
+        window.click("inbox-tab-all", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("inbox-lifecycle-menu").is_none());
+        window.click("inbox-lifecycle-pill", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, _| v.set_main_surface(MainSurface::Chat));
+        assert!(!view.read(cx).inbox_state.lifecycle_menu_open);
     })
     .unwrap();
 }

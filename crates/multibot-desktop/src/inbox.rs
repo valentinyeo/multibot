@@ -24,13 +24,6 @@ const DOUBLE_G_WINDOW_MS: i64 = 600;
 /// padding is one pixel short of the line and the border closes the gap.
 const INBOX_LEAD_PADDING: f32 = 20.0;
 
-/// Width of the hairline border that chips and session cards draw inside their box.
-const INBOX_BORDER_WIDTH: f32 = 1.0;
-
-/// Padding for a borderless Inbox surface (a lifecycle tab) whose text must reach
-/// the same leading line that a bordered surface reaches through its border.
-const INBOX_BORDERLESS_LEAD_PADDING: f32 = INBOX_LEAD_PADDING + INBOX_BORDER_WIDTH;
-
 /// Fixed width of the row timestamp column. Every Inbox card right-aligns its
 /// age (`now`, `2m`, `3m`, `9m`) inside this column and places its favorite star
 /// and status dots to its left, so timestamps never shift when a dot appears.
@@ -42,6 +35,7 @@ pub(crate) use multibot_core::inbox::{clean_inbox_preview, format_relative_age};
 pub(crate) struct InboxState {
     pub active_split: InboxSplit,
     pub lifecycle: SessionLifecycle,
+    pub lifecycle_menu_open: bool,
     pub selected_row: usize,
     pub filter_query: String,
     pub filter_focused: bool,

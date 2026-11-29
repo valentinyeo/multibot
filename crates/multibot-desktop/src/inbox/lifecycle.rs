@@ -7,6 +7,7 @@ impl MultibotView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.inbox_state.lifecycle_menu_open = false;
         self.table_modal_state.close();
         self.active_modal = ActiveModal::None;
         self.sidebar_state.rename = None;

@@ -141,6 +141,7 @@ impl MultibotView {
     /// target row is no longer visibly mounted.
     pub(crate) fn cleanup_unmounted_surface_state(&mut self) {
         if self.main_surface != MainSurface::Inbox {
+            self.inbox_state.lifecycle_menu_open = false;
             self.inbox_state.filter_focused = false;
             self.inbox_state.inbox_search_open = false;
             self.inbox_state.filter_query.clear();
