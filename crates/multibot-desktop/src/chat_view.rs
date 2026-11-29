@@ -347,9 +347,9 @@ impl MultibotView {
             .min_h_0()
             .w_full()
             .gap_3()
-            .mt(px(self.chat_state.header_height))
-            .pt_3()
-            // Keep the final item above the pill while history scrolls behind its margins.
+            // Keep the first and final items clear of the floating pills while history
+            // scrolls transparently behind both overlays.
+            .pt(px(self.chat_state.header_height + 12.0))
             .pb(px(self.chat_state.composer_height + 12.0))
             .px_4()
             .overflow_y_scroll()

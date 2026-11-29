@@ -18,6 +18,7 @@ This file is embedded in Multibot so Changelog works offline.
 - Add matching surface fill and 1px outline to the top-right Inbox and menu icon pills (MBRU-165).
 - Switch working status dots to blue across sidebar and Inbox and replace the boxed worker pill with a bare robot icon and count (MBRU-167).
 - Style Ctrl sidebar jump numbers as white text in dark outlined bubbles across open rows, pinned tiles, and the collapsed rail (MBRU-168).
+- Remove the black clipping bar behind the floating chat header so messages scroll cleanly to the top edge (MBRU-169).
 - Give sidebar sessions vibrant portrait icons matched to their topic, with distinct sibling colors and saved face/color overrides (MBRU-144).
 - Show queued quotes as clean previews above replies, align queue actions at the top, and float the composer menu over the queue without moving it (MBRU-161).
 - Widen Inbox, quiet row borders, hide repeated workspace badges, and show preview text without Markdown formatting (MBRU-143).

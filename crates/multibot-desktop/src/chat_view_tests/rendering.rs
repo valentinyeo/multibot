@@ -540,10 +540,7 @@ fn empty_chat_has_uniform_floating_chrome_without_welcome_or_inbox_dot(cx: &mut 
         }));
         let panel = window.find("chat-panel-root").bounds();
         let scroll = view.read(cx).chat_state.scroll_handle.bounds();
-        assert_eq!(
-            scroll.top(),
-            window.find("chat-top-overlay").bounds().bottom()
-        );
+        assert_eq!(scroll.top(), window.find("chat-top-overlay").bounds().top());
         assert_eq!(
             scroll.bottom(),
             window.find("chat-composer-overlay").bounds().bottom()
@@ -615,6 +612,74 @@ fn empty_chat_has_uniform_floating_chrome_without_welcome_or_inbox_dot(cx: &mut 
                 "{id}"
             );
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn chat_history_scrolls_behind_transparent_top_header_without_clipping(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "transparent-top-header".into(),
+                title: "Floating header".into(),
+                ..Default::default()
+            });
+            v.history.messages = chat_scroll_messages();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let top_overlay = window.find("chat-top-overlay").bounds();
+        let overlay_bounds = top_overlay.scale(window.scale_factor());
+        assert!(top_overlay.size.height > px(0.0));
+        assert!(
+            !window
+                .painted_quads()
+                .iter()
+                .any(|q| q.bounds == overlay_bounds),
+            "the floating header overlay must have no painted background"
+        );
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        assert!(scroll.max_offset().y > px(0.0));
+        assert_eq!(scroll.bounds().top(), top_overlay.top());
+        assert_eq!(
+            top_overlay.top(),
+            window.find("chat-panel-root").bounds().top()
+        );
+
+        view.update(cx, |v, cx| {
+            scroll.set_offset(gpui_kit::point(px(0.0), px(0.0)));
+            v.chat_state
+                .scroll
+                .sync_position(f32::from(scroll.max_offset().y));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(scroll.offset().y, px(0.0));
+        let first_bubble = window.find("msg-bubble-0").bounds();
+        assert!(first_bubble.top() >= top_overlay.bottom() + px(12.0));
+
+        // Put a bubble inside the header band rather than relying on a bottom-aligned gap.
+        view.update(cx, |_, cx| {
+            scroll.set_offset(gpui_kit::point(
+                px(0.0),
+                top_overlay.center().y - first_bubble.center().y,
+            ));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(scroll.offset().y < px(0.0));
+        assert!(
+            (0..40).any(|index| {
+                let bubble = window.find(format!("msg-bubble-{index}"));
+                bubble.visible()
+                    && bubble.bounds().top() < top_overlay.bottom()
+                    && bubble.bounds().bottom() > top_overlay.top()
+            }),
+            "scrolled messages must remain visible behind the floating header"
+        );
     })
     .unwrap();
 }
