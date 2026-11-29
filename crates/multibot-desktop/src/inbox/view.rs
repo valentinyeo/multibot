@@ -401,7 +401,7 @@ impl MultibotView {
                                                         .items_center()
                                                         .gap_1p5()
                                                         // Status markers lead the timestamp: a star,
-                                                        // a working dot, or an unread dot widens this
+                                                        // or one working/unread dot widens this
                                                         // group leftward without ever moving the age
                                                         // off its fixed right-aligned column.
                                                         .child(
@@ -439,16 +439,7 @@ impl MultibotView {
                                                                             .bg(theme::accent_amber()),
                                                                     )
                                                                 })
-                                                                .when(row.working, |el| {
-                                                                    el.child(
-                                                                        div()
-                                                                            .w(px(7.0))
-                                                                            .h(px(7.0))
-                                                                            .rounded(RADIUS_CHIP)
-                                                                            .bg(theme::accent_green()),
-                                                                    )
-                                                                })
-                                                                .when(row.unread, |el| {
+                                                                .when(row.working || row.unread, |el| {
                                                                     el.child(
                                                                         div()
                                                                             .w(px(7.0))

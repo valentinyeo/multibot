@@ -1,4 +1,6 @@
 use super::*;
+use crate::icons::{self, lucide_icon};
+use gpui_kit::component::label::Label;
 
 impl MultibotView {
     pub(crate) fn embedded_shell_visible(&self) -> bool {
@@ -385,21 +387,39 @@ impl MultibotView {
                     })
                     .when(!session.subworkers.is_empty(), |el| {
                         let count = session.subworkers.len();
+                        let tooltip = format!(
+                            "{count} active {}\n{}",
+                            if count == 1 {
+                                "subworker"
+                            } else {
+                                "subworkers"
+                            },
+                            session
+                                .subworkers
+                                .iter()
+                                .map(|worker| worker.label.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        );
                         el.child(
-                            div()
+                            h_flex()
                                 .id("shell-subworkers")
                                 .test_support()
                                 .flex_shrink_0()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(theme::RADIUS_CHIP)
-                                .bg(theme::bg_surface())
-                                .text_xs()
-                                .text_color(theme::text_muted())
-                                .child(format!(
-                                    "{count} {}",
-                                    if count == 1 { "worker" } else { "workers" }
-                                )),
+                                .items_center()
+                                .gap_1()
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
+                                        .build(window, cx)
+                                })
+                                .child(
+                                    lucide_icon(icons::BOT, 13.0).text_color(theme::text_muted()),
+                                )
+                                .child(
+                                    Label::new(count.to_string())
+                                        .text_xs()
+                                        .text_color(theme::text_secondary()),
+                                ),
                         )
                     })
                     .when(!confirming_kill, |el| {

@@ -16,6 +16,7 @@ This file is embedded in Multibot so Changelog works offline.
 - Show attached image thumbnails and file tiles inside the chat composer, with preview, removal, and attachment-only sending (MBRU-159).
 - Center the floating chat header title pill vertically and horizontally and remove its leading agent icon (MBRU-163).
 - Add matching surface fill and 1px outline to the top-right Inbox and menu icon pills (MBRU-165).
+- Switch working status dots to blue across sidebar and Inbox and replace the boxed worker pill with a bare robot icon and count (MBRU-167).
 - Give sidebar sessions vibrant portrait icons matched to their topic, with distinct sibling colors and saved face/color overrides (MBRU-144).
 - Show queued quotes as clean previews above replies, align queue actions at the top, and float the composer menu over the queue without moving it (MBRU-161).
 - Widen Inbox, quiet row borders, hide repeated workspace badges, and show preview text without Markdown formatting (MBRU-143).

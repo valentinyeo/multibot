@@ -273,16 +273,12 @@ impl MultibotView {
                                             .join("\n")
                                     );
                                     el.child(
-                                        div()
+                                        h_flex()
                                             .id(format!("sidebar-subworkers-{}", row.session_key))
                                             .test_support()
                                             .flex_shrink_0()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(RADIUS_CHIP)
-                                            .bg(theme::bg_surface())
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
+                                            .items_center()
+                                            .gap_1()
                                             .tooltip(move |window, cx| {
                                                 gpui_kit::component::tooltip::Tooltip::new(
                                                     tooltip.clone(),
@@ -290,9 +286,13 @@ impl MultibotView {
                                                 .build(window, cx)
                                             })
                                             .child(
-                                                Label::new(format!("{count}w"))
-                                                    .text_xs()
+                                                lucide_icon(icons::BOT, 13.0)
                                                     .text_color(theme::text_muted()),
+                                            )
+                                            .child(
+                                                Label::new(count.to_string())
+                                                    .text_xs()
+                                                    .text_color(theme::text_secondary()),
                                             ),
                                     )
                                 },
@@ -303,18 +303,11 @@ impl MultibotView {
                                         .text_color(theme::accent_amber()),
                                 )
                             })
-                            .when(row.working, |el| {
+                            .when(row.working || row.unread, |el| {
                                 el.child(
                                     div()
-                                        .w(px(7.0))
-                                        .h(px(7.0))
-                                        .rounded(RADIUS_CHIP)
-                                        .bg(theme::accent_green()),
-                                )
-                            })
-                            .when(row.unread, |el| {
-                                el.child(
-                                    div()
+                                        .id(SharedString::from(format!("{id}-status-dot")))
+                                        .test_support()
                                         .w(px(7.0))
                                         .h(px(7.0))
                                         .rounded(RADIUS_CHIP)
@@ -531,9 +524,7 @@ impl MultibotView {
             } else {
                 None
             };
-            let dot_color = if row.working {
-                Some(theme::accent_green())
-            } else if row.unread {
+            let dot_color = if row.working || row.unread {
                 Some(theme::accent_blue())
             } else if row.favorite {
                 Some(theme::accent_amber())
