@@ -319,8 +319,8 @@ impl MultibotView {
                             )
                             .when(row.favorite, |el| {
                                 el.child(
-                                    lucide_icon(icons::STAR_FILLED, 14.0)
-                                        .text_color(theme::accent_amber()),
+                                    lucide_icon(icons::BOOKMARK_FILLED, 14.0)
+                                        .text_color(theme::text_secondary()),
                                 )
                             })
                             .when(row.working || row.unread, |el| {
@@ -400,7 +400,7 @@ impl MultibotView {
                 })
                 .border_1()
                 .border_color(if in_starred {
-                    theme::accent_amber()
+                    theme::text_secondary()
                 } else {
                     theme::border_subtle()
                 })
@@ -408,7 +408,11 @@ impl MultibotView {
                 .items_center()
                 .justify_center()
                 .text_xs()
-                .text_color(theme::accent_amber())
+                .text_color(if in_starred {
+                    theme::text_primary()
+                } else {
+                    theme::text_secondary()
+                })
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -419,7 +423,7 @@ impl MultibotView {
                         cx.notify();
                     }),
                 )
-                .child(lucide_icon(icons::STAR_FILLED, 14.0)),
+                .child(lucide_icon(icons::BOOKMARK_FILLED, 14.0)),
         );
 
         for (idx, ws) in self
@@ -575,7 +579,7 @@ impl MultibotView {
             let dot_color = if row.working || row.unread {
                 Some(theme::accent_blue())
             } else if row.favorite {
-                Some(theme::accent_amber())
+                Some(theme::text_secondary())
             } else {
                 None
             };

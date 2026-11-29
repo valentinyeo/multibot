@@ -24,7 +24,7 @@ lucide_icons! {
     CHEVRON_UP => r#"<path d="m18 15-6-6-6 6" />"#,
     CHEVRON_RIGHT => r#"<path d="m9 18 6-6-6-6" />"#,
     X => r#"<path d="M18 6 6 18" /><path d="m6 6 12 12" />"#,
-    STAR => r#"<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z" />"#,
+    BOOKMARK => r#"<path d="M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />"#,
     PLUS => r#"<path d="M5 12h14" /><path d="M12 5v14" />"#,
     SEND => r#"<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z" /><path d="m21.854 2.147-10.94 10.939" />"#,
     ARROW_UP => r#"<path d="m5 12 7-7 7 7" /><path d="M12 19V5" />"#,
@@ -51,7 +51,7 @@ lucide_icons! {
     TRASH_2 => r#"<path d="M10 11v6" /><path d="M14 11v6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" /><path d="M3 6h18" /><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />"#,
     COMMAND => r#"<path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3" />"#,
     SQUARE => r#"<rect width="18" height="18" x="3" y="3" rx="2" />"#,
-    STAR_FILLED => r#"<path fill="currentColor" d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z" />"#,
+    BOOKMARK_FILLED => r#"<path fill="currentColor" d="M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />"#,
     SQUARE_FILLED => r#"<rect width="12" height="12" x="6" y="6" rx="2" fill="currentColor" />"#,
     PENCIL => r#"<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" /><path d="m15 5 4 4" />"#,
     MAXIMIZE_2 => r#"<polyline points="15 3 21 3 21 9" /><polyline points="9 21 3 21 3 15" /><line x1="21" x2="14" y1="3" y2="10" /><line x1="3" x2="10" y1="21" y2="14" />"#,
@@ -123,6 +123,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn favorite_icons_are_monochrome_bookmarks() {
+        for (bytes, fill) in [(BOOKMARK, None), (BOOKMARK_FILLED, Some("currentColor"))] {
+            let svg = std::str::from_utf8(bytes).unwrap();
+            let document = roxmltree::Document::parse(svg).unwrap();
+            let path = document.root_element().first_element_child().unwrap();
+            assert_eq!(path.attribute("fill"), fill);
+            assert_eq!(
+                path.attribute("d"),
+                Some("M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z")
+            );
+        }
+        let sidebar = include_str!("sidebar_rows.rs");
+        let inbox = include_str!("inbox/view.rs");
+        for source in [sidebar, inbox] {
+            assert!(!source.contains("icons::STAR"));
+            assert!(source.contains("icons::BOOKMARK_FILLED"));
+        }
+        let inbox_row = inbox.split(".when(row.favorite, |el| {").nth(1).unwrap();
+        let inbox_row = inbox_row.split(".when(row.working").next().unwrap();
+        assert!(inbox_row.contains("icons::BOOKMARK_FILLED"));
+        assert!(inbox_row.contains("theme::text_secondary()"));
+        assert!(!inbox_row.contains("accent_amber"));
+        let pill = sidebar.split(".id(\"ws-pill-starred\")").nth(1).unwrap();
+        let pill = pill.split("for (idx, ws)").next().unwrap();
+        assert!(!pill.contains("accent_amber"));
+        assert!(pill.contains("theme::text_primary()"));
+        assert!(pill.contains("theme::text_secondary()"));
+        assert!(
+            sidebar
+                .contains("else if row.favorite {\n                Some(theme::text_secondary())")
+        );
+        assert!(sidebar.contains(
+            "lucide_icon(icons::BOOKMARK_FILLED, 14.0)\n                                        .text_color(theme::text_secondary())"
+        ));
     }
 
     #[test]

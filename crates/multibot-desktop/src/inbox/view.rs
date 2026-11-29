@@ -135,7 +135,13 @@ impl MultibotView {
                     .items_center()
                     .gap_1()
                     .when(favorite, |el| {
-                        el.child(lucide_icon(icons::STAR_FILLED, 14.0))
+                        el.child(
+                            lucide_icon(icons::BOOKMARK_FILLED, 14.0).text_color(if active {
+                                theme::text_primary()
+                            } else {
+                                theme::text_secondary()
+                            }),
+                        )
                     })
                     .child(label.clone().test_text(label)),
             );
@@ -400,7 +406,7 @@ impl MultibotView {
                                                     h_flex()
                                                         .items_center()
                                                         .gap_1p5()
-                                                        // Status markers lead the timestamp: a star,
+                                                        // Status markers lead the timestamp: a bookmark,
                                                         // or one working/unread dot widens this
                                                         // group leftward without ever moving the age
                                                         // off its fixed right-aligned column.
@@ -432,11 +438,8 @@ impl MultibotView {
                                                                 })
                                                                 .when(row.favorite, |el| {
                                                                     el.child(
-                                                                        div()
-                                                                            .w(px(6.0))
-                                                                            .h(px(6.0))
-                                                                            .rounded(RADIUS_CHIP)
-                                                                            .bg(theme::accent_amber()),
+                                                                        lucide_icon(icons::BOOKMARK_FILLED, 14.0)
+                                                                            .text_color(theme::text_secondary()),
                                                                     )
                                                                 })
                                                                 .when(row.working || row.unread, |el| {
