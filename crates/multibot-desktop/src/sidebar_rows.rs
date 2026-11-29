@@ -306,6 +306,8 @@ impl MultibotView {
                             .when(row.working || row.unread, |el| {
                                 el.child(
                                     div()
+                                        .id(SharedString::from(format!("{id}-status-dot")))
+                                        .test_support()
                                         .w(px(7.0))
                                         .h(px(7.0))
                                         .rounded(RADIUS_CHIP)

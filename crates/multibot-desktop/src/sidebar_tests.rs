@@ -204,37 +204,41 @@ fn sidebar_subworker_badges_only_show_for_live_workers(cx: &mut TestAppContext) 
 fn sidebar_working_dot_is_blue_and_deduplicated_with_unread(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {
-        for unread in [false, true] {
+        for (working, unread) in [(false, false), (true, false), (true, true)] {
             view.update(cx, |v, cx| {
                 v.sidebar_state.workspace_store = WorkspaceStore::new();
                 v.connection.sessions = sample_sessions();
                 v.connection.sessions.truncate(1);
-                v.connection.sessions[0].working = true;
+                v.connection.sessions[0].working = working;
                 v.connection.sessions[0].needs_attention = unread;
+                v.connection.sessions[0].last_assistant_id = unread.then(|| "a1".into());
                 v.set_sidebar_mode_synced(SidebarMode::Open, cx);
                 cx.notify();
             });
             window.render_frame(cx);
-            let bounds = window
+            let dots = window.find_all("session-0-status-dot");
+            if !working {
+                assert!(dots.is_empty());
+                continue;
+            }
+            assert_eq!(dots.len(), 1);
+            assert_eq!(dots[0].bounds().size, gpui_kit::size(px(7.0), px(7.0)));
+            let dot_bounds = dots[0].bounds().scale(window.scale_factor());
+            let row_bounds = window
                 .find("session-0")
                 .bounds()
                 .scale(window.scale_factor());
             let dot_size = gpui_kit::size(px(7.0), px(7.0)).scale(window.scale_factor());
             let quads = window.painted_quads();
-            for (color, expected) in [(theme::accent_blue(), 1), (theme::accent_green(), 0)] {
-                assert_eq!(
-                    quads
-                        .iter()
-                        .filter(|quad| {
-                            quad.bounds.is_contained_within(&bounds)
-                                && quad.bounds.size == dot_size
-                                && quad.background == gpui_kit::Background::from(color)
-                        })
-                        .count(),
-                    expected,
-                    "working session with unread={unread}"
-                );
-            }
+            assert!(quads.iter().any(|quad| {
+                quad.bounds == dot_bounds
+                    && quad.background == gpui_kit::Background::from(theme::accent_blue())
+            }));
+            assert!(!quads.iter().any(|quad| {
+                quad.bounds.is_contained_within(&row_bounds)
+                    && quad.bounds.size == dot_size
+                    && quad.background == gpui_kit::Background::from(theme::accent_green())
+            }));
         }
     })
     .unwrap();
