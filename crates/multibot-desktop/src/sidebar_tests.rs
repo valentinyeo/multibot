@@ -136,6 +136,75 @@ fn session_verticons_are_portrait_in_rows_pins_and_rail(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn sidebar_ctrl_jump_badges_use_white_text_in_dark_outlined_bubbles(cx: &mut TestAppContext) {
+    assert_eq!(rows::jump_badge_text_color(), theme::text_primary());
+    assert_ne!(rows::jump_badge_text_color(), theme::accent_blue());
+    let assert_dark_bubble =
+        |window: &gpui_kit::Window, id: &'static str, expected_bg: gpui_kit::Hsla| {
+            let badge = window.find(id);
+            let bounds = badge.bounds().scale(window.scale_factor());
+            let quads = window.painted_quads();
+            let has_fill = quads.iter().any(|quad| {
+                quad.bounds == bounds && quad.background == gpui_kit::Background::from(expected_bg)
+            });
+            let has_outline = quads
+                .iter()
+                .any(|quad| quad.bounds == bounds && quad.border_color == theme::border_subtle());
+            let has_no_blue = !quads.iter().any(|quad| {
+                quad.bounds == bounds
+                    && (quad.background == gpui_kit::Background::from(theme::accent_blue())
+                        || quad.border_color == theme::accent_blue())
+            });
+            assert!(has_fill, "{id} must have a dark fill");
+            assert!(has_outline, "{id} must have a subtle outline");
+            assert!(has_no_blue, "{id} must not have blue fill or outline");
+        };
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let k0 = view.update(cx, |v, cx| {
+            v.sidebar_state.workspace_store = WorkspaceStore::new();
+            v.connection.sessions = sample_sessions();
+            v.sidebar_state.show_jump_badges = true;
+            v.set_sidebar_mode_synced(SidebarMode::Open, cx);
+            cx.notify();
+            v.session_key_for(&v.connection.sessions[0])
+        });
+        window.render_frame(cx);
+        assert_dark_bubble(window, "session-0-jump-badge", theme::bg_surface());
+
+        view.update(cx, |v, cx| {
+            v.sidebar_state.workspace_store.toggle_pin(&k0, false);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_dark_bubble(window, "sidebar-pin-0-jump-badge", theme::bg_canvas());
+
+        view.update(cx, |v, cx| {
+            v.set_sidebar_mode_synced(SidebarMode::Collapsed, cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_dark_bubble(window, "rail-session-0-jump-badge", theme::bg_surface());
+
+        view.update(cx, |v, cx| {
+            v.sidebar_state.show_jump_badges = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("rail-session-0-jump-badge").is_none());
+
+        view.update(cx, |v, cx| {
+            v.set_sidebar_mode_synced(SidebarMode::Open, cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("session-0-jump-badge").is_none());
+        assert!(window.try_find("sidebar-pin-0-jump-badge").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn sidebar_subworker_badges_only_show_for_live_workers(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {

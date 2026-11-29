@@ -1,4 +1,35 @@
 use super::*;
+use gpui_kit::Pixels;
+
+pub(super) fn jump_badge_text_color() -> Hsla {
+    theme::text_primary()
+}
+
+pub(super) fn render_jump_badge(
+    id: SharedString,
+    digit: SharedString,
+    bg: Hsla,
+    min_size: Pixels,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .test_support()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .min_w(min_size)
+        .h(min_size)
+        .px_1()
+        .rounded(RADIUS_CHIP)
+        .bg(bg)
+        .border_1()
+        .border_color(theme::border_subtle())
+        .text_xs()
+        .line_height(px(14.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(jump_badge_text_color())
+        .child(digit)
+}
 
 impl MultibotView {
     pub(super) fn render_session_verticon(
@@ -315,16 +346,12 @@ impl MultibotView {
                                 )
                             })
                             .when_some(jump_digit, |el, digit| {
-                                el.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(RADIUS_CHIP)
-                                        .bg(theme::bg_surface())
-                                        .text_xs()
-                                        .text_color(theme::accent_blue())
-                                        .child(digit.to_string()),
-                                )
+                                el.child(render_jump_badge(
+                                    SharedString::from(format!("{id}-jump-badge")),
+                                    SharedString::from(digit.to_string()),
+                                    theme::bg_surface(),
+                                    px(18.0),
+                                ))
                             }),
                     ),
             )
@@ -575,9 +602,16 @@ impl MultibotView {
                             .id(SharedString::from(format!("rail-session-{idx}-verticon")))
                             .test_support()
                             .child(if let Some(digit) = badge {
-                                div().child(digit)
+                                render_jump_badge(
+                                    SharedString::from(format!("rail-session-{idx}-jump-badge")),
+                                    SharedString::from(digit),
+                                    theme::bg_surface(),
+                                    px(22.0),
+                                )
+                                .into_any_element()
                             } else {
                                 self.render_session_verticon(row, 24.0, 34.0)
+                                    .into_any_element()
                             }),
                     )
                     .when_some(dot_color, |el, col| {

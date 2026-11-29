@@ -764,15 +764,14 @@ impl MultibotView {
                                                 .test_support(),
                                         )
                                         .when_some(badge, |el, n| {
-                                            el.child(
-                                                div()
-                                                    .px_1()
-                                                    .rounded(RADIUS_CHIP)
-                                                    .bg(theme::bg_canvas())
-                                                    .text_xs()
-                                                    .text_color(theme::accent_blue())
-                                                    .child(n.to_string()),
-                                            )
+                                            el.child(rows::render_jump_badge(
+                                                SharedString::from(format!(
+                                                    "sidebar-pin-{idx}-jump-badge"
+                                                )),
+                                                SharedString::from(n.to_string()),
+                                                theme::bg_canvas(),
+                                                px(18.0),
+                                            ))
                                         }),
                                 )
                                 .child(
