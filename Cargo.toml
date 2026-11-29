@@ -49,6 +49,21 @@ gpui-pre-windows = { path = "patches/gpui-pre-windows" }
 [profile.dev.package.multibotd]
 opt-level = "s"
 
+[profile.dev.package.multibot-proto]
+opt-level = "s"
+
+[profile.dev.package.tokio]
+opt-level = "s"
+
+[profile.dev.package.notify]
+opt-level = "s"
+
+[profile.dev.package.chrono]
+opt-level = "s"
+
+[profile.dev.package.walkdir]
+opt-level = "s"
+
 [profile.dev.package.regex-automata]
 opt-level = "s"
 
