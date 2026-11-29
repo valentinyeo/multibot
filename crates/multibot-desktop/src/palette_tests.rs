@@ -1812,15 +1812,14 @@ fn palette_text_lead(window: &gpui_kit::Window, needle: &str) -> gpui_kit::Pixel
 }
 
 /// The palette has one leading edge. Search text, the sub-view breadcrumb,
-/// section headers, and row labels all share it, and row labels sit one icon
-/// column right of it, so the Command Palette never shows a ragged left margin.
+/// section headers, and row labels all share it without a leading icon column.
 #[gpui_kit::test]
 fn palette_search_breadcrumb_headers_and_labels_share_one_leading_edge(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {
         let now = 300_000_000_i64;
         view.update(cx, |v, cx| {
-            // A recent session gives the main palette a real icon column.
+            // Include a session alongside commands to check their shared text edge.
             let session = SessionSummary {
                 id: "s1".into(),
                 agent: AgentKind::Claude,
@@ -1838,6 +1837,10 @@ fn palette_search_breadcrumb_headers_and_labels_share_one_leading_edge(cx: &mut 
             for cid in ["pal-cmd-sidebar", "pal-cmd-settings"] {
                 v.palette_state.stats.record_command_use(cid, now);
             }
+            v.sidebar_state
+                .workspace_store
+                .create_workspace("Alignment workspace", None)
+                .unwrap();
             v.open_palette(window, cx);
         });
         window.render_frame(cx);
@@ -1849,10 +1852,19 @@ fn palette_search_breadcrumb_headers_and_labels_share_one_leading_edge(cx: &mut 
             session_label, command_label,
             "a Most used command label starts off the session label column"
         );
-        assert_eq!(
-            session_label.as_f32() - header.as_f32(),
-            PALETTE_ICON_COLUMN + 8.0,
-            "row labels must sit one icon column plus the row gap right of the header"
+        assert!(
+            (session_label.as_f32() - header.as_f32()).abs() <= 1.0,
+            "session and command labels must start on the header's leading edge"
+        );
+        let session_row = gpui_kit::ElementId::from("pal-sess-0");
+        let session_texts: Vec<_> = gpui_kit::base::test_support::texts(window)
+            .into_iter()
+            .filter(|text| text.visible() && text.path().contains(&session_row))
+            .collect();
+        assert!(session_texts.iter().any(|text| text.text() == "Recent Session"));
+        assert!(
+            session_texts.iter().all(|text| text.text() != AgentKind::Claude.glyph()),
+            "session rows must not render an agent icon"
         );
 
         // The search row owns the gutter, so the caret and placeholder start on
@@ -1862,6 +1874,14 @@ fn palette_search_breadcrumb_headers_and_labels_share_one_leading_edge(cx: &mut 
             search.bounds().origin.x.as_f32() + PALETTE_LEAD_INSET,
             header.as_f32(),
             "search text must start on the palette lead line"
+        );
+
+        window.input("Alignment workspace", cx);
+        window.render_frame(cx);
+        assert!(
+            (palette_text_lead(window, "Alignment workspace").as_f32() - header.as_f32()).abs()
+                <= 1.0,
+            "global workspace labels must start on the palette lead line"
         );
 
         // The Workspaces sub-view lists workspaces alone, so its breadcrumb and
@@ -1879,6 +1899,19 @@ fn palette_search_breadcrumb_headers_and_labels_share_one_leading_edge(cx: &mut 
             palette_text_lead(window, "All"),
             header,
             "a Workspaces row label must start on the palette lead line"
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        view.update(cx, |v, cx| {
+            v.connection.daemon_tx = Some(tx);
+            v.open_palette(window, cx);
+            v.palette_state.draft_project_picker = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            (palette_text_lead(window, "No project").as_f32() - header.as_f32()).abs() <= 1.0,
+            "project labels must start on the palette lead line"
         );
     })
     .unwrap();

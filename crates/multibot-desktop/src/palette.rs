@@ -61,13 +61,9 @@ const PERMISSION_CHOICES: [(&str, &str, Option<PermissionLevel>, &str); 3] = [
 ];
 
 /// Inset from the palette modal's inner edge to the one leading edge that the
-/// search text, banner text, section headers, row icons, and row labels share.
+/// search text, banner text, section headers, and row labels share.
 /// List rows reach it through the list's 8px padding plus each row's 12px padding.
 const PALETTE_LEAD_INSET: f32 = 20.0;
-
-/// Leading icon column of a session row. Rows without an icon reserve the same
-/// width, so every label in the main palette starts on one vertical line.
-const PALETTE_ICON_COLUMN: f32 = 22.0;
 
 pub(crate) struct SessionDirectoryPicker {
     agent: AgentKind,
@@ -98,24 +94,6 @@ pub(crate) struct PaletteState {
     pub input_sub: Option<Subscription>,
     pub persist_to_disk: bool,
     pub scroll_handle: ScrollHandle,
-}
-
-impl PaletteState {
-    /// Whether the rows lead with a leading glyph column. The main palette does:
-    /// session rows carry an agent glyph, and every command and workspace row
-    /// reserves the same column so all its labels share one line, including
-    /// while a query reorders the list. Sub-views that never list a session
-    /// (Workspaces, the provider, directory, reminder, dissolve, and end-shell
-    /// pickers) start their text on the lead line instead.
-    fn leads_with_icon_column(&self) -> bool {
-        self.mode == PaletteMode::Global
-            && !self.draft_project_picker
-            && !self.provider_picker
-            && self.directory_picker.is_none()
-            && self.reminder_target.is_none()
-            && self.dissolve_workspace_id.is_none()
-            && self.shell_kill_target.is_none()
-    }
 }
 
 impl MultibotView {
@@ -797,7 +775,6 @@ impl MultibotView {
             .track_scroll(&self.palette_state.scroll_handle)
             .gap_1()
             .p_2();
-        let has_icon_column = self.palette_state.leads_with_icon_column();
         let mut selectable_idx = 0usize;
         let mut session_el_counter = 0usize;
         let mut ws_el_counter = 0usize;
@@ -829,7 +806,6 @@ impl MultibotView {
                     PaletteRow::Session {
                         ref session_key,
                         ref title,
-                        agent,
                         ref workspace_name,
                         ..
                     } => {
@@ -883,19 +859,6 @@ impl MultibotView {
                                                 .min_w_0()
                                                 .gap_2()
                                                 .items_center()
-                                                .child(
-                                                    div()
-                                                        .w(px(PALETTE_ICON_COLUMN))
-                                                        .h(px(PALETTE_ICON_COLUMN))
-                                                        .rounded(RADIUS_CHIP)
-                                                        .bg(Self::agent_color(agent))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_xs()
-                                                        .text_color(theme::bg_canvas())
-                                                        .child(agent.glyph()),
-                                                )
                                                 .child(
                                                     div()
                                                         .text_sm()
@@ -1011,13 +974,6 @@ impl MultibotView {
                                                 .min_w_0()
                                                 .gap_2()
                                                 .items_center()
-                                                .when(has_icon_column, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .w(px(PALETTE_ICON_COLUMN))
-                                                            .flex_shrink_0(),
-                                                    )
-                                                })
                                                 .child(
                                                     div()
                                                         .text_sm()
@@ -1101,13 +1057,6 @@ impl MultibotView {
                                                 .min_w_0()
                                                 .gap_2()
                                                 .items_center()
-                                                .when(has_icon_column, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .w(px(PALETTE_ICON_COLUMN))
-                                                            .flex_shrink_0(),
-                                                    )
-                                                })
                                                 .child(
                                                     div()
                                                         .text_sm()
