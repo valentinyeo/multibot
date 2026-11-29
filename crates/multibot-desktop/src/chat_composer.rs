@@ -415,7 +415,11 @@ impl MultibotView {
                         .child(label)
                         .child(lucide_icon(icons::CHEVRON_DOWN, 12.0)),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if picker == DraftPicker::Project {
+                        this.open_draft_project_palette(window, cx);
+                        return;
+                    }
                     if let Some(draft) = &mut this.chat_state.draft_session {
                         draft.open_picker = if draft.open_picker == Some(picker) {
                             None
@@ -426,6 +430,23 @@ impl MultibotView {
                     this.chat_state.composer_menu_open = false;
                     cx.notify();
                 }))
+        };
+        let project = draft
+            .cwd
+            .as_deref()
+            .map(|path| extract_basename(path).to_string())
+            .unwrap_or_else(|| "No project".into());
+        let project = if self
+            .connection
+            .host_txs
+            .values()
+            .filter(|tx| !tx.is_closed())
+            .count()
+            > 1
+        {
+            format!("{project} · {}", draft.host)
+        } else {
+            project
         };
         let mut bar = h_flex()
             .id("draft-session-bar")
@@ -438,22 +459,10 @@ impl MultibotView {
                 draft.agent.label().into(),
                 DraftPicker::Harness,
             ))
-            .child(pill(
-                "draft-project-pill",
-                draft
-                    .cwd
-                    .as_deref()
-                    .map(|path| extract_basename(path).to_string())
-                    .unwrap_or_else(|| "No project".into()),
-                DraftPicker::Project,
-            ));
-        if let Some(picker) = draft.open_picker {
+            .child(pill("draft-project-pill", project, DraftPicker::Project));
+        if draft.open_picker == Some(DraftPicker::Harness) {
             let mut menu = v_flex()
-                .id(if picker == DraftPicker::Harness {
-                    "draft-harness-menu"
-                } else {
-                    "draft-project-menu"
-                })
+                .id("draft-harness-menu")
                 .test_support()
                 .min_w(px(240.0))
                 .max_w(px(480.0))
@@ -467,102 +476,41 @@ impl MultibotView {
                 .border_color(theme::border_subtle())
                 .shadow_lg()
                 .occlude();
-            match picker {
-                DraftPicker::Harness => {
-                    for (i, agent) in [
-                        AgentKind::Antigravity,
-                        AgentKind::Codex,
-                        AgentKind::Claude,
-                        AgentKind::Shell,
-                        AgentKind::Pi,
-                        AgentKind::Cursor,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let selected = draft.agent == agent;
-                        menu = menu.child(
-                            Button::new(format!("draft-harness-option-{i}"))
-                                .small()
-                                .label(agent.label())
-                                .selected(selected)
-                                .toggled(selected)
-                                .when(selected, |button| {
-                                    button.icon(lucide_icon(icons::CHECK, 14.0))
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(draft) = &mut this.chat_state.draft_session {
-                                        if draft.agent != agent {
-                                            this.chat_state.draft_options =
-                                                SessionOptions::default();
-                                        }
-                                        draft.agent = agent;
-                                        draft.open_picker = None;
-                                    }
-                                    this.inputs
-                                        .prompt_input
-                                        .update(cx, |input, cx| input.focus(window, cx));
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                }
-                DraftPicker::Project => {
-                    let projects = std::iter::once(None).chain(
-                        self.draft_project_directories(&draft.host)
-                            .into_iter()
-                            .map(Some),
-                    );
-                    for (i, cwd) in projects.enumerate() {
-                        let label = cwd
-                            .as_deref()
-                            .map(|path| extract_basename(path).to_string())
-                            .unwrap_or_else(|| "No project".into());
-                        let selected = cwd == draft.cwd;
-                        menu = menu.child(
-                            v_flex()
-                                .id(if i == 0 {
-                                    "draft-project-none".to_string()
-                                } else {
-                                    format!("draft-project-option-{}", i - 1)
-                                })
-                                .test_support()
-                                .role(Role::Button)
-                                .cursor_pointer()
-                                .px_3()
-                                .py_1p5()
-                                .rounded(RADIUS_ROW)
-                                .hover(|s| s.bg(theme::bg_hover()))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .text_sm()
-                                        .child(label)
-                                        .when(selected, |el| {
-                                            el.child(lucide_icon(icons::CHECK, 14.0))
-                                        }),
-                                )
-                                .when_some(cwd.clone(), |el, path| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_secondary())
-                                            .child(path),
-                                    )
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(draft) = &mut this.chat_state.draft_session {
-                                        draft.cwd = cwd.clone();
-                                        draft.open_picker = None;
-                                    }
-                                    this.inputs
-                                        .prompt_input
-                                        .update(cx, |input, cx| input.focus(window, cx));
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                }
+            for (i, agent) in [
+                AgentKind::Antigravity,
+                AgentKind::Codex,
+                AgentKind::Claude,
+                AgentKind::Shell,
+                AgentKind::Pi,
+                AgentKind::Cursor,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let selected = draft.agent == agent;
+                menu = menu.child(
+                    Button::new(format!("draft-harness-option-{i}"))
+                        .small()
+                        .label(agent.label())
+                        .selected(selected)
+                        .toggled(selected)
+                        .when(selected, |button| {
+                            button.icon(lucide_icon(icons::CHECK, 14.0))
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(draft) = &mut this.chat_state.draft_session {
+                                if draft.agent != agent {
+                                    this.chat_state.draft_options = SessionOptions::default();
+                                }
+                                draft.agent = agent;
+                                draft.open_picker = None;
+                            }
+                            this.inputs
+                                .prompt_input
+                                .update(cx, |input, cx| input.focus(window, cx));
+                            cx.notify();
+                        })),
+                );
             }
             bar = bar.child(gpui_kit::deferred(
                 div().absolute().bottom_full().left_0().pb_2().child(menu),

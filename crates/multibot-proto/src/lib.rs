@@ -509,6 +509,7 @@ pub enum ClientRequest {
         #[serde(default)]
         limit: Option<usize>,
     },
+    ListProjectDirs,
     ListSessions {
         #[serde(default)]
         limit: Option<usize>,
@@ -647,6 +648,10 @@ pub enum ServerEvent {
     Pong {
         nonce: u64,
         server_time_ms: i64,
+    },
+    ProjectDirs {
+        #[serde(default)]
+        directories: Vec<String>,
     },
     Sessions {
         sessions: Vec<SessionSummary>,
@@ -1498,5 +1503,36 @@ mod crash_tests {
         };
         let json = serde_json::to_string(&event).unwrap();
         assert_eq!(serde_json::from_str::<ServerEvent>(&json).unwrap(), event);
+    }
+}
+
+#[cfg(test)]
+mod project_dir_tests {
+    use super::*;
+
+    #[test]
+    fn project_dir_messages_round_trip_and_default_missing_directories() {
+        let request = ClientRequest::ListProjectDirs;
+        assert_eq!(
+            encode_line(&request).unwrap(),
+            "{\"op\":\"list_project_dirs\"}\n"
+        );
+        assert_eq!(
+            decode_line::<ClientRequest>(&encode_line(&request).unwrap()).unwrap(),
+            request
+        );
+        let event = ServerEvent::ProjectDirs {
+            directories: vec!["/projects/unused".into()],
+        };
+        assert_eq!(
+            decode_line::<ServerEvent>(&encode_line(&event).unwrap()).unwrap(),
+            event
+        );
+        assert_eq!(
+            decode_line::<ServerEvent>(r#"{"event":"project_dirs"}"#).unwrap(),
+            ServerEvent::ProjectDirs {
+                directories: Vec::new()
+            }
+        );
     }
 }

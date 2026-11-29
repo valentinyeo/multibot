@@ -210,6 +210,10 @@ impl MultibotView {
                 self.shell_host.focus_parent();
                 open.url_input
                     .update(cx, |state, cx| state.focus(window, cx));
+            } else if self.chat_state.draft_session.is_some() {
+                self.inputs
+                    .prompt_input
+                    .update(cx, |state, cx| state.focus(window, cx));
             } else if let Some(session) = &self.selection.selected_session {
                 if session.agent == AgentKind::Shell {
                     let host = self.active_session_host().to_string();

@@ -469,6 +469,7 @@ impl MultibotView {
                 daemon_tx,
                 sessions,
                 host_sessions: cx.global::<SharedAppStore>().host_sessions.clone(),
+                host_project_dirs: HashMap::new(),
                 host_txs: cx
                     .global::<SharedAppStore>()
                     .host_connections

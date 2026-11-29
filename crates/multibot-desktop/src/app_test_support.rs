@@ -43,6 +43,11 @@ impl MultibotView {
                 self.sync_sessions_to_shared(cx);
             }
             UiBridgeEvent::Server(server_ev) => match server_ev {
+                ServerEvent::ProjectDirs { directories } => {
+                    self.connection
+                        .host_project_dirs
+                        .insert(event_host.clone(), directories);
+                }
                 ServerEvent::CrashRecorded { .. } => {}
                 ServerEvent::BrowserCommand {
                     request_id,
