@@ -1,0 +1,481 @@
+{
+  "schema_version": 1,
+  "reference": "antigravity",
+  "cells": [
+    {
+      "agent": "antigravity",
+      "axis": "chat_conduct",
+      "tests": [
+        "parity_antigravity_clean_exit",
+        "parity_antigravity_stderr",
+        "parity_antigravity_blank_first_turn",
+        "parity_antigravity_initial_resume",
+        "parity_antigravity_rich_history",
+        "parity_interrupt_signal_preserves_existing_fifo"
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "axis": "queuing",
+      "tests": [
+        "parity_antigravity_queue_fifo",
+        "parity_antigravity_interrupt_queue"
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "axis": "model_switching",
+      "tests": [
+        "parity_model_and_effort_flags",
+        "parity_antigravity_ui_models",
+        "parity_antigravity_initial_resume"
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "axis": "effort_levels",
+      "tests": [
+        "parity_model_and_effort_flags",
+        "parity_antigravity_ui_effort",
+        "parity_antigravity_initial_resume"
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "axis": "permissions",
+      "tests": [
+        "parity_permission_flags",
+        "parity_antigravity_ui_permissions"
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "axis": "attachments_rich_input",
+      "tests": [
+        "parity_antigravity_rich_input",
+        "parity_skills_discovery"
+      ]
+    },
+    {
+      "agent": "antigravity",
+      "axis": "lifecycle_isolation",
+      "tests": [
+        "parity_lifecycle_metadata_and_transcript_isolation",
+        "parity_switch_terminates_idle_antigravity_host",
+        "parity_archive_kills_owned_process_for_every_harness",
+        "parity_antigravity_archive_read_only"
+      ]
+    },
+    {
+      "agent": "pi",
+      "axis": "chat_conduct",
+      "tests": [
+        "parity_pi_clean_exit",
+        "parity_pi_stderr",
+        "parity_pi_blank_first_turn",
+        "parity_pi_initial_resume",
+        "parity_pi_rich_history",
+        "parity_pi_edit_diff",
+        "parity_interrupt_signal_preserves_existing_fifo"
+      ]
+    },
+    {
+      "agent": "pi",
+      "axis": "queuing",
+      "tests": [
+        "parity_pi_queue_fifo",
+        "parity_pi_interrupt_queue"
+      ]
+    },
+    {
+      "agent": "pi",
+      "axis": "model_switching",
+      "tests": [
+        "parity_model_and_effort_flags",
+        "parity_pi_ui_models",
+        "parity_pi_initial_resume"
+      ]
+    },
+    {
+      "agent": "pi",
+      "axis": "effort_levels",
+      "tests": [
+        "parity_model_and_effort_flags",
+        "parity_pi_ui_effort",
+        "parity_pi_effort_levels",
+        "parity_pi_ui_max_effort"
+      ]
+    },
+    {
+      "agent": "pi",
+      "axis": "permissions",
+      "tests": [
+        "parity_permission_flags",
+        "parity_pi_ui_permissions"
+      ]
+    },
+    {
+      "agent": "pi",
+      "axis": "attachments_rich_input",
+      "tests": [
+        "parity_pi_rich_input",
+        "parity_skills_discovery",
+        "parity_pi_skills_discovery"
+      ]
+    },
+    {
+      "agent": "pi",
+      "axis": "lifecycle_isolation",
+      "tests": [
+        "parity_lifecycle_metadata_and_transcript_isolation",
+        "parity_archive_kills_owned_process_for_every_harness",
+        "parity_pi_archive_read_only"
+      ]
+    },
+    {
+      "agent": "claude",
+      "axis": "chat_conduct",
+      "tests": [
+        "parity_claude_clean_exit",
+        "parity_claude_stderr",
+        "parity_claude_blank_first_turn",
+        "parity_claude_initial_resume",
+        "parity_claude_rich_history",
+        "parity_interrupt_signal_preserves_existing_fifo"
+      ]
+    },
+    {
+      "agent": "claude",
+      "axis": "queuing",
+      "tests": [
+        "parity_claude_queue_fifo",
+        "parity_claude_interrupt_queue"
+      ]
+    },
+    {
+      "agent": "claude",
+      "axis": "model_switching",
+      "tests": [
+        "parity_model_and_effort_flags",
+        "parity_claude_ui_models",
+        "parity_claude_initial_resume"
+      ]
+    },
+    {
+      "agent": "claude",
+      "axis": "effort_levels",
+      "tests": [
+        "parity_model_and_effort_flags",
+        "parity_claude_ui_effort",
+        "parity_claude_max_effort",
+        "parity_claude_initial_resume",
+        "parity_claude_ui_max_effort"
+      ]
+    },
+    {
+      "agent": "claude",
+      "axis": "permissions",
+      "tests": [
+        "parity_permission_flags",
+        "parity_claude_ui_permissions",
+        "parity_claude_ask_permission_contract"
+      ]
+    },
+    {
+      "agent": "claude",
+      "axis": "attachments_rich_input",
+      "tests": [
+        "parity_claude_rich_input",
+        "parity_skills_discovery"
+      ]
+    },
+    {
+      "agent": "claude",
+      "axis": "lifecycle_isolation",
+      "tests": [
+        "parity_lifecycle_metadata_and_transcript_isolation",
+        "parity_archive_kills_owned_process_for_every_harness",
+        "parity_claude_archive_read_only"
+      ]
+    },
+    {
+      "agent": "codex",
+      "axis": "chat_conduct",
+      "tests": [
+        "parity_codex_clean_exit",
+        "parity_codex_stderr",
+        "parity_codex_blank_first_turn",
+        "parity_codex_initial_resume",
+        "parity_codex_rich_history",
+        "parity_interrupt_signal_preserves_existing_fifo",
+        "parity_codex_spawn_reply_is_visible",
+        "parity_codex_non_git_flag"
+      ]
+    },
+    {
+      "agent": "codex",
+      "axis": "queuing",
+      "tests": [
+        "parity_codex_queue_fifo",
+        "parity_codex_interrupt_queue"
+      ]
+    },
+    {
+      "agent": "codex",
+      "axis": "model_switching",
+      "tests": [
+        "parity_model_and_effort_flags",
+        "parity_codex_ui_models",
+        "parity_codex_spawn_reply_is_visible",
+        "parity_codex_initial_resume"
+      ]
+    },
+    {
+      "agent": "codex",
+      "axis": "effort_levels",
+      "tests": [
+        "parity_model_and_effort_flags",
+        "parity_codex_ui_effort",
+        "parity_codex_initial_resume"
+      ]
+    },
+    {
+      "agent": "codex",
+      "axis": "permissions",
+      "tests": [
+        "parity_permission_flags",
+        "parity_codex_ui_permissions"
+      ]
+    },
+    {
+      "agent": "codex",
+      "axis": "attachments_rich_input",
+      "tests": [
+        "parity_codex_rich_input",
+        "parity_skills_discovery",
+        "parity_codex_spawn_reply_is_visible"
+      ]
+    },
+    {
+      "agent": "codex",
+      "axis": "lifecycle_isolation",
+      "tests": [
+        "parity_lifecycle_metadata_and_transcript_isolation",
+        "parity_archive_kills_owned_process_for_every_harness",
+        "parity_codex_archive_read_only"
+      ]
+    }
+  ],
+  "switches": [
+    {
+      "from": "antigravity",
+      "to": "antigravity",
+      "tests": [
+        "parity_switch_antigravity_antigravity",
+        "parity_ui_switch_antigravity_antigravity",
+        "parity_ui_switch_antigravity_antigravity_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "antigravity",
+      "to": "pi",
+      "tests": [
+        "parity_switch_antigravity_pi",
+        "parity_ui_switch_antigravity_pi",
+        "parity_ui_switch_antigravity_pi_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "antigravity",
+      "to": "claude",
+      "tests": [
+        "parity_switch_antigravity_claude",
+        "parity_ui_switch_antigravity_claude",
+        "parity_ui_switch_antigravity_claude_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "antigravity",
+      "to": "codex",
+      "tests": [
+        "parity_switch_antigravity_codex",
+        "parity_ui_switch_antigravity_codex",
+        "parity_ui_switch_antigravity_codex_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "pi",
+      "to": "antigravity",
+      "tests": [
+        "parity_switch_pi_antigravity",
+        "parity_ui_switch_pi_antigravity",
+        "parity_ui_switch_pi_antigravity_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "pi",
+      "to": "pi",
+      "tests": [
+        "parity_switch_pi_pi",
+        "parity_ui_switch_pi_pi",
+        "parity_ui_switch_pi_pi_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "pi",
+      "to": "claude",
+      "tests": [
+        "parity_switch_pi_claude",
+        "parity_ui_switch_pi_claude",
+        "parity_ui_switch_pi_claude_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "pi",
+      "to": "codex",
+      "tests": [
+        "parity_switch_pi_codex",
+        "parity_ui_switch_pi_codex",
+        "parity_ui_switch_pi_codex_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "claude",
+      "to": "antigravity",
+      "tests": [
+        "parity_switch_claude_antigravity",
+        "parity_ui_switch_claude_antigravity",
+        "parity_ui_switch_claude_antigravity_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "claude",
+      "to": "pi",
+      "tests": [
+        "parity_switch_claude_pi",
+        "parity_ui_switch_claude_pi",
+        "parity_ui_switch_claude_pi_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "claude",
+      "to": "claude",
+      "tests": [
+        "parity_switch_claude_claude",
+        "parity_ui_switch_claude_claude",
+        "parity_ui_switch_claude_claude_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "claude",
+      "to": "codex",
+      "tests": [
+        "parity_switch_claude_codex",
+        "parity_ui_switch_claude_codex",
+        "parity_ui_switch_claude_codex_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "codex",
+      "to": "antigravity",
+      "tests": [
+        "parity_switch_codex_antigravity",
+        "parity_ui_switch_codex_antigravity",
+        "parity_ui_switch_codex_antigravity_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "codex",
+      "to": "pi",
+      "tests": [
+        "parity_switch_codex_pi",
+        "parity_ui_switch_codex_pi",
+        "parity_ui_switch_codex_pi_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "codex",
+      "to": "claude",
+      "tests": [
+        "parity_switch_codex_claude",
+        "parity_ui_switch_codex_claude",
+        "parity_ui_switch_codex_claude_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    },
+    {
+      "from": "codex",
+      "to": "codex",
+      "tests": [
+        "parity_switch_codex_codex",
+        "parity_ui_switch_codex_codex",
+        "parity_ui_switch_codex_codex_options",
+        "parity_handover_context_delivered_once_for_each_target"
+      ]
+    }
+  ],
+  "chains": [
+    {
+      "agents": [
+        "antigravity",
+        "claude",
+        "pi"
+      ],
+      "tests": [
+        "parity_chain_antigravity_claude_pi",
+        "parity_ui_switch_antigravity_claude_options",
+        "parity_ui_switch_claude_pi_options"
+      ]
+    },
+    {
+      "agents": [
+        "antigravity",
+        "codex",
+        "antigravity"
+      ],
+      "tests": [
+        "parity_chain_antigravity_codex_antigravity",
+        "parity_ui_switch_antigravity_codex_options",
+        "parity_ui_switch_codex_antigravity_options"
+      ]
+    },
+    {
+      "agents": [
+        "pi",
+        "codex",
+        "claude"
+      ],
+      "tests": [
+        "parity_chain_pi_codex_claude",
+        "parity_ui_switch_pi_codex_options",
+        "parity_ui_switch_codex_claude_options"
+      ]
+    },
+    {
+      "agents": [
+        "claude",
+        "antigravity",
+        "codex"
+      ],
+      "tests": [
+        "parity_chain_claude_antigravity_codex",
+        "parity_ui_switch_claude_antigravity_options",
+        "parity_ui_switch_antigravity_codex_options"
+      ]
+    }
+  ]
+}

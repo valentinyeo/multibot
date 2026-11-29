@@ -32,6 +32,9 @@ else
     cargo test --workspace
 fi
 
+echo "==> Checking harness parity probe isolation and negative controls (hermetic)..."
+python3 scripts/harness-parity-probe.py --self-test
+
 echo "==> Building release multibotd & verifying --version and --stdio protocol..."
 cargo build --release -p multibotd
 
