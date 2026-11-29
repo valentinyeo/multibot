@@ -86,7 +86,7 @@ impl ProcessManager {
             started: false,
         };
         crate::continuity::save(&self.home, &id, &handover)?;
-        MetadataStore::update(&self.home, |metadata| {
+        if let Err(err) = MetadataStore::update(&self.home, |metadata| {
             metadata.sessions.insert(
                 id.clone(),
                 SessionMetaEntry {
@@ -99,7 +99,10 @@ impl ProcessManager {
                     updated_at_ms: now_ms(),
                 },
             );
-        })?;
+        }) {
+            crate::continuity::remove(&self.home, &id)?;
+            return Err(err);
+        }
         if let Err(err) = ArchiveStore::update(&self.home, |archive| {
             archive.archived.insert(
                 previous.id.clone(),
@@ -111,9 +114,11 @@ impl ProcessManager {
                 },
             );
         }) {
-            MetadataStore::update(&self.home, |metadata| {
+            let rollback = MetadataStore::update(&self.home, |metadata| {
                 metadata.sessions.remove(&id);
-            })?;
+            });
+            crate::continuity::remove(&self.home, &id)?;
+            rollback?;
             return Err(err);
         }
         let _ = self

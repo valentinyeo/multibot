@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionMetaEntry {
@@ -44,35 +45,30 @@ impl MetadataStore {
     }
 
     pub fn load(home: &Path) -> Self {
-        let p = Self::path(home);
-        let Ok(raw) = fs::read_to_string(&p) else {
-            return Self::default();
+        Self::load_strict(home).unwrap_or_else(|err| {
+            eprintln!("{err:#}");
+            Self::default()
+        })
+    }
+
+    fn load_strict(home: &Path) -> Result<Self> {
+        let path = Self::path(home);
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        serde_json::from_slice(&raw).with_context(|| format!("parse {}", path.display()))
     }
 
     pub fn update<R>(home: &Path, f: impl FnOnce(&mut Self) -> R) -> Result<R> {
         let path = Self::path(home);
-        let parent = path.parent().expect("store parent");
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let lock = options.open(path.with_extension("json.lock"))?;
-        lock.lock()?;
-        let mut store = Self::load(home);
-        let result = f(&mut store);
-        write_json_atomic(&path, &store)?;
-        Ok(result)
+        with_file_lock(&path, || {
+            let mut store = Self::load_strict(home)?;
+            let result = f(&mut store);
+            write_json_atomic(&path, &store)?;
+            Ok(result)
+        })
     }
 
     #[cfg(test)]
@@ -108,35 +104,30 @@ impl ArchiveStore {
     }
 
     pub fn load(home: &Path) -> Self {
-        let p = Self::path(home);
-        let Ok(raw) = fs::read_to_string(&p) else {
-            return Self::default();
+        Self::load_strict(home).unwrap_or_else(|err| {
+            eprintln!("{err:#}");
+            Self::default()
+        })
+    }
+
+    fn load_strict(home: &Path) -> Result<Self> {
+        let path = Self::path(home);
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        serde_json::from_slice(&raw).with_context(|| format!("parse {}", path.display()))
     }
 
     pub fn update<R>(home: &Path, f: impl FnOnce(&mut Self) -> R) -> Result<R> {
         let path = Self::path(home);
-        let parent = path.parent().expect("store parent");
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let lock = options.open(path.with_extension("json.lock"))?;
-        lock.lock()?;
-        let mut store = Self::load(home);
-        let result = f(&mut store);
-        write_json_atomic(&path, &store)?;
-        Ok(result)
+        with_file_lock(&path, || {
+            let mut store = Self::load_strict(home)?;
+            let result = f(&mut store);
+            write_json_atomic(&path, &store)?;
+            Ok(result)
+        })
     }
 
     #[cfg(test)]
@@ -147,6 +138,26 @@ impl ArchiveStore {
     pub fn is_archived(&self, session_id: &str) -> bool {
         self.archived.contains_key(session_id)
     }
+}
+
+pub(crate) fn with_file_lock<R>(path: &Path, f: impl FnOnce() -> Result<R>) -> Result<R> {
+    let parent = path.parent().expect("store parent");
+    fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(path.with_extension("json.lock"))?;
+    lock.lock()?;
+    f()
 }
 
 /// Context passed into discovery/summarization to combine transcript state with daemon state.
@@ -202,6 +213,38 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_updates_fail_closed_and_initialize_missing_files() {
+        let home =
+            std::env::temp_dir().join(format!("multibot-storage-strict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        MetadataStore::update(&home, |s| {
+            s.sessions
+                .insert("kept".into(), SessionMetaEntry::default());
+        })
+        .unwrap();
+        ArchiveStore::update(&home, |s| {
+            s.archived.insert("kept".into(), ArchivedEntry::default());
+        })
+        .unwrap();
+        assert!(MetadataStore::load(&home).get("kept").is_some());
+        assert!(ArchiveStore::load(&home).is_archived("kept"));
+        let corrupt = b"{corrupt JSON\xff";
+        for path in [MetadataStore::path(&home), ArchiveStore::path(&home)] {
+            fs::write(&path, corrupt).unwrap();
+        }
+        assert!(MetadataStore::update(&home, |_| panic!("must not mutate")).is_err());
+        assert!(ArchiveStore::update(&home, |_| panic!("must not mutate")).is_err());
+        for path in [MetadataStore::path(&home), ArchiveStore::path(&home)] {
+            assert_eq!(fs::read(&path).unwrap(), corrupt);
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+        }
+        assert!(MetadataStore::update(&home, |_| ()).is_err());
+        assert!(ArchiveStore::update(&home, |_| ()).is_err());
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn concurrent_metadata_and_archive_updates_preserve_all_keys() {

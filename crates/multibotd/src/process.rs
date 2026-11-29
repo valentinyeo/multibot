@@ -279,7 +279,7 @@ impl ProcessManager {
         is_new_session: bool,
         options: Option<&SessionOptions>,
     ) -> Result<String> {
-        let mut handover = crate::continuity::load(&self.home, session_id)?;
+        let handover = crate::continuity::load(&self.home, session_id)?;
         let codex_needs_thread = agent == AgentKind::Codex
             && self
                 .resolve_session_source_path(session_id, agent, cwd)
@@ -308,10 +308,7 @@ impl ProcessManager {
             options.or(Some(&fallback)),
         )?;
         if first_turn {
-            if let Some(h) = handover.as_mut() {
-                h.started = true;
-                crate::continuity::save(&self.home, session_id, h)?;
-            }
+            crate::continuity::update(&self.home, session_id, |h| h.started = true)?;
         }
         Ok(result)
     }

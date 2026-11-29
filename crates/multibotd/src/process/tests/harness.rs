@@ -587,3 +587,49 @@ async fn owned_codex_interrupted_exit_does_not_write_an_error() {
     );
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn switch_harness_rolls_back_handover_on_storage_failure() {
+    use multibot_proto::{HandoverContext, HarnessChoice};
+    for corrupt_metadata in [true, false] {
+        let home = temp_home("switch-storage-failure");
+        let source = home.join("original.jsonl");
+        fs::write(&source, "").unwrap();
+        let previous = SessionSummary {
+            id: "original".into(),
+            agent: AgentKind::Claude,
+            cwd: Some(home.to_string_lossy().into()),
+            source_path: source.to_string_lossy().into(),
+            ..Default::default()
+        };
+        let corrupt_path = if corrupt_metadata {
+            MetadataStore::path(&home)
+        } else {
+            ArchiveStore::path(&home)
+        };
+        fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+        fs::write(&corrupt_path, b"{invalid").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        assert!(
+            mgr.switch_harness(
+                previous,
+                HarnessChoice::defaults()[0].clone(),
+                HandoverContext { turns: Vec::new() }
+            )
+            .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(fs::read(corrupt_path).unwrap(), b"{invalid");
+        assert_eq!(
+            fs::read_dir(home.join(".multibot/handovers"))
+                .unwrap()
+                .count(),
+            0
+        );
+        if !corrupt_metadata {
+            assert!(MetadataStore::load(&home).sessions.is_empty());
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+}

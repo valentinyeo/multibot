@@ -45,6 +45,22 @@ pub(crate) fn save(home: &Path, id: &str, handover: &Handover) -> Result<()> {
     write_json_atomic(&path(home, id)?, handover)
 }
 
+pub(crate) fn update<R>(home: &Path, id: &str, f: impl FnOnce(&mut Handover) -> R) -> Result<R> {
+    let path = path(home, id)?;
+    crate::providers::with_file_lock(&path, || {
+        let mut handover = load(home, id)?
+            .ok_or_else(|| anyhow::anyhow!("missing handover {}", path.display()))?;
+        let result = f(&mut handover);
+        write_json_atomic(&path, &handover)?;
+        Ok(result)
+    })
+}
+
+pub(crate) fn remove(home: &Path, id: &str) -> Result<()> {
+    std::fs::remove_file(path(home, id)?)?;
+    Ok(())
+}
+
 pub(crate) fn base(home: &Path, id: &str) -> u64 {
     load(home, id).ok().flatten().map_or(0, |h| h.previous_end)
 }
@@ -230,6 +246,55 @@ pub(crate) fn harnesses(home: &Path) -> Vec<HarnessChoice> {
 mod tests {
     use super::*;
     use multibot_proto::MessageRole;
+
+    #[test]
+    fn continuity_update_serializes_concurrent_changes_and_preserves_corruption() {
+        let home =
+            std::env::temp_dir().join(format!("multibot-continuity-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        save(
+            &home,
+            "current",
+            &Handover {
+                previous: SessionSummary::default(),
+                previous_end: 0,
+                target: HarnessChoice::defaults()[0].clone(),
+                context: HandoverContext { turns: Vec::new() },
+                started: false,
+            },
+        )
+        .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let home = home.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..20 {
+                        update(&home, "current", |h| {
+                            h.previous_end += 1;
+                            h.started = true;
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let saved = load(&home, "current").unwrap().unwrap();
+        assert_eq!(saved.previous_end, 160);
+        assert!(saved.started);
+        let path = path(&home, "current").unwrap();
+        let corrupt = b"{invalid\xff";
+        std::fs::write(&path, corrupt).unwrap();
+        assert!(update(&home, "current", |_| panic!("must not mutate")).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), corrupt);
+        assert!(update(&home, "missing", |_| ()).is_err());
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn handover_history_pages_across_segments_and_freezes_original_end() {
