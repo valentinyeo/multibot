@@ -315,20 +315,17 @@ impl MultibotView {
             }
         } else if working == Some(false) && messages.is_empty() {
             // Empty idle appends signal process exit, even if no start event reached this view.
-            self.finish_turn_without_reply(key, "No reply received");
+            self.clear_awaiting_reply(key);
         }
     }
 
-    pub(crate) fn finish_turn_without_reply(&mut self, key: &str, notice: &str) {
+    fn clear_awaiting_reply(&mut self, key: &str) {
         self.chat_state.awaiting_reply_sessions.remove(key);
         if let Some(pending) = self.history.pending_sent_messages.get_mut(key) {
             for sent in pending {
                 sent.awaiting_reply = false;
             }
         }
-        self.chat_state
-            .turn_notices
-            .insert(key.into(), notice.into());
         if let Some(session) = self.selection.selected_session.as_ref()
             && self.session_key_for(session) == key
         {
@@ -336,6 +333,13 @@ impl MultibotView {
             self.chat_state.busy_timer = None;
             self.chat_state.busy_timer_key = None;
         }
+    }
+
+    pub(crate) fn finish_turn_without_reply(&mut self, key: &str, notice: &str) {
+        self.clear_awaiting_reply(key);
+        self.chat_state
+            .turn_notices
+            .insert(key.into(), notice.into());
     }
 
     pub(crate) fn observe_turn_event(&mut self, host: &str, event: &ServerEvent) {

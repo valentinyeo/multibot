@@ -509,10 +509,14 @@ fn awaiting_turn_ends_on_reply_error_stop_or_explicit_end_without_reply(cx: &mut
                 cx,
             );
             assert!(!v.is_active_chat_working());
-            assert_eq!(
-                v.chat_state.turn_notices.get(&key).map(String::as_str),
-                Some("No reply received")
-            );
+            assert_eq!(v.chat_state.turn_notices.get(&key), None);
+            assert!(!v.chat_state.awaiting_reply_sessions.contains_key(&key));
+            assert!(!v.selection.selected_session.as_ref().unwrap().working);
+            assert!(v.chat_state.busy_timer.is_none());
+            assert!(v.chat_state.busy_timer_key.is_none());
+            assert!(v.history.pending_sent_messages[&key]
+                .iter()
+                .all(|sent| !sent.awaiting_reply));
             v.record_pending_sent_message(&host, &session, "send3".into(), "again".into());
             v.record_send_failure("send3".into(), "again".into(), "Agent exited".into(), cx);
             assert!(!v.is_active_chat_working());
@@ -541,14 +545,18 @@ fn awaiting_turn_ends_on_reply_error_stop_or_explicit_end_without_reply(cx: &mut
                 !v.is_active_chat_working(),
                 "an explicit process exit is terminal even without a start event"
             );
-            assert_eq!(
-                v.chat_state.turn_notices.get(&key).map(String::as_str),
-                Some("No reply received")
-            );
+            assert_eq!(v.chat_state.turn_notices.get(&key), None);
+            assert!(!v.chat_state.awaiting_reply_sessions.contains_key(&key));
+            assert!(!v.selection.selected_session.as_ref().unwrap().working);
+            assert!(v.chat_state.busy_timer.is_none());
+            assert!(v.chat_state.busy_timer_key.is_none());
+            assert!(v.history.pending_sent_messages[&key]
+                .iter()
+                .all(|sent| !sent.awaiting_reply));
             cx.notify();
         });
         window.render_frame(cx);
-        assert!(window.find("chat-turn-notice").visible());
+        assert!(window.try_find("chat-turn-notice").is_none());
         assert!(window.try_find("chat-busy-dots").is_none());
     })
     .unwrap();
@@ -644,7 +652,7 @@ fn live_activity_flows_with_history_and_follows_above_transparent_composer(
             let key = v.session_key_for(&session);
             v.chat_state
                 .turn_notices
-                .insert(key, "No reply received".into());
+                .insert(key, "Stopped".into());
             v.selection.selected_session = Some(session);
             v.history.messages = chat_scroll_messages();
             v.history.messages.push(ChatMessage {
@@ -746,7 +754,7 @@ fn turn_notices_ignore_mid_turn_idle_snapshots_and_clear_on_work_or_reply(cx: &m
         v.observe_turn_history(&key, &[tool], Some(false));
         assert!(v.chat_state.awaiting_reply_sessions.contains_key(&key));
         assert!(!v.chat_state.turn_notices.contains_key(&key));
-        v.finish_turn_without_reply(&key, "No reply received");
+        v.finish_turn_without_reply(&key, "Stopped");
         v.observe_turn_event(
             &host,
             &ServerEvent::SessionUpdated {
@@ -759,7 +767,7 @@ fn turn_notices_ignore_mid_turn_idle_snapshots_and_clear_on_work_or_reply(cx: &m
         assert!(!v.chat_state.turn_notices.contains_key(&key));
         v.chat_state
             .turn_notices
-            .insert(key.clone(), "No reply received".into());
+            .insert(key.clone(), "Stopped".into());
         v.observe_turn_event(
             &host,
             &ServerEvent::Sessions {
@@ -772,7 +780,7 @@ fn turn_notices_ignore_mid_turn_idle_snapshots_and_clear_on_work_or_reply(cx: &m
         assert!(!v.chat_state.turn_notices.contains_key(&key));
         v.chat_state
             .turn_notices
-            .insert(key.clone(), "No reply received".into());
+            .insert(key.clone(), "Stopped".into());
         v.observe_turn_event(
             &host,
             &ServerEvent::HistoryAppend {
@@ -791,7 +799,7 @@ fn turn_notices_ignore_mid_turn_idle_snapshots_and_clear_on_work_or_reply(cx: &m
         assert!(!v.chat_state.turn_notices.contains_key(&key));
         v.chat_state
             .turn_notices
-            .insert(key.clone(), "No reply received".into());
+            .insert(key.clone(), "Stopped".into());
         v.begin_awaiting_reply(&key, &host, &session, "send2", "hello", &[]);
         assert!(!v.chat_state.turn_notices.contains_key(&key));
     });
