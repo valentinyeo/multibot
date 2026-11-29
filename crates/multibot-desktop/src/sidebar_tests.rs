@@ -69,8 +69,26 @@ fn open_view(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<Mult
     })
 }
 
+#[test]
+fn sidebar_monograms_are_uppercase_and_unicode_safe() {
+    for (title, expected) in [
+        ("Multi Bot Design", "MB"),
+        ("multibot", "MU"),
+        ("  ...alpha   --beta gamma", "AB"),
+        ("éclair über", "ÉÜ"),
+        ("東京", "東京"),
+        ("ßeta chat", "SC"),
+        ("123 project", "1P"),
+        ("A", "A"),
+        (" 🚀 --- ", "?"),
+        ("", "?"),
+    ] {
+        assert_eq!(rows::session_monogram(title), expected, "{title:?}");
+    }
+}
+
 #[gpui_kit::test]
-fn session_verticons_are_portrait_in_rows_pins_and_rail(cx: &mut TestAppContext) {
+fn sidebar_sessions_are_text_rows_with_dark_rail_monograms(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {
         let keys = view.update(cx, |v, cx| {
@@ -83,43 +101,66 @@ fn session_verticons_are_portrait_in_rows_pins_and_rail(cx: &mut TestAppContext)
                 .map(|session| v.session_key_for(session))
                 .collect::<Vec<_>>();
             v.sidebar_state.workspace_store.toggle_pin(&keys[0], false);
+            // Persisted icon choices must not affect the new row geometry.
+            let meta = v
+                .sidebar_state
+                .workspace_store
+                .session_meta
+                .get_mut(&keys[0])
+                .unwrap();
+            meta.face = Some(23);
+            meta.color = Some("#ff0000".into());
             v.set_sidebar_mode_synced(SidebarMode::Open, cx);
             cx.notify();
             keys
         });
         window.render_frame(cx);
         let row = window.find("session-0").bounds();
-        let icon = window.find("session-0-verticon").bounds();
-        assert_eq!(icon.size, gpui_kit::size(px(24.0), px(34.0)));
-        assert!(icon.size.height > icon.size.width);
-        assert_eq!(icon.left() - row.left(), px(10.0));
-        assert!(f32::from(icon.center().y - row.center().y).abs() <= 1.0);
         let pin = window.find("sidebar-pin-0").bounds();
-        let pinned_icon = window.find("sidebar-pin-0-verticon").bounds();
-        assert_eq!(pinned_icon.size, gpui_kit::size(px(28.0), px(40.0)));
-        let subtitle_id = gpui_kit::ElementId::Name(format!("sidebar-subtitle-{}", keys[0]).into());
-        let subtitle = window.find(subtitle_id).bounds();
-        assert!(pinned_icon.top() >= pin.top());
-        assert!(pinned_icon.bottom() < subtitle.top());
-        assert!(subtitle.bottom() <= pin.bottom());
-        for face in 0..24 {
-            view.update(cx, |v, cx| {
-                let meta = v
-                    .sidebar_state
-                    .workspace_store
-                    .session_meta
-                    .entry(keys[1].clone())
-                    .or_default();
-                meta.face = Some(face);
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert_eq!(
-                window.find("session-0-verticon").bounds().size,
-                gpui_kit::size(px(24.0), px(34.0)),
-                "face {face}"
+        assert_eq!(pin.size, row.size);
+        assert_eq!(pin.left(), row.left());
+        for (id, key, title) in [
+            ("sidebar-pin-0", &keys[0], "Pinned Chat"),
+            ("session-0", &keys[1], "Grouped Chat"),
+        ] {
+            assert!(
+                window
+                    .try_find(gpui_kit::ElementId::Name(format!("{id}-verticon").into()))
+                    .is_none()
+            );
+            let bounds = window.find(id).bounds();
+            let subtitle = window
+                .find(gpui_kit::ElementId::Name(
+                    format!("sidebar-subtitle-{key}").into(),
+                ))
+                .bounds();
+            assert_eq!(subtitle.left() - bounds.left(), px(12.0));
+            assert!(subtitle.top() > bounds.top() + px(8.0));
+            assert!(subtitle.bottom() <= bounds.bottom() - px(8.0));
+            let path = window.find(id).path().to_vec();
+            assert!(
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .any(|text| {
+                        text.visible() && text.path().starts_with(&path) && text.text() == title
+                    })
             );
         }
+        view.update(cx, |v, cx| {
+            v.sidebar_state.workspace_store.toggle_pin(&keys[1], false);
+            v.start_sidebar_rename_with_window(keys[0].clone(), window, cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("sidebar-rename-input").visible());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        let first_pin = window.find("sidebar-pin-0").bounds();
+        let second_pin = window.find("sidebar-pin-1").bounds();
+        assert_eq!(first_pin.size, row.size);
+        assert_eq!(second_pin.size, row.size);
+        assert_eq!(second_pin.top() - first_pin.bottom(), px(2.0));
+        assert!(window.find("sidebar-pin-0-status-dot").visible());
         view.update(cx, |v, cx| {
             v.sidebar_state.show_jump_badges = false;
             v.set_sidebar_mode_synced(SidebarMode::Collapsed, cx);
@@ -127,10 +168,53 @@ fn session_verticons_are_portrait_in_rows_pins_and_rail(cx: &mut TestAppContext)
         });
         window.render_frame(cx);
         let rail = window.find("sidebar-rail").bounds();
-        let rail_icon = window.find("rail-session-0-verticon").bounds();
-        assert_eq!(rail.size.width, px(56.0));
-        assert_eq!(rail_icon.size, gpui_kit::size(px(24.0), px(34.0)));
-        assert!(f32::from(rail_icon.center().x - rail.center().x).abs() <= 1.0);
+        for (idx, expected) in ["PC", "GC", "RR"].iter().enumerate() {
+            let id = gpui_kit::ElementId::Name(format!("rail-session-{idx}").into());
+            let tile = window.find(id.clone());
+            assert_eq!(tile.bounds().size, gpui_kit::size(px(36.0), px(36.0)));
+            assert!(f32::from(tile.bounds().center().x - rail.center().x).abs() <= 1.0);
+            assert!(
+                window
+                    .try_find(gpui_kit::ElementId::Name(
+                        format!("rail-session-{idx}-verticon").into()
+                    ))
+                    .is_none()
+            );
+            assert!(
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .any(|text| {
+                        text.visible() && text.path().contains(&id) && text.text() == *expected
+                    })
+            );
+            let bounds = tile.bounds().scale(window.scale_factor());
+            assert!(window.painted_quads().iter().any(|quad| {
+                quad.bounds == bounds
+                    && quad.background == gpui_kit::Background::from(theme::bg_surface())
+            }));
+            assert!(window.painted_quads().iter().any(|quad| {
+                quad.bounds == bounds && quad.border_color == theme::border_subtle()
+            }));
+        }
+        assert!(window.find("rail-session-0-status").visible());
+        window.click("rail-session-0", cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.selection.selected_session.as_ref().unwrap().id, "s1");
+        });
+        let bounds = window
+            .find("rail-session-0")
+            .bounds()
+            .scale(window.scale_factor());
+        assert!(window.painted_quads().iter().any(|quad| {
+            quad.bounds == bounds
+                && quad.background == gpui_kit::Background::from(theme::bg_active_row())
+        }));
+        assert!(
+            window.painted_quads().iter().any(|quad| {
+                quad.bounds == bounds && quad.border_color == theme::text_secondary()
+            })
+        );
     })
     .unwrap();
 }
@@ -177,7 +261,7 @@ fn sidebar_ctrl_jump_badges_use_white_text_in_dark_outlined_bubbles(cx: &mut Tes
             cx.notify();
         });
         window.render_frame(cx);
-        assert_dark_bubble(window, "sidebar-pin-0-jump-badge", theme::bg_canvas());
+        assert_dark_bubble(window, "sidebar-pin-0-jump-badge", theme::bg_surface());
 
         view.update(cx, |v, cx| {
             v.set_sidebar_mode_synced(SidebarMode::Collapsed, cx);
@@ -252,6 +336,17 @@ fn sidebar_subworker_badges_only_show_for_live_workers(cx: &mut TestAppContext) 
                 assert!(window.try_find(id).is_none());
             }
         }
+        view.update(cx, |v, cx| {
+            v.sidebar_state.workspace_store.toggle_pin(&keys[0], false);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let pin_path = window.find("sidebar-pin-0").path().to_vec();
+        let worker = window.find(gpui_kit::ElementId::Name(
+            format!("sidebar-subworkers-{}", keys[0]).into(),
+        ));
+        assert!(worker.visible());
+        assert!(worker.path().starts_with(&pin_path));
         view.update(cx, |v, cx| {
             v.connection.sessions[0].subworkers.clear();
             cx.notify();

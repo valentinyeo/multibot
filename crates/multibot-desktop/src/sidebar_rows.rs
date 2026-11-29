@@ -31,30 +31,22 @@ pub(super) fn render_jump_badge(
         .child(digit)
 }
 
-impl MultibotView {
-    pub(super) fn render_session_verticon(
-        &self,
-        row: &SidebarRow,
-        width: f32,
-        height: f32,
-    ) -> gpui_kit::Div {
-        let meta = self
-            .sidebar_state
-            .workspace_store
-            .session_meta
-            .get(&row.session_key);
-        let spec = crate::verticons::resolve_verticon(
-            &row.title,
-            row.cwd.as_deref(),
-            &row.workspace_name,
-            row.agent,
-            &row.session_key,
-            meta.and_then(|meta| meta.face),
-            meta.and_then(|meta| meta.color.as_deref()),
-        );
-        crate::verticons::render_verticon(spec, width, height)
-    }
+pub(super) fn session_monogram(title: &str) -> String {
+    let mut words = title.split_whitespace().filter_map(|word| {
+        let mut letters = word.chars().filter(|ch| ch.is_alphanumeric());
+        letters.next().map(|first| (first, letters.next()))
+    });
+    let Some((first, second)) = words.next() else {
+        return "?".to_string();
+    };
+    let second = words.next().map(|(first, _)| first).or(second);
+    std::iter::once(first)
+        .chain(second)
+        .filter_map(|ch| ch.to_uppercase().next())
+        .collect()
+}
 
+impl MultibotView {
     pub(super) fn render_dev_stats_indicator(
         &self,
         rail: bool,
@@ -199,7 +191,7 @@ impl MultibotView {
             .id(id.clone())
             .role(Role::Button)
             .test_support()
-            .px_2p5()
+            .px_3()
             .py_2()
             .rounded(RADIUS_ROW)
             .bg(if is_selected {
@@ -229,17 +221,13 @@ impl MultibotView {
                     .items_center()
                     .gap_2p5()
                     .child(
-                        self.render_session_verticon(row, 24.0, 34.0)
-                            .id(SharedString::from(format!("{id}-verticon")))
-                            .test_support(),
-                    )
-                    .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .child(if let Some(draft_text) = rename_draft {
                                 div()
                                     .id("sidebar-rename-input")
+                                    .test_support()
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded(px(6.0))
@@ -266,6 +254,7 @@ impl MultibotView {
                                     })
                                     .truncate()
                                     .child(row.title.clone())
+                                    .test_text(row.title.clone())
                                     .into_any_element()
                             })
                             .child(
@@ -542,28 +531,22 @@ impl MultibotView {
             .test_support()
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_state.rail_scroll_handle);
-        if let Some(draft) = self.chat_state.draft_session.as_ref() {
-            let icon = crate::verticons::resolve_verticon(
-                "New chat",
-                draft.cwd.as_deref(),
-                "",
-                draft.agent,
-                "draft",
-                None,
-                None,
-            );
+        if self.chat_state.draft_session.is_some() {
             avatars = avatars.child(
                 div()
                     .id("sidebar-rail-draft")
                     .test_support()
                     .role(Role::Button)
-                    .w(px(34.0))
-                    .h(px(38.0))
+                    .w(px(36.0))
+                    .h(px(36.0))
                     .flex_shrink_0()
-                    .rounded(px(6.0))
+                    .rounded(px(10.0))
                     .bg(theme::bg_active_row())
                     .border_1()
-                    .border_color(theme::text_primary())
+                    .border_color(theme::text_secondary())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -576,7 +559,8 @@ impl MultibotView {
                             .prompt_input
                             .update(cx, |input, cx| input.focus(window, cx));
                     }))
-                    .child(crate::verticons::render_verticon(icon, 24.0, 34.0)),
+                    .child("NC")
+                    .test_text("NC"),
             );
         }
         for (idx, row) in rail_rows.iter().enumerate() {
@@ -602,22 +586,31 @@ impl MultibotView {
                     .role(Role::Button)
                     .test_support()
                     .relative()
-                    .w(px(34.0))
-                    .h(px(38.0))
+                    .w(px(36.0))
+                    .h(px(36.0))
                     .flex_shrink_0()
-                    .rounded(px(6.0))
-                    .bg(theme::bg_sidebar())
+                    .rounded(px(10.0))
+                    .bg(if is_selected {
+                        theme::bg_active_row()
+                    } else {
+                        theme::bg_surface()
+                    })
                     .border_1()
                     .border_color(if is_selected {
-                        theme::text_primary()
+                        theme::text_secondary()
                     } else {
-                        theme::bg_sidebar()
+                        theme::border_subtle()
                     })
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(theme::text_primary())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if is_selected {
+                        theme::text_primary()
+                    } else {
+                        theme::text_secondary()
+                    })
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -634,26 +627,21 @@ impl MultibotView {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("rail-session-{idx}-verticon")))
-                            .test_support()
-                            .child(if let Some(digit) = badge {
-                                render_jump_badge(
-                                    SharedString::from(format!("rail-session-{idx}-jump-badge")),
-                                    SharedString::from(digit),
-                                    theme::bg_surface(),
-                                    px(22.0),
-                                )
-                                .into_any_element()
-                            } else {
-                                self.render_session_verticon(row, 24.0, 34.0)
-                                    .into_any_element()
-                            }),
-                    )
+                    .child(session_monogram(&row.title))
+                    .test_text(session_monogram(&row.title))
+                    .when_some(badge, |el, digit| {
+                        el.child(div().absolute().top_0().right_0().child(render_jump_badge(
+                            SharedString::from(format!("rail-session-{idx}-jump-badge")),
+                            SharedString::from(digit),
+                            theme::bg_surface(),
+                            px(22.0),
+                        )))
+                    })
                     .when_some(dot_color, |el, col| {
                         el.child(
                             div()
+                                .id(SharedString::from(format!("rail-session-{idx}-status")))
+                                .test_support()
                                 .absolute()
                                 .right_0()
                                 .bottom_0()

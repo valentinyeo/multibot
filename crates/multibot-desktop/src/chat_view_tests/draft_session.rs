@@ -484,7 +484,30 @@ fn draft_session_sidebar_returns_to_top_in_both_modes(cx: &mut TestAppContext) {
                 ("sidebar-rail-draft", "rail-session-0")
             };
             assert!(window.find(draft_id).visible());
-            assert!(window.find(draft_id).bounds().bottom() <= window.find(real_id).bounds().top());
+            let draft_bounds = window.find(draft_id).bounds();
+            assert_eq!(draft_bounds.size, window.find(real_id).bounds().size);
+            if mode == SidebarMode::Collapsed {
+                assert_eq!(draft_bounds.size, gpui_kit::size(px(36.0), px(36.0)));
+                assert!(
+                    gpui_kit::base::test_support::texts(window)
+                        .iter()
+                        .any(|text| {
+                            text.path().contains(&draft_id.into()) && text.text() == "NC"
+                        })
+                );
+                let bounds = draft_bounds.scale(window.scale_factor());
+                assert!(window.painted_quads().iter().any(|quad| {
+                    quad.bounds == bounds
+                        && quad.background == gpui_kit::Background::from(theme::bg_active_row())
+                }));
+                assert!(window.painted_quads().iter().any(|quad| {
+                    quad.bounds == bounds && quad.border_color == theme::text_secondary()
+                }));
+            } else {
+                let subtitle = window.find("sidebar-draft-subtitle").bounds();
+                assert_eq!(subtitle.left() - draft_bounds.left(), px(12.0));
+            }
+            assert!(draft_bounds.bottom() <= window.find(real_id).bounds().top());
             window.click(draft_id, cx);
             window.render_frame(cx);
             assert!(view.read(cx).chat_state.draft_session.is_some());

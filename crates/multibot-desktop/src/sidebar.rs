@@ -683,24 +683,16 @@ impl MultibotView {
             } else {
                 subtitle
             };
-            let icon = crate::verticons::resolve_verticon(
-                "New chat",
-                draft.cwd.as_deref(),
-                "",
-                draft.agent,
-                "draft",
-                None,
-                None,
-            );
             sessions_content = sessions_content.child(
                 div()
                     .id("sidebar-draft-row")
                     .test_support()
                     .role(Role::Button)
-                    .px_2p5()
+                    .px_3()
                     .py_2()
                     .rounded(RADIUS_ROW)
                     .bg(theme::bg_active_row())
+                    .hover(|s| s.bg(theme::bg_hover()))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.inputs
@@ -708,41 +700,37 @@ impl MultibotView {
                             .update(cx, |input, cx| input.focus(window, cx));
                     }))
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2p5()
-                            .child(crate::verticons::render_verticon(icon, 24.0, 34.0))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::NORMAL)
-                                            .text_color(theme::text_primary())
-                                            .truncate()
-                                            .child("New chat")
-                                            .test_text("New chat"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("sidebar-draft-subtitle")
-                                            .test_support()
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .truncate()
-                                            .child(Label::new(subtitle)),
-                                    ),
-                            ),
+                        h_flex().items_center().gap_2p5().child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(theme::text_primary())
+                                        .truncate()
+                                        .child("New chat")
+                                        .test_text("New chat"),
+                                )
+                                .child(
+                                    div()
+                                        .id("sidebar-draft-subtitle")
+                                        .test_support()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .truncate()
+                                        .child(Label::new(subtitle)),
+                                ),
+                        ),
                     ),
             );
             child_idx += 1;
         }
 
-        // 1. Pinned avatar tile grid
+        // 1. Pinned sessions
         if !layout.pinned_tiles.is_empty() {
-            let mut pin_grid = h_flex().flex_wrap().justify_center().gap(px(4.0));
+            let mut pin_grid = v_flex().gap_0p5();
             let active_pin_idx = layout
                 .pinned_tiles
                 .iter()
@@ -761,142 +749,13 @@ impl MultibotView {
                 } else {
                     None
                 };
-                let is_renaming = self
-                    .sidebar_state
-                    .rename
-                    .as_ref()
-                    .is_some_and(|r| r.session_key == row.session_key);
-                let rename_draft = if is_renaming {
-                    self.sidebar_state
-                        .rename
-                        .as_ref()
-                        .map(InlineRenameState::render_text)
-                } else {
-                    None
-                };
-                let key_left = row.session_key.clone();
-                let key_right = row.session_key.clone();
-
-                pin_grid = pin_grid.child(
-                    div()
-                        .id(SharedString::from(format!("sidebar-pin-{idx}")))
-                        .role(Role::Button)
-                        .test_support()
-                        .w(px(80.0))
-                        .h(px(100.0))
-                        .p_1p5()
-                        .rounded(RADIUS_ROW)
-                        .bg(if is_selected {
-                            theme::bg_active_row()
-                        } else {
-                            theme::bg_surface()
-                        })
-                        .border_1()
-                        .border_color(if is_selected {
-                            theme::text_secondary()
-                        } else {
-                            theme::border_subtle()
-                        })
-                        .hover(|s| s.bg(theme::bg_hover()))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some((host, sess)) = this.host_for_session_key(&key_left) {
-                                    this.open_session_on_host(host, sess, false, cx);
-                                }
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_palette_tab_context(key_right.clone(), window, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(
-                            v_flex()
-                                .size_full()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            self.render_session_verticon(row, 28.0, 40.0)
-                                                .id(SharedString::from(format!(
-                                                    "sidebar-pin-{idx}-verticon"
-                                                )))
-                                                .test_support(),
-                                        )
-                                        .when_some(badge, |el, n| {
-                                            el.child(rows::render_jump_badge(
-                                                SharedString::from(format!(
-                                                    "sidebar-pin-{idx}-jump-badge"
-                                                )),
-                                                SharedString::from(n.to_string()),
-                                                theme::bg_canvas(),
-                                                px(18.0),
-                                            ))
-                                        }),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .when(row.favorite, |el| {
-                                            el.child(
-                                                lucide_icon(icons::STAR_FILLED, 14.0)
-                                                    .text_color(theme::accent_amber()),
-                                            )
-                                        })
-                                        .when(row.working || row.unread, |el| {
-                                            el.child(
-                                                div()
-                                                    .w(px(5.0))
-                                                    .h(px(5.0))
-                                                    .rounded(RADIUS_CHIP)
-                                                    .bg(theme::accent_blue()),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .text_xs()
-                                        .font_weight(if row.unread {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(theme::text_primary())
-                                        .truncate()
-                                        .child(rename_draft.unwrap_or_else(|| {
-                                            gpui_kit::StyledText::new(row.title.clone())
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "sidebar-subtitle-{}",
-                                            row.session_key
-                                        )))
-                                        .test_support()
-                                        .w_full()
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .truncate()
-                                        .child(Label::new(session_subtitle(
-                                            row.agent,
-                                            row.cwd.as_deref(),
-                                            self.find_session_by_key(&row.session_key)
-                                                .as_ref()
-                                                .and_then(|s| s.last_assistant_preview.as_deref()),
-                                        ))),
-                                ),
-                        ),
-                );
+                pin_grid = pin_grid.child(self.render_sidebar_session_row(
+                    SharedString::from(format!("sidebar-pin-{idx}")),
+                    row,
+                    is_selected,
+                    badge,
+                    cx,
+                ));
             }
             sessions_content = sessions_content
                 .child(
