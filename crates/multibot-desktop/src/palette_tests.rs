@@ -769,7 +769,7 @@ fn new_agent_sessions_launch_directly_with_zero_or_one_directory(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn directory_picker_cancels_without_spawning_and_ctrl_t_stays_direct(cx: &mut TestAppContext) {
+fn directory_picker_cancels_without_spawning_and_ctrl_t_opens_draft(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     cx.update_window(handle, |_, window, cx| {
@@ -796,7 +796,12 @@ fn directory_picker_cancels_without_spawning_and_ctrl_t_stays_direct(cx: &mut Te
         assert!(rx.try_recv().is_err());
         window.press("ctrl-t", cx);
         window.render_frame(cx);
-        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SpawnSession { agent: AgentKind::Claude, cwd, .. }) if cwd == "/repo/a"));
+        assert!(rx.try_recv().is_err());
+        assert!(window.find("draft-harness-pill").visible());
+        window.input("Start here", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SpawnSession { cwd, initial_prompt: Some(prompt), .. }) if cwd == "/repo/a" && prompt == "Start here"));
         window.press("ctrl-k", cx);
         window.render_frame(cx);
         assert!(window.try_find("pal-spawn-directory-0").is_none());

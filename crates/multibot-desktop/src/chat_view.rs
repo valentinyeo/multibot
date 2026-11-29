@@ -249,6 +249,7 @@ impl MultibotView {
         self.sync_chat_interaction_session(cx);
         let header_title = match &self.selection.selected_session {
             Some(s) => s.title.clone(),
+            None if self.chat_state.draft_session.is_some() => "New chat".to_string(),
             None => "Multibot · Ready".to_string(),
         };
         let is_working = self.is_active_chat_working();

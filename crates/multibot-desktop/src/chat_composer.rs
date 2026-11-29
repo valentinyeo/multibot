@@ -156,7 +156,14 @@ impl MultibotView {
         let options = match &self.selection.selected_session {
             Some(session) if session.agent == agent => self.composer_options_for(session),
             Some(_) => None,
-            None if agent == AgentKind::Claude => Some(self.chat_state.draft_options.clone()),
+            None if self
+                .chat_state
+                .draft_session
+                .as_ref()
+                .map_or(agent == AgentKind::Claude, |draft| draft.agent == agent) =>
+            {
+                Some(self.chat_state.draft_options.clone())
+            }
             None => None,
         };
         options.filter(|options| {
@@ -196,11 +203,15 @@ impl MultibotView {
     }
 
     pub(super) fn render_composer_options(&self, cx: &mut Context<Self>) -> AnyElement {
-        let agent = self
-            .selection
-            .selected_session
-            .as_ref()
-            .map_or(AgentKind::Claude, |s| s.agent);
+        let agent = self.selection.selected_session.as_ref().map_or_else(
+            || {
+                self.chat_state
+                    .draft_session
+                    .as_ref()
+                    .map_or(AgentKind::Claude, |draft| draft.agent)
+            },
+            |s| s.agent,
+        );
         let options = self.active_composer_options();
         let supported = matches!(
             agent,
@@ -380,6 +391,186 @@ impl MultibotView {
             .into_any_element()
     }
 
+    fn render_draft_session_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let draft = self.chat_state.draft_session.as_ref()?;
+        if self.selection.selected_session.is_some() {
+            return None;
+        }
+        let pill = |id, label: String, picker| {
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Button)
+                .cursor_pointer()
+                .px_3()
+                .py_1p5()
+                .rounded(RADIUS_CHIP)
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .text_sm()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(label)
+                        .child(lucide_icon(icons::CHEVRON_DOWN, 12.0)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(draft) = &mut this.chat_state.draft_session {
+                        draft.open_picker = if draft.open_picker == Some(picker) {
+                            None
+                        } else {
+                            Some(picker)
+                        };
+                    }
+                    this.chat_state.composer_menu_open = false;
+                    cx.notify();
+                }))
+        };
+        let mut bar = h_flex()
+            .id("draft-session-bar")
+            .test_support()
+            .relative()
+            .gap_2()
+            .pb_2()
+            .child(pill(
+                "draft-harness-pill",
+                draft.agent.label().into(),
+                DraftPicker::Harness,
+            ))
+            .child(pill(
+                "draft-project-pill",
+                draft
+                    .cwd
+                    .as_deref()
+                    .map(|path| extract_basename(path).to_string())
+                    .unwrap_or_else(|| "No project".into()),
+                DraftPicker::Project,
+            ));
+        if let Some(picker) = draft.open_picker {
+            let mut menu = v_flex()
+                .id(if picker == DraftPicker::Harness {
+                    "draft-harness-menu"
+                } else {
+                    "draft-project-menu"
+                })
+                .test_support()
+                .min_w(px(240.0))
+                .max_w(px(480.0))
+                .max_h(px(240.0))
+                .overflow_y_scroll()
+                .p_2()
+                .gap_1()
+                .rounded(RADIUS_ROW)
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .shadow_lg()
+                .occlude();
+            match picker {
+                DraftPicker::Harness => {
+                    for (i, agent) in [
+                        AgentKind::Antigravity,
+                        AgentKind::Codex,
+                        AgentKind::Claude,
+                        AgentKind::Shell,
+                        AgentKind::Pi,
+                        AgentKind::Cursor,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let selected = draft.agent == agent;
+                        menu = menu.child(
+                            Button::new(format!("draft-harness-option-{i}"))
+                                .small()
+                                .label(agent.label())
+                                .selected(selected)
+                                .toggled(selected)
+                                .when(selected, |button| {
+                                    button.icon(lucide_icon(icons::CHECK, 14.0))
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(draft) = &mut this.chat_state.draft_session {
+                                        if draft.agent != agent {
+                                            this.chat_state.draft_options =
+                                                SessionOptions::default();
+                                        }
+                                        draft.agent = agent;
+                                        draft.open_picker = None;
+                                    }
+                                    this.inputs
+                                        .prompt_input
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                }
+                DraftPicker::Project => {
+                    let projects = std::iter::once(None).chain(
+                        self.draft_project_directories(&draft.host)
+                            .into_iter()
+                            .map(Some),
+                    );
+                    for (i, cwd) in projects.enumerate() {
+                        let label = cwd
+                            .as_deref()
+                            .map(|path| extract_basename(path).to_string())
+                            .unwrap_or_else(|| "No project".into());
+                        let selected = cwd == draft.cwd;
+                        menu = menu.child(
+                            v_flex()
+                                .id(if i == 0 {
+                                    "draft-project-none".to_string()
+                                } else {
+                                    format!("draft-project-option-{}", i - 1)
+                                })
+                                .test_support()
+                                .role(Role::Button)
+                                .cursor_pointer()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(RADIUS_ROW)
+                                .hover(|s| s.bg(theme::bg_hover()))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .text_sm()
+                                        .child(label)
+                                        .when(selected, |el| {
+                                            el.child(lucide_icon(icons::CHECK, 14.0))
+                                        }),
+                                )
+                                .when_some(cwd.clone(), |el, path| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(path),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(draft) = &mut this.chat_state.draft_session {
+                                        draft.cwd = cwd.clone();
+                                        draft.open_picker = None;
+                                    }
+                                    this.inputs
+                                        .prompt_input
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                }
+            }
+            bar = bar.child(gpui_kit::deferred(
+                div().absolute().bottom_full().left_0().pb_2().child(menu),
+            ));
+        }
+        Some(bar.into_any_element())
+    }
+
     pub(super) fn render_composer(
         &self,
         root: gpui_kit::Stateful<gpui_kit::Div>,
@@ -401,10 +592,15 @@ impl MultibotView {
         let options_summary = [
             options.model.as_deref().map(|model| {
                 composer_model_label(
-                    self.selection
-                        .selected_session
-                        .as_ref()
-                        .map_or(AgentKind::Claude, |s| s.agent),
+                    self.selection.selected_session.as_ref().map_or_else(
+                        || {
+                            self.chat_state
+                                .draft_session
+                                .as_ref()
+                                .map_or(AgentKind::Claude, |draft| draft.agent)
+                        },
+                        |s| s.agent,
+                    ),
                     model,
                 )
             }),
@@ -695,6 +891,7 @@ impl MultibotView {
                             gpui_kit::deferred(div().absolute().bottom_full().left_0().pb(px(8.0))
                                 .child(self.render_composer_options(cx)))
                         ))
+                        .when_some(self.render_draft_session_bar(cx), |el, bar| el.child(bar))
                         .child(v_flex()
                         .id("chat-composer-pill")
                         .test_support()

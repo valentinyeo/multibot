@@ -240,6 +240,99 @@ impl MultibotView {
         let raw_content = self.inputs.prompt_input.read(cx).content();
         let raw = self.bound_mention_prompt(cx);
         let trimmed = raw.trim().to_string();
+        if self.selection.selected_session.is_none()
+            && let Some(draft) = self.chat_state.draft_session.clone()
+        {
+            if draft.agent != AgentKind::Shell
+                && trimmed.is_empty()
+                && self.chat_state.pending_attachments.is_empty()
+            {
+                return;
+            }
+            let mut expanded = trimmed.clone();
+            if expanded.is_empty() {
+                expanded = self
+                    .chat_state
+                    .pending_attachments
+                    .iter()
+                    .map(|att| att.inserted_token.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+            if self.chat_state.draft_upload_task.is_some() {
+                return;
+            }
+            let remote_ssh_host = cx.try_global::<SharedAppStore>().and_then(|store| {
+                let target = store
+                    .host_connections
+                    .get(&draft.host)
+                    .map(|h| &h.target)
+                    .or_else(|| {
+                        if store.host_connections.is_empty() {
+                            store.connected_target.as_ref()
+                        } else {
+                            None
+                        }
+                    });
+                match target {
+                    Some(DaemonTarget::RemoteSsh { host, .. }) => Some(host.clone()),
+                    _ => None,
+                }
+            });
+            if draft.agent != AgentKind::Shell
+                && !self.chat_state.pending_attachments.is_empty()
+                && let Some(ssh_host) = remote_ssh_host
+            {
+                let staged = self.chat_state.pending_attachments.clone();
+                let options = self.chat_state.draft_options.clone();
+                let rt = self.runtime.clone();
+                let upload_dir = self.next_local_message_id();
+                self.chat_state.draft_upload_task = Some(cx.spawn_in(window, async move |this, cx| {
+                    let staged_upload = staged.clone();
+                    let upload_result = rt.spawn(async move {
+                        let mut replacements = Vec::new();
+                        for att in &staged_upload {
+                            let command = prepare_attachment_upload_command(&upload_dir, att).await?;
+                            let path = multibot_core::daemon_deploy::upload_file_over_ssh(&ssh_host, &att.path, &command).await?;
+                            replacements.push((att.inserted_token.clone(), path));
+                        }
+                        anyhow::Ok(replacements)
+                    }).await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.chat_state.draft_upload_task = None;
+                        if this.chat_state.draft_session.as_ref() != Some(&draft)
+                            || this.inputs.prompt_input.read(cx).content() != raw_content
+                            || this.chat_state.pending_attachments != staged
+                            || this.chat_state.draft_options != options {
+                            this.notice = Some("Draft changed during upload. Press Enter to send it.".into());
+                            cx.notify();
+                            return;
+                        }
+                        match upload_result {
+                            Ok(Ok(replacements)) => {
+                                let payload = substitute_uploaded_attachment_paths(&expanded, &replacements);
+                                this.submit_blank_draft(draft.agent, Some(payload), window, cx);
+                            }
+                            _ => {
+                                this.notice = Some("Attachment upload failed. Your draft is still here; press Enter to retry.".into());
+                                cx.notify();
+                            }
+                        }
+                    });
+                }));
+                return;
+            }
+            let replacements = self
+                .chat_state
+                .pending_attachments
+                .iter()
+                .map(|att| (att.inserted_token.clone(), att.path.display().to_string()))
+                .collect::<Vec<_>>();
+            expanded = substitute_uploaded_attachment_paths(&expanded, &replacements);
+            let prompt = (draft.agent != AgentKind::Shell).then_some(expanded);
+            self.submit_blank_draft(draft.agent, prompt, window, cx);
+            return;
+        }
         if trimmed.is_empty()
             && self.chat_state.pending_attachments.is_empty()
             && (!force || self.chat_state.reply_quote.is_none())
@@ -432,6 +525,29 @@ impl MultibotView {
         self.dispatch_text_prompt_for_session(&session_host, session, payload, quoted_id, cx);
         if force {
             self.force_send_first_for_key(&outbox_key, cx);
+        }
+    }
+
+    fn submit_blank_draft(
+        &mut self,
+        agent: AgentKind,
+        prompt: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = &self.chat_state.draft_session else {
+            return;
+        };
+        let cwd = self.resolve_draft_cwd(draft);
+        if self.spawn_new_session(agent, cwd, None, prompt, cx) {
+            self.chat_state.last_draft_agent = Some(agent);
+            self.chat_state.draft_session = None;
+            self.chat_state.pending_attachments.clear();
+            self.chat_state.draft_options = SessionOptions::default();
+            self.chat_state.composer_menu_open = false;
+            self.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
         }
     }
 

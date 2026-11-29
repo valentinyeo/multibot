@@ -1,5 +1,21 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DraftPicker {
+    Harness,
+    Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DraftSession {
+    pub agent: AgentKind,
+    /// None selects the general projects directory rather than a specific repository.
+    pub cwd: Option<String>,
+    pub host: String,
+    pub return_session: Option<SessionSummary>,
+    pub open_picker: Option<DraftPicker>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FailedSend {
     pub message_id: String,
@@ -243,6 +259,9 @@ pub(crate) struct ChatViewState {
     pub harness_choices: HashMap<String, Vec<multibot_proto::HarnessChoice>>,
     pub pending_harness_switch: Option<String>,
     pub composer_options: HashMap<String, SessionOptions>,
+    pub draft_session: Option<DraftSession>,
+    pub draft_upload_task: Option<gpui_kit::Task<()>>,
+    pub last_draft_agent: Option<AgentKind>,
     pub draft_options: SessionOptions,
     pub pending_spawn_options: Option<SessionOptions>,
     pub queued_prompts: HashMap<String, Vec<(String, String)>>,
@@ -310,6 +329,9 @@ impl Default for ChatViewState {
             harness_choices: HashMap::new(),
             pending_harness_switch: None,
             composer_options: HashMap::new(),
+            draft_session: None,
+            draft_upload_task: None,
+            last_draft_agent: None,
             draft_options: SessionOptions::default(),
             pending_spawn_options: None,
             queued_prompts: HashMap::new(),

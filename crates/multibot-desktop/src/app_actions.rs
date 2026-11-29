@@ -1,4 +1,5 @@
 use super::*;
+use multibot_proto::SessionOptions;
 
 actions!(
     multibot,
@@ -312,6 +313,39 @@ impl MultibotView {
             this.toggle_dictation(window, cx);
         }))
         .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+            if let Some(draft) = this.chat_state.draft_session.as_mut()
+                && draft.open_picker.take().is_some()
+            {
+                this.inputs
+                    .prompt_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+                cx.notify();
+                return;
+            }
+            if this.active_modal == ActiveModal::None
+                && !this.table_modal_state.is_open()
+                && !this.chat_state.composer_menu_open
+                && let Some(draft) = this.chat_state.draft_session.take()
+            {
+                this.chat_state.draft_upload_task = None;
+                this.chat_state.draft_options = SessionOptions::default();
+                this.chat_state.pending_attachments.clear();
+                this.chat_state.pending_draft_content = None;
+                this.inputs
+                    .prompt_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                if let Some(prev) = draft.return_session
+                    && this.session_inputs().iter().any(|s| {
+                        s.host == draft.host
+                            && s.summary.id == prev.id
+                            && s.summary.agent == prev.agent
+                    })
+                {
+                    this.select_session_on_host(draft.host, prev, cx);
+                }
+                cx.notify();
+                return;
+            }
             if this.chat_state.image_viewer.take().is_some() {
                 this.focus_active_surface_default(window, cx);
             } else if this.sidebar_state.pending_shell_dissolve.take().is_some() {
@@ -458,12 +492,11 @@ impl MultibotView {
         // =================================================================
         // Slice 3 — Session Lifecycle & Sidebar Structure Actions
         // =================================================================
-        .on_action(cx.listener(|this, _: &NewSession, _, cx| {
+        .on_action(cx.listener(|this, _: &NewSession, window, cx| {
             if this.table_modal_state.is_open() || this.active_modal != ActiveModal::None {
                 return;
             }
-            let cwd = this.default_spawn_cwd();
-            this.spawn_new_session(AgentKind::Claude, cwd, None, None, cx);
+            this.open_blank_draft_chat(window, cx);
         }))
         .on_action(cx.listener(|this, _: &DeleteSession, _, cx| {
             if let Some(key) = this.target_triage_session_key() {

@@ -1,6 +1,8 @@
 use super::*;
-use crate::chat_view::SessionDraft;
+use crate::chat_view::{DraftSession, SessionDraft};
 use gpui_kit::base::TextSelection;
+use multibot_proto::SessionOptions;
+use std::path::Path;
 
 impl MultibotView {
     fn switch_session_draft(&mut self, incoming: Option<String>, cx: &mut Context<Self>) {
@@ -104,6 +106,9 @@ impl MultibotView {
             "session:switch:{}",
             session.agent.label()
         ));
+        self.chat_state.draft_session = None;
+        self.chat_state.draft_upload_task = None;
+        self.chat_state.draft_options = SessionOptions::default();
         self.switch_session_draft(
             Some(canonical_session_key(&host, session.agent, &session.id)),
             cx,
@@ -225,6 +230,90 @@ impl MultibotView {
             }
         }
         cx.notify();
+    }
+
+    pub(crate) fn open_blank_draft_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_state.draft_session.is_some() {
+            self.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        let agent = self
+            .selection
+            .selected_session
+            .as_ref()
+            .filter(|s| s.agent != AgentKind::Shell)
+            .map(|s| s.agent)
+            .unwrap_or(
+                self.chat_state
+                    .last_draft_agent
+                    .unwrap_or(AgentKind::Antigravity),
+            );
+        let cwd = self
+            .selection
+            .selected_session
+            .as_ref()
+            .and_then(|s| s.cwd.clone())
+            .filter(|cwd| !cwd.trim().is_empty() && cwd != ".");
+        let host = self.active_session_host().to_string();
+        let return_session = self.selection.selected_session.clone();
+        self.clear_active_session_view(cx);
+        self.chat_state.pending_draft_content = None;
+        self.selection.selected_session_host = Some(host.clone());
+        self.set_main_surface(MainSurface::Chat);
+        self.chat_state.draft_options = SessionOptions::default();
+        self.chat_state.draft_session = Some(DraftSession {
+            agent,
+            cwd,
+            host,
+            return_session,
+            open_picker: None,
+        });
+        self.inputs.prompt_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn draft_project_directories(&self, host: &str) -> Vec<String> {
+        let inputs = self.session_inputs();
+        let mut directories = self.sidebar_state.workspace_store.workspace_directories(
+            multibot_core::workspaces::ALL_WORKSPACES_ID,
+            host,
+            &inputs,
+        );
+        directories.retain(|cwd| cwd != ".");
+        directories.sort_by_key(|cwd| {
+            std::cmp::Reverse(
+                inputs
+                    .iter()
+                    .filter(|input| input.host == host && input.summary.cwd.as_ref() == Some(cwd))
+                    .map(|input| input.summary.updated_at_ms)
+                    .max()
+                    .unwrap_or_default(),
+            )
+        });
+        directories
+    }
+
+    pub(crate) fn resolve_draft_cwd(&self, draft: &DraftSession) -> String {
+        if let Some(cwd) = &draft.cwd {
+            return cwd.clone();
+        }
+        let directories = self.draft_project_directories(&draft.host);
+        let parents: Vec<_> = directories
+            .iter()
+            .filter_map(|cwd| Path::new(cwd).parent())
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .collect();
+        if let Some(parent) = parents.first()
+            && parents.iter().all(|other| other == parent)
+        {
+            return parent.to_string_lossy().into_owned();
+        }
+        ".".into()
     }
 
     pub(crate) fn default_spawn_cwd(&self) -> String {

@@ -1,4 +1,5 @@
 use super::*;
+use multibot_proto::SessionOptions;
 
 impl MultibotView {
     /// Returns `true` when any Chat-local transient overlay is mounted and active.
@@ -159,6 +160,13 @@ impl MultibotView {
     /// that is no longer mounted or would lose focus across the surface transition.
     pub(crate) fn set_main_surface(&mut self, next: MainSurface) {
         multibot_core::crash::record_breadcrumb(&format!("surface:{next:?}"));
+        if next != MainSurface::Chat && self.chat_state.draft_session.take().is_some() {
+            self.chat_state.draft_upload_task = None;
+            self.chat_state.draft_options = SessionOptions::default();
+            self.chat_state.pending_attachments.clear();
+            self.chat_state.pending_draft_content =
+                Some(gpui_kit::component::input::InputContent::new(""));
+        }
         self.chat_state.composer_menu_open = false;
         if self.main_surface != next {
             self.chat_state.busy_timer = None;

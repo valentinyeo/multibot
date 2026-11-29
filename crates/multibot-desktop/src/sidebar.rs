@@ -290,9 +290,11 @@ impl MultibotView {
     }
 
     pub(crate) fn active_session_host(&self) -> &str {
-        self.selection
-            .selected_session_host
-            .as_deref()
+        self.chat_state
+            .draft_session
+            .as_ref()
+            .map(|draft| draft.host.as_str())
+            .or(self.selection.selected_session_host.as_deref())
             .unwrap_or_else(|| self.current_host_label())
     }
 
