@@ -339,7 +339,12 @@ impl MultibotView {
         let diff_toggle_key = key.clone();
 
         let mut card = v_flex()
+            .id(SharedString::from(format!(
+                "tool-card-{msg_idx}-{block_idx}"
+            )))
+            .test_support()
             .w_full()
+            .flex_shrink_0()
             .rounded(RADIUS_ROW)
             .bg(theme::bg_canvas())
             .border_1()

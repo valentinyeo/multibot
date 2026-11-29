@@ -1082,6 +1082,7 @@ impl MultibotView {
                     let mut workers = v_flex()
                         .id("chat-live-subworkers")
                         .test_support()
+                        .flex_shrink_0()
                         .gap_1p5()
                         .child(
                             Label::new("Active workers")
@@ -1118,6 +1119,7 @@ impl MultibotView {
                             h_flex()
                                 .id(format!("chat-subworker-{}", worker.pid))
                                 .test_support()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_2()
                                 .child(

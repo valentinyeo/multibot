@@ -1004,3 +1004,60 @@ fn live_subworkers_expand_without_tools_and_stop_idle_animation(cx: &mut TestApp
         assert_eq!(v.chat_state.busy_tick_phase, 0);
     });
 }
+
+#[gpui_kit::test]
+fn live_activity_workers_and_many_tool_cards_keep_readable_height(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "worker-tool-layout".into(),
+                subworkers: vec![multibot_proto::SubworkerInfo {
+                    pid: 101,
+                    label: "MBRU-183".into(),
+                    runtime: Some("codex".into()),
+                    model: Some("gpt-6.1-sol".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            v.history.messages = vec![ChatMessage {
+                role: MessageRole::Assistant,
+                blocks: (0..16)
+                    .map(|_| {
+                        activity_tool("read_file", "", "/repo/chat_view.rs", ToolStatus::Completed)
+                    })
+                    .collect(),
+                ..Default::default()
+            }];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("chat-live-activity", cx);
+        window.render_frame(cx);
+        assert!(window.find("chat-live-subworkers").bounds().size.height >= px(36.0));
+        assert!(window.find("chat-subworker-101").bounds().size.height >= px(24.0));
+        assert!(window.find("chat-live-activity-steps").bounds().size.height <= px(221.0));
+        let mut visible_rows = 0;
+        for block in 0..16 {
+            let id = format!("tool-row-0-{block}");
+            let card = window.find(format!("tool-card-0-{block}"));
+            assert!(
+                card.bounds().size.height >= px(24.0),
+                "{id} card: {:?}",
+                card.bounds()
+            );
+            let row = window.find(id.clone());
+            assert!(
+                row.bounds().size.height >= px(24.0),
+                "{id}: {:?}",
+                row.bounds()
+            );
+            if row.visible() {
+                visible_rows += 1;
+            }
+        }
+        assert!(visible_rows > 0);
+    })
+    .unwrap();
+}
