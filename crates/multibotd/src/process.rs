@@ -559,13 +559,29 @@ impl ProcessManager {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             let stderr = child.stderr.take();
-            let (status, stderr) = tokio::join!(child.wait(), async {
-                match stderr {
-                    Some(stderr) => stream::read_codex_stderr(stderr).await,
-                    None => None,
+            let stdout = child.stdout.take();
+            let (status, stderr, stdout) = tokio::join!(
+                child.wait(),
+                async {
+                    match stderr {
+                        Some(stderr) => stream::read_codex_stderr(stderr).await,
+                        None => None,
+                    }
+                },
+                async {
+                    match stdout {
+                        Some(stdout) => stream::read_error_output(stdout).await,
+                        None => None,
+                    }
                 }
-            });
-            mgr.report_child_failure(&session_id, pid, status, stderr);
+            );
+            let detail = match (stdout, stderr) {
+                (Some(stdout), Some(stderr)) => {
+                    Some(format!("{stdout}\n{stderr}").chars().take(4095).collect())
+                }
+                (stdout, stderr) => stdout.or(stderr),
+            };
+            mgr.report_child_failure(&session_id, pid, status, detail);
             mgr.on_process_exit(&session_id, pid);
         });
         Ok(())

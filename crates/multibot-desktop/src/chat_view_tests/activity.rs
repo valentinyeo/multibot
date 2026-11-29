@@ -947,3 +947,49 @@ fn pending_delivery_followup_waits_without_hiding_confirmed_activity(cx: &mut Te
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn activity_failure_after_acceptance_preserves_credit_error(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "credit-error".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session.clone());
+            let host = v.active_session_host().to_string();
+            let key = v.session_key_for(&session);
+            v.begin_awaiting_reply(&key, &host, &session, "prompt", "Hello", &[]);
+            v.selection.last_dispatched_prompt = Some(("prompt".into(), "Hello".into()));
+            v.handle_daemon_server_event(
+                multibot_proto::ServerEvent::SendAccepted {
+                    session_id: session.id.clone(),
+                    queue_id: None,
+                    client_request_id: None,
+                    detail: String::new(),
+                },
+                cx,
+            );
+            assert!(v.selection.last_dispatched_prompt.is_none());
+            let detail = "Agent exited with exit status: 1: Credit balance is too low";
+            v.handle_daemon_server_event(
+                multibot_proto::ServerEvent::PromptStatus {
+                    session_id: session.id,
+                    message_id: String::new(),
+                    status: "failed".into(),
+                    detail: detail.into(),
+                },
+                cx,
+            );
+            assert_eq!(
+                v.chat_state.turn_notices.get(&key).map(String::as_str),
+                Some(detail)
+            );
+            assert_eq!(v.notice.as_deref(), Some(detail));
+        });
+    })
+    .unwrap();
+}

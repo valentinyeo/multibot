@@ -45,6 +45,9 @@ pub(super) async fn read_harness_output(
             let raw = String::from_utf8_lossy(&line);
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&strip_base64_cow(&raw)) {
                 let kind = value.get("type").and_then(serde_json::Value::as_str);
+                if !turn_failed && let Some(error) = output_error(&value) {
+                    summary.last_error = Some(error);
+                }
                 if agent == AgentKind::Codex {
                     if let Some(native) = value.get("thread_id").and_then(serde_json::Value::as_str)
                     {
@@ -101,12 +104,73 @@ pub(super) async fn read_harness_output(
     summary
 }
 
-pub(super) async fn read_codex_stderr(mut stderr: tokio::process::ChildStderr) -> Option<String> {
+pub(super) async fn read_bounded_line(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> bool {
+    line.clear();
+    let mut consumed = false;
+    loop {
+        let Ok(bytes) = reader.fill_buf().await else {
+            return consumed;
+        };
+        if bytes.is_empty() {
+            return consumed;
+        }
+        let count = bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(bytes.len(), |i| i + 1);
+        let complete = bytes[count - 1] == b'\n';
+        // Transcript events can be large; error details are capped separately.
+        let remaining = crate::providers::MAX_HISTORY_LINE_BYTES.saturating_sub(line.len());
+        line.extend_from_slice(&bytes[..count.min(remaining)]);
+        reader.consume(count);
+        consumed = true;
+        if complete {
+            return true;
+        }
+    }
+}
+
+pub(super) fn output_error(value: &serde_json::Value) -> Option<String> {
+    let kind = value
+        .get("type")
+        .or_else(|| value.get("event"))
+        .and_then(|v| v.as_str());
+    let message = value
+        .pointer("/message/errorMessage")
+        .or_else(|| value.pointer("/result/error/message"))
+        .or_else(|| value.pointer("/result/error").filter(|v| v.is_string()))
+        .or_else(|| value.pointer("/error/message"))
+        .or_else(|| value.get("error").filter(|v| v.is_string()))
+        .or_else(|| {
+            if value.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+                value.get("result")
+            } else if matches!(kind, Some("error" | "turn.failed")) {
+                value.get("message")
+            } else {
+                None
+            }
+        });
+    message
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.chars().take(2048).collect())
+}
+
+pub(super) async fn read_codex_stderr(stderr: tokio::process::ChildStderr) -> Option<String> {
+    read_error_output(stderr).await
+}
+
+pub(super) async fn read_error_output(
+    mut output: impl tokio::io::AsyncRead + Unpin,
+) -> Option<String> {
     use tokio::io::AsyncReadExt;
     const LIMIT: usize = 16 * 1024;
     let mut tail = Vec::with_capacity(LIMIT);
     let mut chunk = [0; 4096];
-    while let Ok(count) = stderr.read(&mut chunk).await {
+    while let Ok(count) = output.read(&mut chunk).await {
         if count == 0 {
             break;
         }
@@ -115,11 +179,17 @@ pub(super) async fn read_codex_stderr(mut stderr: tokio::process::ChildStderr) -
         tail.extend_from_slice(&chunk[..count]);
     }
     let text = String::from_utf8_lossy(&tail);
-    let lines = || text.lines().map(str::trim).filter(|s| !s.is_empty());
-    lines()
-        .filter(|s| !s.starts_with("Reading additional input from stdin") && !s.contains(" ERROR "))
+    for line in text.lines().rev() {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
+            && let Some(error) = output_error(&value)
+        {
+            return Some(error);
+        }
+    }
+    text.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("Reading additional input from stdin"))
         .next_back()
-        .or_else(|| lines().next_back())
         .map(|s| s.chars().take(2048).collect())
 }
 

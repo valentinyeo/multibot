@@ -421,11 +421,12 @@ impl MultibotView {
                                     String::new(),
                                 )
                             };
-                            let reason = if detail.is_empty() {
+                            let reason = if detail.trim().is_empty() {
                                 "Message delivery failed".to_string()
                             } else {
                                 detail
                             };
+                            self.notice = Some(reason.clone());
                             self.record_send_failure(msg_id, text, reason, cx);
                         }
                         "cancelled" => {

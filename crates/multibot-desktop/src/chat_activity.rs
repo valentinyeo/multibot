@@ -355,7 +355,7 @@ impl MultibotView {
             session_id,
             message_id,
             status,
-            ..
+            detail,
         } = event
             && matches!(status.as_str(), "failed" | "cancelled")
         {
@@ -373,7 +373,9 @@ impl MultibotView {
             for key in keys {
                 self.finish_turn_without_reply(
                     &key,
-                    if status == "failed" {
+                    if status == "failed" && !detail.trim().is_empty() {
+                        detail
+                    } else if status == "failed" {
                         "Message delivery failed"
                     } else {
                         "Stopped"

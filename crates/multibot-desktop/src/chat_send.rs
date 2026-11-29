@@ -42,7 +42,7 @@ impl MultibotView {
             self.outbox.chat_outbox = shared.outbox.clone();
         }
         for key in keys {
-            self.finish_turn_without_reply(&key, "Message delivery failed");
+            self.finish_turn_without_reply(&key, &reason);
         }
         self.history.pending_sent_messages.retain(|_, pending| {
             pending.retain(|sent| sent.message.id != msg_id);

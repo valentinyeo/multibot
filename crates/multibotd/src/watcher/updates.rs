@@ -301,6 +301,7 @@ pub(super) fn desired_provider_watch_roots(home: &Path) -> Vec<(PathBuf, AgentKi
         }
     }
     candidates.push((base_home.join(".codex").join("sessions"), AgentKind::Codex));
+    candidates.push((base_home.join(".multibot/codex"), AgentKind::Codex));
     candidates.extend(
         crate::providers::pi::pi_discovery_roots(&base_home)
             .into_iter()

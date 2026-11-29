@@ -34,6 +34,7 @@ pub fn codex_discovery_roots(home: &Path) -> Vec<PathBuf> {
         }
     }
     candidates.push(home.join(".codex").join("sessions"));
+    candidates.push(home.join(".multibot/codex"));
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();

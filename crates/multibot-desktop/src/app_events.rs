@@ -275,15 +275,7 @@ impl MultibotView {
                         .is_some_and(|s| s.id == session_id)
                 {
                     match status.as_str() {
-                        "failed"
-                            if self.selection.last_dispatched_prompt.is_some()
-                                || (!message_id.is_empty()
-                                    && self
-                                        .history
-                                        .messages
-                                        .iter()
-                                        .any(|m| m.id == message_id)) =>
-                        {
+                        "failed" => {
                             let (msg_id, text) = if !message_id.is_empty() {
                                 let matched_text = self
                                     .selection
@@ -315,11 +307,12 @@ impl MultibotView {
                                     String::new(),
                                 ))
                             };
-                            let reason = if detail.is_empty() {
+                            let reason = if detail.trim().is_empty() {
                                 "Message delivery failed".to_string()
                             } else {
                                 detail
                             };
+                            self.notice = Some(reason.clone());
                             self.record_send_failure(msg_id, text, reason, cx);
                             changed = true;
                         }

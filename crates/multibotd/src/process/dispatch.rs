@@ -25,14 +25,22 @@ impl ProcessManager {
         match agent {
             AgentKind::Shell => Err(anyhow!("Use the embedded terminal for shell input")),
             AgentKind::Claude => {
-                let args = build_claude_args(session_id, text, is_new_session, options)?;
+                let source_path = self.resolve_session_source_path(session_id, agent, cwd);
+                let has_transcript =
+                    source_path.is_file() && source_path.metadata().is_ok_and(|m| m.len() > 0);
+                let args = build_claude_args(
+                    session_id,
+                    text,
+                    is_new_session || !has_transcript,
+                    options,
+                )?;
                 let mut cmd = Command::new(&bin_path);
                 cmd.kill_on_drop(true);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
                     .env("MULTIBOT_BIN", self.multibot_bin());
                 cmd.args(&args)
                     .stdin(Stdio::null())
-                    .stdout(Stdio::null())
+                    .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
                 if let Some(dir) = cwd
                     && !dir.trim().is_empty()
@@ -59,7 +67,11 @@ impl ProcessManager {
                 let native_id = metadata
                     .get(session_id)
                     .and_then(|m| m.native_session_id.as_deref());
-                let effective_is_new = is_new_session || (owned && native_id.is_none());
+                let has_transcript =
+                    source_path.is_file() && source_path.metadata().is_ok_and(|m| m.len() > 0);
+                let effective_is_new = is_new_session
+                    || (owned && native_id.is_none())
+                    || (!owned && native_id.is_none() && !has_transcript);
                 let mut args = build_codex_args(
                     native_id.unwrap_or(session_id),
                     text,
@@ -75,7 +87,7 @@ impl ProcessManager {
                     .env("MULTIBOT_BIN", self.multibot_bin());
                 cmd.args(&args)
                     .stdin(Stdio::null())
-                    .stdout(if owned { Stdio::piped() } else { Stdio::null() })
+                    .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
                 if let Some(dir) = cwd
                     && !dir.trim().is_empty()
@@ -143,6 +155,7 @@ impl ProcessManager {
                         {
                             let detail = summary
                                 .last_error
+                                .clone()
                                 .or(stderr_error.clone())
                                 .unwrap_or_else(|| {
                                     let code = match &status {
@@ -158,7 +171,12 @@ impl ProcessManager {
                                 &json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "id":format!("codex-err-{pid}"), "content":[{"type":"output_text", "text":format!("Codex error: {detail}")}]}}),
                             );
                         }
-                        mgr.report_child_failure(&sid, pid, status, stderr_error);
+                        mgr.report_child_failure(
+                            &sid,
+                            pid,
+                            status,
+                            summary.last_error.or(stderr_error),
+                        );
                         mgr.on_process_exit(&sid, pid);
                     });
                     return Ok(format!("dispatched codex (pid {pid})"));
@@ -199,11 +217,7 @@ impl ProcessManager {
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
                     .env("MULTIBOT_BIN", self.multibot_bin());
                 cmd.args(&args).stdin(Stdio::null()).stderr(Stdio::piped());
-                if agent == AgentKind::Cursor {
-                    cmd.stdout(Stdio::piped());
-                } else {
-                    cmd.stdout(Stdio::null());
-                }
+                cmd.stdout(Stdio::piped());
                 if let Some(dir) = cwd.filter(|dir| !dir.trim().is_empty()) {
                     cmd.current_dir(dir);
                 }
@@ -301,7 +315,7 @@ impl ProcessManager {
                 cmd.args(&args)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
+                    .stderr(Stdio::piped());
                 if let Some(dir) = cwd
                     && !dir.trim().is_empty()
                 {
@@ -348,6 +362,7 @@ impl ProcessManager {
                     self.record_resumed_agy_session(conv_id, cwd, &history_path);
                 }
 
+                let stderr = child.stderr.take().expect("piped Antigravity stderr");
                 let child = self.promote_child(
                     session_id,
                     token,
@@ -367,10 +382,15 @@ impl ProcessManager {
                 let sid_stdin = session_id.to_string();
                 tokio::spawn(async move {
                     let mut writer = stdin;
+                    let mut delivered = false;
                     while let Some(line) = stdin_rx.recv().await {
                         if writer.write_all(line.as_bytes()).await.is_err()
                             || writer.flush().await.is_err()
                         {
+                            // Startup failures are reported by the reaper with CLI output.
+                            if !delivered {
+                                break;
+                            }
                             let removed = {
                                 let mut state =
                                     mgr_stdin.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -398,23 +418,31 @@ impl ProcessManager {
                             }
                             break;
                         }
+                        delivered = true;
                     }
                 });
                 // Spawn stdout stream-json reader writing to `history_path`.
                 let mgr_stdout = Arc::clone(self);
                 let sid_stdout = session_id.to_string();
                 let hp_stdout = history_path.clone();
-                tokio::spawn(async move {
+                let stdout_task = tokio::spawn(async move {
+                    let mut last_error = None;
                     let mut acc = AgyStreamAccumulator::new();
-                    let mut lines = BufReader::new(stdout).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let trimmed = line.trim();
+                    let mut reader = BufReader::new(stdout);
+                    let mut line = Vec::new();
+                    while stream::read_bounded_line(&mut reader, &mut line).await {
+                        let raw = String::from_utf8_lossy(&line);
+                        let trimmed = raw.trim();
                         if trimmed.is_empty() {
                             continue;
                         }
                         let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                            last_error = Some(trimmed.chars().take(2048).collect());
                             continue;
                         };
+                        if let Some(error) = stream::output_error(&val) {
+                            last_error = Some(error);
+                        }
                         let outputs = acc.feed_value(&val, Some(now_ms()), None);
                         for out in outputs {
                             let turn_ended = apply_agy_stream_output(
@@ -448,6 +476,7 @@ impl ProcessManager {
                             }
                         }
                     }
+                    last_error
                 });
 
                 // Spawn child reaper to prevent zombies & drain any remaining queue on exit
@@ -455,7 +484,14 @@ impl ProcessManager {
                 let sid_reaper = session_id.to_string();
                 tokio::spawn(async move {
                     let mut child = child;
-                    let _ = child.wait().await;
+                    let (status, stderr, stdout) =
+                        tokio::join!(child.wait(), stream::read_codex_stderr(stderr), stdout_task);
+                    mgr_reaper.report_child_failure(
+                        &sid_reaper,
+                        pid,
+                        status,
+                        stdout.ok().flatten().or(stderr),
+                    );
                     mgr_reaper.on_process_exit(&sid_reaper, pid);
                 });
 

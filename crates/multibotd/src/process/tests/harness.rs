@@ -451,7 +451,7 @@ async fn owned_codex_failures_are_visible_and_replies_are_not_duplicated() {
             Some("Quota exhausted"),
         ),
         (
-            "printf '%s\\n' 'Not inside a trusted directory' 'Reading additional input from stdin...' '2026-01-01 ERROR noisy trace' >&2; exit 1",
+            "printf '%s\\n' 'Not inside a trusted directory' 'Reading additional input from stdin...' >&2; exit 1",
             Some("Not inside a trusted directory"),
         ),
         (
@@ -751,4 +751,263 @@ async fn archived_sessions_reject_send_and_steer_for_every_harness() {
         drop(state);
         fs::remove_dir_all(home).unwrap();
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn blank_chats_start_then_resume_existing_transcripts() {
+    use std::os::unix::fs::PermissionsExt;
+    for agent in [AgentKind::Claude, AgentKind::Codex] {
+        let home = temp_home("blank-first-turn");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.spawn_session(agent, home.to_string_lossy().into(), None, None, None)
+            .await;
+        let ServerEvent::SessionSpawned { session } = rx.try_recv().unwrap() else {
+            panic!("missing session")
+        };
+        let sink = PathBuf::from(&session.source_path);
+        if agent == AgentKind::Codex {
+            assert_eq!(
+                sink,
+                home.join(".multibot/codex")
+                    .join(format!("{}.jsonl", session.id))
+            );
+        }
+        for turn in 1..=2 {
+            let args_path = home.join(format!("args-{turn}"));
+            let script = home.join("agent");
+            fs::write(&script, format!(r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+printf '%s\n' '{{"type":"thread.started","thread_id":"native-thread"}}' '{{"type":"item.completed","item":{{"type":"agent_message","id":"reply-{turn}","text":"Visible reply"}}}}'
+"#, args_path.display())).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            mgr.set_test_bin_override(Some(script));
+            mgr.send_prompt(
+                &session.id,
+                agent,
+                session.cwd.as_deref(),
+                &format!("prompt-{turn}"),
+                None,
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = rx.recv().await {
+                    assert!(!matches!(&event, ServerEvent::PromptStatus { status, .. } if status == "failed"), "{event:?}");
+                    if matches!(event, ServerEvent::HistoryAppend { working: Some(false), .. }) { break; }
+                }
+            }).await.unwrap();
+            let args = fs::read_to_string(args_path).unwrap();
+            if agent == AgentKind::Claude {
+                assert!(
+                    args.contains(if turn == 1 {
+                        "--session-id\n"
+                    } else {
+                        "--resume\n"
+                    }),
+                    "{args}"
+                );
+                if turn == 1 {
+                    assert!(!args.contains("--resume"));
+                    fs::create_dir_all(sink.parent().unwrap()).unwrap();
+                    fs::write(&sink, "{\"type\":\"user\"}\n").unwrap();
+                }
+            } else {
+                assert!(args.starts_with("exec\n--json\n"), "{args}");
+                assert_eq!(
+                    args.contains("resume\nnative-thread\n"),
+                    turn == 2,
+                    "{args}"
+                );
+                assert_eq!(
+                    MetadataStore::load(&home)
+                        .get(&session.id)
+                        .unwrap()
+                        .native_session_id
+                        .as_deref(),
+                    Some("native-thread")
+                );
+                let page = read_history_page(agent, &sink, None, None, None, None).unwrap();
+                assert!(
+                    page.messages
+                        .iter()
+                        .any(|m| m.text == format!("prompt-{turn}"))
+                );
+                assert!(page.messages.iter().any(|m| m.text == "Visible reply"));
+                assert_eq!(
+                    fs::read_to_string(&sink)
+                        .unwrap()
+                        .matches("session_meta")
+                        .count(),
+                    1
+                );
+                assert!(!home.join(".codex").exists());
+                use crate::providers::{AgentProvider, codex::CodexProvider};
+                assert!(
+                    CodexProvider
+                        .discover_paths(&home, 50, &|_, _| true)
+                        .iter()
+                        .any(|(p, _)| p == &sink)
+                );
+            }
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn all_harness_failures_preserve_real_bounded_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    for agent in [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Antigravity,
+        AgentKind::Pi,
+    ] {
+        for stdout_error in [false, true] {
+            let home = temp_home("harness-failure");
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mgr = ProcessManager::new(home.clone(), tx);
+            let script = home.join("agent");
+            let error = if stdout_error {
+                "printf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"result\":\"Credit balance is too low\"}'"
+            } else {
+                "head -c 100000 /dev/zero | tr '\\000' X >&2; printf '\\nCLI ERROR Authentication failed\\n' >&2"
+            };
+            fs::write(&script, format!("#!/bin/sh\n{error}\nexit 1\n")).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            mgr.set_test_bin_override(Some(script));
+            mgr.spawn_session(
+                agent,
+                home.to_string_lossy().into(),
+                None,
+                Some("hello".into()),
+                None,
+            )
+            .await;
+            let detail = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = rx.recv().await {
+                    if let ServerEvent::PromptStatus { status, detail, .. } = event
+                        && status == "failed"
+                    {
+                        return detail;
+                    }
+                }
+                panic!("no failure event")
+            })
+            .await
+            .unwrap();
+            assert!(
+                detail.contains(if stdout_error {
+                    "Credit balance is too low"
+                } else {
+                    "CLI ERROR Authentication failed"
+                }),
+                "{agent:?}: {detail}"
+            );
+            assert!(detail.len() <= 16 * 1024);
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_codex_only_resumes_when_a_transcript_or_native_id_exists() {
+    use std::os::unix::fs::PermissionsExt;
+    for (transcript, native_id, resume) in [
+        (None, None, false),
+        (Some(""), None, false),
+        (Some("existing transcript\n"), None, true),
+        (None, Some("native-id"), true),
+    ] {
+        let home = temp_home("native-codex-first-turn");
+        let sink = home.join(".codex/sessions/existing.jsonl");
+        if let Some(text) = transcript {
+            fs::create_dir_all(sink.parent().unwrap()).unwrap();
+            fs::write(&sink, text).unwrap();
+        }
+        MetadataStore::update(&home, |meta| {
+            meta.sessions.insert(
+                "existing".into(),
+                SessionMetaEntry {
+                    agent: Some(AgentKind::Codex),
+                    source_path: Some(sink.to_string_lossy().into()),
+                    native_session_id: native_id.map(str::to_string),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        let script = home.join("agent");
+        let args = home.join("args");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", args.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.set_test_bin_override(Some(script));
+        mgr.send_prompt(
+            "existing",
+            AgentKind::Codex,
+            Some(home.to_str().unwrap()),
+            "hello",
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                if matches!(
+                    event,
+                    ServerEvent::HistoryAppend {
+                        working: Some(false),
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let args = fs::read_to_string(args).unwrap();
+        assert_eq!(args.contains("resume\n"), resume, "{args}");
+        if let Some(id) = native_id {
+            assert!(args.contains(id));
+        }
+        assert_eq!(fs::read_to_string(&sink).ok().as_deref(), transcript);
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn codex_spawn_failure_rolls_back_managed_history_and_metadata() {
+    let home = temp_home("codex-rollback");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(home.join("missing-binary")));
+    mgr.spawn_session(
+        AgentKind::Codex,
+        home.to_string_lossy().into(),
+        None,
+        Some("hello".into()),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(rx.recv().await, Some(ServerEvent::Error { code, .. }) if code == "spawn_failed")
+    );
+    assert!(MetadataStore::load(&home).sessions.is_empty());
+    assert_eq!(
+        fs::read_dir(home.join(".multibot/codex")).unwrap().count(),
+        0
+    );
+    assert!(!home.join(".codex").exists());
+    fs::remove_dir_all(home).unwrap();
 }

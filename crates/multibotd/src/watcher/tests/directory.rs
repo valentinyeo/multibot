@@ -180,3 +180,45 @@ async fn watch_directory_catches_late_created_multibot_history_root() {
     wm.unwatch_directory();
     let _ = fs::remove_dir_all(&home);
 }
+
+#[tokio::test]
+async fn watch_directory_discovers_managed_codex_replies() {
+    let home = temp_home("managed-codex");
+    let dir = home.join(".multibot/codex");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("managed.jsonl");
+    fs::write(
+        &path,
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"managed\",\"cwd\":\"/repo\"}}\n",
+    )
+    .unwrap();
+    crate::providers::MetadataStore::update(&home, |meta| {
+        meta.sessions.insert(
+            "managed".into(),
+            crate::providers::SessionMetaEntry {
+                agent: Some(AgentKind::Codex),
+                source_path: Some(path.to_string_lossy().into()),
+                ..Default::default()
+            },
+        );
+    })
+    .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::new(home.clone(), tx, pm);
+    wm.watch_directory();
+    use std::io::Write;
+    writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap(), "{}", serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Managed reply"}]}})).unwrap();
+    let event = recv_matching(
+        &mut rx,
+        Duration::from_secs(3),
+        |event| matches!(event, ServerEvent::SessionUpdated { session } if session.id == "managed"),
+    )
+    .await
+    .expect("managed Codex directory update");
+    assert!(
+        matches!(event, ServerEvent::SessionUpdated { session } if session.agent == AgentKind::Codex)
+    );
+    wm.unwatch_directory();
+    fs::remove_dir_all(home).unwrap();
+}

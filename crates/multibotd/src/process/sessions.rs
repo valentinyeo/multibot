@@ -197,13 +197,19 @@ impl ProcessManager {
             }
         }
 
-        let source_path = self.resolve_session_source_path(&session_id, agent, Some(&cwd));
+        let source_path = if agent == AgentKind::Codex {
+            self.home
+                .join(".multibot/codex")
+                .join(format!("{session_id}.jsonl"))
+        } else {
+            self.resolve_session_source_path(&session_id, agent, Some(&cwd))
+        };
         let ts = now_ms();
 
         let mut created_history_file = false;
         if matches!(
             agent,
-            AgentKind::Antigravity | AgentKind::Pi | AgentKind::Cursor
+            AgentKind::Antigravity | AgentKind::Pi | AgentKind::Cursor | AgentKind::Codex
         ) {
             let existed_before = source_path.exists();
             if let Err(err) = append_history_record(
@@ -211,6 +217,8 @@ impl ProcessManager {
                 &if agent == AgentKind::Pi {
                     json!({"type":"session", "version":3, "id":session_id, "cwd":cwd,
                         "timestamp":chrono::Utc::now().to_rfc3339()})
+                } else if agent == AgentKind::Codex {
+                    json!({"type":"session_meta", "payload":{"id":session_id, "cwd":cwd}})
                 } else {
                     json!({
                         "type": "multibot_meta",

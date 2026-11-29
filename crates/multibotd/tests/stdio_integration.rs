@@ -2661,3 +2661,107 @@ async fn unarchive_immediately_before_send_accepts_every_harness() {
         fs::remove_dir_all(home).unwrap();
     }
 }
+
+#[tokio::test]
+async fn newly_spawned_codex_chat_streams_resumes_and_is_discovered() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("new-codex");
+    let bins = home.join(".local/bin");
+    fs::create_dir_all(&bins).unwrap();
+    let agent = bins.join("codex");
+    fs::write(&agent, r#"#!/bin/sh
+printf '%s\n' "$@" >> "$HOME/arguments"
+printf '%s\n' '{"type":"thread.started","thread_id":"native-codex-thread"}' '{"type":"item.completed","item":{"type":"agent_message","id":"reply","text":"Codex reply"}}'
+"#).unwrap();
+    fs::set_permissions(agent, fs::Permissions::from_mode(0o700)).unwrap();
+    let native = home.join(".codex/sessions/existing.jsonl");
+    fs::create_dir_all(native.parent().unwrap()).unwrap();
+    fs::write(&native, "native transcript stays untouched\n").unwrap();
+    let mut daemon = FeatureDaemon::start(&home).await;
+    daemon
+        .send(ClientRequest::SpawnSession {
+            agent: AgentKind::Codex,
+            cwd: home.to_string_lossy().into(),
+            title: Some("New Codex".into()),
+            initial_prompt: Some("First prompt".into()),
+            options: None,
+        })
+        .await;
+    let session = loop {
+        if let ServerEvent::SessionSpawned { session } = daemon.next().await {
+            break session;
+        }
+    };
+    let sink = home
+        .join(".multibot/codex")
+        .join(format!("{}.jsonl", session.id));
+    assert_eq!(session.source_path, sink.to_string_lossy());
+    for turn in 1..=2 {
+        loop {
+            if matches!(
+                daemon.next().await,
+                ServerEvent::HistoryAppend {
+                    working: Some(false),
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        let transcript = fs::read_to_string(&sink).unwrap();
+        assert!(transcript.contains("First prompt"));
+        assert!(transcript.contains("Codex reply"));
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(home.join(".multibot/metadata.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            metadata["sessions"][&session.id]["native_session_id"],
+            "native-codex-thread"
+        );
+        if turn == 1 {
+            assert!(
+                fs::read_to_string(home.join("arguments"))
+                    .unwrap()
+                    .starts_with("exec\n--json\n")
+            );
+            daemon
+                .send(ClientRequest::SendPrompt {
+                    session_id: session.id.clone(),
+                    agent: AgentKind::Codex,
+                    cwd: session.cwd.clone(),
+                    text: "Follow-up".into(),
+                    options: None,
+                    client_request_id: None,
+                })
+                .await;
+        }
+    }
+    assert!(
+        fs::read_to_string(home.join("arguments"))
+            .unwrap()
+            .contains("exec\n--json\nresume\nnative-codex-thread\n")
+    );
+    daemon
+        .send(ClientRequest::ListSessions {
+            limit: Some(50),
+            include_archived: None,
+        })
+        .await;
+    let sessions = loop {
+        if let ServerEvent::Sessions { sessions } = daemon.next().await {
+            break sessions;
+        }
+    };
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s.id == session.id && s.source_path == session.source_path)
+    );
+    assert_eq!(
+        fs::read_to_string(&native).unwrap(),
+        "native transcript stays untouched\n"
+    );
+    assert_eq!(fs::read_dir(native.parent().unwrap()).unwrap().count(), 1);
+    daemon.stop().await;
+    fs::remove_dir_all(home).unwrap();
+}
