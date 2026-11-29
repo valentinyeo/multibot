@@ -426,6 +426,71 @@ fn header_title_pill_centers_title_without_agent_glyph(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn header_action_buttons_paint_matching_pill_outlines(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "header-outlines".into(),
+                title: "Header outlines".into(),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let assert_pill = |window: &gpui_kit::Window, id: &'static str, background| {
+            let bounds = window.find(id).bounds().scale(window.scale_factor());
+            let border_width = px(1.0).scale(window.scale_factor());
+            let quads = window.painted_quads();
+            let has_fill = quads.iter().any(|q| {
+                q.bounds == bounds && q.background == gpui_kit::Background::from(background)
+            });
+            let has_outline = quads.iter().any(|q| {
+                q.bounds == bounds
+                    && q.border_color == theme::border_subtle()
+                    && q.border_widths.top == border_width
+                    && q.border_widths.right == border_width
+                    && q.border_widths.bottom == border_width
+                    && q.border_widths.left == border_width
+            });
+            assert!(has_fill, "{id} must paint the pill fill");
+            assert!(has_outline, "{id} must paint the 1px outline");
+        };
+        for id in ["header-title-pill", "toggle-inbox", "chat-menu"] {
+            assert_pill(window, id, theme::bg_surface());
+        }
+        for id in ["toggle-inbox", "chat-menu"] {
+            window.hover(id, cx);
+            window.render_frame(cx);
+            assert_pill(window, id, theme::bg_hover());
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: window.find(id).bounds().center(),
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_pill(window, id, theme::bg_active_row());
+            // Release outside the button so its click handler does not run.
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: gpui_kit::point(px(0.0), px(0.0)),
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn empty_chat_has_uniform_floating_chrome_without_welcome_or_inbox_dot(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);
     cx.update_window(handle, |_, window, cx| {
