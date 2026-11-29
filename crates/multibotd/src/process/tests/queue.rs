@@ -72,6 +72,10 @@ async fn agy_stale_stdin_fallback_does_not_duplicate_user_history_row() {
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.set_test_bin_override(Some(PathBuf::from("/bin/true")));
 
+    let options = SessionOptions {
+        model: Some("retained-model".into()),
+        ..Default::default()
+    };
     // Insert stale ActiveProcess whose stdin_rx is already dropped
     let (stale_tx, stale_rx) = mpsc::unbounded_channel::<String>();
     drop(stale_rx);
@@ -79,15 +83,15 @@ async fn agy_stale_stdin_fallback_does_not_duplicate_user_history_row() {
         let mut guard = mgr.state.lock().unwrap();
         guard.active.insert(
             sid.to_string(),
-            ActiveProcess {
-                options: SessionOptions::default(),
+            ActiveSlot::Running(ActiveProcess {
+                options: options.clone(),
                 pid: 999_999,
                 cwd: None,
                 source_path: hp.clone(),
                 stdin_tx: Some(stale_tx),
                 busy: false,
                 interrupted: false,
-            },
+            }),
         );
     }
 
@@ -95,6 +99,13 @@ async fn agy_stale_stdin_fallback_does_not_duplicate_user_history_row() {
         .await
         .unwrap();
 
+    assert_eq!(
+        mgr.state.lock().unwrap().active[sid]
+            .running()
+            .unwrap()
+            .options,
+        options
+    );
     let page = read_history_page(AgentKind::Antigravity, &hp, None, None, None, None).unwrap();
     assert_eq!(
         page.messages.len(),
@@ -177,7 +188,7 @@ async fn send_prompt_queues_behind_busy_chat_and_enforces_queue_limit() {
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.state.lock().unwrap().active.insert(
         "busy".into(),
-        ActiveProcess {
+        ActiveSlot::Running(ActiveProcess {
             options: SessionOptions::default(),
             pid: 12345,
             cwd: None,
@@ -185,7 +196,7 @@ async fn send_prompt_queues_behind_busy_chat_and_enforces_queue_limit() {
             stdin_tx: None,
             busy: true,
             interrupted: false,
-        },
+        }),
     );
     for _ in 0..MAX_QUEUED_PROMPTS_PER_SESSION {
         assert_eq!(
@@ -209,7 +220,13 @@ async fn send_prompt_queues_behind_busy_chat_and_enforces_queue_limit() {
             .to_string()
             .contains("queue full")
     );
-    assert_eq!(mgr.state.lock().unwrap().active["busy"].pid, 12345);
+    assert_eq!(
+        mgr.state.lock().unwrap().active["busy"]
+            .running()
+            .unwrap()
+            .pid,
+        12345
+    );
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -221,7 +238,7 @@ async fn send_and_steer_bypass_queue_on_busy_live_agy() {
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.state.lock().unwrap().active.insert(
         "s1".into(),
-        ActiveProcess {
+        ActiveSlot::Running(ActiveProcess {
             options: SessionOptions::default(),
             pid: 999_998,
             cwd: None,
@@ -229,7 +246,7 @@ async fn send_and_steer_bypass_queue_on_busy_live_agy() {
             stdin_tx: Some(stdin_tx),
             busy: true,
             interrupted: false,
-        },
+        }),
     );
     mgr.send_prompt("s1", AgentKind::Antigravity, None, "send while busy", None)
         .await
@@ -271,7 +288,7 @@ async fn steer_session_on_busy_claude_still_queues() {
         let mut guard = mgr.state.lock().unwrap();
         guard.active.insert(
             "s1".into(),
-            ActiveProcess {
+            ActiveSlot::Running(ActiveProcess {
                 options: SessionOptions::default(),
                 pid: 999_998,
                 cwd: None,
@@ -279,7 +296,7 @@ async fn steer_session_on_busy_claude_still_queues() {
                 stdin_tx: None,
                 busy: true,
                 interrupted: false,
-            },
+            }),
         );
     }
     mgr.steer_session("s1".into(), AgentKind::Claude, None, "later".into(), None)
@@ -313,7 +330,10 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
     mgr.send_prompt("broken", AgentKind::Antigravity, None, "first", None)
         .await
         .unwrap();
-    let pid = mgr.state.lock().unwrap().active["broken"].pid;
+    let pid = mgr.state.lock().unwrap().active["broken"]
+        .running()
+        .unwrap()
+        .pid;
     // Wait until the child has closed the pipe, without relying on process scheduling.
     tokio::time::timeout(Duration::from_secs(5), async {
         while !ready.exists() {
@@ -322,6 +342,20 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
     })
     .await
     .unwrap();
+    mgr.state
+        .lock()
+        .unwrap()
+        .queues
+        .entry("broken".into())
+        .or_default()
+        .push_back(QueuedPrompt {
+            message_id: "after-stdin-failure".into(),
+            agent: AgentKind::Claude,
+            cwd: None,
+            text: "must drain".into(),
+            options: None,
+        });
+    mgr.set_test_bin_override(Some("/bin/true".into()));
     mgr.send_prompt(
         "broken",
         AgentKind::Antigravity,
@@ -342,7 +376,6 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
     })
     .await
     .unwrap();
-    assert!(!mgr.state.lock().unwrap().active.contains_key("broken"));
     assert!(matches!(
         rx.recv().await,
         Some(ServerEvent::HistoryAppend {
@@ -350,6 +383,21 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
             ..
         })
     ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(ServerEvent::PromptStatus {
+                message_id, status, ..
+            }) = rx.recv().await
+            {
+                assert_eq!(message_id, "after-stdin-failure");
+                assert_eq!(status, "sent");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!mgr.state.lock().unwrap().queues.contains_key("broken"));
     Command::new("kill")
         .args(["-KILL", &pid.to_string()])
         .status()
@@ -370,7 +418,7 @@ async fn cross_session_send_preserves_busy_antigravity_host_options() {
     };
     mgr.state.lock().unwrap().active.insert(
         "hosted".into(),
-        ActiveProcess {
+        ActiveSlot::Running(ActiveProcess {
             options: options.clone(),
             pid: 999_998,
             cwd: None,
@@ -378,7 +426,7 @@ async fn cross_session_send_preserves_busy_antigravity_host_options() {
             stdin_tx: Some(stdin_tx),
             busy: true,
             interrupted: false,
-        },
+        }),
     );
     mgr.send_prompt(
         "hosted",
@@ -392,8 +440,8 @@ async fn cross_session_send_preserves_busy_antigravity_host_options() {
     let frame: serde_json::Value = serde_json::from_str(&stdin_rx.try_recv().unwrap()).unwrap();
     assert_eq!(frame["message"]["content"], "Incoming message");
     let state = mgr.state.lock().unwrap();
-    assert_eq!(state.active["hosted"].pid, 999_998);
-    assert_eq!(state.active["hosted"].options, options);
+    assert_eq!(state.active["hosted"].running().unwrap().pid, 999_998);
+    assert_eq!(state.active["hosted"].running().unwrap().options, options);
     assert!(!state.queues.contains_key("hosted"));
     fs::remove_dir_all(home).unwrap();
 }

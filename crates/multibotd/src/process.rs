@@ -49,6 +49,47 @@ struct ActiveProcess {
     interrupted: bool,
 }
 
+enum ActiveSlot {
+    Starting { token: u64 },
+    Running(ActiveProcess),
+}
+
+impl ActiveSlot {
+    fn running(&self) -> Option<&ActiveProcess> {
+        match self {
+            Self::Running(p) => Some(p),
+            Self::Starting { .. } => None,
+        }
+    }
+
+    fn running_mut(&mut self) -> Option<&mut ActiveProcess> {
+        match self {
+            Self::Running(p) => Some(p),
+            Self::Starting { .. } => None,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        match self {
+            Self::Starting { .. } => true,
+            Self::Running(p) => p.busy || p.interrupted,
+        }
+    }
+}
+
+enum PreparedDispatch {
+    Launch {
+        token: u64,
+        previous: Option<ActiveProcess>,
+    },
+    Live {
+        tx: mpsc::UnboundedSender<String>,
+        path: PathBuf,
+        pid: u32,
+        cwd: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct QueuedPrompt {
     message_id: String,
@@ -60,7 +101,7 @@ struct QueuedPrompt {
 
 #[derive(Default)]
 struct ProcessState {
-    active: HashMap<String, ActiveProcess>,
+    active: HashMap<String, ActiveSlot>,
     queues: HashMap<String, VecDeque<QueuedPrompt>>,
 }
 
@@ -71,6 +112,8 @@ pub struct ProcessManager {
     seq: AtomicU64,
     #[cfg(test)]
     test_bin_override: Mutex<Option<PathBuf>>,
+    #[cfg(test)]
+    test_launch_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ProcessManager {
@@ -82,6 +125,8 @@ impl ProcessManager {
             seq: AtomicU64::new(1),
             #[cfg(test)]
             test_bin_override: Mutex::new(None),
+            #[cfg(test)]
+            test_launch_hook: Mutex::new(None),
         })
     }
 
@@ -95,6 +140,13 @@ impl ProcessManager {
 
     fn resolve_agent_binary(&self, bin_name: &str) -> PathBuf {
         #[cfg(test)]
+        {
+            let hook = self.test_launch_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        #[cfg(test)]
         if let Some(ref p) = *self
             .test_bin_override
             .lock()
@@ -107,7 +159,10 @@ impl ProcessManager {
 
     pub fn shutdown_idle_hosts(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.active.retain(|_, process| {
+        state.active.retain(|_, slot| {
+            let Some(process) = slot.running_mut() else {
+                return true;
+            };
             if !process.busy && process.stdin_tx.is_some() {
                 process.stdin_tx.take();
                 if process.pid != 0 {
@@ -134,7 +189,7 @@ impl ProcessManager {
         guard
             .active
             .iter()
-            .filter(|(_, p)| p.busy)
+            .filter(|(_, p)| p.busy())
             .map(|(k, _)| k.clone())
             .collect()
     }
@@ -144,7 +199,7 @@ impl ProcessManager {
         guard
             .active
             .iter()
-            .map(|(id, process)| (id.clone(), process.pid))
+            .filter_map(|(id, slot)| slot.running().map(|p| (id.clone(), p.pid)))
             .collect()
     }
 
@@ -170,18 +225,20 @@ impl ProcessManager {
 
     pub fn is_session_busy(&self, session_id: &str) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.active.get(session_id).is_some_and(|p| p.busy)
+        guard.active.get(session_id).is_some_and(ActiveSlot::busy)
     }
 
     /// Whether `session_id` has a live `agy` process whose stdin is still open.
     ///
     /// `busy` is about the turn, not about whether the process can take another message. A
     /// hosted `agy` keeps reading stdin after its turn ends and while background tools run.
+    #[cfg(test)]
     fn session_accepts_live_stdin(&self, session_id: &str) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .active
             .get(session_id)
+            .and_then(ActiveSlot::running)
             .is_some_and(|p| !p.interrupted && p.stdin_tx.is_some())
     }
 
@@ -200,61 +257,197 @@ impl ProcessManager {
         if text.trim().is_empty() {
             return Err(anyhow!("prompt text is empty"));
         }
-        // Cross-session messages carry no options; keep a live host's model and permissions.
-        let options = options.or_else(|| {
-            (agent == AgentKind::Antigravity)
-                .then(|| {
-                    self.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .active
-                        .get(session_id)
-                        .map(|p| p.options.clone())
-                })
-                .flatten()
-        });
-        if agent == AgentKind::Antigravity {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.active.get(session_id).is_some_and(|p| p.interrupted) {
-                state.active.remove(session_id);
-            }
-        }
-        if agent != AgentKind::Antigravity || !self.session_accepts_live_stdin(session_id) {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(interrupted) = state
-                .active
-                .get(session_id)
-                .filter(|p| p.interrupted || p.busy)
-                .map(|p| p.interrupted)
-            {
-                let queue = state.queues.entry(session_id.to_string()).or_default();
-                if queue.len() >= MAX_QUEUED_PROMPTS_PER_SESSION {
-                    return Err(anyhow!(
-                        "session prompt queue full (max {MAX_QUEUED_PROMPTS_PER_SESSION})"
-                    ));
-                }
-                let prompt = QueuedPrompt {
-                    message_id: format!("q-{}-{}", now_ms(), self.next_seq()),
-                    agent,
-                    cwd: cwd.map(String::from),
-                    text: text.to_string(),
-                    options,
-                };
-                let queue_id = prompt.message_id.clone();
-                if interrupted {
-                    queue.push_front(prompt);
-                } else {
-                    queue.push_back(prompt);
-                }
-                return Ok(("queued behind active turn".into(), Some(queue_id)));
-            }
-        }
-        let result =
-            self.dispatch_prompt_internal(session_id, agent, cwd, text, false, options.as_ref());
-        if result.is_ok() {
+        let result = self.submit_prompt(session_id, agent, cwd, text, false, options.as_ref());
+        if result.as_ref().is_ok_and(|(_, queued)| queued.is_none()) {
             self.notify_session_working(session_id, true);
         }
+        result
+    }
+
+    // Selection, queueing, and launch reservation all happen under the caller's lock.
+    fn prepare_dispatch(
+        &self,
+        state: &mut ProcessState,
+        session_id: &str,
+        agent: AgentKind,
+        options: Option<&SessionOptions>,
+    ) -> Option<PreparedDispatch> {
+        if let Some(slot) = state.active.get_mut(session_id) {
+            if let Some(p) = slot.running_mut()
+                && agent == AgentKind::Antigravity
+                && !p.interrupted
+                && let Some(tx) = &p.stdin_tx
+            {
+                if options.is_none_or(|o| o == &p.options) {
+                    p.busy = true;
+                    return Some(PreparedDispatch::Live {
+                        tx: tx.clone(),
+                        path: p.source_path.clone(),
+                        pid: p.pid,
+                        cwd: p.cwd.clone(),
+                    });
+                }
+                // An option change deliberately replaces even a busy live host.
+            } else if slot.busy() {
+                return None;
+            }
+        }
+        let token = self.next_seq();
+        let previous = state
+            .active
+            .insert(session_id.into(), ActiveSlot::Starting { token })
+            .and_then(|slot| match slot {
+                ActiveSlot::Running(p) => Some(p),
+                _ => None,
+            });
+        Some(PreparedDispatch::Launch { token, previous })
+    }
+
+    fn submit_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        agent: AgentKind,
+        cwd: Option<&str>,
+        text: &str,
+        is_new: bool,
+        options: Option<&SessionOptions>,
+    ) -> Result<(String, Option<String>)> {
+        validate_options(agent, options)?;
+        let prepared = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match self.prepare_dispatch(&mut state, session_id, agent, options) {
+                Some(prepared) => prepared,
+                None => {
+                    let interrupted = state
+                        .active
+                        .get(session_id)
+                        .and_then(ActiveSlot::running)
+                        .is_some_and(|p| p.interrupted);
+                    let queue = state.queues.entry(session_id.into()).or_default();
+                    if queue.len() >= MAX_QUEUED_PROMPTS_PER_SESSION {
+                        return Err(anyhow!(
+                            "session prompt queue full (max {MAX_QUEUED_PROMPTS_PER_SESSION})"
+                        ));
+                    }
+                    let message_id = format!("q-{}-{}", now_ms(), self.next_seq());
+                    let prompt = QueuedPrompt {
+                        message_id: message_id.clone(),
+                        agent,
+                        cwd: cwd.map(String::from),
+                        text: text.into(),
+                        options: options.cloned(),
+                    };
+                    if interrupted {
+                        queue.push_front(prompt);
+                    } else {
+                        queue.push_back(prompt);
+                    }
+                    return Ok(("queued behind active turn".into(), Some(message_id)));
+                }
+            }
+        };
+        let result = self.dispatch_prepared(
+            session_id, agent, cwd, text, is_new, options, prepared, true,
+        );
         result.map(|detail| (detail, None))
+    }
+
+    fn dispatch_prepared(
+        self: &Arc<Self>,
+        session_id: &str,
+        agent: AgentKind,
+        cwd: Option<&str>,
+        text: &str,
+        is_new: bool,
+        options: Option<&SessionOptions>,
+        prepared: PreparedDispatch,
+        drain_on_error: bool,
+    ) -> Result<String> {
+        let (token, previous) = match prepared {
+            PreparedDispatch::Launch { token, previous } => (token, previous),
+            PreparedDispatch::Live {
+                tx,
+                path,
+                pid,
+                cwd: proc_cwd,
+            } => {
+                let wire = serde_json::to_string(
+                    &json!({"event":"user", "message":{"role":"user", "content":text}}),
+                )? + "\n";
+                if tx.send(wire).is_ok() {
+                    if path.starts_with(self.home.join(".multibot"))
+                        && crate::providers::antigravity::resolve_transcript(
+                            &self.home, session_id, &path,
+                        ) == path
+                    {
+                        append_agy_user_row(
+                            &path,
+                            session_id,
+                            cwd.or(proc_cwd.as_deref()),
+                            text,
+                            self.next_seq(),
+                        )?;
+                    }
+                    return Ok(format!("dispatched agy stream-json (pid {pid})"));
+                }
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !state
+                    .active
+                    .get(session_id)
+                    .and_then(ActiveSlot::running)
+                    .is_some_and(|p| p.pid == pid)
+                {
+                    return Err(anyhow!("session stopped during launch"));
+                }
+                let token = self.next_seq();
+                let previous = state
+                    .active
+                    .insert(session_id.into(), ActiveSlot::Starting { token });
+                let previous = previous.and_then(|s| match s {
+                    ActiveSlot::Running(p) => Some(p),
+                    _ => None,
+                });
+                (token, previous)
+            }
+        };
+        let inherited_options = (agent == AgentKind::Antigravity)
+            .then(|| previous.as_ref().map(|p| p.options.clone()))
+            .flatten();
+        let options = options.or(inherited_options.as_ref());
+        let was_working = previous.as_ref().is_some_and(|p| p.busy);
+        let result = (|| {
+            if let Some(mut previous) = previous {
+                previous.stdin_tx.take();
+                if previous.pid != 0 {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-s", "TERM", &previous.pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+            self.dispatch_reserved(session_id, agent, cwd, text, is_new, options, token)
+        })();
+        if result.is_err() {
+            let removed = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(state.active.get(session_id), Some(ActiveSlot::Starting { token: current }) if *current == token)
+                {
+                    state.active.remove(session_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed && drain_on_error {
+                if was_working {
+                    self.notify_session_working(session_id, false);
+                }
+                self.drain_next_queued(session_id);
+            }
+        }
+        result
     }
 
     // An agent can finish without touching its transcript, so filesystem watches alone
@@ -270,7 +463,7 @@ impl ProcessManager {
         });
     }
 
-    fn dispatch_prompt_internal(
+    fn dispatch_reserved(
         self: &Arc<Self>,
         session_id: &str,
         agent: AgentKind,
@@ -278,6 +471,7 @@ impl ProcessManager {
         text: &str,
         is_new_session: bool,
         options: Option<&SessionOptions>,
+        token: u64,
     ) -> Result<String> {
         let handover = crate::continuity::load(&self.home, session_id)?;
         let codex_needs_thread = agent == AgentKind::Codex
@@ -306,6 +500,7 @@ impl ProcessManager {
             &enriched,
             is_new_session || first_turn,
             options.or(Some(&fallback)),
+            token,
         )?;
         if first_turn {
             crate::continuity::update(&self.home, session_id, |h| h.started = true)?;
@@ -313,29 +508,51 @@ impl ProcessManager {
         Ok(result)
     }
 
+    fn promote_child(
+        &self,
+        session_id: &str,
+        token: u64,
+        process: ActiveProcess,
+        mut child: Child,
+    ) -> Result<Child> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(state.active.get(session_id), Some(ActiveSlot::Starting { token: current }) if *current == token)
+        {
+            let _ = child.start_kill();
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            return Err(anyhow!("session stopped during launch"));
+        }
+        state
+            .active
+            .insert(session_id.into(), ActiveSlot::Running(process));
+        Ok(child)
+    }
+
     fn register_one_shot_child(
         self: &Arc<Self>,
         session_id: String,
         cwd: Option<String>,
         source_path: PathBuf,
-        mut child: Child,
-    ) {
+        child: Child,
+        token: u64,
+    ) -> Result<()> {
         let pid = child.id().unwrap_or(0);
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.active.insert(
-                session_id.clone(),
-                ActiveProcess {
-                    options: SessionOptions::default(),
-                    pid,
-                    cwd,
-                    source_path,
-                    stdin_tx: None,
-                    busy: true,
-                    interrupted: false,
-                },
-            );
-        }
+        let mut child = self.promote_child(
+            &session_id,
+            token,
+            ActiveProcess {
+                options: SessionOptions::default(),
+                pid,
+                cwd,
+                source_path,
+                stdin_tx: None,
+                busy: true,
+                interrupted: false,
+            },
+            child,
+        )?;
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             let stderr = child.stderr.take();
@@ -348,6 +565,7 @@ impl ProcessManager {
             mgr.report_child_failure(&session_id, pid, status, stderr);
             mgr.on_process_exit(&session_id, pid);
         });
+        Ok(())
     }
 
     fn report_child_failure(
@@ -366,6 +584,7 @@ impl ProcessManager {
             .unwrap_or_else(|e| e.into_inner())
             .active
             .get(session_id)
+            .and_then(ActiveSlot::running)
             .is_some_and(|p| p.pid == pid && !p.interrupted);
         if failed_active {
             let status = match status {
@@ -390,6 +609,7 @@ impl ProcessManager {
             if guard
                 .active
                 .get(session_id)
+                .and_then(ActiveSlot::running)
                 .is_some_and(|p| p.pid == exited_pid)
             {
                 guard.active.remove(session_id);
@@ -408,31 +628,34 @@ impl ProcessManager {
         loop {
             let next = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard
-                    .active
-                    .get(session_id)
-                    .is_some_and(|p| p.busy || p.interrupted)
-                {
+                if guard.active.get(session_id).is_some_and(ActiveSlot::busy) {
                     return;
                 }
                 let popped = guard.queues.get_mut(session_id).and_then(|q| q.pop_front());
                 if guard.queues.get(session_id).is_some_and(|q| q.is_empty()) {
                     guard.queues.remove(session_id);
                 }
-                popped
+                popped.map(|qp| {
+                    let prepared = self
+                        .prepare_dispatch(&mut guard, session_id, qp.agent, qp.options.as_ref())
+                        .expect("idle slot is dispatchable");
+                    (qp, prepared)
+                })
             };
 
-            let Some(qp) = next else {
+            let Some((qp, prepared)) = next else {
                 return;
             };
 
-            match self.dispatch_prompt_internal(
+            match self.dispatch_prepared(
                 session_id,
                 qp.agent,
                 qp.cwd.as_deref(),
                 &qp.text,
                 false,
                 qp.options.as_ref(),
+                prepared,
+                false,
             ) {
                 Ok(detail) => {
                     self.notify_session_working(session_id, true);
@@ -462,58 +685,63 @@ impl ProcessManager {
         event
     }
 
-    pub async fn interrupt_session(&self, session_id: String, _agent: AgentKind) -> ServerEvent {
-        let pid_opt = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.active.get_mut(&session_id).map(|p| {
-                p.interrupted = true;
-                p.stdin_tx = None;
-                p.pid
-            })
-        };
-        let Some(pid) = pid_opt else {
-            return self.emit_prompt_event(ServerEvent::SessionInterrupted {
-                session_id,
-                ok: false,
-                detail: "no active hosted process for session".to_string(),
-            });
-        };
-        if pid == 0 {
-            return self.emit_prompt_event(ServerEvent::SessionInterrupted {
-                session_id,
-                ok: false,
-                detail: "process already exited".to_string(),
-            });
-        }
-
-        let status = Command::new("kill")
-            .args(["-s", "INT", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-
-        match status {
-            Ok(s) if s.success() => self.emit_prompt_event(ServerEvent::SessionInterrupted {
-                session_id,
-                ok: true,
-                detail: format!("sent SIGINT to pid {pid}"),
-            }),
-            _ => {
-                {
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.active.get(&session_id).is_some_and(|p| p.pid == pid) {
-                        guard.active.remove(&session_id);
-                    }
+    pub async fn interrupt_session(
+        self: &Arc<Self>,
+        session_id: String,
+        _agent: AgentKind,
+    ) -> ServerEvent {
+        let (pid, cancelled_launch) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.active.get_mut(&session_id) {
+                Some(ActiveSlot::Starting { .. }) => {
+                    state.active.remove(&session_id);
+                    (None, true)
                 }
-                self.emit_prompt_event(ServerEvent::SessionInterrupted {
-                    session_id,
-                    ok: false,
-                    detail: "process already exited".to_string(),
-                })
+                Some(ActiveSlot::Running(p)) => {
+                    p.interrupted = true;
+                    p.stdin_tx = None;
+                    (Some(p.pid), false)
+                }
+                None => (None, false),
             }
+        };
+        if cancelled_launch {
+            self.notify_session_working(&session_id, false);
+            self.drain_next_queued(&session_id);
         }
+        let Some(pid) = pid else {
+            return self.emit_prompt_event(ServerEvent::SessionInterrupted {
+                session_id,
+                ok: cancelled_launch,
+                detail: if cancelled_launch {
+                    "cancelled launch"
+                } else {
+                    "no active hosted process for session"
+                }
+                .into(),
+            });
+        };
+        let delivered = pid != 0
+            && Command::new("kill")
+                .args(["-s", "INT", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+        if !delivered {
+            self.on_process_exit(&session_id, pid);
+        }
+        self.emit_prompt_event(ServerEvent::SessionInterrupted {
+            session_id,
+            ok: delivered,
+            detail: if delivered {
+                format!("sent SIGINT to pid {pid}")
+            } else {
+                "process already exited".into()
+            },
+        })
     }
 
     pub async fn steer_session(
@@ -533,98 +761,29 @@ impl ProcessManager {
             });
         }
 
+        let result = self.submit_prompt(
+            &session_id,
+            agent,
+            cwd.as_deref(),
+            &text,
+            false,
+            options.as_ref(),
+        );
         let message_id = format!("q-{}-{}", now_ms(), self.next_seq());
-        // A live `agy --input-format stream-json` process takes a new user frame at any time,
-        // even mid-turn or while a background tool runs. Queueing it behind the turn is what
-        // made Antigravity chats look stuck: the frame only left the queue when the turn ended.
-        if agent == AgentKind::Antigravity && self.session_accepts_live_stdin(&session_id) {
-            match self.dispatch_prompt_internal(
-                &session_id,
-                agent,
-                cwd.as_deref(),
-                &text,
-                false,
-                options.as_ref(),
-            ) {
-                Ok(detail) => {
-                    return self.emit_prompt_event(ServerEvent::PromptStatus {
-                        session_id,
-                        message_id,
-                        status: "sent".to_string(),
-                        detail,
-                    });
-                }
-                Err(err) => {
-                    return self.emit_prompt_event(ServerEvent::PromptStatus {
-                        session_id,
-                        message_id,
-                        status: "failed".to_string(),
-                        detail: err.to_string(),
-                    });
-                }
-            }
-        }
-
-        let enqueue_result: Option<Result<(), String>> = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.active.get(&session_id).is_some_and(|p| p.busy) {
-                let q = guard.queues.entry(session_id.clone()).or_default();
-                if q.len() >= MAX_QUEUED_PROMPTS_PER_SESSION {
-                    Some(Err(format!(
-                        "session prompt queue full (max {MAX_QUEUED_PROMPTS_PER_SESSION})"
-                    )))
-                } else {
-                    q.push_back(QueuedPrompt {
-                        message_id: message_id.clone(),
-                        agent,
-                        cwd: cwd.clone(),
-                        text: text.clone(),
-                        options: options.clone(),
-                    });
-                    Some(Ok(()))
-                }
-            } else {
-                None
-            }
+        let (message_id, status, detail) = match result {
+            Ok((detail, queued)) => (
+                queued.clone().unwrap_or(message_id),
+                if queued.is_some() { "queued" } else { "sent" },
+                detail,
+            ),
+            Err(err) => (message_id, "failed", err.to_string()),
         };
-
-        match enqueue_result {
-            Some(Ok(())) => self.emit_prompt_event(ServerEvent::PromptStatus {
-                session_id,
-                message_id,
-                status: "queued".to_string(),
-                detail: "queued behind active turn".to_string(),
-            }),
-            Some(Err(reason)) => self.emit_prompt_event(ServerEvent::PromptStatus {
-                session_id,
-                message_id,
-                status: "failed".to_string(),
-                detail: reason,
-            }),
-            None => {
-                match self.dispatch_prompt_internal(
-                    &session_id,
-                    agent,
-                    cwd.as_deref(),
-                    &text,
-                    false,
-                    options.as_ref(),
-                ) {
-                    Ok(detail) => self.emit_prompt_event(ServerEvent::PromptStatus {
-                        session_id,
-                        message_id,
-                        status: "sent".to_string(),
-                        detail,
-                    }),
-                    Err(err) => self.emit_prompt_event(ServerEvent::PromptStatus {
-                        session_id,
-                        message_id,
-                        status: "failed".to_string(),
-                        detail: err.to_string(),
-                    }),
-                }
-            }
-        }
+        self.emit_prompt_event(ServerEvent::PromptStatus {
+            session_id,
+            message_id,
+            status: status.into(),
+            detail,
+        })
     }
 
     pub fn cancel_queued_prompt(&self, session_id: String, message_id: String) -> ServerEvent {

@@ -120,9 +120,27 @@ async fn connect(path: &Path) -> std::io::Result<UnixStream> {
     result
 }
 
+#[derive(Debug)]
+struct StaleSocket(std::io::Error);
+impl std::fmt::Display for StaleSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for StaleSocket {}
+
 async fn rpc(path: &Path, request: &Request) -> Result<Reply> {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut stream = connect(path).await?;
+        let mut stream = connect(path).await.map_err(|e| {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) {
+                anyhow::Error::new(StaleSocket(e))
+            } else {
+                anyhow::Error::new(e)
+            }
+        })?;
         let mut wire = serde_json::to_vec(request)?;
         wire.push(b'\n');
         ensure!(wire.len() as u64 <= MAX_REQUEST_BYTES, "Request too large");
@@ -307,6 +325,36 @@ impl Sessions {
         Ok(SocketGuard(path))
     }
 
+    async fn owner_socket(&self, session_id: &str) -> Result<Option<PathBuf>> {
+        let own = root(&self.home).join(format!("{}.sock", std::process::id()));
+        let mut failure = None;
+        for path in paths(&self.home).into_iter().filter(|p| p != &own) {
+            match rpc(&path, &Request::List).await {
+                Ok(Reply::List { owned, .. }) if owned.contains(session_id) => {
+                    return Ok(Some(path));
+                }
+                Ok(Reply::List { .. }) => {}
+                Err(e) if e.is::<StaleSocket>() => {}
+                Err(e) => {
+                    failure = Some(e.context(format!(
+                        "Cannot determine session owner at {}",
+                        path.display()
+                    )))
+                }
+                Ok(_) => {
+                    failure = Some(anyhow::anyhow!(
+                        "Unexpected session ownership response from {}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) async fn forward_user_operation(
         &self,
         session_id: &str,
@@ -315,18 +363,13 @@ impl Sessions {
         if self.manager.connected_session_ids().contains(session_id) {
             return Ok(None);
         }
-        let own = root(&self.home).join(format!("{}.sock", std::process::id()));
-        for path in paths(&self.home).into_iter().filter(|p| p != &own) {
-            if let Ok(Reply::List { owned, .. }) = rpc(&path, &Request::List).await
-                && owned.contains(session_id)
-            {
-                return match rpc(&path, &request).await? {
-                    Reply::Error { message } => bail!(message),
-                    reply => Ok(Some(reply)),
-                };
-            }
+        let Some(path) = self.owner_socket(session_id).await? else {
+            return Ok(None);
+        };
+        match rpc(&path, &request).await? {
+            Reply::Error { message } => bail!(message),
+            reply => Ok(Some(reply)),
         }
-        Ok(None)
     }
 
     pub(super) async fn forward_to_owner(
@@ -339,29 +382,24 @@ impl Sessions {
         if self.manager.connected_session_ids().contains(target) {
             return Ok(None);
         }
-        let own = root(&self.home).join(format!("{}.sock", std::process::id()));
-        for path in paths(&self.home).into_iter().filter(|p| p != &own) {
-            if let Ok(Reply::List { owned, .. }) = rpc(&path, &Request::List).await
-                && owned.contains(target)
-            {
-                return match rpc(
-                    &path,
-                    &Request::Send {
-                        from: from.into(),
-                        target: target.into(),
-                        text: text.into(),
-                        depth: Some(depth),
-                    },
-                )
-                .await?
-                {
-                    Reply::Sent { detail } => Ok(Some(detail)),
-                    Reply::Error { message } => bail!(message),
-                    _ => bail!("Unexpected session response"),
-                };
-            }
+        let Some(path) = self.owner_socket(target).await? else {
+            return Ok(None);
+        };
+        match rpc(
+            &path,
+            &Request::Send {
+                from: from.into(),
+                target: target.into(),
+                text: text.into(),
+                depth: Some(depth),
+            },
+        )
+        .await?
+        {
+            Reply::Sent { detail } => Ok(Some(detail)),
+            Reply::Error { message } => bail!(message),
+            _ => bail!("Unexpected session response"),
         }
-        Ok(None)
     }
 }
 
@@ -481,6 +519,71 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ownership_probe_fails_closed_on_live_eof_but_skips_stale_sockets() {
+        let home = std::env::temp_dir().join(format!(
+            "multibot-socket-fail-closed-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root(&home)).unwrap();
+        let path = root(&home).join("peer.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let peer = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                drop(stream);
+            }
+        });
+        let (out, _) = tokio::sync::mpsc::unbounded_channel();
+        let (disk, _) = std::sync::mpsc::channel();
+        let router = Sessions::new(home.clone(), ProcessManager::new(home.clone(), out), disk);
+        assert!(
+            router
+                .forward_user_operation(
+                    "unknown",
+                    Request::Interrupt {
+                        session_id: "unknown".into()
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            router
+                .forward_to_owner("sender", "unknown", "hello", 1)
+                .await
+                .is_err()
+        );
+        peer.await.unwrap();
+        assert!(
+            path.exists(),
+            "a live transport failure must not unlink the socket"
+        );
+        assert!(
+            router
+                .forward_user_operation(
+                    "unknown",
+                    Request::Interrupt {
+                        session_id: "unknown".into()
+                    }
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!path.exists(), "a refused socket must be unlinked");
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(
+            router
+                .forward_to_owner("sender", "unknown", "hello", 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!path.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[tokio::test]
     async fn session_socket_scan_prunes_stale_sockets_and_guard_removes_own() {

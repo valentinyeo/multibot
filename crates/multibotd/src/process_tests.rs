@@ -77,5 +77,8 @@ mod options;
 mod queue;
 #[path = "process/tests/shell.rs"]
 mod shell;
+#[cfg(unix)]
+#[path = "process/tests/slots.rs"]
+mod slots;
 #[path = "process/tests/stream.rs"]
 mod stream;

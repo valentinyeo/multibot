@@ -271,7 +271,7 @@ impl ProcessManager {
             && agent != AgentKind::Shell
             && !prompt.trim().is_empty()
         {
-            match self.dispatch_prompt_internal(
+            match self.submit_prompt(
                 &session_id,
                 agent,
                 Some(&cwd),
@@ -486,7 +486,10 @@ impl ProcessManager {
     pub(crate) async fn stop_session(&self, session_id: &str) {
         let (pid_opt, cancelled_ids) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let pid = guard.active.remove(session_id).map(|p| p.pid);
+            let pid = guard
+                .active
+                .remove(session_id)
+                .and_then(|slot| slot.running().map(|p| p.pid));
             let cancelled: Vec<String> = guard
                 .queues
                 .remove(session_id)

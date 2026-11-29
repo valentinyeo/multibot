@@ -9,87 +9,9 @@ impl ProcessManager {
         text: &str,
         is_new_session: bool,
         options: Option<&SessionOptions>,
+        token: u64,
     ) -> Result<String> {
         validate_options(agent, options)?;
-        // Fast path: persistent hosted `agy` process already running with open stdin.
-        if agent == AgentKind::Antigravity {
-            let requested_options = options.cloned().unwrap_or_default();
-            let previous = {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard
-                    .active
-                    .get(session_id)
-                    .is_some_and(|p| p.options != requested_options)
-                {
-                    guard.active.remove(session_id)
-                } else {
-                    None
-                }
-            };
-            if let Some(mut previous) = previous {
-                previous.stdin_tx.take();
-                // The reaper is PID-guarded, so it cannot remove the replacement process.
-                std::process::Command::new("kill")
-                    .args(["-s", "TERM", &previous.pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .context("terminate previous agy process")?;
-            }
-            let existing_tx = {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(proc) = guard.active.get_mut(session_id)
-                    && !proc.interrupted
-                    && let Some(ref tx) = proc.stdin_tx
-                {
-                    proc.busy = true;
-                    Some((
-                        tx.clone(),
-                        proc.source_path.clone(),
-                        proc.pid,
-                        proc.cwd.clone(),
-                    ))
-                } else {
-                    None
-                }
-            };
-            if let Some((tx, history_path, pid, proc_cwd)) = existing_tx {
-                let wire = serde_json::to_string(&json!({
-                    "event": "user",
-                    "message": { "role": "user", "content": text }
-                }))? + "\n";
-                if tx.send(wire).is_ok() {
-                    let effective_cwd = cwd.map(String::from).or(proc_cwd);
-                    // `agy --conversation <uuid>` appends the turn to its own brain transcript.
-                    // Mirroring the row into `~/.multibot/history/` would show it twice, and
-                    // the desktop is watching whichever file the session actually lives in.
-                    if history_path.starts_with(self.home.join(".multibot"))
-                        && crate::providers::antigravity::resolve_transcript(
-                            &self.home,
-                            session_id,
-                            &history_path,
-                        ) == history_path
-                    {
-                        append_agy_user_row(
-                            &history_path,
-                            session_id,
-                            effective_cwd.as_deref(),
-                            text,
-                            self.next_seq(),
-                        )?;
-                    }
-                    return Ok(format!("dispatched agy stream-json (pid {pid})"));
-                }
-                // Channel closed — remove stale active entry (only if same pid) and fall through
-                // to spawn fresh agy process without duplicating the user history row.
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.active.get(session_id).is_some_and(|p| p.pid == pid) {
-                    guard.active.remove(session_id);
-                }
-            }
-        }
-
         let bin_name = match agent {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
@@ -105,6 +27,7 @@ impl ProcessManager {
             AgentKind::Claude => {
                 let args = build_claude_args(session_id, text, is_new_session, options)?;
                 let mut cmd = Command::new(&bin_path);
+                cmd.kill_on_drop(true);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
                     .env("MULTIBOT_BIN", self.multibot_bin());
                 cmd.args(&args)
@@ -125,7 +48,8 @@ impl ProcessManager {
                     cwd.map(String::from),
                     source_path,
                     child,
-                );
+                    token,
+                )?;
                 Ok(format!("dispatched claude (pid {pid})"))
             }
             AgentKind::Codex => {
@@ -146,6 +70,7 @@ impl ProcessManager {
                     args.insert(1, "--json".into());
                 }
                 let mut cmd = Command::new(&bin_path);
+                cmd.kill_on_drop(true);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
                     .env("MULTIBOT_BIN", self.multibot_bin());
                 cmd.args(&args)
@@ -177,22 +102,20 @@ impl ProcessManager {
                     let mgr = Arc::clone(self);
                     let sid = session_id.to_string();
                     let sink = source_path.clone();
-                    self.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .active
-                        .insert(
-                            sid.clone(),
-                            ActiveProcess {
-                                options: options.cloned().unwrap_or_default(),
-                                pid,
-                                cwd: cwd.map(String::from),
-                                source_path,
-                                stdin_tx: None,
-                                busy: true,
-                                interrupted: false,
-                            },
-                        );
+                    child = self.promote_child(
+                        session_id,
+                        token,
+                        ActiveProcess {
+                            options: options.cloned().unwrap_or_default(),
+                            pid,
+                            cwd: cwd.map(String::from),
+                            source_path,
+                            stdin_tx: None,
+                            busy: true,
+                            interrupted: false,
+                        },
+                        child,
+                    )?;
                     tokio::spawn(async move {
                         let (summary, stderr_error) = tokio::join!(
                             read_harness_output(
@@ -212,6 +135,7 @@ impl ProcessManager {
                             .unwrap_or_else(|e| e.into_inner())
                             .active
                             .get(&sid)
+                            .and_then(ActiveSlot::running)
                             .is_some_and(|p| p.pid == pid && p.interrupted);
                         if !summary.wrote_reply
                             && !status.as_ref().ok().is_some_and(|s| s.success())
@@ -244,7 +168,8 @@ impl ProcessManager {
                     cwd.map(String::from),
                     source_path,
                     child,
-                );
+                    token,
+                )?;
                 Ok(format!("dispatched codex (pid {pid})"))
             }
             AgentKind::Pi | AgentKind::Cursor => {
@@ -282,6 +207,7 @@ impl ProcessManager {
                     }
                 }
                 let mut cmd = Command::new(&bin_path);
+                cmd.kill_on_drop(true);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
                     .env("MULTIBOT_BIN", self.multibot_bin());
                 cmd.args(&args).stdin(Stdio::null()).stderr(Stdio::piped());
@@ -328,22 +254,20 @@ impl ProcessManager {
                     let mgr = Arc::clone(self);
                     let sid = session_id.to_string();
                     let sink = source_path.clone();
-                    self.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .active
-                        .insert(
-                            sid.clone(),
-                            ActiveProcess {
-                                options: options.cloned().unwrap_or_default(),
-                                pid,
-                                cwd: cwd.map(String::from),
-                                source_path: sink.clone(),
-                                stdin_tx: None,
-                                busy: true,
-                                interrupted: false,
-                            },
-                        );
+                    child = self.promote_child(
+                        session_id,
+                        token,
+                        ActiveProcess {
+                            options: options.cloned().unwrap_or_default(),
+                            pid,
+                            cwd: cwd.map(String::from),
+                            source_path: sink.clone(),
+                            stdin_tx: None,
+                            busy: true,
+                            interrupted: false,
+                        },
+                        child,
+                    )?;
                     tokio::spawn(async move {
                         let (_, stderr) = tokio::join!(
                             read_harness_output(
@@ -367,7 +291,8 @@ impl ProcessManager {
                     cwd.map(String::from),
                     source_path,
                     child,
-                );
+                    token,
+                )?;
                 Ok(format!("dispatched {} (pid {pid})", agent.label()))
             }
             AgentKind::Antigravity => {
@@ -382,6 +307,7 @@ impl ProcessManager {
                 }))? + "\n";
 
                 let mut cmd = Command::new(&bin_path);
+                cmd.kill_on_drop(true);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
                     .env("MULTIBOT_BIN", self.multibot_bin());
                 cmd.args(&args)
@@ -434,21 +360,20 @@ impl ProcessManager {
                     self.record_resumed_agy_session(conv_id, cwd, &history_path);
                 }
 
-                {
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.active.insert(
-                        session_id.to_string(),
-                        ActiveProcess {
-                            options: options.cloned().unwrap_or_default(),
-                            pid,
-                            cwd: cwd.map(String::from),
-                            source_path: history_path.clone(),
-                            stdin_tx: Some(stdin_tx),
-                            busy: true,
-                            interrupted: false,
-                        },
-                    );
-                }
+                let child = self.promote_child(
+                    session_id,
+                    token,
+                    ActiveProcess {
+                        options: options.cloned().unwrap_or_default(),
+                        pid,
+                        cwd: cwd.map(String::from),
+                        source_path: history_path.clone(),
+                        stdin_tx: Some(stdin_tx),
+                        busy: true,
+                        interrupted: false,
+                    },
+                    child,
+                )?;
 
                 let mgr_stdin = Arc::clone(self);
                 let sid_stdin = session_id.to_string();
@@ -461,7 +386,12 @@ impl ProcessManager {
                             let removed = {
                                 let mut state =
                                     mgr_stdin.state.lock().unwrap_or_else(|e| e.into_inner());
-                                if state.active.get(&sid_stdin).is_some_and(|p| p.pid == pid) {
+                                if state
+                                    .active
+                                    .get(&sid_stdin)
+                                    .and_then(ActiveSlot::running)
+                                    .is_some_and(|p| p.pid == pid)
+                                {
                                     state.active.remove(&sid_stdin);
                                     true
                                 } else {
@@ -476,6 +406,7 @@ impl ProcessManager {
                                     detail: "Antigravity stdin closed before delivery".into(),
                                 });
                                 mgr_stdin.notify_session_working(&sid_stdin, false);
+                                mgr_stdin.drain_next_queued(&sid_stdin);
                             }
                             break;
                         }
@@ -509,7 +440,10 @@ impl ProcessManager {
                                 let matched_pid = {
                                     let mut guard =
                                         mgr_stdout.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(p) = guard.active.get_mut(&sid_stdout)
+                                    if let Some(p) = guard
+                                        .active
+                                        .get_mut(&sid_stdout)
+                                        .and_then(ActiveSlot::running_mut)
                                         && p.pid == pid
                                         && !p.interrupted
                                     {

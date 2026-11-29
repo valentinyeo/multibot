@@ -67,7 +67,7 @@ async fn done_keeps_process_alive_and_dissolve_stops_it_without_touching_history
         let pid = child.id().unwrap();
         mgr.state.lock().unwrap().active.insert(
             "saved".into(),
-            ActiveProcess {
+            ActiveSlot::Running(ActiveProcess {
                 options: SessionOptions::default(),
                 pid,
                 cwd: None,
@@ -75,7 +75,7 @@ async fn done_keeps_process_alive_and_dissolve_stops_it_without_touching_history
                 stdin_tx: None,
                 busy: true,
                 interrupted: false,
-            },
+            }),
         );
         mgr.archive_session(
             "saved".into(),
@@ -280,7 +280,25 @@ async fn interrupt_unowned_returns_false_and_real_child_receives_sigint() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    mgr.register_one_shot_child("live-sleep".into(), None, home.join("live.jsonl"), child);
+    let prepared = mgr
+        .prepare_dispatch(
+            &mut mgr.state.lock().unwrap(),
+            "live-sleep",
+            AgentKind::Claude,
+            None,
+        )
+        .unwrap();
+    let PreparedDispatch::Launch { token, .. } = prepared else {
+        panic!("expected reservation")
+    };
+    mgr.register_one_shot_child(
+        "live-sleep".into(),
+        None,
+        home.join("live.jsonl"),
+        child,
+        token,
+    )
+    .unwrap();
     assert!(mgr.is_session_busy("live-sleep"));
 
     // Queue two prompts while busy, cancel the first one
@@ -374,7 +392,7 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel();
         mgr.state.lock().unwrap().active.insert(
             "force-resume".into(),
-            ActiveProcess {
+            ActiveSlot::Running(ActiveProcess {
                 options: SessionOptions::default(),
                 pid,
                 cwd: Some(home.to_string_lossy().into()),
@@ -382,7 +400,7 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
                 stdin_tx: Some(stdin_tx),
                 busy: true,
                 interrupted: false,
-            },
+            }),
         );
         assert!(mgr.session_accepts_live_stdin("force-resume"));
         mgr.state
@@ -411,26 +429,24 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
             )
             .await
             .unwrap();
-        if agent == AgentKind::Antigravity {
-            assert!(result.0.starts_with("dispatched agy"));
-            assert_eq!(mgr.state.lock().unwrap().queues["force-resume"].len(), 1);
-            assert!(!mgr.state.lock().unwrap().active["force-resume"].interrupted);
-            mgr.on_process_exit("force-resume", pid);
-            assert_ne!(mgr.state.lock().unwrap().active["force-resume"].pid, pid);
-        } else {
+        {
             assert_eq!(result.0, "queued behind active turn");
             assert!(result.1.is_some());
             let mut state = mgr.state.lock().unwrap();
             assert_eq!(state.queues["force-resume"][0].text, "force this first");
             assert_eq!(state.queues["force-resume"][1].text, "older queued prompt");
-            assert!(state.active["force-resume"].interrupted);
+            assert!(state.active["force-resume"].running().unwrap().interrupted);
             // Even a late turn-end must not permit queue draining before exit.
-            state.active.get_mut("force-resume").unwrap().busy = false;
+            state
+                .active
+                .get_mut("force-resume")
+                .unwrap()
+                .running_mut()
+                .unwrap()
+                .busy = false;
         }
-        if agent != AgentKind::Antigravity {
-            mgr.drain_next_queued("force-resume");
-            assert_eq!(mgr.state.lock().unwrap().queues["force-resume"].len(), 2);
-        }
+        mgr.drain_next_queued("force-resume");
+        assert_eq!(mgr.state.lock().unwrap().queues["force-resume"].len(), 2);
         tokio::time::timeout(Duration::from_secs(2), child.wait())
             .await
             .unwrap()
@@ -446,7 +462,14 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
                 .await
                 .contains("force this first")
         );
-        if let Some(active) = mgr.state.lock().unwrap().active.get("force-resume") {
+        if let Some(active) = mgr
+            .state
+            .lock()
+            .unwrap()
+            .active
+            .get("force-resume")
+            .and_then(ActiveSlot::running)
+        {
             assert_ne!(active.pid, pid);
             assert!(!active.interrupted);
         }
@@ -524,7 +547,7 @@ async fn session_shutdown_terminates_only_owned_idle_hosts() {
     ] {
         mgr.state.lock().unwrap().active.insert(
             id.into(),
-            ActiveProcess {
+            ActiveSlot::Running(ActiveProcess {
                 options: Default::default(),
                 pid: child.id().unwrap(),
                 cwd: None,
@@ -532,7 +555,7 @@ async fn session_shutdown_terminates_only_owned_idle_hosts() {
                 stdin_tx: stdin,
                 busy: is_busy,
                 interrupted: false,
-            },
+            }),
         );
     }
     mgr.shutdown_idle_hosts();

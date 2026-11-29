@@ -297,7 +297,16 @@ async fn persistent_agy_restarts_on_each_option_change_and_resumes_conversation(
         })
         .await
         .unwrap();
-        let pid = mgr.state.lock().unwrap().active.get(sid).unwrap().pid;
+        let pid = mgr
+            .state
+            .lock()
+            .unwrap()
+            .active
+            .get(sid)
+            .unwrap()
+            .running()
+            .unwrap()
+            .pid;
         assert_ne!(Some(pid), previous_pid);
         if let Some(old_pid) = previous_pid {
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -350,7 +359,18 @@ async fn persistent_agy_restarts_on_each_option_change_and_resumes_conversation(
         })
         .await
         .unwrap();
-        assert_eq!(mgr.state.lock().unwrap().active.get(sid).unwrap().pid, pid);
+        assert_eq!(
+            mgr.state
+                .lock()
+                .unwrap()
+                .active
+                .get(sid)
+                .unwrap()
+                .running()
+                .unwrap()
+                .pid,
+            pid
+        );
     }
     mgr.archive_session(
         sid.into(),

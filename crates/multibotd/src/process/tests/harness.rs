@@ -82,7 +82,7 @@ mv '{}.tmp' '{}'
             watcher
                 .watch(&home, notify::RecursiveMode::NonRecursive)
                 .unwrap();
-            mgr.dispatch_prompt_internal(
+            mgr.submit_prompt(
                 &session.id,
                 session.agent,
                 session.cwd.as_deref(),
@@ -219,7 +219,7 @@ fn switch_harness_preserves_metadata_history_and_rejects_busy_sessions() {
         assert_eq!(fs::read(&source).unwrap(), original);
         mgr.set_test_bin_override(Some(home.join("missing-agent")));
         assert!(
-            mgr.dispatch_prompt_internal(
+            mgr.submit_prompt(
                 &session.id,
                 session.agent,
                 session.cwd.as_deref(),
@@ -385,7 +385,7 @@ async fn owned_codex_recovers_failed_handover_then_resumes_native_thread() {
         fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"native-thread\"}}'\n", captured.display())).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         mgr.set_test_bin_override(Some(script));
-        mgr.dispatch_prompt_internal(
+        mgr.submit_prompt(
             &session.id,
             AgentKind::Codex,
             session.cwd.as_deref(),
@@ -487,7 +487,7 @@ async fn owned_codex_failures_are_visible_and_replies_are_not_duplicated() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mgr = ProcessManager::new(home.clone(), tx);
         mgr.set_test_bin_override(Some(script));
-        mgr.dispatch_prompt_internal(
+        mgr.submit_prompt(
             "session",
             AgentKind::Codex,
             Some(home.to_str().unwrap()),
@@ -548,7 +548,7 @@ async fn owned_codex_interrupted_exit_does_not_write_an_error() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.set_test_bin_override(Some(PathBuf::from("/bin/false")));
-    mgr.dispatch_prompt_internal(
+    mgr.submit_prompt(
         "session",
         AgentKind::Codex,
         Some(home.to_str().unwrap()),
@@ -562,6 +562,8 @@ async fn owned_codex_interrupted_exit_does_not_write_an_error() {
         .unwrap()
         .active
         .get_mut("session")
+        .unwrap()
+        .running_mut()
         .unwrap()
         .interrupted = true;
     tokio::time::timeout(Duration::from_secs(5), async {

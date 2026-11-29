@@ -173,7 +173,7 @@ async fn antigravity_and_cursor_only_bypass_permissions_when_requested_or_defaul
                 permission: Some(permission),
                 ..Default::default()
             });
-            mgr.dispatch_prompt_internal(
+            mgr.submit_prompt(
                 "session",
                 agent,
                 Some(home.to_str().unwrap()),
