@@ -251,3 +251,139 @@ fn reopening_computer_view_offers_the_last_url_without_starting_a_backend(cx: &m
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn computer_view_url_enter_connects_on_first_launch(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.open_computer_view(window, cx));
+        window.render_frame(cx);
+        window.input("localhost:6080", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let open = view.read(cx).computer.open().unwrap();
+        assert_eq!(open.status, crate::computer_view::ComputerStatus::Loaded);
+        assert!(open.backend_live());
+        assert_eq!(open.url.as_ref().unwrap().as_str(), "http://localhost:6080");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn computer_view_url_escape_closes_live_backend(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_computer_view(window, cx);
+            v.computer
+                .open()
+                .unwrap()
+                .url_input
+                .update(cx, |input, cx| {
+                    input.set_value("localhost:6080", window, cx);
+                });
+            v.connect_computer_view_with_window(window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).computer.backend_handle_count(), 1);
+        let input = view.read(cx).computer.open().unwrap().url_input.clone();
+        assert!(input.read(cx).focus_handle(cx).is_focused(window));
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).computer.is_open());
+        assert_eq!(view.read(cx).computer.backend_handle_count(), 0);
+        assert_computer_view_unmounted(window);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn computer_view_escape_closes_palette_first(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.open_computer_view(window, cx));
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+        assert!(view.read(cx).computer.is_open());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn computer_view_settings_tears_down_and_open_returns_to_chat(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_computer_view(window, cx);
+            v.computer
+                .open()
+                .unwrap()
+                .url_input
+                .update(cx, |input, cx| {
+                    input.set_value("localhost:6080", window, cx);
+                });
+            v.connect_computer_view_with_window(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).computer.open().unwrap().backend_live());
+        view.update(cx, |v, cx| {
+            v.set_main_surface(MainSurface::Settings);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(!view.read(cx).computer.is_open());
+        assert_eq!(view.read(cx).computer.backend_handle_count(), 0);
+        assert_computer_view_unmounted(window);
+        view.update(cx, |v, cx| v.open_computer_view(window, cx));
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).main_surface, MainSurface::Chat);
+        assert!(window.find("computer-pane").visible());
+        assert_eq!(view.read(cx).computer.backend_handle_count(), 0);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn computer_view_reload_connects_without_a_live_backend(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_computer_view(window, cx);
+            v.computer
+                .open()
+                .unwrap()
+                .url_input
+                .update(cx, |input, cx| {
+                    input.set_value("localhost:6080", window, cx);
+                });
+        });
+        window.render_frame(cx);
+        window.click("computer-reload", cx);
+        window.render_frame(cx);
+        let open = view.read(cx).computer.open().unwrap();
+        assert_eq!(open.status, crate::computer_view::ComputerStatus::Loaded);
+        assert!(open.backend_live());
+        assert_eq!(open.url.as_ref().unwrap().as_str(), "http://localhost:6080");
+        window.click("computer-reload", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).computer.backend_handle_count(), 1);
+        assert_eq!(
+            view.read(cx).computer.open().unwrap().status,
+            crate::computer_view::ComputerStatus::Loaded
+        );
+    })
+    .unwrap();
+}

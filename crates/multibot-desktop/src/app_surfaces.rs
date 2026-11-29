@@ -186,10 +186,9 @@ impl MultibotView {
             self.voice.cancel();
             self.sidebar_state.rename = None;
             self.sidebar_state.new_workspace_draft = None;
-            // Hard Invariant #4: the Computer View pane docks beside the chat, which the
-            // Inbox does not render, so its backend and its browser processes must go with
-            // the unmount.
-            if next == MainSurface::Inbox && self.computer.is_open() {
+            // Hard Invariant #4: leaving chat must destroy the Computer View backend,
+            // including its native window, before another surface covers the chat.
+            if next != MainSurface::Chat && self.computer.is_open() {
                 self.teardown_computer_view();
             }
             // Hard Invariant #4: the Inbox surface does not render the terminal pane, so

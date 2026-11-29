@@ -845,7 +845,9 @@ impl Render for MultibotView {
                     // Slice 5 — Computer View docks as a right-hand split beside the chat.
                     // Mounted only while open, so a closed pane adds no layout node, no
                     // webview and no browser process.
-                    .when_some(self.render_computer_view(cx), |el, pane| el.child(pane)),
+                    .when(self.main_surface == MainSurface::Chat, |el| {
+                        el.when_some(self.render_computer_view(cx), |el, pane| el.child(pane))
+                    }),
             )
             .when(self.main_surface == MainSurface::Settings, |el| {
                 el.child(self.render_settings_panel(cx))

@@ -30,7 +30,7 @@ use gpui_kit::{
         Sizable,
         button::Button,
         h_flex,
-        input::{Input, InputEvent, InputState},
+        input::{self, Input, InputEvent, InputState},
         v_flex,
     },
     div, px,
@@ -684,16 +684,16 @@ impl crate::app::MultibotView {
         if self.computer.is_open() {
             return;
         }
-        // The pane splits the chat column, so opening it from the Inbox brings the chat
+        // The pane splits the chat column, so opening it from another surface brings the chat
         // surface back instead of docking beside something invisible.
-        if self.main_surface == crate::state::MainSurface::Inbox {
+        if self.main_surface != crate::state::MainSurface::Chat {
             self.set_main_surface(crate::state::MainSurface::Chat);
         }
         let focus_handle = cx.focus_handle();
         let url_input = cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_COMPUTER_URL));
-        let input_sub = cx.subscribe(&url_input, |this, _input, event, cx| {
+        let input_sub = cx.subscribe_in(&url_input, window, |this, _input, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                this.connect_computer_view(cx);
+                this.connect_computer_view_with_window(window, cx);
             }
         });
         // The last URL this pane connected to is offered again, but the pane still
@@ -748,36 +748,11 @@ impl crate::app::MultibotView {
         self.last_computer_url = Some(url.clone());
     }
 
-    /// Toolbar Connect: validates the typed URL, then creates or navigates the backend.
-    pub(crate) fn connect_computer_view(&mut self, cx: &mut Context<Self>) {
-        let Some(open) = self.computer.open() else {
-            return;
-        };
-        let typed = open.url_input.read(cx).value().to_string();
-        match normalise_user_input(&typed) {
-            Ok(url) => self.navigate_computer_view(url, cx),
-            Err(error) => {
-                if let Some(open) = self.computer.open_mut() {
-                    open.status = ComputerStatus::Failed(error.message().to_string());
-                }
-                cx.notify();
-            }
-        }
-    }
-
     /// Navigates an already-validated URL, creating the backend when there is none.
-    ///
-    /// `window` comes from whichever entry point has one (the `Ctrl+K` action, the
-    /// palette row, the toolbar button). The non-window overload is for callers inside a
-    /// key handler that already holds one.
-    pub(crate) fn navigate_computer_view(&mut self, url: SafeUrl, cx: &mut Context<Self>) {
-        self.navigate_computer_view_with_window(url, None, cx);
-    }
-
     fn navigate_computer_view_with_window(
         &mut self,
         url: SafeUrl,
-        window: Option<&mut Window>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(open) = self.computer.open_mut() else {
@@ -786,15 +761,6 @@ impl crate::app::MultibotView {
         if !open.backend_state.is_live() {
             let bounds = open.bounds.unwrap_or((0.0, 0.0));
             open.status = ComputerStatus::Connecting;
-            // Without a window we cannot create a webview; report it instead of
-            // pretending the pane is connected.
-            let Some(window) = window else {
-                open.status = ComputerStatus::Failed(
-                    "Open the pane from the window before connecting.".to_string(),
-                );
-                cx.notify();
-                return;
-            };
             match create_backend(window, url.as_str(), bounds) {
                 Ok(state) => {
                     self.remember_computer_url(&url);
@@ -843,7 +809,7 @@ impl crate::app::MultibotView {
         };
         let typed = open.url_input.read(cx).value().to_string();
         match normalise_user_input(&typed) {
-            Ok(url) => self.navigate_computer_view_with_window(url, Some(window), cx),
+            Ok(url) => self.navigate_computer_view_with_window(url, window, cx),
             Err(error) => {
                 if let Some(open) = self.computer.open_mut() {
                     open.status = ComputerStatus::Failed(error.message().to_string());
@@ -853,13 +819,19 @@ impl crate::app::MultibotView {
         }
     }
 
-    pub(crate) fn reload_computer_view(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload_computer_view_with_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(open) = self.computer.open_mut() else {
             return;
         };
         if !open.backend_state.is_live() {
             if let Some(url) = open.url.clone() {
-                self.navigate_computer_view(url, cx);
+                self.navigate_computer_view_with_window(url, window, cx);
+            } else {
+                self.connect_computer_view_with_window(window, cx);
             }
             return;
         }
@@ -1027,8 +999,8 @@ impl crate::app::MultibotView {
                     .label("Reload")
                     .accessibility_label("Reload Computer View")
                     .tooltip("Reload")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reload_computer_view(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.reload_computer_view_with_window(window, cx);
                     })),
             )
             .child(
@@ -1151,6 +1123,25 @@ impl crate::app::MultibotView {
                 .border_l_1()
                 .border_color(theme::border_subtle())
                 .track_focus(&focus_handle)
+                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    this.handle_computer_view_key_down(ev, window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
+                    if this.active_modal == crate::state::ActiveModal::None {
+                        this.close_computer_view(cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(
+                    cx.listener(|this, _: &crate::app::CloseOverlay, window, cx| {
+                        if this.active_modal == crate::state::ActiveModal::None {
+                            this.close_computer_view(cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
                 .child(header)
                 .child(body)
                 .on_children_prepainted(move |child_bounds, _window, cx| {
