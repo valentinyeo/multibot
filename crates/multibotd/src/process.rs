@@ -105,6 +105,30 @@ impl ProcessManager {
         resolve_binary(&self.home, bin_name)
     }
 
+    pub fn shutdown_idle_hosts(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active.retain(|_, process| {
+            if !process.busy && process.stdin_tx.is_some() {
+                process.stdin_tx.take();
+                if process.pid != 0 {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-s", "TERM", &process.pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn multibot_bin(&self) -> PathBuf {
+        std::env::current_exe().unwrap_or_else(|_| self.home.join(".multibot/multibotd"))
+    }
+
     pub fn active_session_ids(&self) -> HashSet<String> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -165,6 +189,19 @@ impl ProcessManager {
         if text.trim().is_empty() {
             return Err(anyhow!("prompt text is empty"));
         }
+        // Cross-session messages carry no options; keep a live host's model and permissions.
+        let options = options.or_else(|| {
+            (agent == AgentKind::Antigravity)
+                .then(|| {
+                    self.state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active
+                        .get(session_id)
+                        .map(|p| p.options.clone())
+                })
+                .flatten()
+        });
         if agent == AgentKind::Antigravity {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.active.get(session_id).is_some_and(|p| p.interrupted) {

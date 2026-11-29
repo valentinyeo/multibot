@@ -831,6 +831,14 @@ exec "$MULTIBOT_TEST_TMUX" "$@"
     assert_eq!(session.title, "Native shell");
     assert!(session.id.starts_with("term-"));
     assert_eq!(session.source_path, format!("tmux:{}", session.id));
+    let environment = Command::new("tmux")
+        .args(["show-environment", "-t", &session.id])
+        .env("TMUX_TMPDIR", &home).env_remove("TMUX")
+        .output().await.unwrap();
+    assert!(environment.status.success());
+    let environment = String::from_utf8(environment.stdout).unwrap();
+    assert!(environment.contains(&format!("MULTIBOT_SESSION_ID={}", session.id)));
+    assert!(environment.contains(&format!("MULTIBOT_BIN={}", env!("CARGO_BIN_EXE_multibotd"))));
     input
         .write_all(
             encode_line(&ClientRequest::ReadHistory {
@@ -2053,7 +2061,7 @@ async fn sessions_cli_lists_routes_names_ids_shells_and_stops_agent_ping_pong() 
             "dup-a".into(),
             "Repeated external sender".into(),
             "--from".into(),
-            "terminal".into(),
+            "external-terminal".into(),
         ])
         .output()
         .await
@@ -2099,11 +2107,11 @@ async fn sessions_cli_lists_routes_names_ids_shells_and_stops_agent_ping_pong() 
     ));
     wait_for_feature_receipt(
         &home.join("delivered"),
-        "[Message from sender]: Hello by ID",
+        "[Message from Sender (sender)]: Hello by ID",
     )
     .await;
     let delivered = fs::read_to_string(home.join("delivered")).unwrap();
-    assert!(delivered.contains("[Message from sender]: Hello by name"));
+    assert!(delivered.contains("[Message from Sender (sender)]: Hello by name"));
     assert!(delivered.contains("Multibot cross-session depth 4/4"));
     assert!(!delivered.contains("No delivery"));
     if let Some(peak) = read_proc_vm_hwm_kib(daemon.child.id().unwrap()) {
@@ -2255,5 +2263,119 @@ async fn crash_report_wire_acknowledges_only_persisted_reports() {
     assert_eq!(fs::read_to_string(home.join(".multibot/crashes/crash-wire-1.json")).unwrap(), "{\"kind\":\"panic\"}");
     assert!(!home.join(".multibot/crashes/oversized.json").exists());
     assert!(!home.join(".multibot/escape.json").exists());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn cross_session_all_harness_pairs_resolve_aliases_and_inherit_cli_env() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("cross-harness-matrix");
+    let bins = home.join(".local/bin");
+    fs::create_dir_all(&bins).unwrap();
+    for name in ["claude", "codex", "agy", "pi", "cursor-agent"] {
+        let bin = bins.join(name);
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+receipt="$HOME/receipt-$MULTIBOT_SESSION_ID"
+printf 'BIN %s\n' "$MULTIBOT_BIN" >> "$receipt"
+case "$0" in
+  */agy)
+    while IFS= read -r frame; do
+      printf '%s\n' "$frame" >> "$receipt"
+      printf '{"event":"result","result":{"status":"SUCCESS"}}\n'
+    done ;;
+  *) printf '%s\n' "$@" >> "$receipt" ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(bin, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut daemon = FeatureDaemon::start(&home).await;
+    let mut sessions = Vec::new();
+    for agent in [
+        AgentKind::Antigravity,
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Pi,
+        AgentKind::Cursor,
+    ] {
+        daemon
+            .send(ClientRequest::SpawnSession {
+                agent,
+                cwd: home.to_string_lossy().into(),
+                title: Some(format!("{} Helper", agent.label())),
+                initial_prompt: None,
+                options: None,
+            })
+            .await;
+        let ServerEvent::SessionSpawned { session } = daemon.reply().await else {
+            panic!("spawn failed");
+        };
+        sessions.push(session);
+    }
+    let metadata_path = home.join(".multibot/metadata.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+    for (index, session) in sessions.iter().enumerate() {
+        metadata["sessions"][&session.id]["native_session_id"] =
+            serde_json::json!(format!("00000000-0000-4000-8000-{index:012}"));
+    }
+    fs::write(&metadata_path, metadata.to_string()).unwrap();
+    for (source_index, source) in sessions.iter().enumerate() {
+        for (target_index, target) in sessions.iter().enumerate() {
+            if source.id == target.id {
+                continue;
+            }
+            // A genuine user turn starts a fresh chain, as on the desktop.
+            daemon
+                .send(ClientRequest::SendPrompt {
+                    session_id: source.id.clone(),
+                    agent: source.agent,
+                    cwd: source.cwd.clone(),
+                    text: format!("Reset {source_index}-{target_index}"),
+                    options: None,
+                })
+                .await;
+            assert!(matches!(
+                daemon.reply().await,
+                ServerEvent::SendAccepted { .. }
+            ));
+            let lookup = match source_index % 3 {
+                0 => target.id.clone(),
+                1 => format!("00000000-0000-4000-8000-{target_index:012}"),
+                _ => target.title.to_ascii_lowercase(),
+            };
+            let text = format!("Pair {source_index}-{target_index}");
+            let result = Command::new(env!("CARGO_BIN_EXE_multibotd"))
+                .args(["sessions", "send", &lookup, &text])
+                .env("HOME", &home)
+                .env("MULTIBOT_SESSION_ID", &source.id)
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{} -> {}: {}",
+                source.agent.label(),
+                target.agent.label(),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let receipt = home.join(format!("receipt-{}", target.id));
+            wait_for_feature_receipt(
+                &receipt,
+                &format!("[Message from {} ({})]: {text}", source.title, source.id),
+            )
+            .await;
+            assert!(
+                fs::read_to_string(receipt)
+                    .unwrap()
+                    .contains(&format!("BIN {}", env!("CARGO_BIN_EXE_multibotd")))
+            );
+        }
+    }
+    daemon.stop().await;
     fs::remove_dir_all(home).unwrap();
 }

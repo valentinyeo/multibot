@@ -173,6 +173,8 @@ impl ProcessManager {
                     &cwd,
                     "-e",
                     &format!("MULTIBOT_SESSION_ID={session_id}"),
+                    "-e",
+                    &format!("MULTIBOT_BIN={}", self.multibot_bin().display()),
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

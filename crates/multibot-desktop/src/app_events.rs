@@ -15,6 +15,46 @@ impl MultibotView {
             self.observe_turn_event(host_label, &event);
         }
         let should_flush = self.handle_outbox_event(host_label, &event);
+        let cross_session = match &event {
+            ServerEvent::SendAccepted { session_id, detail }
+                if detail.starts_with("cross_session: ") =>
+            {
+                Some((session_id.as_str(), None))
+            }
+            ServerEvent::Error { code, message } if code == "cross_session_failed" => Some(
+                message
+                    .split_once(": ")
+                    .map_or(("session", Some(message.as_str())), |(id, reason)| {
+                        (id, Some(reason))
+                    }),
+            ),
+            _ => None,
+        };
+        if let Some((id, error)) = cross_session {
+            let title = self
+                .connection
+                .host_sessions
+                .iter()
+                .find(|(host, session)| host == host_label && session.id == id)
+                .map(|(_, session)| session.title.as_str())
+                .or_else(|| {
+                    self.connection
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.title.as_str())
+                })
+                .unwrap_or(id);
+            self.notice = Some(match error {
+                Some(reason) => format!("Could not deliver to {title}: {reason}"),
+                None => format!("Sent to {title}."),
+            });
+            if should_flush {
+                self.flush_outbox_for_host(host_label);
+            }
+            cx.notify();
+            return;
+        }
         let matches_active_host = self
             .selection
             .selected_session_host

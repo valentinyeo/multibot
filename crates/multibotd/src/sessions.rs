@@ -24,11 +24,32 @@ pub(crate) struct Sessions {
 pub(crate) fn resolve<'a>(
     sessions: &'a [SessionSummary],
     target: &str,
+    metadata: &providers::MetadataStore,
 ) -> Result<&'a SessionSummary> {
     if let Some(session) = sessions.iter().find(|s| s.id == target) {
         return Ok(session);
     }
-    let mut matches = sessions.iter().filter(|s| s.title == target);
+    let aliases: Vec<_> = sessions
+        .iter()
+        .filter(|s| {
+            metadata
+                .get(&s.id)
+                .and_then(|m| m.native_session_id.as_deref())
+                == Some(target)
+        })
+        .collect();
+    ensure!(aliases.len() <= 1, "Ambiguous native session ID {target}");
+    if let Some(session) = aliases.first() {
+        return Ok(session);
+    }
+    let exact = sessions.iter().any(|s| s.title == target);
+    let mut matches = sessions.iter().filter(|s| {
+        if exact {
+            s.title == target
+        } else {
+            s.title.eq_ignore_ascii_case(target)
+        }
+    });
     let session = matches
         .next()
         .ok_or_else(|| anyhow::anyhow!("No live session named {target}"))?;
@@ -101,13 +122,21 @@ impl Sessions {
 
     pub(crate) async fn send(&self, from: &str, target: &str, text: &str) -> Result<String> {
         let sessions = self.list().await?;
-        let from = if sessions.iter().any(|s| s.id == from || s.title == from) {
-            resolve(&sessions, from)?.id.as_str()
+        let metadata = providers::MetadataStore::load(&self.home);
+        let from = if sessions.iter().any(|s| {
+            s.id == from
+                || s.title.eq_ignore_ascii_case(from)
+                || metadata
+                    .get(&s.id)
+                    .and_then(|m| m.native_session_id.as_deref())
+                    == Some(from)
+        }) {
+            resolve(&sessions, from, &metadata)?.id.as_str()
         } else {
             from
         };
         let depth = self.next_depth(from)?;
-        let target = resolve(&sessions, target)?;
+        let target = resolve(&sessions, target, &metadata)?;
         ensure!(
             from != target.id,
             "Cannot message the sending session itself"
@@ -142,6 +171,12 @@ impl Sessions {
             from != target.id && !from.chars().any(char::is_control) && from.len() <= 128,
             "Invalid sender"
         );
+        ensure!(
+            target.agent != AgentKind::Antigravity
+                || !target.working
+                || self.manager.connected_session_ids().contains(&target.id),
+            "Antigravity session is busy outside this daemon; reconnect its owning Multibot session before sending"
+        );
         // Never evict a live chain to make room: that would reset its loop guard.
         let depth = {
             let mut depths = self.depths.lock().unwrap();
@@ -162,7 +197,27 @@ impl Sessions {
             depths.insert(target.id.clone(), (depth, Instant::now()));
             depth
         };
-        let sender = if from.is_empty() { "CLI" } else { from };
+        let sessions = self.list().await?;
+        let sender = sessions
+            .iter()
+            .find(|s| s.id == from)
+            .map(|s| {
+                format!(
+                    "{} ({})",
+                    s.title
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect::<String>(),
+                    s.id
+                )
+            })
+            .unwrap_or_else(|| {
+                if from.is_empty() {
+                    "CLI".into()
+                } else {
+                    from.into()
+                }
+            });
         let envelope = format!(
             "[Message from {sender}]: {text}\n[Multibot cross-session depth {depth}/{MAX_DEPTH}; do not auto-reply without useful new information.]"
         );
@@ -233,16 +288,89 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(resolve(&sessions, "b").unwrap().id, "b");
+        assert_eq!(
+            resolve(&sessions, "b", &providers::MetadataStore::default())
+                .unwrap()
+                .id,
+            "b"
+        );
         assert!(
-            resolve(&sessions, "Same")
+            resolve(&sessions, "Same", &providers::MetadataStore::default())
                 .unwrap_err()
                 .to_string()
                 .contains("Ambiguous")
         );
-        assert!(resolve(&sessions, "missing").is_err());
-        assert_eq!(resolve(&sessions[..1], "Same").unwrap().id, "a");
+        assert!(resolve(&sessions, "missing", &providers::MetadataStore::default()).is_err());
+        assert_eq!(
+            resolve(&sessions[..1], "Same", &providers::MetadataStore::default())
+                .unwrap()
+                .id,
+            "a"
+        );
     }
+    #[test]
+    fn session_resolution_accepts_native_ids_and_case_insensitive_unique_titles() {
+        let sessions = vec![
+            SessionSummary {
+                id: "owned".into(),
+                title: "Postbox".into(),
+                ..Default::default()
+            },
+            SessionSummary {
+                id: "second".into(),
+                title: "POSTBOX".into(),
+                ..Default::default()
+            },
+        ];
+        let mut metadata = providers::MetadataStore::default();
+        metadata.sessions.insert(
+            "owned".into(),
+            providers::SessionMetaEntry {
+                native_session_id: Some("native-id".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolve(&sessions, "native-id", &metadata).unwrap().id,
+            "owned"
+        );
+        assert_eq!(
+            resolve(&sessions, "Postbox", &metadata).unwrap().id,
+            "owned"
+        );
+        assert!(
+            resolve(&sessions, "postbox", &metadata)
+                .unwrap_err()
+                .to_string()
+                .contains("Ambiguous")
+        );
+        assert_eq!(
+            resolve(&sessions[..1], "postbox", &metadata).unwrap().id,
+            "owned"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_session_does_not_spawn_a_duplicate_for_unowned_busy_antigravity() {
+        let (out, _) = tokio::sync::mpsc::unbounded_channel();
+        let (disk, _) = std::sync::mpsc::channel();
+        let manager = ProcessManager::new(PathBuf::new(), out);
+        let sessions = Sessions::new(PathBuf::new(), manager.clone(), disk);
+        let target = SessionSummary {
+            id: "unowned".into(),
+            agent: AgentKind::Antigravity,
+            working: true,
+            ..Default::default()
+        };
+        let error = sessions
+            .deliver("sender", &target, "Hello", 1)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("busy outside this daemon"));
+        assert!(manager.connected_session_ids().is_empty());
+        assert!(sessions.depths.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn depth_guard_stops_fresh_text_ping_pong_and_user_turn_resets_it() {
         let (out, _) = tokio::sync::mpsc::unbounded_channel();
