@@ -392,6 +392,40 @@ fn renders_rich_chat_blocks_and_toggles_tools_diff_and_todo_drawer(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn header_title_pill_centers_title_without_agent_glyph(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "centered-header".into(),
+                title: "Postbox Rust 2".into(),
+                agent: AgentKind::Antigravity,
+                ..Default::default()
+            };
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session);
+            v.set_sidebar_mode_synced(multibot_core::SidebarMode::Hidden, cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        let pill = window.find("header-title-pill").bounds();
+        let text = window.find("header-title-text").bounds();
+        assert!((f32::from(text.center().x - pill.center().x)).abs() <= 1.0);
+        assert!((f32::from(text.center().y - pill.center().y)).abs() <= 1.0);
+
+        let texts = gpui_kit::base::test_support::texts(window);
+        assert!(texts.iter().any(|text| text.text() == "Postbox Rust 2"));
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.text().contains(AgentKind::Antigravity.glyph()))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn empty_chat_has_uniform_floating_chrome_without_welcome_or_inbox_dot(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);
     cx.update_window(handle, |_, window, cx| {

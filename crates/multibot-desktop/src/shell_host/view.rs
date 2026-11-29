@@ -330,19 +330,36 @@ impl MultibotView {
                         }),
                     )
                     .child(if let Some(draft) = header_rename {
-                        div()
+                        h_flex()
                             .id("header-rename-input")
                             .test_support()
-                            .text_sm()
-                            .child(format!("{draft}|"))
+                            .h(px(28.0))
+                            .px_3()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme::RADIUS_CHIP)
+                            .bg(theme::bg_surface())
+                            .max_w(px(if confirming_kill { 140.0 } else { 250.0 }))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .line_height(px(18.0))
+                                    .text_center()
+                                    .text_color(theme::text_primary())
+                                    .child(format!("{draft}|")),
+                            )
                     } else {
-                        div()
+                        h_flex()
                             .id("shell-title")
                             .test_support()
+                            .h(px(28.0))
+                            .px_3()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
                             .rounded(theme::RADIUS_CHIP)
-                            .px_3()
-                            .py_1()
                             .bg(theme::bg_surface())
                             .hover(|s| s.bg(theme::bg_hover()))
                             .tooltip(|window, cx| {
@@ -354,10 +371,17 @@ impl MultibotView {
                                     this.toggle_chat_info(window, cx)
                                 }),
                             )
-                            .text_sm()
                             .max_w(px(if confirming_kill { 140.0 } else { 250.0 }))
-                            .truncate()
-                            .child(title)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .line_height(px(18.0))
+                                    .text_center()
+                                    .text_color(theme::text_primary())
+                                    .child(title),
+                            )
                     })
                     .when(!session.subworkers.is_empty(), |el| {
                         let count = session.subworkers.len();
