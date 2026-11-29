@@ -113,10 +113,11 @@ impl MultibotView {
                 }
             });
         self.begin_awaiting_reply(&key, host, session, &id, &text, &server_msgs);
-        let server_user_count = server_msgs
+        let baseline_user_ids = server_msgs
             .iter()
             .filter(|m| m.role == MessageRole::User)
-            .count();
+            .map(|m| m.id.clone())
+            .collect();
         let pending = self
             .history
             .pending_sent_messages
@@ -130,7 +131,7 @@ impl MultibotView {
                 text: text.clone(),
                 ..Default::default()
             },
-            baseline_server_user_count: server_user_count,
+            baseline_user_ids,
         });
         if selected {
             self.selection.last_dispatched_prompt = Some((id, text));
@@ -152,18 +153,16 @@ impl MultibotView {
         let mut out = server_msgs;
         if let Some(pending) = self.history.pending_sent_messages.get_mut(session_key) {
             let users: Vec<_> = out.iter().filter(|m| m.role == MessageRole::User).collect();
-            let mut next_user = 0;
+            let mut consumed_user_ids = HashSet::new();
             pending.retain_mut(|sent| {
-                // An echo consumed by an earlier send must stay consumed on later refreshes.
-                sent.baseline_server_user_count = next_user.max(sent.baseline_server_user_count);
-                let start = sent.baseline_server_user_count;
-                if let Some(index) = users
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .find_map(|(i, m)| (m.text.trim() == sent.message.text.trim()).then_some(i))
-                {
-                    next_user = index + 1;
+                // Keep earlier echoes consumed even after their pending sends are removed.
+                sent.baseline_user_ids
+                    .extend(consumed_user_ids.iter().cloned());
+                if let Some(message) = users.iter().find(|m| {
+                    !sent.baseline_user_ids.contains(&m.id)
+                        && m.text.trim() == sent.message.text.trim()
+                }) {
+                    consumed_user_ids.insert(message.id.clone());
                     false
                 } else {
                     true
@@ -299,13 +298,14 @@ impl MultibotView {
             // Preserve `consumed_offset`, `file_size`, and `probe_sha256` (EOF probe).
             // `ChatCache::put` updates Tier-1 memory LRU ONLY (never overwrites Tier-2 disk).
             let session_key = canonical_session_key(&key.host, key.agent, &key.session_id);
-            let older_users = messages
+            let older_user_ids: HashSet<String> = messages
                 .iter()
                 .filter(|m| m.role == MessageRole::User && !existing_ids.contains(&m.id))
-                .count();
+                .map(|m| m.id.clone())
+                .collect();
             if let Some(pending) = self.history.pending_sent_messages.get_mut(&session_key) {
                 for sent in pending {
-                    sent.baseline_server_user_count += older_users;
+                    sent.baseline_user_ids.extend(older_user_ids.iter().cloned());
                 }
             }
             self.history.chat_cache.put(key, cached.clone());

@@ -248,3 +248,189 @@ fn pending_delivery_hard_failure_keeps_red_retry_strip(cx: &mut TestAppContext) 
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn pending_delivery_tail_shift_clears_ketchup_ghost(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "delivery-tail-shift".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            v.selection.selected_session = Some(session.clone());
+            let host = v.active_session_host().to_string();
+            let key = v.session_key_for(&session);
+            let user = |id: &str, text: &str| ChatMessage {
+                id: id.into(),
+                role: MessageRole::User,
+                text: text.into(),
+                ..Default::default()
+            };
+            v.history.messages = (1..=5)
+                .map(|i| user(&format!("u{i}"), "older prompt"))
+                .collect();
+            v.record_pending_sent_message(
+                &host,
+                &session,
+                "local-ketchup".into(),
+                "/ketchup".into(),
+            );
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                multibot_proto::ServerEvent::History {
+                    session_id: session.id,
+                    messages: vec![
+                        user("u4", "older prompt"),
+                        user("u5", "older prompt"),
+                        user("u6", "/ketchup"),
+                        ChatMessage {
+                            id: "a6".into(),
+                            role: MessageRole::Assistant,
+                            text: "reply".into(),
+                            ..Default::default()
+                        },
+                        user("u7", "updated"),
+                    ],
+                    oldest_offset: Some(100),
+                    latest_offset: Some(200),
+                    has_more: true,
+                    file_size: Some(200),
+                    file_mtime_ms: None,
+                    probe_sha256: None,
+                    todos: vec![],
+                },
+                false,
+                cx,
+            );
+            assert!(!v.history.pending_sent_messages.contains_key(&key));
+            assert_eq!(
+                v.history
+                    .messages
+                    .iter()
+                    .filter(|m| m.text == "/ketchup")
+                    .count(),
+                1
+            );
+            assert_eq!(v.history.messages.last().unwrap().id, "u7");
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pending_delivery_identical_sends_survive_refresh_tail_shift_and_older_page(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "delivery-identical".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            v.selection.selected_session = Some(session.clone());
+            let host = v.active_session_host().to_string();
+            let key = v.session_key_for(&session);
+            let user = |id: &str, text: &str| ChatMessage {
+                id: id.into(),
+                role: MessageRole::User,
+                text: text.into(),
+                ..Default::default()
+            };
+            let history = |messages, oldest, latest| multibot_proto::ServerEvent::History {
+                session_id: session.id.clone(),
+                messages,
+                oldest_offset: Some(oldest),
+                latest_offset: Some(latest),
+                has_more: true,
+                file_size: Some(400),
+                file_mtime_ms: None,
+                probe_sha256: None,
+                todos: vec![],
+            };
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                history(vec![user("u0", "original")], 100, 200),
+                false,
+                cx,
+            );
+            for id in ["local-1", "local-2"] {
+                v.record_pending_sent_message(&host, &session, id.into(), "again".into());
+            }
+            let first_echo = vec![user("u0", "original"), user("u1", "again")];
+            for _ in 0..2 {
+                v.handle_daemon_server_event_with_hint(
+                    &host,
+                    history(first_echo.clone(), 100, 200),
+                    false,
+                    cx,
+                );
+                assert_eq!(v.history.pending_sent_messages[&key].len(), 1);
+                assert_eq!(
+                    v.history.pending_sent_messages[&key][0].message.id,
+                    "local-2"
+                );
+                assert_eq!(
+                    v.history
+                        .messages
+                        .iter()
+                        .filter(|m| m.text == "again")
+                        .count(),
+                    2
+                );
+            }
+            v.history.chat_cache.put(
+                multibot_core::cache::CacheKey::new(&host, session.agent, &session.id),
+                multibot_core::cache::CachedSession {
+                    messages: first_echo,
+                    oldest_offset: 100,
+                    consumed_offset: 200,
+                    file_size: 400,
+                    has_more: true,
+                    ..Default::default()
+                },
+            );
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                history(vec![user("older-again", "again")], 0, 100),
+                true,
+                cx,
+            );
+            assert_eq!(v.history.pending_sent_messages[&key].len(), 1);
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                history(
+                    vec![
+                        user("older-again", "again"),
+                        user("u0", "original"),
+                        user("u1", "again"),
+                    ],
+                    0,
+                    200,
+                ),
+                false,
+                cx,
+            );
+            assert_eq!(v.history.pending_sent_messages[&key].len(), 1);
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                history(vec![user("u1", "again"), user("u2", "again")], 200, 400),
+                false,
+                cx,
+            );
+            assert!(!v.history.pending_sent_messages.contains_key(&key));
+            assert_eq!(
+                v.history
+                    .messages
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["u1", "u2"]
+            );
+        });
+    })
+    .unwrap();
+}
