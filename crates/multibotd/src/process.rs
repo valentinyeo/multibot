@@ -154,7 +154,18 @@ impl ProcessManager {
     /// so leaving them out would hide live work while the transcript history stays on disk.
     pub fn connected_session_ids(&self) -> HashSet<String> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.active.keys().cloned().collect()
+        guard
+            .active
+            .keys()
+            .chain(
+                guard
+                    .queues
+                    .iter()
+                    .filter(|(_, q)| !q.is_empty())
+                    .map(|(id, _)| id),
+            )
+            .cloned()
+            .collect()
     }
 
     pub fn is_session_busy(&self, session_id: &str) -> bool {
@@ -185,7 +196,7 @@ impl ProcessManager {
         cwd: Option<&str>,
         text: &str,
         options: Option<SessionOptions>,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<String>)> {
         if text.trim().is_empty() {
             return Err(anyhow!("prompt text is empty"));
         }
@@ -229,12 +240,13 @@ impl ProcessManager {
                     text: text.to_string(),
                     options,
                 };
+                let queue_id = prompt.message_id.clone();
                 if interrupted {
                     queue.push_front(prompt);
                 } else {
                     queue.push_back(prompt);
                 }
-                return Ok("queued behind active turn".into());
+                return Ok(("queued behind active turn".into(), Some(queue_id)));
             }
         }
         let result =
@@ -242,7 +254,7 @@ impl ProcessManager {
         if result.is_ok() {
             self.notify_session_working(session_id, true);
         }
-        result
+        result.map(|detail| (detail, None))
     }
 
     // An agent can finish without touching its transcript, so filesystem watches alone
@@ -329,9 +341,50 @@ impl ProcessManager {
         }
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
-            let _ = child.wait().await;
+            let stderr = child.stderr.take();
+            let (status, stderr) = tokio::join!(child.wait(), async {
+                match stderr {
+                    Some(stderr) => stream::read_codex_stderr(stderr).await,
+                    None => None,
+                }
+            });
+            mgr.report_child_failure(&session_id, pid, status, stderr);
             mgr.on_process_exit(&session_id, pid);
         });
+    }
+
+    fn report_child_failure(
+        &self,
+        session_id: &str,
+        pid: u32,
+        status: std::io::Result<std::process::ExitStatus>,
+        stderr: Option<String>,
+    ) {
+        if status.as_ref().is_ok_and(|s| s.success()) {
+            return;
+        }
+        let failed_active = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .get(session_id)
+            .is_some_and(|p| p.pid == pid && !p.interrupted);
+        if failed_active {
+            let status = match status {
+                Ok(status) => status.to_string(),
+                Err(err) => err.to_string(),
+            };
+            let _ = self.out_tx.send(ServerEvent::PromptStatus {
+                session_id: session_id.into(),
+                message_id: String::new(),
+                status: "failed".into(),
+                detail: format!(
+                    "Agent exited with {status}{}",
+                    stderr.map(|s| format!(": {s}")).unwrap_or_default()
+                ),
+            });
+        }
     }
 
     fn on_process_exit(self: &Arc<Self>, session_id: &str, exited_pid: u32) {
@@ -407,26 +460,33 @@ impl ProcessManager {
         }
     }
 
-    pub async fn interrupt_session(&self, session_id: String, _agent: AgentKind) {
+    fn emit_prompt_event(&self, event: ServerEvent) -> ServerEvent {
+        let _ = self.out_tx.send(event.clone());
+        event
+    }
+
+    pub async fn interrupt_session(&self, session_id: String, _agent: AgentKind) -> ServerEvent {
         let pid_opt = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.active.get(&session_id).map(|p| p.pid)
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active.get_mut(&session_id).map(|p| {
+                p.interrupted = true;
+                p.stdin_tx = None;
+                p.pid
+            })
         };
         let Some(pid) = pid_opt else {
-            let _ = self.out_tx.send(ServerEvent::SessionInterrupted {
+            return self.emit_prompt_event(ServerEvent::SessionInterrupted {
                 session_id,
                 ok: false,
                 detail: "no active hosted process for session".to_string(),
             });
-            return;
         };
         if pid == 0 {
-            let _ = self.out_tx.send(ServerEvent::SessionInterrupted {
+            return self.emit_prompt_event(ServerEvent::SessionInterrupted {
                 session_id,
                 ok: false,
                 detail: "process already exited".to_string(),
             });
-            return;
         }
 
         let status = Command::new("kill")
@@ -438,22 +498,11 @@ impl ProcessManager {
             .await;
 
         match status {
-            Ok(s) if s.success() => {
-                {
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(p) = guard.active.get_mut(&session_id)
-                        && p.pid == pid
-                    {
-                        p.interrupted = true;
-                        p.stdin_tx = None;
-                    }
-                }
-                let _ = self.out_tx.send(ServerEvent::SessionInterrupted {
-                    session_id,
-                    ok: true,
-                    detail: format!("sent SIGINT to pid {pid}"),
-                });
-            }
+            Ok(s) if s.success() => self.emit_prompt_event(ServerEvent::SessionInterrupted {
+                session_id,
+                ok: true,
+                detail: format!("sent SIGINT to pid {pid}"),
+            }),
             _ => {
                 {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -461,11 +510,11 @@ impl ProcessManager {
                         guard.active.remove(&session_id);
                     }
                 }
-                let _ = self.out_tx.send(ServerEvent::SessionInterrupted {
+                self.emit_prompt_event(ServerEvent::SessionInterrupted {
                     session_id,
                     ok: false,
                     detail: "process already exited".to_string(),
-                });
+                })
             }
         }
     }
@@ -477,15 +526,14 @@ impl ProcessManager {
         cwd: Option<String>,
         text: String,
         options: Option<SessionOptions>,
-    ) {
+    ) -> ServerEvent {
         if text.trim().is_empty() {
-            let _ = self.out_tx.send(ServerEvent::PromptStatus {
+            return self.emit_prompt_event(ServerEvent::PromptStatus {
                 session_id,
                 message_id: String::new(),
                 status: "failed".to_string(),
                 detail: "prompt text is empty".to_string(),
             });
-            return;
         }
 
         let message_id = format!("q-{}-{}", now_ms(), self.next_seq());
@@ -502,22 +550,20 @@ impl ProcessManager {
                 options.as_ref(),
             ) {
                 Ok(detail) => {
-                    let _ = self.out_tx.send(ServerEvent::PromptStatus {
+                    return self.emit_prompt_event(ServerEvent::PromptStatus {
                         session_id,
                         message_id,
                         status: "sent".to_string(),
                         detail,
                     });
-                    return;
                 }
                 Err(err) => {
-                    let _ = self.out_tx.send(ServerEvent::PromptStatus {
+                    return self.emit_prompt_event(ServerEvent::PromptStatus {
                         session_id,
                         message_id,
                         status: "failed".to_string(),
                         detail: err.to_string(),
                     });
-                    return;
                 }
             }
         }
@@ -546,22 +592,18 @@ impl ProcessManager {
         };
 
         match enqueue_result {
-            Some(Ok(())) => {
-                let _ = self.out_tx.send(ServerEvent::PromptStatus {
-                    session_id,
-                    message_id,
-                    status: "queued".to_string(),
-                    detail: "queued behind active turn".to_string(),
-                });
-            }
-            Some(Err(reason)) => {
-                let _ = self.out_tx.send(ServerEvent::PromptStatus {
-                    session_id,
-                    message_id,
-                    status: "failed".to_string(),
-                    detail: reason,
-                });
-            }
+            Some(Ok(())) => self.emit_prompt_event(ServerEvent::PromptStatus {
+                session_id,
+                message_id,
+                status: "queued".to_string(),
+                detail: "queued behind active turn".to_string(),
+            }),
+            Some(Err(reason)) => self.emit_prompt_event(ServerEvent::PromptStatus {
+                session_id,
+                message_id,
+                status: "failed".to_string(),
+                detail: reason,
+            }),
             None => {
                 match self.dispatch_prompt_internal(
                     &session_id,
@@ -571,28 +613,24 @@ impl ProcessManager {
                     false,
                     options.as_ref(),
                 ) {
-                    Ok(detail) => {
-                        let _ = self.out_tx.send(ServerEvent::PromptStatus {
-                            session_id,
-                            message_id,
-                            status: "sent".to_string(),
-                            detail,
-                        });
-                    }
-                    Err(err) => {
-                        let _ = self.out_tx.send(ServerEvent::PromptStatus {
-                            session_id,
-                            message_id,
-                            status: "failed".to_string(),
-                            detail: err.to_string(),
-                        });
-                    }
+                    Ok(detail) => self.emit_prompt_event(ServerEvent::PromptStatus {
+                        session_id,
+                        message_id,
+                        status: "sent".to_string(),
+                        detail,
+                    }),
+                    Err(err) => self.emit_prompt_event(ServerEvent::PromptStatus {
+                        session_id,
+                        message_id,
+                        status: "failed".to_string(),
+                        detail: err.to_string(),
+                    }),
                 }
             }
         }
     }
 
-    pub fn cancel_queued_prompt(&self, session_id: String, message_id: String) {
+    pub fn cancel_queued_prompt(&self, session_id: String, message_id: String) -> ServerEvent {
         let removed = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(q) = guard.queues.get_mut(&session_id) {
@@ -611,19 +649,19 @@ impl ProcessManager {
         };
 
         if removed {
-            let _ = self.out_tx.send(ServerEvent::PromptStatus {
+            self.emit_prompt_event(ServerEvent::PromptStatus {
                 session_id,
                 message_id,
                 status: "cancelled".to_string(),
                 detail: "removed from queue".to_string(),
-            });
+            })
         } else {
-            let _ = self.out_tx.send(ServerEvent::PromptStatus {
+            self.emit_prompt_event(ServerEvent::PromptStatus {
                 session_id,
                 message_id,
                 status: "not_found".to_string(),
                 detail: "prompt not queued or already dispatched".to_string(),
-            });
+            })
         }
     }
 

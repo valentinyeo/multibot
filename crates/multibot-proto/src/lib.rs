@@ -543,6 +543,8 @@ pub enum ClientRequest {
     WatchDirectory,
     UnwatchDirectory,
     SendPrompt {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_request_id: Option<String>,
         session_id: String,
         agent: AgentKind,
         #[serde(default)]
@@ -687,6 +689,10 @@ pub enum ServerEvent {
         probe_sha256: Option<String>,
     },
     SendAccepted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_request_id: Option<String>,
         session_id: String,
         detail: String,
     },
@@ -857,6 +863,7 @@ mod tests {
         };
         for request in [
             ClientRequest::SendPrompt {
+                client_request_id: None,
                 session_id: "s1".into(),
                 agent: AgentKind::Claude,
                 cwd: None,
@@ -1041,6 +1048,7 @@ mod tests {
         assert_eq!(
             send,
             ClientRequest::SendPrompt {
+                client_request_id: None,
                 session_id: "s1".into(),
                 agent: AgentKind::Antigravity,
                 cwd: None,
@@ -1533,6 +1541,46 @@ mod project_dir_tests {
             ServerEvent::ProjectDirs {
                 directories: Vec::new()
             }
+        );
+    }
+}
+
+#[cfg(test)]
+mod correlation_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_correlation_is_additive_and_old_wire_is_unchanged() {
+        let request: ClientRequest = serde_json::from_str(
+            r#"{"op":"send_prompt","session_id":"s1","agent":"claude","text":"hello"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            request,
+            ClientRequest::SendPrompt {
+                client_request_id: None,
+                ..
+            }
+        ));
+        let event = ServerEvent::SendAccepted {
+            session_id: "s1".into(),
+            detail: "sent".into(),
+            queue_id: None,
+            client_request_id: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({"event":"send_accepted","session_id":"s1","detail":"sent"})
+        );
+        let event = ServerEvent::SendAccepted {
+            session_id: "s1".into(),
+            detail: "queued".into(),
+            queue_id: Some("q1".into()),
+            client_request_id: Some("r1".into()),
+        };
+        let wire = encode_line(&event).unwrap();
+        assert!(
+            matches!(decode_line::<ServerEvent>(&wire).unwrap(), ServerEvent::SendAccepted { queue_id: Some(q), client_request_id: Some(r), .. } if q == "q1" && r == "r1")
         );
     }
 }

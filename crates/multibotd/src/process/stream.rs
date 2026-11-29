@@ -48,11 +48,11 @@ pub(super) async fn read_harness_output(
                 if agent == AgentKind::Codex {
                     if let Some(native) = value.get("thread_id").and_then(serde_json::Value::as_str)
                     {
-                        let mut meta = MetadataStore::load(home);
-                        if let Some(entry) = meta.sessions.get_mut(session_id) {
-                            entry.native_session_id = Some(native.to_string());
-                            let _ = meta.save(home);
-                        }
+                        let _ = MetadataStore::update(home, |meta| {
+                            if let Some(entry) = meta.sessions.get_mut(session_id) {
+                                entry.native_session_id = Some(native.to_string());
+                            }
+                        });
                     }
                     let error = match kind {
                         Some("turn.failed") => value.pointer("/error/message"),
@@ -83,11 +83,11 @@ pub(super) async fn read_harness_output(
                     && let Some(native) =
                         value.get("session_id").and_then(serde_json::Value::as_str)
                 {
-                    let mut meta = MetadataStore::load(home);
-                    if let Some(entry) = meta.sessions.get_mut(session_id) {
-                        entry.native_session_id = Some(native.to_string());
-                        let _ = meta.save(home);
-                    }
+                    let _ = MetadataStore::update(home, |meta| {
+                        if let Some(entry) = meta.sessions.get_mut(session_id) {
+                            entry.native_session_id = Some(native.to_string());
+                        }
+                    });
                 }
                 // Cursor also writes its native transcript. Never mirror into that file.
                 if owned && matches!(kind, Some("assistant" | "result" | "system")) {
@@ -165,25 +165,25 @@ pub fn apply_agy_stream_output(
         ..
     } = out
     {
-        let mut meta = MetadataStore::load(home);
-        let entry = meta.sessions.entry(session_id.to_string()).or_default();
-        entry.native_session_id = Some(cid.clone());
-        entry.updated_at_ms = ts;
-        let _ = meta.save(home);
+        let _ = MetadataStore::update(home, |meta| {
+            let entry = meta.sessions.entry(session_id.to_string()).or_default();
+            entry.native_session_id = Some(cid.clone());
+            entry.updated_at_ms = ts;
+        });
     }
     let native = crate::providers::antigravity::resolve_transcript(home, session_id, history_path);
     if native != history_path {
-        let mut meta = MetadataStore::load(home);
-        let entry = meta.sessions.entry(session_id.to_string()).or_default();
-        if entry.source_path.as_deref() != native.to_str() {
-            entry.source_path = Some(native.to_string_lossy().into_owned());
-            let _ = meta.save(home);
-            let _ = append_history_record(
-                history_path,
-                &json!({"type":"multibot_meta", "session_id":session_id,
+        let _ = MetadataStore::update(home, |meta| {
+            let entry = meta.sessions.entry(session_id.to_string()).or_default();
+            if entry.source_path.as_deref() != native.to_str() {
+                entry.source_path = Some(native.to_string_lossy().into_owned());
+                let _ = append_history_record(
+                    history_path,
+                    &json!({"type":"multibot_meta", "session_id":session_id,
                 "conversation_id": meta.get(session_id).and_then(|m| m.native_session_id.as_deref())}),
-            );
-        }
+                );
+            }
+        });
     }
     // Native transcripts belong to the CLI. Mirroring stdout there duplicates its replies.
     if (!matches!(out, AgyStreamOutput::Init { .. }) && native != history_path)

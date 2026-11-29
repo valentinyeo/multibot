@@ -1503,6 +1503,7 @@ done
         send(
             &mut input,
             ClientRequest::SendPrompt {
+                client_request_id: None,
                 session_id: session.id.clone(),
                 agent,
                 cwd: session.cwd.clone(),
@@ -2073,6 +2074,7 @@ async fn sessions_cli_lists_routes_names_ids_shells_and_stops_agent_ping_pong() 
     }
     daemon
         .send(ClientRequest::SendPrompt {
+            client_request_id: None,
             session_id: "sender".into(),
             agent: AgentKind::Claude,
             cwd: Some(home.to_string_lossy().into()),
@@ -2331,6 +2333,7 @@ esac
             // A genuine user turn starts a fresh chain, as on the desktop.
             daemon
                 .send(ClientRequest::SendPrompt {
+                    client_request_id: None,
                     session_id: source.id.clone(),
                     agent: source.agent,
                     cwd: source.cwd.clone(),
@@ -2374,6 +2377,198 @@ esac
                     .unwrap()
                     .contains(&format!("BIN {}", env!("CARGO_BIN_EXE_multibotd")))
             );
+        }
+    }
+    daemon.stop().await;
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn two_stdio_daemons_forward_user_queue_cancel_steer_interrupt_and_archive() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("multi-owner");
+    let bins = home.join(".local/bin");
+    fs::create_dir_all(&bins).unwrap();
+    let agent = bins.join("claude");
+    fs::write(
+        &agent,
+        r#"#!/usr/bin/python3
+import json, os, signal, sys
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+with open(os.path.join(os.environ['HOME'], 'delivered'), 'a') as out:
+    out.write(json.dumps({'pid': os.getpid(), 'text': sys.argv[-1]}) + '\n')
+    out.flush()
+signal.pause()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(agent, fs::Permissions::from_mode(0o700)).unwrap();
+    let receipt = home.join("delivered");
+    let mut a = FeatureDaemon::start(&home).await;
+    let mut b = FeatureDaemon::start(&home).await;
+    let send = |text: String, request: &str| ClientRequest::SendPrompt {
+        session_id: "shared".into(),
+        agent: AgentKind::Claude,
+        cwd: Some(home.to_string_lossy().into()),
+        text,
+        options: None,
+        client_request_id: Some(request.into()),
+    };
+    a.send(send("first turn".into(), "req-a")).await;
+    assert!(
+        matches!(a.reply().await, ServerEvent::SendAccepted { queue_id: None, client_request_id: Some(id), .. } if id == "req-a")
+    );
+    wait_for_feature_receipt(&receipt, "first turn").await;
+    b.send(send("x".repeat(512 * 1024), "oversized")).await;
+    assert!(matches!(b.reply().await, ServerEvent::Error { code, message } if code == "send_failed" && message.contains("Request too large")));
+    let text = format!("ordinary large prompt {}", "x".repeat(40 * 1024));
+    b.send(send(text.clone(), "req-b1")).await;
+    let ServerEvent::SendAccepted {
+        queue_id: Some(qid1),
+        client_request_id: Some(id),
+        ..
+    } = b.reply().await
+    else {
+        panic!("forwarded send must queue");
+    };
+    assert_eq!(id, "req-b1");
+    b.send(send("never delivered".into(), "req-b2")).await;
+    let ServerEvent::SendAccepted {
+        queue_id: Some(qid2),
+        client_request_id: Some(id),
+        ..
+    } = b.reply().await
+    else {
+        panic!("second forwarded send must queue");
+    };
+    assert_eq!(id, "req-b2");
+    assert_ne!(qid1, qid2);
+    b.send(ClientRequest::CancelQueuedPrompt {
+        session_id: "shared".into(),
+        message_id: qid2.clone(),
+    })
+    .await;
+    assert!(
+        matches!(b.next().await, ServerEvent::PromptStatus { message_id, status, .. } if message_id == qid2 && status == "cancelled")
+    );
+    b.send(ClientRequest::SteerSession {
+        session_id: "shared".into(),
+        agent: AgentKind::Claude,
+        cwd: None,
+        text: "steered".into(),
+        options: None,
+    })
+    .await;
+    let ServerEvent::PromptStatus {
+        message_id, status, ..
+    } = b.next().await
+    else {
+        panic!("steering response missing");
+    };
+    assert_eq!(status, "queued");
+    b.send(ClientRequest::CancelQueuedPrompt {
+        session_id: "shared".into(),
+        message_id: message_id.clone(),
+    })
+    .await;
+    assert!(
+        matches!(b.next().await, ServerEvent::PromptStatus { status, .. } if status == "cancelled")
+    );
+    assert_eq!(
+        fs::read_to_string(&receipt).unwrap().lines().count(),
+        1,
+        "only owner's original child may run"
+    );
+    b.send(ClientRequest::InterruptSession {
+        session_id: "shared".into(),
+        agent: AgentKind::Claude,
+    })
+    .await;
+    assert!(matches!(
+        b.reply().await,
+        ServerEvent::SessionInterrupted { ok: true, .. }
+    ));
+    wait_for_feature_receipt(&receipt, "ordinary large prompt").await;
+    let rows: Vec<serde_json::Value> = fs::read_to_string(&receipt)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[1]["text"], text,
+        "ordinary prompt must not gain a cross-session envelope"
+    );
+    b.send(ClientRequest::ArchiveSession {
+        session_id: "shared".into(),
+        agent: AgentKind::Claude,
+        source_path: String::new(),
+        kill_process: true,
+    })
+    .await;
+    assert!(matches!(
+        b.reply().await,
+        ServerEvent::SessionArchived { archived: true, .. }
+    ));
+    let pid = rows[1]["pid"].as_u64().unwrap();
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "archive must reap owner's live child"
+    );
+    b.send(ClientRequest::InterruptSession {
+        session_id: "shared".into(),
+        agent: AgentKind::Claude,
+    })
+    .await;
+    assert!(matches!(
+        b.reply().await,
+        ServerEvent::SessionInterrupted { ok: false, .. }
+    ));
+    assert_eq!(fs::read_to_string(&receipt).unwrap().lines().count(), 2);
+    a.stop().await;
+    b.stop().await;
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn one_shot_cli_failure_reports_nonzero_status_and_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("one-shot-failure");
+    let bins = home.join(".local/bin");
+    fs::create_dir_all(&bins).unwrap();
+    let agent = bins.join("claude");
+    fs::write(
+        &agent,
+        "#!/bin/sh\nprintf 'authentication expired\\n' >&2\nexit 17\n",
+    )
+    .unwrap();
+    fs::set_permissions(agent, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut daemon = FeatureDaemon::start(&home).await;
+    daemon
+        .send(ClientRequest::SendPrompt {
+            session_id: "failed".into(),
+            agent: AgentKind::Claude,
+            cwd: None,
+            text: "hello".into(),
+            options: None,
+            client_request_id: None,
+        })
+        .await;
+    loop {
+        if let ServerEvent::PromptStatus {
+            session_id,
+            status,
+            detail,
+            ..
+        } = daemon.next().await
+        {
+            assert_eq!(session_id, "failed");
+            assert_eq!(status, "failed");
+            assert!(
+                detail.contains("17") && detail.contains("authentication expired"),
+                "{detail}"
+            );
+            break;
         }
     }
     daemon.stop().await;

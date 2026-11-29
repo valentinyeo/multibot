@@ -16,11 +16,9 @@ impl MultibotView {
         }
         let should_flush = self.handle_outbox_event(host_label, &event);
         let cross_session = match &event {
-            ServerEvent::SendAccepted { session_id, detail }
-                if detail.starts_with("cross_session: ") =>
-            {
-                Some((session_id.as_str(), None))
-            }
+            ServerEvent::SendAccepted {
+                session_id, detail, ..
+            } if detail.starts_with("cross_session: ") => Some((session_id.as_str(), None)),
             ServerEvent::Error { code, message } if code == "cross_session_failed" => Some(
                 message
                     .split_once(": ")

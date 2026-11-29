@@ -13,12 +13,37 @@ use tokio::{
 };
 
 const MAX_WIRE_BYTES: u64 = 512 * 1024;
-const MAX_REQUEST_BYTES: u64 = 32 * 1024;
+const MAX_REQUEST_BYTES: u64 = MAX_WIRE_BYTES;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-enum Request {
+pub(crate) enum Request {
     List,
+    UserSend {
+        session_id: String,
+        agent: AgentKind,
+        text: String,
+        cwd: Option<String>,
+        options: Option<multibot_proto::SessionOptions>,
+        client_request_id: Option<String>,
+    },
+    Steer {
+        session_id: String,
+        agent: AgentKind,
+        text: String,
+        cwd: Option<String>,
+        options: Option<multibot_proto::SessionOptions>,
+    },
+    Interrupt {
+        session_id: String,
+    },
+    CancelQueued {
+        session_id: String,
+        prompt_id: String,
+    },
+    ArchiveStop {
+        session_id: String,
+    },
     Send {
         from: String,
         target: String,
@@ -29,11 +54,28 @@ enum Request {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
-enum Reply {
+pub(crate) enum Reply {
     List {
         sessions: Vec<SessionSummary>,
         owned: HashSet<String>,
     },
+    PromptAccepted {
+        detail: String,
+        queue_id: Option<String>,
+    },
+    PromptStatus {
+        id: String,
+        status: String,
+        detail: String,
+    },
+    InterruptResult {
+        ok: bool,
+        detail: String,
+    },
+    QueuedCancelled {
+        cancelled: bool,
+    },
+    Stopped,
     Sent {
         detail: String,
     },
@@ -146,6 +188,81 @@ impl Sessions {
                                     sessions: router.list().await?,
                                     owned: router.manager.connected_session_ids(),
                                 }),
+                                Request::UserSend {
+                                    session_id,
+                                    agent,
+                                    text,
+                                    cwd,
+                                    options,
+                                    client_request_id: _,
+                                } => {
+                                    router.user_turn(&session_id);
+                                    let (detail, queue_id) = router
+                                        .manager
+                                        .send_prompt(
+                                            &session_id,
+                                            agent,
+                                            cwd.as_deref(),
+                                            &text,
+                                            options,
+                                        )
+                                        .await?;
+                                    Ok(Reply::PromptAccepted { detail, queue_id })
+                                }
+                                Request::Steer {
+                                    session_id,
+                                    agent,
+                                    text,
+                                    cwd,
+                                    options,
+                                } => {
+                                    router.user_turn(&session_id);
+                                    let multibot_proto::ServerEvent::PromptStatus {
+                                        message_id: id,
+                                        status,
+                                        detail,
+                                        ..
+                                    } = router
+                                        .manager
+                                        .steer_session(session_id, agent, cwd, text, options)
+                                        .await
+                                    else {
+                                        unreachable!()
+                                    };
+                                    Ok(Reply::PromptStatus { id, status, detail })
+                                }
+                                Request::Interrupt { session_id } => {
+                                    let multibot_proto::ServerEvent::SessionInterrupted {
+                                        ok,
+                                        detail,
+                                        ..
+                                    } = router
+                                        .manager
+                                        .interrupt_session(session_id, AgentKind::Claude)
+                                        .await
+                                    else {
+                                        unreachable!()
+                                    };
+                                    Ok(Reply::InterruptResult { ok, detail })
+                                }
+                                Request::CancelQueued {
+                                    session_id,
+                                    prompt_id,
+                                } => {
+                                    let multibot_proto::ServerEvent::PromptStatus {
+                                        status, ..
+                                    } = router.manager.cancel_queued_prompt(session_id, prompt_id)
+                                    else {
+                                        unreachable!()
+                                    };
+                                    Ok(Reply::QueuedCancelled {
+                                        cancelled: status == "cancelled",
+                                    })
+                                }
+                                Request::ArchiveStop { session_id } => {
+                                    router.manager.stop_session(&session_id).await;
+                                    Ok(Reply::Stopped)
+                                }
                                 Request::Send {
                                     from,
                                     target,
@@ -188,6 +305,28 @@ impl Sessions {
             }
         });
         Ok(SocketGuard(path))
+    }
+
+    pub(crate) async fn forward_user_operation(
+        &self,
+        session_id: &str,
+        request: Request,
+    ) -> Result<Option<Reply>> {
+        if self.manager.connected_session_ids().contains(session_id) {
+            return Ok(None);
+        }
+        let own = root(&self.home).join(format!("{}.sock", std::process::id()));
+        for path in paths(&self.home).into_iter().filter(|p| p != &own) {
+            if let Ok(Reply::List { owned, .. }) = rpc(&path, &Request::List).await
+                && owned.contains(session_id)
+            {
+                return match rpc(&path, &request).await? {
+                    Reply::Error { message } => bail!(message),
+                    reply => Ok(Some(reply)),
+                };
+            }
+        }
+        Ok(None)
     }
 
     pub(super) async fn forward_to_owner(

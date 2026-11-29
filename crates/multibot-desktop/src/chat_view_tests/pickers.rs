@@ -1086,6 +1086,7 @@ fn session_mentions_show_delivery_feedback_without_normal_send_notices(cx: &mut 
             assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendCrossSession { target_session_id, .. }) if target_session_id == "postbox"));
             v.notice = None;
             v.handle_daemon_server_event_with_hint("host-b", ServerEvent::SendAccepted {
+                queue_id: None, client_request_id: None,
                 session_id: "postbox".into(), detail: "cross_session: dispatched agy".into(),
             }, false, cx);
             assert_eq!(v.notice.as_deref(), Some("Sent to Postbox."));
@@ -1095,6 +1096,7 @@ fn session_mentions_show_delivery_feedback_without_normal_send_notices(cx: &mut 
             assert_eq!(v.notice.as_deref(), Some("Could not deliver to Postbox: session busy"));
             v.notice = None;
             v.handle_daemon_server_event_with_hint("host-a", ServerEvent::SendAccepted {
+                queue_id: None, client_request_id: None,
                 session_id: "source".into(), detail: "dispatched claude".into(),
             }, false, cx);
             assert!(v.notice.is_none());

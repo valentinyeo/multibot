@@ -197,7 +197,8 @@ async fn send_prompt_queues_behind_busy_chat_and_enforces_queue_limit() {
                 None
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
             "queued behind active turn"
         );
     }
@@ -394,5 +395,32 @@ async fn cross_session_send_preserves_busy_antigravity_host_options() {
     assert_eq!(state.active["hosted"].pid, 999_998);
     assert_eq!(state.active["hosted"].options, options);
     assert!(!state.queues.contains_key("hosted"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn connected_sessions_include_nonempty_queues_without_active_child() {
+    let home = temp_home("queue-owner");
+    let (out, _) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), out);
+    {
+        let mut state = mgr.state.lock().unwrap();
+        state.queues.entry("empty".into()).or_default();
+        state
+            .queues
+            .entry("queued".into())
+            .or_default()
+            .push_back(QueuedPrompt {
+                message_id: "q1".into(),
+                agent: AgentKind::Claude,
+                cwd: None,
+                text: "waiting".into(),
+                options: None,
+            });
+    }
+    assert_eq!(
+        mgr.connected_session_ids(),
+        HashSet::from(["queued".into()])
+    );
     fs::remove_dir_all(home).unwrap();
 }

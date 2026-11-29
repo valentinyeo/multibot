@@ -110,7 +110,7 @@ impl ProcessManager {
                 cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                    .stderr(Stdio::piped());
                 if let Some(dir) = cwd
                     && !dir.trim().is_empty()
                 {
@@ -151,7 +151,7 @@ impl ProcessManager {
                 cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(if owned { Stdio::piped() } else { Stdio::null() })
-                    .stderr(if owned { Stdio::piped() } else { Stdio::null() });
+                    .stderr(Stdio::piped());
                 if let Some(dir) = cwd
                     && !dir.trim().is_empty()
                 {
@@ -217,20 +217,24 @@ impl ProcessManager {
                             && !status.as_ref().ok().is_some_and(|s| s.success())
                             && !interrupted
                         {
-                            let detail = summary.last_error.or(stderr_error).unwrap_or_else(|| {
-                                let code = match &status {
-                                    Ok(status) => status
-                                        .code()
-                                        .map_or_else(|| status.to_string(), |c| c.to_string()),
-                                    Err(error) => error.to_string(),
-                                };
-                                format!("Codex exited with status {code}")
-                            });
+                            let detail = summary
+                                .last_error
+                                .or(stderr_error.clone())
+                                .unwrap_or_else(|| {
+                                    let code = match &status {
+                                        Ok(status) => status
+                                            .code()
+                                            .map_or_else(|| status.to_string(), |c| c.to_string()),
+                                        Err(error) => error.to_string(),
+                                    };
+                                    format!("Codex exited with status {code}")
+                                });
                             let _ = append_history_record(
                                 &sink,
                                 &json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "id":format!("codex-err-{pid}"), "content":[{"type":"output_text", "text":format!("Codex error: {detail}")}]}}),
                             );
                         }
+                        mgr.report_child_failure(&sid, pid, status, stderr_error);
                         mgr.on_process_exit(&sid, pid);
                     });
                     return Ok(format!("dispatched codex (pid {pid})"));
@@ -280,7 +284,7 @@ impl ProcessManager {
                 let mut cmd = Command::new(&bin_path);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
                     .env("MULTIBOT_BIN", self.multibot_bin());
-                cmd.args(&args).stdin(Stdio::null()).stderr(Stdio::null());
+                cmd.args(&args).stdin(Stdio::null()).stderr(Stdio::piped());
                 if agent == AgentKind::Cursor {
                     cmd.stdout(Stdio::piped());
                 } else {
@@ -320,6 +324,7 @@ impl ProcessManager {
                         return Err(err);
                     }
                     let stdout = child.stdout.take().expect("piped Cursor stdout");
+                    let stderr = child.stderr.take().expect("piped Cursor stderr");
                     let mgr = Arc::clone(self);
                     let sid = session_id.to_string();
                     let sink = source_path.clone();
@@ -340,16 +345,19 @@ impl ProcessManager {
                             },
                         );
                     tokio::spawn(async move {
-                        read_harness_output(
-                            stdout,
-                            &mgr.home,
-                            &sid,
-                            &sink,
-                            owned,
-                            AgentKind::Cursor,
-                        )
-                        .await;
-                        let _ = child.wait().await;
+                        let (_, stderr) = tokio::join!(
+                            read_harness_output(
+                                stdout,
+                                &mgr.home,
+                                &sid,
+                                &sink,
+                                owned,
+                                AgentKind::Cursor
+                            ),
+                            stream::read_codex_stderr(stderr),
+                        );
+                        let status = child.wait().await;
+                        mgr.report_child_failure(&sid, pid, status, stderr);
                         mgr.on_process_exit(&sid, pid);
                     });
                     return Ok(format!("dispatched Cursor (pid {pid})"));

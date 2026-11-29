@@ -346,14 +346,44 @@ async fn async_main(
                 cwd,
                 text,
                 options,
+                client_request_id,
             } => {
                 sessions.user_turn(&session_id);
-                match process_mgr
-                    .send_prompt(&session_id, agent, cwd.as_deref(), &text, options)
-                    .await
-                {
-                    Ok(detail) => {
-                        let _ = out_tx.send(ServerEvent::SendAccepted { session_id, detail });
+                let result = async {
+                    match sessions
+                        .forward_user_operation(
+                            &session_id,
+                            sessions::UserOperation::UserSend {
+                                session_id: session_id.clone(),
+                                agent,
+                                text: text.clone(),
+                                cwd: cwd.clone(),
+                                options: options.clone(),
+                                client_request_id: client_request_id.clone(),
+                            },
+                        )
+                        .await?
+                    {
+                        Some(sessions::OwnerReply::PromptAccepted { detail, queue_id }) => {
+                            Ok((detail, queue_id))
+                        }
+                        Some(_) => anyhow::bail!("Unexpected owner response"),
+                        None => {
+                            process_mgr
+                                .send_prompt(&session_id, agent, cwd.as_deref(), &text, options)
+                                .await
+                        }
+                    }
+                }
+                .await;
+                match result {
+                    Ok((detail, queue_id)) => {
+                        let _ = out_tx.send(ServerEvent::SendAccepted {
+                            queue_id,
+                            client_request_id,
+                            session_id,
+                            detail,
+                        });
                     }
                     Err(err) => {
                         let _ = out_tx.send(ServerEvent::Error {
@@ -380,6 +410,8 @@ async fn async_main(
                 {
                     Ok(detail) => {
                         let _ = out_tx.send(ServerEvent::SendAccepted {
+                            queue_id: None,
+                            client_request_id: None,
                             session_id: target_session_id,
                             detail: format!("cross_session: {detail}"),
                         });
@@ -393,7 +425,38 @@ async fn async_main(
                 }
             }
             ClientRequest::InterruptSession { session_id, agent } => {
-                process_mgr.interrupt_session(session_id, agent).await;
+                match sessions
+                    .forward_user_operation(
+                        &session_id,
+                        sessions::UserOperation::Interrupt {
+                            session_id: session_id.clone(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(Some(sessions::OwnerReply::InterruptResult { ok, detail })) => {
+                        let _ = out_tx.send(ServerEvent::SessionInterrupted {
+                            session_id,
+                            ok,
+                            detail,
+                        });
+                    }
+                    Ok(None) => {
+                        process_mgr.interrupt_session(session_id, agent).await;
+                    }
+                    result => {
+                        let _ = out_tx.send(ServerEvent::Error {
+                            code: "interrupt_failed".into(),
+                            message: format!(
+                                "Owner operation failed: {}",
+                                result.err().map_or_else(
+                                    || "unexpected response".into(),
+                                    |e| e.to_string()
+                                )
+                            ),
+                        });
+                    }
+                }
             }
             ClientRequest::SteerSession {
                 session_id,
@@ -403,15 +466,89 @@ async fn async_main(
                 options,
             } => {
                 sessions.user_turn(&session_id);
-                process_mgr
-                    .steer_session(session_id, agent, cwd, text, options)
-                    .await;
+                match sessions
+                    .forward_user_operation(
+                        &session_id,
+                        sessions::UserOperation::Steer {
+                            session_id: session_id.clone(),
+                            agent,
+                            cwd: cwd.clone(),
+                            text: text.clone(),
+                            options: options.clone(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(Some(sessions::OwnerReply::PromptStatus { id, status, detail })) => {
+                        let _ = out_tx.send(ServerEvent::PromptStatus {
+                            session_id,
+                            message_id: id,
+                            status,
+                            detail,
+                        });
+                    }
+                    Ok(None) => {
+                        process_mgr
+                            .steer_session(session_id, agent, cwd, text, options)
+                            .await;
+                    }
+                    result => {
+                        let _ = out_tx.send(ServerEvent::Error {
+                            code: "steer_failed".into(),
+                            message: format!(
+                                "Owner operation failed: {}",
+                                result.err().map_or_else(
+                                    || "unexpected response".into(),
+                                    |e| e.to_string()
+                                )
+                            ),
+                        });
+                    }
+                }
             }
             ClientRequest::CancelQueuedPrompt {
                 session_id,
                 message_id,
             } => {
-                process_mgr.cancel_queued_prompt(session_id, message_id);
+                match sessions
+                    .forward_user_operation(
+                        &session_id,
+                        sessions::UserOperation::CancelQueued {
+                            session_id: session_id.clone(),
+                            prompt_id: message_id.clone(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(Some(sessions::OwnerReply::QueuedCancelled { cancelled })) => {
+                        let _ = out_tx.send(ServerEvent::PromptStatus {
+                            session_id,
+                            message_id,
+                            status: if cancelled { "cancelled" } else { "not_found" }.into(),
+                            detail: if cancelled {
+                                "removed from queue"
+                            } else {
+                                "prompt not queued or already dispatched"
+                            }
+                            .into(),
+                        });
+                    }
+                    Ok(None) => {
+                        process_mgr.cancel_queued_prompt(session_id, message_id);
+                    }
+                    result => {
+                        let _ = out_tx.send(ServerEvent::Error {
+                            code: "cancel_failed".into(),
+                            message: format!(
+                                "Owner operation failed: {}",
+                                result.err().map_or_else(
+                                    || "unexpected response".into(),
+                                    |e| e.to_string()
+                                )
+                            ),
+                        });
+                    }
+                }
             }
             ClientRequest::ListHarnesses => {
                 let _ = out_tx.send(ServerEvent::Harnesses {
@@ -455,6 +592,32 @@ async fn async_main(
                 source_path,
                 kill_process,
             } => {
+                if kill_process {
+                    match sessions
+                        .forward_user_operation(
+                            &session_id,
+                            sessions::UserOperation::ArchiveStop {
+                                session_id: session_id.clone(),
+                            },
+                        )
+                        .await
+                    {
+                        Ok(None | Some(sessions::OwnerReply::Stopped)) => {}
+                        result => {
+                            let _ = out_tx.send(ServerEvent::Error {
+                                code: "archive_failed".into(),
+                                message: format!(
+                                    "Owner operation failed: {}",
+                                    result.err().map_or_else(
+                                        || "unexpected response".into(),
+                                        |e| e.to_string()
+                                    )
+                                ),
+                            });
+                            continue;
+                        }
+                    }
+                }
                 process_mgr
                     .archive_session(session_id, agent, source_path, kill_process)
                     .await;

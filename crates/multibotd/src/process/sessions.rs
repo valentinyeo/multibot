@@ -86,33 +86,34 @@ impl ProcessManager {
             started: false,
         };
         crate::continuity::save(&self.home, &id, &handover)?;
-        let mut metadata = MetadataStore::load(&self.home);
-        metadata.sessions.insert(
-            id.clone(),
-            SessionMetaEntry {
-                title: Some(session.title.clone()),
-                cwd: session.cwd.clone(),
-                agent: Some(session.agent),
-                source_path: Some(session.source_path.clone()),
-                native_session_id: None,
-                workspace: session.workspace.clone(),
-                updated_at_ms: now_ms(),
-            },
-        );
-        metadata.save(&self.home)?;
-        let mut archive = ArchiveStore::load(&self.home);
-        archive.archived.insert(
-            previous.id.clone(),
-            ArchivedEntry {
-                kill_process: false,
-                archived_at_ms: now_ms(),
-                agent: Some(previous.agent),
-                source_path: Some(previous.source_path.clone()),
-            },
-        );
-        if let Err(err) = archive.save(&self.home) {
-            metadata.sessions.remove(&id);
-            metadata.save(&self.home)?;
+        MetadataStore::update(&self.home, |metadata| {
+            metadata.sessions.insert(
+                id.clone(),
+                SessionMetaEntry {
+                    title: Some(session.title.clone()),
+                    cwd: session.cwd.clone(),
+                    agent: Some(session.agent),
+                    source_path: Some(session.source_path.clone()),
+                    native_session_id: None,
+                    workspace: session.workspace.clone(),
+                    updated_at_ms: now_ms(),
+                },
+            );
+        })?;
+        if let Err(err) = ArchiveStore::update(&self.home, |archive| {
+            archive.archived.insert(
+                previous.id.clone(),
+                ArchivedEntry {
+                    kill_process: false,
+                    archived_at_ms: now_ms(),
+                    agent: Some(previous.agent),
+                    source_path: Some(previous.source_path.clone()),
+                },
+            );
+        }) {
+            MetadataStore::update(&self.home, |metadata| {
+                metadata.sessions.remove(&id);
+            })?;
             return Err(err);
         }
         let _ = self
@@ -227,20 +228,20 @@ impl ProcessManager {
             created_history_file = !existed_before;
         }
 
-        let mut meta = MetadataStore::load(&self.home);
-        meta.sessions.insert(
-            session_id.clone(),
-            SessionMetaEntry {
-                title: Some(clean_title.clone()),
-                cwd: Some(cwd.clone()),
-                agent: Some(agent),
-                source_path: Some(source_path.to_string_lossy().to_string()),
-                native_session_id: None,
-                workspace: None,
-                updated_at_ms: ts,
-            },
-        );
-        if let Err(err) = meta.save(&self.home) {
+        if let Err(err) = MetadataStore::update(&self.home, |meta| {
+            meta.sessions.insert(
+                session_id.clone(),
+                SessionMetaEntry {
+                    title: Some(clean_title.clone()),
+                    cwd: Some(cwd.clone()),
+                    agent: Some(agent),
+                    source_path: Some(source_path.to_string_lossy().to_string()),
+                    native_session_id: None,
+                    workspace: None,
+                    updated_at_ms: ts,
+                },
+            );
+        }) {
             if created_history_file {
                 let _ = std::fs::remove_file(&source_path);
             }
@@ -281,9 +282,9 @@ impl ProcessManager {
                     if created_history_file {
                         let _ = std::fs::remove_file(&source_path);
                     }
-                    let mut meta_rb = MetadataStore::load(&self.home);
-                    meta_rb.sessions.remove(&session_id);
-                    let _ = meta_rb.save(&self.home);
+                    let _ = MetadataStore::update(&self.home, |meta_rb| {
+                        meta_rb.sessions.remove(&session_id);
+                    });
                     let _ = self.out_tx.send(ServerEvent::Error {
                         code: "spawn_failed".to_string(),
                         message: format!("Failed to spawn {}: {err}", agent.label()),
@@ -326,15 +327,15 @@ impl ProcessManager {
             return;
         };
 
-        let mut meta = MetadataStore::load(&self.home);
-        let entry = meta.sessions.entry(session_id.clone()).or_default();
-        entry.title = Some(clean_title.clone());
-        entry.agent = Some(agent);
-        if !source_path.trim().is_empty() {
-            entry.source_path = Some(source_path.clone());
-        }
-        entry.updated_at_ms = now_ms();
-        if let Err(err) = meta.save(&self.home) {
+        if let Err(err) = MetadataStore::update(&self.home, |meta| {
+            let entry = meta.sessions.entry(session_id.clone()).or_default();
+            entry.title = Some(clean_title.clone());
+            entry.agent = Some(agent);
+            if !source_path.trim().is_empty() {
+                entry.source_path = Some(source_path.clone());
+            }
+            entry.updated_at_ms = now_ms();
+        }) {
             let _ = self.out_tx.send(ServerEvent::Error {
                 code: "rename_failed".to_string(),
                 message: format!("Failed to save session metadata: {err}"),
@@ -342,6 +343,7 @@ impl ProcessManager {
             return;
         }
 
+        let meta = MetadataStore::load(&self.home);
         let archive = ArchiveStore::load(&self.home);
         let live = LiveActivity::load(&self.home);
         let active_ids = self.active_session_ids();
@@ -434,9 +436,9 @@ impl ProcessManager {
                     return;
                 }
             }
-            let mut metadata = MetadataStore::load(&self.home);
-            metadata.sessions.remove(&session_id);
-            if let Err(err) = metadata.save(&self.home) {
+            if let Err(err) = MetadataStore::update(&self.home, |metadata| {
+                metadata.sessions.remove(&session_id);
+            }) {
                 let _ = self.out_tx.send(ServerEvent::Error {
                     code: "archive_failed".into(),
                     message: format!("Failed to remove shell metadata: {err}"),
@@ -445,74 +447,25 @@ impl ProcessManager {
             }
         }
         if kill_process {
-            let (pid_opt, cancelled_ids) = {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let pid = guard.active.remove(&session_id).map(|p| p.pid);
-                let cancelled: Vec<String> = guard
-                    .queues
-                    .remove(&session_id)
-                    .map(|q| q.into_iter().map(|p| p.message_id).collect())
-                    .unwrap_or_default();
-                (pid, cancelled)
-            };
-
-            for mid in cancelled_ids {
-                let _ = self.out_tx.send(ServerEvent::PromptStatus {
-                    session_id: session_id.clone(),
-                    message_id: mid,
-                    status: "cancelled".to_string(),
-                    detail: "session archived".to_string(),
-                });
-            }
-
-            if let Some(pid) = pid_opt
-                && pid > 0
-            {
-                let _ = Command::new("kill")
-                    .args(["-s", "TERM", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                // Check if still alive with `kill -0`, escalate to KILL if needed
-                let still_alive = Command::new("kill")
-                    .args(["-0", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await
-                    .is_ok_and(|s| s.success());
-                if still_alive {
-                    let _ = Command::new("kill")
-                        .args(["-s", "KILL", &pid.to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .await;
-                }
-            }
+            self.stop_session(&session_id).await;
         }
 
         // HARD RULE: NEVER delete or modify the underlying `.jsonl` transcript file!
-        let mut archive = ArchiveStore::load(&self.home);
-        archive.archived.insert(
-            session_id.clone(),
-            ArchivedEntry {
-                kill_process,
-                archived_at_ms: now_ms(),
-                agent: Some(agent),
-                source_path: if source_path.trim().is_empty() {
-                    None
-                } else {
-                    Some(source_path)
+        if let Err(err) = ArchiveStore::update(&self.home, |archive| {
+            archive.archived.insert(
+                session_id.clone(),
+                ArchivedEntry {
+                    kill_process,
+                    archived_at_ms: now_ms(),
+                    agent: Some(agent),
+                    source_path: if source_path.trim().is_empty() {
+                        None
+                    } else {
+                        Some(source_path)
+                    },
                 },
-            },
-        );
-        if let Err(err) = archive.save(&self.home) {
+            );
+        }) {
             let _ = self.out_tx.send(ServerEvent::Error {
                 code: "archive_failed".to_string(),
                 message: format!("Failed to persist archive state: {err}"),
@@ -525,10 +478,63 @@ impl ProcessManager {
         });
     }
 
+    pub(crate) async fn stop_session(&self, session_id: &str) {
+        let (pid_opt, cancelled_ids) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let pid = guard.active.remove(session_id).map(|p| p.pid);
+            let cancelled: Vec<String> = guard
+                .queues
+                .remove(session_id)
+                .map(|q| q.into_iter().map(|p| p.message_id).collect())
+                .unwrap_or_default();
+            (pid, cancelled)
+        };
+
+        for mid in cancelled_ids {
+            let _ = self.out_tx.send(ServerEvent::PromptStatus {
+                session_id: session_id.to_string(),
+                message_id: mid,
+                status: "cancelled".to_string(),
+                detail: "session archived".to_string(),
+            });
+        }
+
+        if let Some(pid) = pid_opt
+            && pid > 0
+        {
+            let _ = Command::new("kill")
+                .args(["-s", "TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // Check if still alive with `kill -0`, escalate to KILL if needed
+            let still_alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+            if still_alive {
+                let _ = Command::new("kill")
+                    .args(["-s", "KILL", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+        }
+    }
+
     pub fn unarchive_session(&self, session_id: String) {
-        let mut archive = ArchiveStore::load(&self.home);
-        archive.archived.remove(&session_id);
-        if let Err(err) = archive.save(&self.home) {
+        if let Err(err) = ArchiveStore::update(&self.home, |archive| {
+            archive.archived.remove(&session_id);
+        }) {
             let _ = self.out_tx.send(ServerEvent::Error {
                 code: "unarchive_failed".to_string(),
                 message: format!("Failed to persist unarchive state: {err}"),

@@ -261,6 +261,7 @@ impl DaemonConnection {
         text: impl Into<String>,
     ) -> Result<()> {
         self.send(ClientRequest::SendPrompt {
+            client_request_id: None,
             session_id: session_id.into(),
             agent,
             cwd,

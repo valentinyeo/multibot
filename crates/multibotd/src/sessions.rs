@@ -263,13 +263,14 @@ impl Sessions {
                 None,
             )
             .await
+            .map(|(detail, _)| detail)
     }
 }
 
 #[cfg(unix)]
 mod socket;
 #[cfg(unix)]
-pub(crate) use socket::cli;
+pub(crate) use socket::{Reply as OwnerReply, Request as UserOperation, cli};
 
 #[cfg(test)]
 mod tests {

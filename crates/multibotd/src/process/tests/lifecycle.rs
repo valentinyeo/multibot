@@ -412,13 +412,14 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
             .await
             .unwrap();
         if agent == AgentKind::Antigravity {
-            assert!(result.starts_with("dispatched agy"));
+            assert!(result.0.starts_with("dispatched agy"));
             assert_eq!(mgr.state.lock().unwrap().queues["force-resume"].len(), 1);
             assert!(!mgr.state.lock().unwrap().active["force-resume"].interrupted);
             mgr.on_process_exit("force-resume", pid);
             assert_ne!(mgr.state.lock().unwrap().active["force-resume"].pid, pid);
         } else {
-            assert_eq!(result, "queued behind active turn");
+            assert_eq!(result.0, "queued behind active turn");
+            assert!(result.1.is_some());
             let mut state = mgr.state.lock().unwrap();
             assert_eq!(state.queues["force-resume"][0].text, "force this first");
             assert_eq!(state.queues["force-resume"][1].text, "older queued prompt");

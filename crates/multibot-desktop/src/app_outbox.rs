@@ -102,6 +102,7 @@ impl MultibotView {
                 && let Some(tx) = self.tx_for_host(host)
                 && tx
                     .send(ClientRequest::SendPrompt {
+                        client_request_id: None,
                         session_id: session.id.clone(),
                         agent: session.agent,
                         cwd: session.cwd.clone(),
@@ -261,6 +262,7 @@ impl MultibotView {
             }
             if tx
                 .send(ClientRequest::SendPrompt {
+                    client_request_id: None,
                     session_id: sid.into(),
                     agent,
                     cwd: session.cwd.clone(),
@@ -466,6 +468,7 @@ impl MultibotView {
                 .is_ok())
             && tx
                 .send(ClientRequest::SendPrompt {
+                    client_request_id: None,
                     session_id: sid.into(),
                     agent,
                     cwd: session.cwd.clone(),

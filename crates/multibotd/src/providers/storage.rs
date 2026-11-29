@@ -51,6 +51,31 @@ impl MetadataStore {
         serde_json::from_str(&raw).unwrap_or_default()
     }
 
+    pub fn update<R>(home: &Path, f: impl FnOnce(&mut Self) -> R) -> Result<R> {
+        let path = Self::path(home);
+        let parent = path.parent().expect("store parent");
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(path.with_extension("json.lock"))?;
+        lock.lock()?;
+        let mut store = Self::load(home);
+        let result = f(&mut store);
+        write_json_atomic(&path, &store)?;
+        Ok(result)
+    }
+
+    #[cfg(test)]
     pub fn save(&self, home: &Path) -> Result<()> {
         write_json_atomic(&Self::path(home), self)
     }
@@ -90,6 +115,31 @@ impl ArchiveStore {
         serde_json::from_str(&raw).unwrap_or_default()
     }
 
+    pub fn update<R>(home: &Path, f: impl FnOnce(&mut Self) -> R) -> Result<R> {
+        let path = Self::path(home);
+        let parent = path.parent().expect("store parent");
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(path.with_extension("json.lock"))?;
+        lock.lock()?;
+        let mut store = Self::load(home);
+        let result = f(&mut store);
+        write_json_atomic(&path, &store)?;
+        Ok(result)
+    }
+
+    #[cfg(test)]
     pub fn save(&self, home: &Path) -> Result<()> {
         write_json_atomic(&Self::path(home), self)
     }
@@ -147,4 +197,60 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         return Err(err.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_metadata_and_archive_updates_preserve_all_keys() {
+        let home =
+            std::env::temp_dir().join(format!("multibot-locked-storage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|worker| {
+                let home = home.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for index in 0..20 {
+                        let key = format!("{worker}-{index}");
+                        MetadataStore::update(&home, |store| {
+                            store.sessions.insert(
+                                key.clone(),
+                                SessionMetaEntry {
+                                    title: Some(key.clone()),
+                                    ..Default::default()
+                                },
+                            );
+                        })
+                        .unwrap();
+                        ArchiveStore::update(&home, |store| {
+                            store.archived.insert(
+                                key,
+                                ArchivedEntry {
+                                    archived_at_ms: index,
+                                    ..Default::default()
+                                },
+                            );
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let metadata = MetadataStore::load(&home);
+        let archive = ArchiveStore::load(&home);
+        assert_eq!(metadata.sessions.len(), 160);
+        assert_eq!(archive.archived.len(), 160);
+        for key in metadata.sessions.keys() {
+            assert!(archive.archived.contains_key(key));
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
 }

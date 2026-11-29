@@ -58,6 +58,7 @@ impl MultibotView {
         };
         let sent = tx
             .send(ClientRequest::SendPrompt {
+                client_request_id: None,
                 options: self.composer_options_for(&session),
                 session_id: session.id.clone(),
                 agent: session.agent,
