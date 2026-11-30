@@ -165,20 +165,22 @@ fn dissolved_workspace_preserves_all_chats_and_its_named_split_after_reload() {
 }
 
 #[test]
-fn dissolving_general_keeps_unassigned_chats_there_and_creates_a_new_landing_workspace() {
+fn dissolving_general_is_refused_because_it_is_the_catch_all_bucket() {
     let mut store = WorkspaceStore::new();
     let session = make_session("general-chat", AgentKind::Claude, "Chat", 100, false, false);
     let input = make_input("h", &session);
-    store
-        .dissolve_workspace(DEFAULT_WORKSPACE_ID, &[input.key.clone()], 1000)
-        .unwrap();
     assert!(
         store
+            .dissolve_workspace(DEFAULT_WORKSPACE_ID, &[input.key.clone()], 1000)
+            .is_err()
+    );
+    assert!(
+        !store
             .workspace_by_id(DEFAULT_WORKSPACE_ID)
             .unwrap()
             .archived
     );
-    assert_ne!(store.default_workspace_id(), DEFAULT_WORKSPACE_ID);
+    assert_eq!(store.default_workspace_id(), DEFAULT_WORKSPACE_ID);
     assert_eq!(
         store.effective_workspace_id(&input.key),
         DEFAULT_WORKSPACE_ID
@@ -186,7 +188,7 @@ fn dissolving_general_keeps_unassigned_chats_there_and_creates_a_new_landing_wor
     assert_eq!(
         store
             .query_lifecycle(
-                SessionLifecycle::Dissolved,
+                SessionLifecycle::Active,
                 &InboxSplit::Workspace(DEFAULT_WORKSPACE_ID.into()),
                 &[input],
                 false,
@@ -1286,11 +1288,16 @@ fn workspace_delete_empty_nonempty_and_last_keeps_general() {
 
     // Deleting last empty workspace recreates default General
     let mut solo = WorkspaceStore::new();
-    let last_out = solo.delete_workspace(DEFAULT_WORKSPACE_ID, None).unwrap();
-    assert!(last_out.created_default_general);
+    let only_real = solo.create_workspace("Solo", None).unwrap();
+    solo.delete_workspace(&only_real.id, None).unwrap();
     assert_eq!(solo.workspaces.len(), 1);
     assert_eq!(solo.workspaces[0].id, DEFAULT_WORKSPACE_ID);
     assert_eq!(solo.workspaces[0].name, DEFAULT_WORKSPACE_NAME);
+    // The catch-all bucket itself can never be deleted
+    assert!(matches!(
+        solo.delete_workspace(DEFAULT_WORKSPACE_ID, None),
+        Err(WorkspaceError::CannotDeleteStarred)
+    ));
 }
 
 #[test]
@@ -3042,11 +3049,14 @@ fn inbox_unread_count_excludes_snoozed_and_archived_workspaces() {
 fn delete_or_archive_last_active_workspace_always_keeps_visible_workspace() {
     let mut store = WorkspaceStore::new();
     let active = store.create_workspace("Active", None).unwrap();
-    store.archive_workspace(DEFAULT_WORKSPACE_ID).unwrap();
-    let outcome = store.delete_workspace(&active.id, None).unwrap();
-    assert!(outcome.created_default_general);
+    store.delete_workspace(&active.id, None).unwrap();
     assert!(!store.visible_workspaces(1000).is_empty());
     assert_eq!(store.default_workspace_id(), DEFAULT_WORKSPACE_ID);
+
+    // Archiving the last real workspace leaves the General bucket alive
+    let other = store.create_workspace("Other plan", None).unwrap();
+    store.archive_workspace(&other.id).unwrap();
+    assert!(!store.visible_workspaces(1000).is_empty());
     assert!(
         !store
             .workspace_by_id(DEFAULT_WORKSPACE_ID)
@@ -3054,8 +3064,9 @@ fn delete_or_archive_last_active_workspace_always_keeps_visible_workspace() {
             .archived
     );
 
-    // Archiving the last active workspace also keeps a non-archived workspace alive
-    store.archive_workspace(DEFAULT_WORKSPACE_ID).unwrap();
+    // General itself can never be archived or deleted
+    assert!(store.archive_workspace(DEFAULT_WORKSPACE_ID).is_err());
+    assert!(store.delete_workspace(DEFAULT_WORKSPACE_ID, None).is_err());
     assert!(!store.visible_workspaces(1000).is_empty());
 }
 
@@ -3150,7 +3161,8 @@ fn archiving_or_deleting_general_while_other_workspace_snoozed_keeps_active_defa
     let unassigned = make_session("u1", AgentKind::Claude, "Unassigned", 1_000, true, false);
     let inputs = [make_input("h", &unassigned)];
 
-    store.archive_workspace(DEFAULT_WORKSPACE_ID).unwrap();
+    // General is the catch-all bucket and refuses to be archived
+    assert!(store.archive_workspace(DEFAULT_WORKSPACE_ID).is_err());
     assert!(!store.visible_workspaces(1_000).is_empty());
     let def_id = store.default_workspace_id();
     assert_eq!(def_id, DEFAULT_WORKSPACE_ID);
@@ -3168,8 +3180,8 @@ fn archiving_or_deleting_general_while_other_workspace_snoozed_keeps_active_defa
     let snz2 = store2.create_workspace("Snoozed", None).unwrap();
     store2.snooze_workspace(&snz2.id, 100_000, 1_000).unwrap();
 
-    let outcome = store2.delete_workspace(DEFAULT_WORKSPACE_ID, None).unwrap();
-    assert!(outcome.created_default_general);
+    // ... and refuses to be deleted
+    assert!(store2.delete_workspace(DEFAULT_WORKSPACE_ID, None).is_err());
     assert!(!store2.visible_workspaces(1_000).is_empty());
     let def_id2 = store2.default_workspace_id();
     assert_eq!(def_id2, DEFAULT_WORKSPACE_ID);
@@ -3460,6 +3472,7 @@ fn workspace_favicon_defaults_overrides_and_harness_switch_survive_reload() {
     store.assign_session_workspace("old", &ws.id);
     assert!(store.set_workspace_favicon(&ws.id, Some("workspace.png".into())));
     assert!(!store.set_workspace_favicon("missing", None));
+    assert!(!store.set_workspace_favicon(DEFAULT_WORKSPACE_ID, Some("general.png".into())));
     assert_eq!(store.resolve_session_favicon("old"), Some("workspace.png"));
     store.set_session_favicon("old", Some("session.png".into()));
     assert_eq!(store.resolve_session_favicon("old"), Some("session.png"));
@@ -3532,18 +3545,35 @@ fn smart_filter_scopes_are_not_workspace_targets() {
         assert!(store.add_workspace_folder(id, None, "/repo").is_err());
     }
     assert!(!store.set_workspace_favicon("missing", None));
-    assert!(store.is_real_workspace_id(DEFAULT_WORKSPACE_ID));
+    // General is the unassigned catch-all bucket, not a real workspace.
+    assert!(!store.is_real_workspace_id(DEFAULT_WORKSPACE_ID));
+    assert!(!store.set_workspace_favicon(DEFAULT_WORKSPACE_ID, Some("icon.png".into())));
+    assert!(
+        store
+            .add_workspace_folder(DEFAULT_WORKSPACE_ID, None, "/repo")
+            .is_err()
+    );
+    assert!(
+        store
+            .dissolve_workspace(DEFAULT_WORKSPACE_ID, &[], 0)
+            .is_err()
+    );
+    assert!(store.delete_workspace(DEFAULT_WORKSPACE_ID, None).is_err());
+    assert!(store.archive_workspace(DEFAULT_WORKSPACE_ID).is_err());
+    assert!(
+        store
+            .rename_workspace(DEFAULT_WORKSPACE_ID, "Renamed")
+            .is_err()
+    );
     assert!(!WorkspaceStore::is_smart_filter_scope(
         DEFAULT_WORKSPACE_ID,
         WorkspaceView::All
     ));
-    for view in [WorkspaceView::Frequent, WorkspaceView::Favorites] {
-        assert!(WorkspaceStore::is_smart_filter_scope(
-            DEFAULT_WORKSPACE_ID,
-            view
-        ));
-    }
+    assert_eq!(store.real_workspaces().len(), 0);
+    let real = store.create_workspace("Real", None).unwrap();
     assert_eq!(store.real_workspaces().len(), 1);
+    assert!(store.is_real_workspace_id(&real.id));
+    assert!(store.set_workspace_favicon(&real.id, Some("icon.png".into())));
 }
 
 #[test]
@@ -3659,26 +3689,39 @@ fn folder_routing_reapplies_without_overriding_manual_moves_including_general() 
         store.session_meta[&key].workspace_source,
         WorkspaceAssignmentSource::ServerHint
     );
-    for manual in [&repo, DEFAULT_WORKSPACE_ID] {
-        store.assign_session_workspace(&key, manual);
-        store.add_workspace_folder(&repo, None, "/repo").unwrap();
-        store.reconcile_live_sessions([("VPS", &session)]);
-        assert_eq!(store.effective_workspace_id(&key), manual);
-        assert_eq!(
-            store.session_meta[&key].workspace_source,
-            WorkspaceAssignmentSource::Manual
-        );
-        store.remove_workspace_folder(&repo, None, "/repo");
-        store.reconcile_session("VPS", &session);
-        assert_eq!(store.effective_workspace_id(&key), manual);
-    }
+    store.assign_session_workspace(&key, &repo);
+    store.add_workspace_folder(&repo, None, "/repo").unwrap();
+    store.reconcile_live_sessions([("VPS", &session)]);
+    assert_eq!(store.effective_workspace_id(&key), repo);
+    assert_eq!(
+        store.session_meta[&key].workspace_source,
+        WorkspaceAssignmentSource::Manual
+    );
+    store.remove_workspace_folder(&repo, None, "/repo");
+    store.reconcile_session("VPS", &session);
+    assert_eq!(store.effective_workspace_id(&key), repo);
+
+    // A manual move back to the General bucket also sticks against folder rules.
+    let plain = SessionSummary {
+        id: "folder-session".into(),
+        cwd: Some("/repo/worktree".into()),
+        ..Default::default()
+    };
+    store.assign_session_workspace(&key, DEFAULT_WORKSPACE_ID);
+    store.add_workspace_folder(&repo, None, "/repo").unwrap();
+    store.reconcile_live_sessions([("VPS", &plain)]);
+    assert_eq!(store.effective_workspace_id(&key), DEFAULT_WORKSPACE_ID);
+    store.remove_workspace_folder(&repo, None, "/repo");
+    store.reconcile_session("VPS", &plain);
+    assert_eq!(store.effective_workspace_id(&key), DEFAULT_WORKSPACE_ID);
 }
 
 #[test]
 fn workspace_folder_serialization_preserves_old_manual_assignments() {
     let mut store = WorkspaceStore::new();
+    let repo = store.create_workspace("Repo", None).unwrap().id;
     store
-        .add_workspace_folder(DEFAULT_WORKSPACE_ID, Some("VPS".into()), "/repo")
+        .add_workspace_folder(&repo, Some("VPS".into()), "/repo")
         .unwrap();
     let json = serde_json::to_value(&store).unwrap();
     assert_eq!(
@@ -3686,12 +3729,94 @@ fn workspace_folder_serialization_preserves_old_manual_assignments() {
         store
     );
     let mut old = json;
-    old["workspaces"][0]
+    let index = old["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|w| w["id"] == repo.as_str())
+        .unwrap();
+    old["workspaces"][index]
         .as_object_mut()
         .unwrap()
         .remove("folders");
     let restored: WorkspaceStore = serde_json::from_value(old).unwrap();
-    assert!(restored.workspaces[0].folders.is_empty());
+    assert!(
+        restored
+            .workspace_by_id(&repo)
+            .is_some_and(|w| w.folders.is_empty())
+    );
     let meta: SessionMeta = serde_json::from_str(r#"{"workspace_id":"general"}"#).unwrap();
     assert_eq!(meta.workspace_source, WorkspaceAssignmentSource::Manual);
+}
+
+#[test]
+fn general_bucket_never_owns_a_favicon_or_folder_rule_and_drops_stray_legacy_icons() {
+    let dir = unique_temp_dir("general-catch-all");
+    let path = dir.join("workspaces.json");
+    let mut store = WorkspaceStore::new();
+
+    // General refuses every mutating workspace action.
+    assert!(!store.set_workspace_favicon(DEFAULT_WORKSPACE_ID, Some("general.png".into())));
+    assert!(
+        store
+            .add_workspace_folder(DEFAULT_WORKSPACE_ID, None, "/repo")
+            .is_err()
+    );
+    assert!(
+        store
+            .rename_workspace(DEFAULT_WORKSPACE_ID, "Renamed")
+            .is_err()
+    );
+    assert!(store.archive_workspace(DEFAULT_WORKSPACE_ID).is_err());
+    assert!(store.delete_workspace(DEFAULT_WORKSPACE_ID, None).is_err());
+    assert!(!store.is_real_workspace_id(DEFAULT_WORKSPACE_ID));
+    assert!(store.real_workspaces().is_empty());
+
+    // A stray favicon already saved on General disappears on load.
+    store
+        .workspaces
+        .iter_mut()
+        .find(|w| w.id == DEFAULT_WORKSPACE_ID)
+        .unwrap()
+        .favicon = Some("legacy.png".into());
+    store.save_to(&path).unwrap();
+    let mut loaded = WorkspaceStore::load_from(&path).unwrap();
+    assert!(
+        loaded
+            .workspace_by_id(DEFAULT_WORKSPACE_ID)
+            .unwrap()
+            .favicon
+            .is_none()
+    );
+
+    // A session left in General inherits nothing from it, but its own icon renders.
+    let general_session = canonical_session_key("h", AgentKind::Claude, "unassigned");
+    assert_eq!(
+        loaded.effective_workspace_id(&general_session),
+        DEFAULT_WORKSPACE_ID
+    );
+    assert_eq!(loaded.resolve_session_favicon(&general_session), None);
+    loaded.set_session_favicon(&general_session, Some("session.png".into()));
+    assert_eq!(
+        loaded.resolve_session_favicon(&general_session),
+        Some("session.png")
+    );
+
+    // Clearing a legacy General favicon still succeeds.
+    let mut cleared = loaded.clone();
+    cleared
+        .workspaces
+        .iter_mut()
+        .find(|w| w.id == DEFAULT_WORKSPACE_ID)
+        .unwrap()
+        .favicon = Some("legacy.png".into());
+    assert!(cleared.set_workspace_favicon(DEFAULT_WORKSPACE_ID, None));
+    assert!(
+        cleared
+            .workspace_by_id(DEFAULT_WORKSPACE_ID)
+            .unwrap()
+            .favicon
+            .is_none()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

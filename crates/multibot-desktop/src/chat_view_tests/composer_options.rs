@@ -20,7 +20,7 @@ fn composer_options_highlight_reported_values_without_creating_overrides(cx: &mu
                 0,
                 3,
             ),
-            (AgentKind::Claude, Some("claude-haiku-4-5"), None, 2, 1),
+            (AgentKind::Claude, Some("claude-haiku-4-5"), None, 3, 1),
             (AgentKind::Claude, None, None, 0, 1),
             (AgentKind::Codex, None, None, 0, 1),
             (AgentKind::Antigravity, None, None, 0, 2),
@@ -60,7 +60,7 @@ fn composer_options_highlight_reported_values_without_creating_overrides(cx: &mu
             }
             if model == Some("claude-haiku-4-5") {
                 assert_eq!(
-                    window.find("composer-model-2").label(),
+                    window.find("composer-model-3").label(),
                     Some("claude haiku 4 5")
                 );
             }
@@ -544,4 +544,59 @@ fn composer_menu_floats_over_queue_without_moving_it(cx: &mut TestAppContext) {
         })
         .unwrap();
     }
+}
+
+#[gpui_kit::test]
+fn claude_model_pills_offer_fable_and_map_reported_names_to_it(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        for (reported, expected_index) in [
+            (Some("Fable 5.2"), 2),
+            (Some("claude-fable-5-2"), 2),
+            (None, 0),
+        ] {
+            let session = SessionSummary {
+                id: "fable".into(),
+                agent: AgentKind::Claude,
+                model: reported.map(str::to_string),
+                ..Default::default()
+            };
+            view.update(cx, |v, cx| {
+                v.selection.selected_session = Some(session.clone());
+                v.chat_state.composer_menu_open = false;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("attach-file-btn", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("composer-model-2").label(), Some("Fable"));
+            assert_eq!(
+                window
+                    .find(format!("composer-model-{expected_index}"))
+                    .checked(),
+                Some(true)
+            );
+            view.update(cx, |v, cx| {
+                v.chat_state.composer_menu_open = false;
+                cx.notify();
+            });
+            window.render_frame(cx);
+        }
+        // Picking Fable sends `fable` as the model id for a new Claude chat.
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = None;
+            v.chat_state.composer_menu_open = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("attach-file-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("composer-model-2").label(), Some("Fable"));
+        window.click("composer-model-2", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, _| {
+            assert_eq!(v.active_composer_options().model.as_deref(), Some("fable"));
+        });
+    })
+    .unwrap();
 }

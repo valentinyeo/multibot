@@ -555,12 +555,13 @@ impl MultibotView {
                                     .small()
                                     .label("Open")
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.sidebar_state.active_workspace_id = id.clone();
-                                        this.sidebar_state.active_workspace_view =
-                                            multibot_core::workspaces::WorkspaceView::All;
+                                        this.switch_to_workspace_and_select(
+                                            id.clone(),
+                                            multibot_core::workspaces::WorkspaceView::All,
+                                            cx,
+                                        );
                                         this.set_main_surface(crate::state::MainSurface::Chat);
                                         this.focus_active_surface_default(window, cx);
-                                        cx.notify();
                                     })),
                                 ),
                         );

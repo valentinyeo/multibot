@@ -23,6 +23,7 @@ pub(crate) struct ViewConnectionState {
 pub(crate) struct SessionSelectionState {
     pub(crate) selected_session_host: Option<String>,
     pub(crate) pending_spawn_host: Option<String>,
+    pub(crate) pending_spawn_workspace_id: Option<String>,
     pub(crate) selected_session: Option<SessionSummary>,
     pub(crate) closed_sessions: Vec<(String, SessionSummary)>,
     pub(crate) pending_spawn_open: bool,

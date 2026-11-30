@@ -469,10 +469,11 @@ impl MultibotView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.sidebar_state.active_workspace_id = STARRED_WORKSPACE_ID.to_string();
-                        this.sidebar_state.rename = None;
-                        this.cleanup_unmounted_surface_state();
-                        cx.notify();
+                        this.switch_to_workspace_and_select(
+                            STARRED_WORKSPACE_ID.to_string(),
+                            WorkspaceView::All,
+                            cx,
+                        );
                     }),
                 )
                 .child(lucide_icon(icons::BOOKMARK_FILLED, 14.0)),
@@ -531,10 +532,11 @@ impl MultibotView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.sidebar_state.active_workspace_id = ws_id.clone();
-                            this.sidebar_state.rename = None;
-                            this.cleanup_unmounted_surface_state();
-                            cx.notify();
+                            this.switch_to_workspace_and_select(
+                                ws_id.clone(),
+                                WorkspaceView::All,
+                                cx,
+                            );
                         }),
                     )
                     .child(initial),

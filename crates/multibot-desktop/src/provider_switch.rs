@@ -54,6 +54,64 @@ impl MultibotView {
     }
 
     pub(crate) fn request_harness_switch(&mut self, target: HarnessChoice, cx: &mut Context<Self>) {
+        let Some(session) = self.selection.selected_session.clone() else {
+            return;
+        };
+        // Picking the provider and model already in use is a no-op in the picker.
+        if target.agent == session.agent && target.model == self.active_composer_options().model {
+            return;
+        }
+        self.dispatch_harness_transition(
+            target,
+            "Switching provider / harness…",
+            "Wait for the current turn before switching.",
+            "Reconnect before switching provider / harness.",
+            cx,
+        );
+    }
+
+    /// Restarts the open session on the same harness and model: the daemon archives the
+    /// old chat, starts a fresh session and carries the conversation over.
+    pub(crate) fn restart_active_session(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.selection.selected_session.clone() else {
+            self.notice = Some("Open an agent chat before restarting the session.".into());
+            cx.notify();
+            return;
+        };
+        if session.agent == AgentKind::Shell {
+            self.notice = Some("Open an agent chat before restarting the session.".into());
+            cx.notify();
+            return;
+        }
+        let model = self
+            .active_composer_options()
+            .model
+            .clone()
+            .or_else(|| session.model.clone());
+        let target = HarnessChoice {
+            agent: session.agent,
+            model,
+            label: session.agent.label().into(),
+        };
+        self.dispatch_harness_transition(
+            target,
+            "Restarting session…",
+            "Wait for the current turn before restarting.",
+            "Reconnect before restarting the session.",
+            cx,
+        );
+    }
+
+    /// The single place a harness transition is sent, shared by the provider picker
+    /// and the session restart so both carry the same handover and busy guard.
+    fn dispatch_harness_transition(
+        &mut self,
+        target: HarnessChoice,
+        pending_notice: &str,
+        busy_notice: &str,
+        offline_notice: &str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mut session) = self.selection.selected_session.clone() else {
             return;
         };
@@ -70,11 +128,8 @@ impl MultibotView {
             || dispatching
             || self.chat_state.pending_harness_switch.is_some()
         {
-            self.notice = Some("Wait for the current turn before switching.".into());
+            self.notice = Some(busy_notice.into());
             cx.notify();
-            return;
-        }
-        if target.agent == session.agent && target.model == self.active_composer_options().model {
             return;
         }
         session.title = self
@@ -102,9 +157,9 @@ impl MultibotView {
             .is_some_and(|tx| tx.send(request).is_ok())
         {
             self.chat_state.pending_harness_switch = Some(session.id);
-            self.notice = Some("Switching provider / harness…".into());
+            self.notice = Some(pending_notice.into());
         } else {
-            self.notice = Some("Reconnect before switching provider / harness.".into());
+            self.notice = Some(offline_notice.into());
         }
         cx.notify();
     }
@@ -180,10 +235,17 @@ impl MultibotView {
                 self.chat_state.quoted_snippets = draft.quoted_snippets;
                 self.chat_state.pending_attachments = draft.pending_attachments;
             }
-            let mut notice = format!(
-                "Switched to {}. Conversation preserved.",
-                session.agent.label()
-            );
+            let mut notice = if previous.agent == session.agent && previous.model == session.model {
+                format!(
+                    "Restarted {} session. Conversation preserved.",
+                    session.agent.label()
+                )
+            } else {
+                format!(
+                    "Switched to {}. Conversation preserved.",
+                    session.agent.label()
+                )
+            };
             for option in dropped {
                 notice.push_str(&format!(
                     " {option} reset (not supported by {}).",

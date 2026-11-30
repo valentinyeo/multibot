@@ -33,12 +33,13 @@ impl MultibotView {
         let layout = self
             .sidebar_state
             .workspace_store
-            .compute_sidebar_layout_with_options(
+            .compute_sidebar_layout_in_scope(
                 &self.sidebar_state.active_workspace_id,
                 self.sidebar_state.active_workspace_view,
                 &inputs,
                 self.sidebar_state.unread_only,
                 active_key.as_deref(),
+                self.sidebar_state.frozen_frequent_order.as_deref(),
                 now,
             );
         if layout

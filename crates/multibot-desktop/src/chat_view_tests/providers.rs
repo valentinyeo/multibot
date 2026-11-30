@@ -303,3 +303,98 @@ fn providers_background_switch_carries_reported_effort_without_forcing_defaults(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn restart_session_reuses_same_harness_and_preserves_conversation(cx: &mut TestAppContext) {
+    use multibot_proto::{HandoverContext, HarnessChoice};
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        let previous = SessionSummary {
+            id: "restart-old".into(),
+            agent: AgentKind::Claude,
+            model: Some("sonnet".into()),
+            title: "Release planning".into(),
+            cwd: Some("/repo/multibot".into()),
+            source_path: "/tmp/restart-old.jsonl".into(),
+            ..Default::default()
+        };
+        let history = vec![ChatMessage {
+            id: "old-message".into(),
+            text: "Keep the GPU invariant.".into(),
+            ..Default::default()
+        }];
+        let expected_target = HarnessChoice {
+            agent: AgentKind::Claude,
+            model: Some("sonnet".into()),
+            label: AgentKind::Claude.label().into(),
+        };
+        view.update(cx, |v, _| {
+            v.connection.daemon_tx = Some(tx.clone());
+            v.connection.sessions = vec![previous.clone()];
+            v.selection.selected_session = Some(previous.clone());
+            v.history.messages = history.clone();
+            let key = v.session_key_for(&previous);
+            v.chat_state.composer_options.insert(
+                key,
+                SessionOptions {
+                    model: Some("sonnet".into()),
+                    ..Default::default()
+                },
+            );
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Session: Restart session", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+
+        let mut switch = None;
+        while let Ok(request) = rx.try_recv() {
+            if let ClientRequest::SwitchHarness {
+                session,
+                target,
+                context,
+            } = request
+            {
+                assert_eq!(session.id, previous.id);
+                assert_eq!(target, expected_target);
+                assert_eq!(context, HandoverContext::from_messages(&history));
+                switch = Some(target);
+            }
+        }
+        assert!(switch.is_some(), "restart must send SwitchHarness");
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.chat_state.pending_harness_switch.as_deref(),
+                Some("restart-old")
+            );
+            assert_eq!(v.notice.as_deref(), Some("Restarting session…"));
+        });
+
+        let next = SessionSummary {
+            id: "restart-new".into(),
+            ..previous.clone()
+        };
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                multibot_proto::ServerEvent::HarnessSwitched {
+                    previous: previous.clone(),
+                    session: next.clone(),
+                },
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.selection.selected_session.as_ref(), Some(&next));
+            assert_eq!(v.history.messages, history);
+            assert_eq!(
+                v.notice.as_deref(),
+                Some("Restarted Claude session. Conversation preserved.")
+            );
+            assert!(v.chat_state.pending_harness_switch.is_none());
+        });
+    })
+    .unwrap();
+}

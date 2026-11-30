@@ -212,6 +212,10 @@ pub(crate) struct SidebarState {
     pub new_workspace_draft: Option<String>,
     pub persist_to_disk: bool,
     pub focus_handle: Option<FocusHandle>,
+    /// Last session opened inside each workspace, so a workspace switch restores it.
+    pub last_selected_session_by_workspace: std::collections::HashMap<String, String>,
+    /// Ranked `Frequent` order captured on entry, so a click cannot re-sort rows.
+    pub frozen_frequent_order: Option<Vec<String>>,
 }
 
 impl Default for SidebarState {
@@ -238,6 +242,8 @@ impl Default for SidebarState {
             new_workspace_draft: None,
             persist_to_disk: false,
             focus_handle: None,
+            last_selected_session_by_workspace: Default::default(),
+            frozen_frequent_order: None,
         }
     }
 }
@@ -557,9 +563,7 @@ impl MultibotView {
                     .workspace_store
                     .create_workspace(&name, None)
                 {
-                    self.sidebar_state.active_workspace_id = ws.id;
-                    self.sidebar_state.rename = None;
-                    self.cleanup_unmounted_surface_state();
+                    self.switch_to_workspace_and_select(ws.id, WorkspaceView::All, cx);
                     self.persist_workspace_store_if_enabled();
                     self.sync_workspace_to_shared(cx);
                 }
@@ -598,12 +602,13 @@ impl MultibotView {
         let layout = self
             .sidebar_state
             .workspace_store
-            .compute_sidebar_layout_with_options(
+            .compute_sidebar_layout_in_scope(
                 &self.sidebar_state.active_workspace_id,
                 self.sidebar_state.active_workspace_view,
                 &inputs,
                 self.sidebar_state.unread_only,
                 active_key.as_deref(),
+                self.sidebar_state.frozen_frequent_order.as_deref(),
                 now,
             );
         let unread_count = self

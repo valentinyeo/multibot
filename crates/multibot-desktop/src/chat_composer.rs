@@ -4,7 +4,7 @@ use multibot_proto::HarnessChoice;
 
 fn composer_models(agent: AgentKind) -> &'static [(&'static str, &'static str)] {
     match agent {
-        AgentKind::Claude => &[("Opus", "opus"), ("Sonnet", "sonnet")],
+        AgentKind::Claude => &[("Opus", "opus"), ("Sonnet", "sonnet"), ("Fable", "fable")],
         AgentKind::Codex => &[
             ("GPT-6.1 Sol", "gpt-6.1-sol"),
             ("GPT-5.4", "gpt-5.4"),

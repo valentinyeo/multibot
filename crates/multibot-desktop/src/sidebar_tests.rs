@@ -1927,12 +1927,25 @@ fn sidebar_favicons_use_workspace_default_session_override_and_rail(cx: &mut Tes
     let other = dir.join("blue.png");
     std::fs::write(&other, include_bytes!("test_fixtures/favicon-blue.png")).unwrap();
     let (handle, view) = open_view(cx);
+    let icons_workspace_id = view.update(cx, |v, _| {
+        v.connection.sessions = sample_sessions();
+        let key = v.session_key_for(&v.connection.sessions[0]);
+        let workspace = v
+            .sidebar_state
+            .workspace_store
+            .create_workspace("Icons", None)
+            .unwrap();
+        v.sidebar_state
+            .workspace_store
+            .assign_session_workspace(&key, &workspace.id);
+        v.sidebar_state.active_workspace_id = workspace.id.clone();
+        workspace.id
+    });
     cx.update_window(handle, |_, window, cx| {
         let key = view.update(cx, |v, cx| {
-            v.connection.sessions = sample_sessions();
             v.sidebar_state.favicon_dir_override = Some(dir.join("cache"));
             let key = v.session_key_for(&v.connection.sessions[0]);
-            v.apply_workspace_favicon_file(DEFAULT_WORKSPACE_ID, &source, cx)
+            v.apply_workspace_favicon_file(&icons_workspace_id, &source, cx)
                 .unwrap();
             key
         });
@@ -1978,7 +1991,7 @@ fn sidebar_favicons_use_workspace_default_session_override_and_rail(cx: &mut Tes
                     .resolve_session_favicon(&key),
                 Some(default_name.as_str())
             );
-            v.clear_workspace_favicon(DEFAULT_WORKSPACE_ID, cx);
+            v.clear_workspace_favicon(&icons_workspace_id, cx);
         });
         window.render_frame(cx);
         assert!(window.try_find(rail_id).is_none());
@@ -2032,4 +2045,356 @@ fn favicon_workspace_target_distinguishes_real_workspaces_from_smart_filters(
             assert_eq!(v.favicon_workspace_target(), Some(workspace.id));
         });
     }).unwrap();
+}
+
+#[gpui_kit::test]
+fn switching_workspaces_restores_the_remembered_session_and_prefers_the_top_one_on_first_visit(
+    cx: &mut TestAppContext,
+) {
+    use multibot_core::workspaces::{ALL_WORKSPACES_ID, WorkspaceView};
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, _, cx| {
+        let (alpha_id, beta_id, alpha_digit, beta_digit, key1, key2, key3) =
+            view.update(cx, |v, _| {
+                v.connection.sessions = sample_sessions();
+                let alpha = v
+                    .sidebar_state
+                    .workspace_store
+                    .create_workspace("Alpha", None)
+                    .unwrap();
+                let beta = v
+                    .sidebar_state
+                    .workspace_store
+                    .create_workspace("Beta", None)
+                    .unwrap();
+                let sessions = v.connection.sessions.clone();
+                let keys = sessions
+                    .iter()
+                    .map(|session| v.session_key_for(session))
+                    .collect::<Vec<_>>();
+                v.sidebar_state
+                    .workspace_store
+                    .assign_session_workspace(&keys[0], &alpha.id);
+                v.sidebar_state
+                    .workspace_store
+                    .assign_session_workspace(&keys[1], &alpha.id);
+                v.sidebar_state
+                    .workspace_store
+                    .assign_session_workspace(&keys[2], &beta.id);
+                v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
+                v.sidebar_state.active_workspace_view = WorkspaceView::All;
+                let now = now_unix_ms();
+                let digit = |id: &str| {
+                    (2..=9)
+                        .find(|digit| {
+                            v.sidebar_state
+                                .workspace_store
+                                .resolve_alt_digit(*digit, now)
+                                .as_deref()
+                                == Some(id)
+                        })
+                        .unwrap()
+                };
+                let alpha_digit = digit(&alpha.id);
+                let beta_digit = digit(&beta.id);
+                (
+                    alpha.id,
+                    beta.id,
+                    alpha_digit,
+                    beta_digit,
+                    keys[0].clone(),
+                    keys[1].clone(),
+                    keys[2].clone(),
+                )
+            });
+
+        // First visit: the top row of Alpha opens.
+        view.update(cx, |v, cx| v.switch_workspace_digit(alpha_digit, cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.sidebar_state.active_workspace_id, alpha_id);
+            assert_eq!(
+                v.selection
+                    .selected_session
+                    .as_ref()
+                    .map(|s| v.session_key_for(s)),
+                Some(key1.clone())
+            );
+        });
+
+        // Open the second Alpha chat so it becomes the remembered one there.
+        view.update(cx, |v, cx| {
+            let session = v.connection.sessions[1].clone();
+            v.open_session_on_host("local".into(), session, false, cx);
+        });
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.sidebar_state
+                    .last_selected_session_by_workspace
+                    .get(&alpha_id),
+                Some(&key2)
+            );
+        });
+
+        // Beta opens its only chat; switching back to Alpha restores the second chat.
+        view.update(cx, |v, cx| v.switch_workspace_digit(beta_digit, cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.sidebar_state.active_workspace_id, beta_id);
+            assert_eq!(
+                v.selection
+                    .selected_session
+                    .as_ref()
+                    .map(|s| v.session_key_for(s)),
+                Some(key3.clone())
+            );
+        });
+        view.update(cx, |v, cx| v.switch_workspace_digit(alpha_digit, cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.sidebar_state.active_workspace_id, alpha_id);
+            assert_eq!(
+                v.selection
+                    .selected_session
+                    .as_ref()
+                    .map(|s| v.session_key_for(s)),
+                Some(key2.clone())
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn frequent_view_keeps_clicked_rows_in_place_until_it_is_reentered(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::{ALL_WORKSPACES_ID, WorkspaceView};
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, _, cx| {
+        let (keys, frozen) = view.update(cx, |v, cx| {
+            v.connection.sessions = (0..12)
+                .map(|i| SessionSummary {
+                    id: format!("freq-{i}"),
+                    agent: AgentKind::Claude,
+                    title: format!("Frequent session {i}"),
+                    source_path: format!("/tmp/freq-{i}.jsonl"),
+                    updated_at_ms: 10_000 - i,
+                    ..Default::default()
+                })
+                .collect();
+            let keys = v
+                .connection
+                .sessions
+                .iter()
+                .map(|session| v.session_key_for(session))
+                .collect::<Vec<_>>();
+            let now = now_unix_ms();
+            for (index, key) in keys.iter().enumerate() {
+                for visit in 0..3 {
+                    v.sidebar_state
+                        .workspace_store
+                        .record_frequent_visit(key, now - 100 - index as i64 - visit as i64);
+                }
+            }
+            v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
+            v.set_workspace_view(WorkspaceView::Frequent, cx);
+            (keys, v.active_ctrl_digit_order())
+        });
+        assert_eq!(frozen.first(), Some(&keys[0]));
+        assert_eq!(frozen.last(), Some(&keys[11]));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.sidebar_state.frozen_frequent_order.clone()),
+            Some(frozen.clone())
+        );
+
+        // Opening the bottom row must not re-sort it under the cursor.
+        view.update(cx, |v, cx| {
+            let session = v.connection.sessions[11].clone();
+            v.open_session_on_host("local".into(), session, false, cx);
+        });
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.active_ctrl_digit_order(), frozen);
+            assert_eq!(
+                v.selection
+                    .selected_session
+                    .as_ref()
+                    .map(|s| v.session_key_for(s)),
+                Some(keys[11].clone())
+            );
+        });
+
+        // Leaving and re-entering Frequent re-ranks with the new visit count.
+        view.update(cx, |v, cx| v.set_workspace_view(WorkspaceView::All, cx));
+        assert_ne!(
+            view.read_with(cx, |v, _| v.sidebar_state.frozen_frequent_order.clone()),
+            Some(frozen.clone())
+        );
+        view.update(cx, |v, cx| {
+            v.set_workspace_view(WorkspaceView::Frequent, cx)
+        });
+        view.read_with(cx, |v, _| {
+            let ranked = v.active_ctrl_digit_order();
+            assert_eq!(ranked.first(), Some(&keys[11]));
+            assert_eq!(
+                v.sidebar_state
+                    .frozen_frequent_order
+                    .as_ref()
+                    .and_then(|o| o.first()),
+                Some(&keys[11])
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn spawning_a_session_inside_a_real_workspace_assigns_and_shows_it_there(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::WorkspaceView;
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let workspace = view.update(cx, |v, _| {
+            let workspace = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("inne", None)
+                .unwrap();
+            v.sidebar_state.active_workspace_id = workspace.id.clone();
+            v.sidebar_state.active_workspace_view = WorkspaceView::All;
+            workspace
+        });
+        // A blank draft remembers the workspace it was started in.
+        view.update(cx, |v, cx| {
+            v.open_blank_draft_chat(window, cx);
+            assert_eq!(
+                v.chat_state
+                    .draft_session
+                    .as_ref()
+                    .and_then(|draft| draft.workspace_id.clone()),
+                Some(workspace.id.clone())
+            );
+        });
+        let spawned = SessionSummary {
+            id: "inne-new".into(),
+            agent: AgentKind::Claude,
+            title: "Fresh inne chat".into(),
+            updated_at_ms: now_unix_ms(),
+            ..Default::default()
+        };
+        view.update(cx, |v, cx| {
+            v.chat_state.draft_session = None;
+            // The daemon follows `SessionSpawned` with the refreshed session list.
+            v.connection.sessions.push(spawned.clone());
+            v.selection.pending_spawn_open = true;
+            v.selection.pending_spawn_host = Some("local".into());
+            v.selection.pending_spawn_workspace_id =
+                v.pending_spawn_workspace_id_for_active_scope();
+            v.handle_daemon_server_event(
+                multibot_proto::ServerEvent::SessionSpawned {
+                    session: spawned.clone(),
+                },
+                cx,
+            );
+        });
+        view.read_with(cx, |v, _| {
+            let key = v.session_key_for(&spawned);
+            assert_eq!(
+                v.sidebar_state.workspace_store.effective_workspace_id(&key),
+                workspace.id
+            );
+            assert!(v.active_ctrl_digit_order().contains(&key));
+            assert_eq!(
+                v.selection
+                    .selected_session
+                    .as_ref()
+                    .map(|s| v.session_key_for(s)),
+                Some(key)
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn opening_a_session_outside_the_sidebar_scope_follows_its_workspace(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::{DEFAULT_WORKSPACE_ID, WorkspaceView};
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (inne, multi) = view.update(cx, |v, _| {
+            let inne = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("inne", None)
+                .unwrap();
+            let multi = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Multi Bot", None)
+                .unwrap();
+            v.connection.sessions = vec![
+                SessionSummary {
+                    id: "inne-chat".into(),
+                    agent: AgentKind::Claude,
+                    title: "Inne chat".into(),
+                    updated_at_ms: 3_000,
+                    ..Default::default()
+                },
+                SessionSummary {
+                    id: "multi-chat".into(),
+                    agent: AgentKind::Claude,
+                    title: "Multi chat".into(),
+                    updated_at_ms: 2_000,
+                    ..Default::default()
+                },
+                SessionSummary {
+                    id: "loose-chat".into(),
+                    agent: AgentKind::Claude,
+                    title: "Loose chat".into(),
+                    updated_at_ms: 1_000,
+                    ..Default::default()
+                },
+            ];
+            let keys = v
+                .connection
+                .sessions
+                .iter()
+                .map(|session| v.session_key_for(session))
+                .collect::<Vec<_>>();
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace(&keys[0], &inne.id);
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace(&keys[1], &multi.id);
+            v.sidebar_state.active_workspace_id = inne.id.clone();
+            v.sidebar_state.active_workspace_view = WorkspaceView::All;
+            (inne.id, multi.id)
+        });
+
+        // Ctrl+K opens a session that belongs to another real workspace.
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Multi chat", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.sidebar_state.active_workspace_id, multi);
+            assert_eq!(
+                v.selection.selected_session.as_ref().map(|s| s.id.as_str()),
+                Some("multi-chat")
+            );
+            assert_eq!(v.sidebar_state.active_workspace_view, WorkspaceView::All);
+        });
+
+        // An unassigned session lands the sidebar on the General bucket.
+        window.press("ctrl-k", cx);
+        window.input("Loose chat", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.sidebar_state.active_workspace_id, DEFAULT_WORKSPACE_ID);
+            assert_eq!(
+                v.selection.selected_session.as_ref().map(|s| s.id.as_str()),
+                Some("loose-chat")
+            );
+            assert_eq!(v.sidebar_state.active_workspace_view, WorkspaceView::All);
+        });
+        assert!(view.read(cx).sidebar_state.active_workspace_id != inne);
+    })
+    .unwrap();
 }

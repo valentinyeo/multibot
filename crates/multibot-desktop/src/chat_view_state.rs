@@ -12,6 +12,8 @@ pub(crate) struct DraftSession {
     /// None selects the general projects directory rather than a specific repository.
     pub cwd: Option<String>,
     pub host: String,
+    /// Real workspace the draft was started in, so the spawned chat lands there.
+    pub workspace_id: Option<String>,
     pub return_session: Option<SessionSummary>,
     pub open_picker: Option<DraftPicker>,
 }

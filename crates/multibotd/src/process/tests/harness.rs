@@ -1011,3 +1011,100 @@ async fn codex_spawn_failure_rolls_back_managed_history_and_metadata() {
     assert!(!home.join(".codex").exists());
     fs::remove_dir_all(home).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn switch_harness_to_the_same_agent_restarts_with_a_fresh_id_and_handover() {
+    use multibot_proto::{HandoverContext, HandoverTurn, HarnessChoice, MessageRole};
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("restart-same-harness");
+    let source = home.join("original.jsonl");
+    fs::write(&source, "").unwrap();
+    let previous = SessionSummary {
+        id: "restart-old".into(),
+        agent: AgentKind::Claude,
+        title: "Release planning".into(),
+        cwd: Some(home.to_string_lossy().into()),
+        source_path: source.to_string_lossy().into(),
+        model: Some("sonnet".into()),
+        ..Default::default()
+    };
+    let context = HandoverContext {
+        turns: vec![HandoverTurn {
+            role: MessageRole::User,
+            text: "Keep the GPU rule".into(),
+        }],
+    };
+    let target = HarnessChoice {
+        agent: AgentKind::Claude,
+        model: Some("sonnet".into()),
+        label: AgentKind::Claude.label().into(),
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.switch_harness(previous.clone(), target.clone(), context.clone())
+        .await
+        .unwrap();
+    let ServerEvent::HarnessSwitched {
+        previous: old,
+        session,
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("missing switch acknowledgement")
+    };
+    assert_eq!(old, previous);
+    assert_eq!(session.agent, AgentKind::Claude);
+    assert_eq!(session.model, target.model);
+    assert_eq!(session.title, previous.title);
+    assert_ne!(session.id, previous.id);
+    assert!(ArchiveStore::load(&home).is_archived(&previous.id));
+    assert!(mgr.active_session_pids().get(&previous.id).is_none());
+
+    // The first turn on the fresh session must start it new and carry the handover.
+    let captured = home.join("restart-arguments");
+    let script = home.join("fake-claude");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+{{ printf '%s\n' "$@"; }} > '{}.tmp'
+mv '{}.tmp' '{}'
+"#,
+            captured.display(),
+            captured.display(),
+            captured.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    mgr.set_test_bin_override(Some(script));
+    mgr.submit_prompt(
+        &session.id,
+        session.agent,
+        session.cwd.as_deref(),
+        "Continue now",
+        false,
+        None,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !captured.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let args = fs::read_to_string(&captured).unwrap();
+    assert!(args.contains("--session-id"), "{args}");
+    assert!(args.contains(session.id.as_str()), "{args}");
+    assert!(!args.contains("--resume"), "{args}");
+    assert!(args.contains("Continue now"), "{args}");
+    assert!(args.contains("Keep the GPU rule"), "{args}");
+    assert!(
+        crate::continuity::load(&home, &session.id)
+            .unwrap()
+            .unwrap()
+            .started
+    );
+    fs::remove_dir_all(home).unwrap();
+}

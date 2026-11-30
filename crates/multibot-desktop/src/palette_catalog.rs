@@ -86,6 +86,25 @@ impl MultibotView {
                 global: true,
             },
             PaletteCommandSpec {
+                id: "pal-cmd-restart-session".into(),
+                label: "Session: Restart session".into(),
+                chord: String::new(),
+                category: PaletteCategory::Sessions,
+                destructive: false,
+                aliases: [
+                    "restart",
+                    "fresh",
+                    "reset",
+                    "reload skills",
+                    "continue fresh",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                tab_context: true,
+                global: true,
+            },
+            PaletteCommandSpec {
                 id: "pal-cmd-server-shells".into(),
                 label: "Server shells".into(),
                 chord: String::new(),
@@ -385,7 +404,80 @@ impl MultibotView {
                 destructive: true,
                 aliases: vec!["remove workspace".into()],
                 tab_context: false,
-                global: self.favicon_workspace_target().is_some(),
+                global: !self
+                    .sidebar_state
+                    .workspace_store
+                    .real_workspaces()
+                    .is_empty(),
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-ws-archive".into(),
+                label: "Archive workspace".into(),
+                chord: String::new(),
+                category: PaletteCategory::WorkspacesAndWindows,
+                destructive: false,
+                aliases: vec!["hide workspace".into(), "archive".into()],
+                tab_context: false,
+                global: !self
+                    .sidebar_state
+                    .workspace_store
+                    .real_workspaces()
+                    .is_empty(),
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-ws-restore".into(),
+                label: "Restore archived workspace…".into(),
+                chord: String::new(),
+                category: PaletteCategory::WorkspacesAndWindows,
+                destructive: false,
+                aliases: vec!["unarchive workspace".into(), "archived workspaces".into()],
+                tab_context: false,
+                global: self
+                    .sidebar_state
+                    .workspace_store
+                    .workspaces
+                    .iter()
+                    .any(|w| w.archived),
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-ws-move-up".into(),
+                label: "Move workspace up".into(),
+                chord: String::new(),
+                category: PaletteCategory::WorkspacesAndWindows,
+                destructive: false,
+                aliases: vec!["reorder workspace".into(), "workspace order".into()],
+                tab_context: false,
+                global: self
+                    .workspace_order_index(&self.sidebar_state.active_workspace_id)
+                    .is_some_and(|index| index > 0),
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-ws-move-down".into(),
+                label: "Move workspace down".into(),
+                chord: String::new(),
+                category: PaletteCategory::WorkspacesAndWindows,
+                destructive: false,
+                aliases: vec!["reorder workspace".into(), "workspace order".into()],
+                tab_context: false,
+                global: self
+                    .workspace_order_index(&self.sidebar_state.active_workspace_id)
+                    .is_some_and(|index| {
+                        index + 1 < self.sidebar_state.workspace_store.real_workspaces().len()
+                    }),
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-ws-reorder".into(),
+                label: "Reorder workspaces…".into(),
+                chord: String::new(),
+                category: PaletteCategory::WorkspacesAndWindows,
+                destructive: false,
+                aliases: vec![
+                    "sort workspaces".into(),
+                    "workspace order".into(),
+                    "move workspace".into(),
+                ],
+                tab_context: false,
+                global: self.sidebar_state.workspace_store.real_workspaces().len() > 1,
             },
             // Sidebar and tabs
             PaletteCommandSpec {

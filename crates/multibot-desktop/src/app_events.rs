@@ -191,9 +191,24 @@ impl MultibotView {
                 {
                     self.selection.pending_spawn_open = false;
                     self.selection.pending_spawn_host = None;
+                    let pending_workspace = self.selection.pending_spawn_workspace_id.take();
                     if let Some(options) = self.chat_state.pending_spawn_options.take() {
                         let key = canonical_session_key(host_label, session.agent, &session.id);
                         self.chat_state.composer_options.insert(key, options);
+                    }
+                    // Assign the workspace before opening so the new row is on screen.
+                    if let Some(ws_id) = pending_workspace
+                        && self
+                            .sidebar_state
+                            .workspace_store
+                            .is_real_workspace_id(&ws_id)
+                    {
+                        let key = canonical_session_key(host_label, session.agent, &session.id);
+                        self.sidebar_state
+                            .workspace_store
+                            .assign_session_workspace(&key, &ws_id);
+                        self.persist_workspace_store_if_enabled();
+                        self.sync_workspace_to_shared(cx);
                     }
                     self.open_session_on_host(host_label.to_string(), session, false, cx);
                 }

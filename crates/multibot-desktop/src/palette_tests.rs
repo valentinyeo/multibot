@@ -211,7 +211,20 @@ fn workspace_delete_is_safe_and_empty_dissolve_needs_no_confirmation(cx: &mut Te
         window.input("Delete workspace", cx);
         window.press("enter", cx);
         window.render_frame(cx);
-        assert!(rx.try_recv().is_err(), "delete must not stop any agent");
+        // Deleting a real workspace now asks for an explicit confirmation row.
+        assert!(window.find("pal-ws-delete-confirm").visible());
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|req| matches!(req, ClientRequest::ArchiveSession { .. })),
+            "delete must not stop any agent"
+        );
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|req| matches!(req, ClientRequest::ArchiveSession { .. })),
+            "delete must not stop any agent"
+        );
         view.read_with(cx, |v, _| {
             assert!(!v.connection.sessions[0].archived);
             let key = v.session_key_for(&v.connection.sessions[0]);
@@ -2112,7 +2125,7 @@ fn palette_server_shell_completion_closes_when_shell_is_unavailable(cx: &mut Tes
 
 #[gpui_kit::test]
 fn palette_favicon_upload_and_clear_commands_use_native_dialog(cx: &mut TestAppContext) {
-    use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
+    let icons_workspace_id = "icons".to_string();
     let dir =
         std::env::temp_dir().join(format!("multibot-palette-favicons-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -2132,7 +2145,15 @@ fn palette_favicon_upload_and_clear_commands_use_native_dialog(cx: &mut TestAppC
                 let key = v.session_key_for(&session);
                 v.connection.sessions = vec![session.clone()];
                 v.selection.selected_session = Some(session);
-                v.sidebar_state.active_workspace_id = DEFAULT_WORKSPACE_ID.into();
+                let workspace = v
+                    .sidebar_state
+                    .workspace_store
+                    .create_workspace("Icons", None)
+                    .unwrap();
+                v.sidebar_state
+                    .workspace_store
+                    .assign_session_workspace(&key, &workspace.id);
+                v.sidebar_state.active_workspace_id = workspace.id;
                 v.sidebar_state.favicon_dir_override = Some(dir.join("cache"));
                 cx.notify();
                 key
@@ -2175,7 +2196,7 @@ fn palette_favicon_upload_and_clear_commands_use_native_dialog(cx: &mut TestAppC
             assert!(
                 v.sidebar_state
                     .workspace_store
-                    .workspace_by_id(DEFAULT_WORKSPACE_ID)
+                    .workspace_by_id(&icons_workspace_id)
                     .unwrap()
                     .favicon
                     .is_some()
@@ -2705,7 +2726,11 @@ fn smart_filters_pick_real_workspace_before_setting_or_clearing_favicon(cx: &mut
             view.update(cx, |v, _| {
                 v.sidebar_state.active_workspace_id = id.into();
                 v.sidebar_state.active_workspace_view = filter;
-                v.sidebar_state.workspace_store.set_workspace_favicon(DEFAULT_WORKSPACE_ID, Some("stray.png".into()));
+                // General can never take a workspace favicon, so it stays clear.
+                assert!(!v.sidebar_state.workspace_store.set_workspace_favicon(
+                    DEFAULT_WORKSPACE_ID,
+                    Some("stray.png".into())
+                ));
                 assert_eq!(v.favicon_workspace_target(), None);
             });
             window.render_frame(cx);
@@ -2719,9 +2744,12 @@ fn smart_filters_pick_real_workspace_before_setting_or_clearing_favicon(cx: &mut
                 assert!(v.inputs.palette_input.read(cx).value().is_empty());
                 let rows = v.build_palette_rows("", now_unix_ms());
                 let ids: Vec<_> = rows.iter().map(|row| match row { PaletteRow::Workspace { workspace_id, .. } => workspace_id.as_str(), _ => panic!("unexpected row") }).collect();
-                assert_eq!(ids, vec![DEFAULT_WORKSPACE_ID, "project"]);
+                assert_eq!(ids, vec!["project"]);
                 assert_eq!(v.build_palette_rows("Project", now_unix_ms()).len(), 1);
-                assert_eq!(v.sidebar_state.workspace_store.workspace_by_id(DEFAULT_WORKSPACE_ID).unwrap().favicon.as_deref(), Some("stray.png"));
+            });
+            // Choosing the real workspace stores the icon on it, never on General.
+            view.update(cx, |v, _| {
+                assert!(v.sidebar_state.workspace_store.set_workspace_favicon("project", Some("icon.png".into())));
             });
             window.press("escape", cx);
             window.press("ctrl-k", cx);
@@ -2730,12 +2758,13 @@ fn smart_filters_pick_real_workspace_before_setting_or_clearing_favicon(cx: &mut
             window.click("pal-cmd-clear-workspace-favicon", cx);
             view.read_with(cx, |v, _| {
                 assert_eq!(v.palette_state.mode, PaletteMode::PickWorkspaceForFavicon { clear: true });
-                assert!(matches!(&v.build_palette_rows("", now_unix_ms())[..], [PaletteRow::Workspace { workspace_id, .. }] if workspace_id == DEFAULT_WORKSPACE_ID));
+                assert!(matches!(&v.build_palette_rows("", now_unix_ms())[..], [PaletteRow::Workspace { workspace_id, .. }] if workspace_id == "project"));
             });
             window.render_frame(cx);
             window.press("enter", cx);
             view.read_with(cx, |v, _| {
                 assert_eq!(v.active_modal, ActiveModal::None);
+                assert!(v.sidebar_state.workspace_store.workspace_by_id("project").unwrap().favicon.is_none());
                 assert!(v.sidebar_state.workspace_store.workspace_by_id(DEFAULT_WORKSPACE_ID).unwrap().favicon.is_none());
             });
         }
@@ -2989,10 +3018,17 @@ fn smart_filter_workspace_commands_cannot_delete_or_dissolve_general(cx: &mut Te
                         Some(window),
                         cx,
                     );
+                    // General is the catch-all bucket and survives every attempt.
+                    assert!(
+                        !v.sidebar_state
+                            .workspace_store
+                            .is_real_workspace_id(DEFAULT_WORKSPACE_ID)
+                    );
                     assert!(
                         v.sidebar_state
                             .workspace_store
-                            .is_real_workspace_id(DEFAULT_WORKSPACE_ID)
+                            .workspace_by_id(DEFAULT_WORKSPACE_ID)
+                            .is_some_and(|ws| !ws.archived)
                     );
                     assert_eq!(v.active_modal, ActiveModal::None);
                 }
@@ -3011,7 +3047,12 @@ fn workspace_folders_discover_direct_host_projects_when_directory_response_arriv
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, _| {
             v.connection.daemon_tx = Some(tx);
-            v.sidebar_state.active_workspace_id = multibot_core::workspaces::DEFAULT_WORKSPACE_ID.into();
+            let workspace = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Folders", None)
+                .unwrap();
+            v.sidebar_state.active_workspace_id = workspace.id;
         });
         window.render_frame(cx);
         window.press("ctrl-k", cx);
@@ -3028,4 +3069,306 @@ fn workspace_folders_discover_direct_host_projects_when_directory_response_arriv
         window.press("backspace", cx);
         assert_eq!(view.read(cx).palette_state.mode, PaletteMode::PickWorkspaceForFolders);
     }).unwrap();
+}
+
+#[gpui_kit::test]
+fn workspace_archive_and_restore_work_from_inside_and_from_all(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::{ALL_WORKSPACES_ID, WorkspaceView};
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (alpha, beta) = view.update(cx, |v, _| {
+            let alpha = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Alpha", None)
+                .unwrap();
+            let beta = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Beta", None)
+                .unwrap();
+            (alpha.id, beta.id)
+        });
+
+        // From inside a real workspace, archiving acts on it immediately.
+        view.update(cx, |v, _| {
+            v.sidebar_state.active_workspace_id = alpha.clone();
+            v.sidebar_state.active_workspace_view = WorkspaceView::All;
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Archive workspace", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert!(
+                v.sidebar_state
+                    .workspace_store
+                    .workspace_by_id(&alpha)
+                    .unwrap()
+                    .archived
+            );
+            assert_ne!(v.sidebar_state.active_workspace_id, alpha);
+            assert_eq!(v.notice.as_deref(), Some("Archived Alpha."));
+            assert_eq!(v.active_modal, ActiveModal::None);
+        });
+
+        // Restore is filtered to archived workspaces and reopens the restored one.
+        view.update(cx, |v, _| {
+            v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
+            v.sidebar_state.active_workspace_view = WorkspaceView::All;
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Restore archived workspace", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.palette_state.mode,
+                PaletteMode::PickArchivedWorkspaceToRestore
+            );
+            let rows = v.build_palette_rows("", now_unix_ms());
+            assert!(
+                matches!(&rows[..], [PaletteRow::Command { id, .. }] if id == &format!("pal-ws-restore-pick:{alpha}"))
+            );
+        });
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert!(
+                !v.sidebar_state
+                    .workspace_store
+                    .workspace_by_id(&alpha)
+                    .unwrap()
+                    .archived
+            );
+            assert_eq!(v.sidebar_state.active_workspace_id, alpha);
+            assert_eq!(v.notice.as_deref(), Some("Restored Alpha."));
+        });
+
+        // From a smart filter, archiving asks which real workspace to archive.
+        view.update(cx, |v, _| {
+            v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
+            v.sidebar_state.active_workspace_view = WorkspaceView::All;
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Archive workspace", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.palette_state.mode, PaletteMode::PickWorkspaceForArchive);
+        });
+        window.click(format!("pal-ws-archive-pick:{beta}"), cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert!(
+                v.sidebar_state
+                    .workspace_store
+                    .workspace_by_id(&beta)
+                    .unwrap()
+                    .archived
+            );
+            assert_eq!(v.sidebar_state.active_workspace_id, ALL_WORKSPACES_ID);
+            assert_eq!(v.notice.as_deref(), Some("Archived Beta."));
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn workspace_delete_from_all_uses_picker_then_confirmation_and_keeps_chats_in_general(
+    cx: &mut TestAppContext,
+) {
+    use multibot_core::workspaces::{ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, WorkspaceView};
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (alpha, key) = view.update(cx, |v, _| {
+            let alpha = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Alpha", None)
+                .unwrap();
+            let session = SessionSummary {
+                id: "alpha-chat".into(),
+                agent: AgentKind::Claude,
+                title: "Alpha chat".into(),
+                ..Default::default()
+            };
+            let key = v.session_key_for(&session);
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace(&key, &alpha.id);
+            v.connection.sessions = vec![session];
+            v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
+            v.sidebar_state.active_workspace_view = WorkspaceView::All;
+            (alpha.id, key)
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Delete workspace", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.palette_state.mode, PaletteMode::PickWorkspaceForDelete);
+        });
+        window.click(format!("pal-ws-delete-pick:{alpha}"), cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.palette_state.mode,
+                PaletteMode::ConfirmDeleteWorkspace {
+                    workspace_id: alpha.clone()
+                }
+            );
+            let rows = v.build_palette_rows("", now_unix_ms());
+            assert!(matches!(&rows[..],
+                [PaletteRow::Command { id: confirm, label: confirm_label, .. }, PaletteRow::Command { id: cancel, .. }]
+                if confirm == "pal-ws-delete-confirm"
+                    && confirm_label.contains("Confirm delete workspace: Alpha")
+                    && confirm_label.contains("moves chats to General")
+                    && cancel == "pal-ws-delete-cancel"
+            ));
+        });
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            let store = &v.sidebar_state.workspace_store;
+            assert!(store.workspace_by_id(&alpha).is_none());
+            assert_eq!(store.effective_workspace_id(&key), DEFAULT_WORKSPACE_ID);
+            assert_eq!(v.sidebar_state.active_workspace_id, ALL_WORKSPACES_ID);
+            assert_eq!(
+                v.notice.as_deref(),
+                Some("Deleted Alpha. Chats moved to General.")
+            );
+            assert_eq!(v.active_modal, ActiveModal::None);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn workspace_reorder_moves_slots_and_updates_alt_digit_order(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::{ALL_WORKSPACES_ID, WorkspaceView};
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (_, beta, _) = view.update(cx, |v, _| {
+            let alpha = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Alpha", None)
+                .unwrap();
+            let beta = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Beta", None)
+                .unwrap();
+            let gamma = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Gamma", None)
+                .unwrap();
+            v.sidebar_state.active_workspace_id = alpha.id.clone();
+            v.sidebar_state.active_workspace_view = WorkspaceView::All;
+            (alpha.id, beta.id, gamma.id)
+        });
+        let names = |v: &MultibotView| {
+            v.sidebar_state
+                .workspace_store
+                .real_workspaces()
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            view.read_with(cx, |v, _| names(v)),
+            vec!["Alpha", "Beta", "Gamma"]
+        );
+
+        // Ctrl+K on a real workspace moves it one slot down.
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Move workspace down", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(names(v), vec!["Beta", "Alpha", "Gamma"]);
+            let now = now_unix_ms();
+            assert_eq!(
+                v.sidebar_state
+                    .workspace_store
+                    .resolve_alt_digit(3, now)
+                    .as_deref(),
+                Some("beta")
+            );
+            assert_eq!(
+                v.sidebar_state
+                    .workspace_store
+                    .resolve_alt_digit(4, now)
+                    .as_deref(),
+                Some("alpha")
+            );
+        });
+
+        // The reorder palette shows positions and keeps arranging in place.
+        view.update(cx, |v, _| {
+            v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
+            v.sidebar_state.active_workspace_view = WorkspaceView::All;
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Reorder workspaces", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.palette_state.mode, PaletteMode::ReorderWorkspaces);
+            let rows = v.build_palette_rows("", now_unix_ms());
+            let labels = rows
+                .iter()
+                .filter_map(|row| match row {
+                    PaletteRow::Command { label, .. } => Some(label.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(labels.contains(&"1. Beta"));
+            assert!(labels.contains(&"2. Alpha"));
+            assert!(labels.contains(&"3. Gamma"));
+        });
+        let now = now_unix_ms();
+        let digit_target = view.read_with(cx, |v, _| {
+            (2..=9)
+                .find(|digit| {
+                    v.sidebar_state
+                        .workspace_store
+                        .resolve_alt_digit(*digit, now)
+                        .as_deref()
+                        == Some("beta")
+                })
+                .unwrap()
+        });
+        window.click(format!("pal-ws-reorder-down:{beta}"), cx);
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(names(v), vec!["Alpha", "Beta", "Gamma"]);
+            assert_eq!(v.palette_state.mode, PaletteMode::ReorderWorkspaces);
+            assert_eq!(
+                v.sidebar_state
+                    .workspace_store
+                    .resolve_alt_digit(3, now)
+                    .as_deref(),
+                Some("alpha")
+            );
+            assert_eq!(
+                v.sidebar_state
+                    .workspace_store
+                    .resolve_alt_digit(5, now)
+                    .as_deref(),
+                Some("gamma")
+            );
+            assert!(digit_target >= 2);
+            assert!(v.sidebar_state.active_workspace_id == ALL_WORKSPACES_ID);
+        });
+    })
+    .unwrap();
 }

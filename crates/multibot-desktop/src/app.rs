@@ -486,6 +486,7 @@ impl MultibotView {
             selection: SessionSelectionState {
                 selected_session_host: None,
                 pending_spawn_host: None,
+                pending_spawn_workspace_id: None,
                 selected_session: None,
                 closed_sessions: Vec::new(),
                 pending_spawn_open: false,

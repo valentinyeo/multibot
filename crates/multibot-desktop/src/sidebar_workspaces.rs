@@ -1,4 +1,5 @@
 use super::*;
+use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
 
 impl MultibotView {
     /// Loads persisted `workspaces.json` and `palette-stats.json` (called by M6 startup wiring).
@@ -61,6 +62,20 @@ impl MultibotView {
             }
         }
 
+        // Remember this session under its current scope and its own workspace, then
+        // follow it when it lives outside the sidebar scope on screen.
+        for ws_id in [
+            self.sidebar_state.active_workspace_id.clone(),
+            self.sidebar_state
+                .workspace_store
+                .effective_workspace_id(&next_key),
+        ] {
+            self.sidebar_state
+                .last_selected_session_by_workspace
+                .insert(ws_id, next_key.clone());
+        }
+        self.follow_session_workspace(&next_key);
+
         let was_unread = self
             .sidebar_state
             .workspace_store
@@ -100,6 +115,149 @@ impl MultibotView {
         }
     }
 
+    /// Switches the sidebar to the workspace a session belongs to when the user opens
+    /// a session that the current scope does not show.
+    pub(crate) fn follow_session_workspace(&mut self, session_key: &str) {
+        let target_ws = self
+            .sidebar_state
+            .workspace_store
+            .effective_workspace_id(session_key);
+        let in_frequent = self
+            .sidebar_state
+            .frozen_frequent_order
+            .as_ref()
+            .is_some_and(|order| order.iter().any(|key| key == session_key))
+            || (!self.sidebar_state.unread_only
+                && self
+                    .frequent_ranked_order()
+                    .iter()
+                    .any(|key| key == session_key));
+        let starred = self
+            .sidebar_state
+            .workspace_store
+            .favorites
+            .contains(session_key);
+        let visible = match self.sidebar_state.active_workspace_id.as_str() {
+            // `All` and `Starred` are smart filters: their `Frequent` and `Favorites`
+            // views still show sessions from every workspace, so opening one keeps
+            // the sidebar where it is.
+            ALL_WORKSPACES_ID => match self.sidebar_state.active_workspace_view {
+                WorkspaceView::All => true,
+                WorkspaceView::Frequent => in_frequent,
+                WorkspaceView::Favorites => starred,
+            },
+            STARRED_WORKSPACE_ID => starred,
+            _ => {
+                self.sidebar_state.active_workspace_id == target_ws
+                    && match self.sidebar_state.active_workspace_view {
+                        WorkspaceView::All => true,
+                        WorkspaceView::Frequent => in_frequent,
+                        WorkspaceView::Favorites => starred,
+                    }
+            }
+        };
+        if visible {
+            return;
+        }
+        self.sidebar_state.active_workspace_id = target_ws.clone();
+        self.sidebar_state.active_workspace_view = WorkspaceView::All;
+        self.sidebar_state.frozen_frequent_order = None;
+        self.sidebar_state
+            .workspace_store
+            .wake_workspace(&target_ws);
+        self.sidebar_state
+            .last_selected_session_by_workspace
+            .insert(target_ws, session_key.to_string());
+    }
+
+    /// Archives a real workspace and lands the sidebar on the next visible workspace
+    /// (or `All`) when the archived one was on screen.
+    pub(crate) fn archive_workspace_by_id(&mut self, ws_id: &str, cx: &mut Context<Self>) -> bool {
+        if !self
+            .sidebar_state
+            .workspace_store
+            .is_real_workspace_id(ws_id)
+        {
+            return false;
+        }
+        if self
+            .sidebar_state
+            .workspace_store
+            .archive_workspace(ws_id)
+            .is_err()
+        {
+            return false;
+        }
+        if self.sidebar_state.active_workspace_id == ws_id {
+            let next = self
+                .sidebar_state
+                .workspace_store
+                .visible_workspaces(now_unix_ms())
+                .first()
+                .map(|w| w.id.clone())
+                .unwrap_or_else(|| ALL_WORKSPACES_ID.to_string());
+            self.switch_to_workspace_and_select(next, WorkspaceView::All, cx);
+        }
+        self.sidebar_state
+            .last_selected_session_by_workspace
+            .remove(ws_id);
+        self.cleanup_unmounted_surface_state();
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+        cx.notify();
+        true
+    }
+
+    /// Restores an archived workspace and opens it.
+    pub(crate) fn restore_workspace_by_id(&mut self, ws_id: &str, cx: &mut Context<Self>) -> bool {
+        if self
+            .sidebar_state
+            .workspace_store
+            .restore_workspace(ws_id)
+            .is_err()
+        {
+            return false;
+        }
+        self.sidebar_state.workspace_store.wake_workspace(ws_id);
+        self.switch_to_workspace_and_select(ws_id.to_string(), WorkspaceView::All, cx);
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+        true
+    }
+
+    /// Deletes a real workspace, moving every chat it held into the `General` bucket.
+    pub(crate) fn delete_workspace_by_id(&mut self, ws_id: &str, cx: &mut Context<Self>) -> bool {
+        let store = &self.sidebar_state.workspace_store;
+        if !store.is_real_workspace_id(ws_id) {
+            return false;
+        }
+        // General is the landing bucket, so it must exist before the delete moves chats.
+        let store = &mut self.sidebar_state.workspace_store;
+        store.ensure_default_workspace();
+        if store
+            .delete_workspace(ws_id, Some(DEFAULT_WORKSPACE_ID))
+            .is_err()
+        {
+            return false;
+        }
+        let active = self.sidebar_state.active_workspace_id.clone();
+        if active == ws_id {
+            self.switch_to_workspace_and_select(
+                DEFAULT_WORKSPACE_ID.to_string(),
+                WorkspaceView::All,
+                cx,
+            );
+        }
+        self.sidebar_state
+            .last_selected_session_by_workspace
+            .remove(ws_id);
+        self.cleanup_unmounted_surface_state();
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+        cx.notify();
+        true
+    }
+
     pub(crate) fn toggle_active_favorite(&mut self, cx: &mut Context<Self>) {
         if let Some(sess) = self.selection.selected_session.clone() {
             let key = self.session_key_for(&sess);
@@ -119,6 +277,77 @@ impl MultibotView {
         cx.notify();
     }
 
+    /// Snapshot of the ranked `Frequent` order for the active scope, taken when the
+    /// user enters `Frequent` so a click cannot re-sort a row out from under the cursor.
+    pub(crate) fn frequent_ranked_order(&self) -> Vec<String> {
+        let inputs = self.session_inputs();
+        self.sidebar_state
+            .workspace_store
+            .compute_sidebar_layout_with_options(
+                &self.sidebar_state.active_workspace_id,
+                WorkspaceView::Frequent,
+                &inputs,
+                self.sidebar_state.unread_only,
+                None,
+                now_unix_ms(),
+            )
+            .ctrl_digit_order
+    }
+
+    /// Single entry point for every workspace switch: updates the scope, resets the
+    /// avoided state, then restores the session the user last had open there (or the
+    /// first visible one on a first visit).
+    pub(crate) fn switch_to_workspace_and_select(
+        &mut self,
+        ws_id: String,
+        view: WorkspaceView,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_state.active_workspace_id = ws_id.clone();
+        self.sidebar_state.active_workspace_view = view;
+        self.sidebar_state.rename = None;
+        self.sidebar_state.new_workspace_draft = None;
+        self.sidebar_state.frozen_frequent_order = if view == WorkspaceView::Frequent {
+            Some(self.frequent_ranked_order())
+        } else {
+            None
+        };
+        self.cleanup_unmounted_surface_state();
+        self.restore_workspace_session(&ws_id, cx);
+        cx.notify();
+    }
+
+    /// Opens the remembered session for `ws_id`, or the first visible one. Keeps the
+    /// current selection when it already belongs to the scope.
+    fn restore_workspace_session(&mut self, ws_id: &str, cx: &mut Context<Self>) {
+        let order = self.active_ctrl_digit_order();
+        if order.is_empty() {
+            return;
+        }
+        let current = self
+            .selection
+            .selected_session
+            .as_ref()
+            .map(|s| self.session_key_for(s));
+        if current
+            .as_deref()
+            .is_some_and(|key| order.iter().any(|k| k == key))
+        {
+            return;
+        }
+        let remembered = self
+            .sidebar_state
+            .last_selected_session_by_workspace
+            .get(ws_id)
+            .filter(|key| order.iter().any(|k| k == *key))
+            .cloned();
+        if let Some(key) = remembered.or_else(|| order.first().cloned())
+            && let Some((host, session)) = self.host_for_session_key(&key)
+        {
+            self.select_session_on_host(host, session, cx);
+        }
+    }
+
     pub(crate) fn switch_workspace_digit(&mut self, digit: u8, cx: &mut Context<Self>) {
         let now = now_unix_ms();
         let woke = !self
@@ -135,11 +364,7 @@ impl MultibotView {
             .workspace_store
             .resolve_alt_digit(digit, now)
         {
-            self.sidebar_state.active_workspace_id = ws_id;
-            self.sidebar_state.active_workspace_view = WorkspaceView::All;
-            self.sidebar_state.rename = None;
-            self.cleanup_unmounted_surface_state();
-            cx.notify();
+            self.switch_to_workspace_and_select(ws_id, WorkspaceView::All, cx);
         } else if woke {
             self.cleanup_unmounted_surface_state();
             cx.notify();
@@ -162,16 +387,17 @@ impl MultibotView {
             delta,
             now,
         );
-        self.sidebar_state.active_workspace_id = next;
-        self.sidebar_state.active_workspace_view = WorkspaceView::All;
-        self.sidebar_state.rename = None;
-        self.cleanup_unmounted_surface_state();
-        cx.notify();
+        self.switch_to_workspace_and_select(next, WorkspaceView::All, cx);
     }
 
     pub(crate) fn set_workspace_view(&mut self, view: WorkspaceView, cx: &mut Context<Self>) {
         self.sidebar_state.active_workspace_view = view;
         self.sidebar_state.rename = None;
+        self.sidebar_state.frozen_frequent_order = if view == WorkspaceView::Frequent {
+            Some(self.frequent_ranked_order())
+        } else {
+            None
+        };
         self.cleanup_unmounted_surface_state();
         cx.notify();
     }

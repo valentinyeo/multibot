@@ -33,9 +33,9 @@ use gpui_kit::{
 };
 use multibot_core::SidebarMode;
 use multibot_core::workspaces::{
-    DEFAULT_WORKSPACE_NAME, PaletteCategory, PaletteCommandSpec, PaletteRow, PaletteStats,
-    RESERVED_OTHER_NAME, STARRED_WORKSPACE_ID, WorkspaceStore, WorkspaceView,
-    normalize_folder_path, now_unix_ms, rank_palette,
+    PaletteCategory, PaletteCommandSpec, PaletteRow, PaletteStats, RESERVED_OTHER_NAME,
+    STARRED_WORKSPACE_ID, WorkspaceStore, WorkspaceView, normalize_folder_path, now_unix_ms,
+    rank_palette,
 };
 use multibot_keys::{ALL_CATEGORIES, by_category};
 use multibot_proto::{AgentKind, ClientRequest, PermissionLevel};
@@ -110,6 +110,13 @@ pub(crate) enum PaletteMode {
     RenameWorkspace {
         workspace_id: String,
     },
+    PickWorkspaceForArchive,
+    PickArchivedWorkspaceToRestore,
+    PickWorkspaceForDelete,
+    ConfirmDeleteWorkspace {
+        workspace_id: String,
+    },
+    ReorderWorkspaces,
     DirectoryPicker(SessionDirectoryPicker),
     Reminder {
         target: ReminderTarget,
@@ -295,6 +302,11 @@ impl MultibotView {
             }
             PaletteMode::PickWorkspaceForFolders => "Choose workspace to manage folders…",
             PaletteMode::ManageWorkspaceFolders { .. } => "Filter folders or type a path to add…",
+            PaletteMode::PickWorkspaceForArchive => "Choose workspace to archive…",
+            PaletteMode::PickArchivedWorkspaceToRestore => "Choose archived workspace to restore…",
+            PaletteMode::PickWorkspaceForDelete => "Choose workspace to delete…",
+            PaletteMode::ConfirmDeleteWorkspace { .. } => "Confirm the delete, or Esc to cancel…",
+            PaletteMode::ReorderWorkspaces => "Filter workspaces or move them…",
             _ => unreachable!(),
         };
         self.palette_state.reset();
@@ -446,6 +458,91 @@ impl MultibotView {
                         match_rank: 0,
                     })
                     .collect();
+            }
+            PaletteMode::PickWorkspaceForArchive => {
+                let query = query.trim().to_lowercase();
+                return self
+                    .sidebar_state
+                    .workspace_store
+                    .real_workspaces()
+                    .into_iter()
+                    .filter(|w| w.name.to_lowercase().contains(&query))
+                    .map(|w| PaletteRow::Command {
+                        id: format!("pal-ws-archive-pick:{}", w.id),
+                        label: format!("Archive {}", w.name),
+                        chord: "Workspace".into(),
+                        category: PaletteCategory::WorkspacesAndWindows,
+                        destructive: false,
+                        match_rank: 0,
+                        frecency: 0,
+                    })
+                    .collect();
+            }
+            PaletteMode::PickArchivedWorkspaceToRestore => {
+                let query = query.trim().to_lowercase();
+                return self
+                    .sidebar_state
+                    .workspace_store
+                    .archived_workspaces()
+                    .into_iter()
+                    .filter(|w| w.name.to_lowercase().contains(&query))
+                    .map(|w| PaletteRow::Command {
+                        id: format!("pal-ws-restore-pick:{}", w.id),
+                        label: format!("Restore {}", w.name),
+                        chord: "Archived".into(),
+                        category: PaletteCategory::WorkspacesAndWindows,
+                        destructive: false,
+                        match_rank: 0,
+                        frecency: 0,
+                    })
+                    .collect();
+            }
+            PaletteMode::PickWorkspaceForDelete => {
+                let query = query.trim().to_lowercase();
+                return self
+                    .sidebar_state
+                    .workspace_store
+                    .real_workspaces()
+                    .into_iter()
+                    .filter(|w| w.name.to_lowercase().contains(&query))
+                    .map(|w| PaletteRow::Command {
+                        id: format!("pal-ws-delete-pick:{}", w.id),
+                        label: format!("Delete {}", w.name),
+                        chord: "Workspace".into(),
+                        category: PaletteCategory::WorkspacesAndWindows,
+                        destructive: true,
+                        match_rank: 0,
+                        frecency: 0,
+                    })
+                    .collect();
+            }
+            PaletteMode::ConfirmDeleteWorkspace { workspace_id } => {
+                let name = self
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(workspace_id)
+                    .map(|w| w.name.clone())
+                    .unwrap_or_else(|| "workspace".into());
+                let command = |id: &str, label: String, destructive: bool| PaletteRow::Command {
+                    id: id.into(),
+                    label,
+                    chord: "Enter · Esc cancels".into(),
+                    category: PaletteCategory::WorkspacesAndWindows,
+                    destructive,
+                    match_rank: 0,
+                    frecency: 0,
+                };
+                return vec![
+                    command(
+                        "pal-ws-delete-confirm",
+                        format!("Confirm delete workspace: {name} (moves chats to General)"),
+                        true,
+                    ),
+                    command("pal-ws-delete-cancel", "Cancel".into(), false),
+                ];
+            }
+            PaletteMode::ReorderWorkspaces => {
+                return self.reorder_workspace_rows(query);
             }
             PaletteMode::ManageWorkspaceFolders { workspace_id } => {
                 let Some(workspace) = self
@@ -886,6 +983,85 @@ impl MultibotView {
         )
     }
 
+    /// `ReorderWorkspaces` rows: the current order with Move up / Move down on the
+    /// highlighted workspace. Every move keeps the palette open so the whole list can
+    /// be arranged in one pass, then `Esc` closes it.
+    fn reorder_workspace_rows(&self, query: &str) -> Vec<PaletteRow> {
+        let query = query.trim().to_lowercase();
+        let names: Vec<(String, String)> = self
+            .sidebar_state
+            .workspace_store
+            .real_workspaces()
+            .into_iter()
+            .map(|w| (w.id.clone(), w.name.clone()))
+            .collect();
+        let mut rows = Vec::new();
+        for (index, (id, name)) in names.iter().enumerate() {
+            rows.push(PaletteRow::Command {
+                id: format!("pal-ws-reorder-hint:{id}"),
+                label: format!("{}. {name}", index + 1),
+                chord: if index == 0 {
+                    "Top".into()
+                } else {
+                    String::new()
+                },
+                category: PaletteCategory::WorkspacesAndWindows,
+                destructive: false,
+                match_rank: 0,
+                frecency: 0,
+            });
+            for (action, label) in [("up", "Move up"), ("down", "Move down")] {
+                let label = format!("{label} {name}");
+                if !query.is_empty() && !label.to_lowercase().contains(&query) {
+                    continue;
+                }
+                rows.push(PaletteRow::Command {
+                    id: format!("pal-ws-reorder-{action}:{id}"),
+                    label,
+                    chord: String::new(),
+                    category: PaletteCategory::WorkspacesAndWindows,
+                    destructive: false,
+                    match_rank: 0,
+                    frecency: 0,
+                });
+            }
+        }
+        rows
+    }
+
+    /// Index of `id` inside the ordered real-workspace list.
+    pub(crate) fn workspace_order_index(&self, id: &str) -> Option<usize> {
+        self.sidebar_state
+            .workspace_store
+            .real_workspaces()
+            .iter()
+            .position(|w| w.id == id)
+    }
+
+    /// Moves a workspace by `delta` in the real-workspace order, persisting the result.
+    pub(crate) fn move_workspace_by(
+        &mut self,
+        id: &str,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match self.sidebar_state.workspace_store.move_workspace(id, delta) {
+            Ok(true) => {
+                self.sidebar_state.rename = None;
+                self.persist_workspace_store_if_enabled();
+                self.sync_workspace_to_shared(cx);
+                cx.notify();
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                cx.notify();
+                false
+            }
+        }
+    }
+
     fn scroll_palette_to_selected(&self, rows: &[PaletteRow]) {
         let mut selectable_idx = 0usize;
         for (raw_idx, row) in rows.iter().enumerate() {
@@ -970,6 +1146,11 @@ impl MultibotView {
                 | PaletteMode::MoveSessionToWorkspace { .. }
                 | PaletteMode::RenameWorkspacePicker
                 | PaletteMode::RenameWorkspace { .. }
+                | PaletteMode::PickWorkspaceForArchive
+                | PaletteMode::PickArchivedWorkspaceToRestore
+                | PaletteMode::PickWorkspaceForDelete
+                | PaletteMode::ConfirmDeleteWorkspace { .. }
+                | PaletteMode::ReorderWorkspaces
                 | PaletteMode::DirectoryPicker(_)
                 | PaletteMode::Reminder { .. } => PaletteMode::Global,
             };
@@ -1523,6 +1704,32 @@ impl MultibotView {
                         .unwrap_or("workspace")
                 ),
                 "Up/Down · Enter · Backspace",
+            ),
+            PaletteMode::PickWorkspaceForArchive => {
+                ("Archive workspace".into(), "Up/Down · Enter · Backspace")
+            }
+            PaletteMode::PickArchivedWorkspaceToRestore => (
+                "Restore archived workspace".into(),
+                "Up/Down · Enter · Backspace",
+            ),
+            PaletteMode::PickWorkspaceForDelete => {
+                ("Delete workspace".into(), "Up/Down · Enter · Backspace")
+            }
+            PaletteMode::ConfirmDeleteWorkspace { workspace_id } => {
+                let name = self
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(workspace_id)
+                    .map(|w| w.name.clone())
+                    .unwrap_or_else(|| "workspace".into());
+                (
+                    format!("Delete workspace: {name}? Chats move to General."),
+                    "Enter · Esc",
+                )
+            }
+            PaletteMode::ReorderWorkspaces => (
+                "Reorder workspaces".into(),
+                "Up/Down · Enter to move · Esc when done",
             ),
             PaletteMode::Workspaces => ("Workspaces".into(), "Up/Down · Enter · Backspace"),
             PaletteMode::TabContext {

@@ -282,6 +282,126 @@ impl MultibotView {
                 cx.notify();
                 return;
             }
+            PaletteMode::PickWorkspaceForArchive => {
+                let target = match &row {
+                    PaletteRow::Command { id, .. } => id.strip_prefix("pal-ws-archive-pick:"),
+                    _ => None,
+                };
+                if let Some(workspace_id) = target.map(str::to_string) {
+                    let name = self
+                        .sidebar_state
+                        .workspace_store
+                        .workspace_by_id(&workspace_id)
+                        .map(|w| w.name.clone())
+                        .unwrap_or_else(|| "workspace".into());
+                    self.close_palette();
+                    if self.archive_workspace_by_id(&workspace_id, cx) {
+                        self.notice = Some(format!("Archived {name}."));
+                    }
+                } else {
+                    self.close_palette();
+                }
+                cx.notify();
+                return;
+            }
+            PaletteMode::PickArchivedWorkspaceToRestore => {
+                let target = match &row {
+                    PaletteRow::Command { id, .. } => id.strip_prefix("pal-ws-restore-pick:"),
+                    _ => None,
+                };
+                let Some(workspace_id) = target.map(str::to_string) else {
+                    self.close_palette();
+                    cx.notify();
+                    return;
+                };
+                let name = self
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(&workspace_id)
+                    .map(|w| w.name.clone())
+                    .unwrap_or_else(|| "workspace".into());
+                self.close_palette();
+                if self.restore_workspace_by_id(&workspace_id, cx) {
+                    self.notice = Some(format!("Restored {name}."));
+                }
+                cx.notify();
+                return;
+            }
+            PaletteMode::PickWorkspaceForDelete => {
+                let target = match &row {
+                    PaletteRow::Command { id, .. } => id.strip_prefix("pal-ws-delete-pick:"),
+                    _ => None,
+                };
+                let Some(workspace_id) = target.map(str::to_string) else {
+                    self.close_palette();
+                    cx.notify();
+                    return;
+                };
+                self.open_workspace_management_palette(
+                    PaletteMode::ConfirmDeleteWorkspace { workspace_id },
+                    window,
+                    cx,
+                );
+                return;
+            }
+            PaletteMode::ConfirmDeleteWorkspace { workspace_id } => {
+                let confirmed = matches!(row, PaletteRow::Command { ref id, .. }
+                    if id == "pal-ws-delete-confirm");
+                self.close_palette();
+                if confirmed {
+                    let name = self
+                        .sidebar_state
+                        .workspace_store
+                        .workspace_by_id(&workspace_id)
+                        .map(|w| w.name.clone())
+                        .unwrap_or_else(|| "workspace".into());
+                    if self.delete_workspace_by_id(&workspace_id, cx) {
+                        self.notice = Some(format!("Deleted {name}. Chats moved to General."));
+                    } else {
+                        self.notice = Some(format!("Could not delete {name}."));
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            PaletteMode::ReorderWorkspaces => {
+                let moved = match &row {
+                    PaletteRow::Command { id, .. } => id
+                        .strip_prefix("pal-ws-reorder-up:")
+                        .map(|ws_id| (ws_id.to_string(), -1))
+                        .or_else(|| {
+                            id.strip_prefix("pal-ws-reorder-down:")
+                                .map(|ws_id| (ws_id.to_string(), 1))
+                        }),
+                    _ => None,
+                };
+                if let Some((workspace_id, delta)) = moved {
+                    let moved = self.move_workspace_by(&workspace_id, delta, cx);
+                    // Re-render in place so the whole list can be arranged in one pass.
+                    self.palette_state.mode = PaletteMode::ReorderWorkspaces;
+                    self.active_modal = ActiveModal::Palette;
+                    if let Some(window) = window {
+                        self.inputs
+                            .palette_input
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    }
+                    if moved {
+                        self.notice = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+                if matches!(row, PaletteRow::Command { ref id, .. } if id.starts_with("pal-ws-reorder-hint:"))
+                {
+                    self.palette_state.mode = PaletteMode::ReorderWorkspaces;
+                    self.active_modal = ActiveModal::Palette;
+                    cx.notify();
+                    return;
+                }
+                self.close_palette();
+                cx.notify();
+                return;
+            }
             PaletteMode::RenameWorkspacePicker => {
                 let target = match &row {
                     PaletteRow::Command { id, .. } => id.strip_prefix("pal-rename-ws-pick:"),
@@ -611,13 +731,9 @@ impl MultibotView {
                 self.sidebar_state
                     .workspace_store
                     .wake_workspace(&workspace_id);
-                self.sidebar_state.active_workspace_id = workspace_id;
-                self.sidebar_state.active_workspace_view = view;
-                self.sidebar_state.rename = None;
-                self.cleanup_unmounted_surface_state();
+                self.switch_to_workspace_and_select(workspace_id, view, cx);
                 self.persist_workspace_store_if_enabled();
                 self.sync_workspace_to_shared(cx);
-                cx.notify();
             }
             PaletteRow::Command { id, .. } => {
                 self.palette_state.stats.record_command_use(&id, now_ms);
@@ -627,6 +743,10 @@ impl MultibotView {
                     if let Some(window) = window {
                         self.open_provider_picker(window, cx);
                     }
+                    return;
+                }
+                if id == "pal-cmd-restart-session" {
+                    self.restart_active_session(cx);
                     return;
                 }
                 if self.execute_update_palette_command(&id, cx) {
@@ -648,6 +768,95 @@ impl MultibotView {
                             input.set_placeholder("Move session to workspace…", window, cx);
                         });
                         cx.notify();
+                    }
+                    return;
+                }
+
+                if id == "pal-cmd-ws-archive" {
+                    if let Some(window) = window {
+                        let active = self.sidebar_state.active_workspace_id.clone();
+                        let viewing_real = self
+                            .sidebar_state
+                            .workspace_store
+                            .is_real_workspace_id(&active)
+                            && !WorkspaceStore::is_smart_filter_scope(
+                                &active,
+                                self.sidebar_state.active_workspace_view,
+                            );
+                        if viewing_real {
+                            let name = self
+                                .sidebar_state
+                                .workspace_store
+                                .workspace_by_id(&active)
+                                .map(|w| w.name.clone())
+                                .unwrap_or_else(|| "workspace".into());
+                            self.close_palette();
+                            if self.archive_workspace_by_id(&active, cx) {
+                                self.notice = Some(format!("Archived {name}."));
+                            }
+                            cx.notify();
+                        } else if self
+                            .sidebar_state
+                            .workspace_store
+                            .real_workspaces()
+                            .is_empty()
+                        {
+                            self.notice = Some("Create a workspace before archiving one.".into());
+                            self.close_palette();
+                            cx.notify();
+                        } else {
+                            self.open_workspace_management_palette(
+                                PaletteMode::PickWorkspaceForArchive,
+                                Some(window),
+                                cx,
+                            );
+                        }
+                    }
+                    return;
+                }
+
+                if id == "pal-cmd-ws-restore" {
+                    if let Some(window) = window {
+                        if self
+                            .sidebar_state
+                            .workspace_store
+                            .archived_workspaces()
+                            .is_empty()
+                        {
+                            self.notice = Some("No archived workspaces to restore.".into());
+                            self.close_palette();
+                            cx.notify();
+                        } else {
+                            self.open_workspace_management_palette(
+                                PaletteMode::PickArchivedWorkspaceToRestore,
+                                Some(window),
+                                cx,
+                            );
+                        }
+                    }
+                    return;
+                }
+
+                if id == "pal-cmd-ws-move-up" || id == "pal-cmd-ws-move-down" {
+                    let delta = if id == "pal-cmd-ws-move-up" { -1 } else { 1 };
+                    let active = self.sidebar_state.active_workspace_id.clone();
+                    if self
+                        .sidebar_state
+                        .workspace_store
+                        .is_real_workspace_id(&active)
+                    {
+                        self.move_workspace_by(&active, delta, cx);
+                    }
+                    return;
+                }
+
+                if id == "pal-cmd-ws-reorder" {
+                    if let Some(window) = window {
+                        self.open_workspace_management_palette(
+                            PaletteMode::ReorderWorkspaces,
+                            Some(window),
+                            cx,
+                        );
                     }
                     return;
                 }
@@ -689,13 +898,11 @@ impl MultibotView {
                 }
 
                 if let Some(ws_id) = id.strip_prefix("pal-cmd-wake:") {
-                    self.sidebar_state.workspace_store.wake_workspace(ws_id);
-                    self.sidebar_state.active_workspace_id = ws_id.to_string();
-                    self.sidebar_state.rename = None;
-                    self.cleanup_unmounted_surface_state();
+                    let ws_id = ws_id.to_string();
+                    self.sidebar_state.workspace_store.wake_workspace(&ws_id);
+                    self.switch_to_workspace_and_select(ws_id, WorkspaceView::All, cx);
                     self.persist_workspace_store_if_enabled();
                     self.sync_workspace_to_shared(cx);
-                    cx.notify();
                     return;
                 }
 
@@ -918,9 +1125,7 @@ impl MultibotView {
                             .workspace_store
                             .create_workspace(&format!("Workspace {next_num}"), None)
                         {
-                            self.sidebar_state.active_workspace_id = ws.id;
-                            self.sidebar_state.rename = None;
-                            self.cleanup_unmounted_surface_state();
+                            self.switch_to_workspace_and_select(ws.id, WorkspaceView::All, cx);
                             self.persist_workspace_store_if_enabled();
                         }
                     }
@@ -944,59 +1149,40 @@ impl MultibotView {
                         return;
                     }
                     "workspace.delete" => {
+                        let Some(window) = window else {
+                            return;
+                        };
                         let cur = self.sidebar_state.active_workspace_id.clone();
-                        if WorkspaceStore::is_smart_filter_scope(
-                            &cur,
-                            self.sidebar_state.active_workspace_view,
-                        ) || !self
+                        let viewing_real = self
                             .sidebar_state
                             .workspace_store
                             .is_real_workspace_id(&cur)
-                        {
-                            return;
-                        }
-                        let keys: Vec<_> = self
-                            .session_inputs()
-                            .into_iter()
-                            .filter(|input| {
-                                self.sidebar_state
-                                    .workspace_store
-                                    .effective_workspace_id(&input.key)
-                                    == cur
-                            })
-                            .map(|input| input.key)
-                            .collect();
-                        for key in keys {
-                            self.sidebar_state
-                                .workspace_store
-                                .assign_session_workspace(&key, &cur);
-                        }
-                        let store = &mut self.sidebar_state.workspace_store;
-                        let general = store
-                            .workspaces
-                            .iter()
-                            .find(|w| {
-                                w.id != cur && !w.archived && w.name == DEFAULT_WORKSPACE_NAME
-                            })
-                            .map(|w| w.id.clone())
-                            .or_else(|| {
-                                store
-                                    .create_workspace(DEFAULT_WORKSPACE_NAME, None)
-                                    .ok()
-                                    .map(|w| w.id)
-                            });
+                            && !WorkspaceStore::is_smart_filter_scope(
+                                &cur,
+                                self.sidebar_state.active_workspace_view,
+                            );
                         if self
                             .sidebar_state
                             .workspace_store
-                            .delete_workspace(&cur, general.as_deref())
-                            .is_ok()
+                            .real_workspaces()
+                            .is_empty()
                         {
-                            self.sidebar_state.active_workspace_id =
-                                self.sidebar_state.workspace_store.default_workspace_id();
-                            self.sidebar_state.rename = None;
-                            self.cleanup_unmounted_surface_state();
-                            self.persist_workspace_store_if_enabled();
+                            self.notice = Some("Create a workspace before deleting one.".into());
+                            cx.notify();
+                        } else if viewing_real {
+                            self.open_workspace_management_palette(
+                                PaletteMode::ConfirmDeleteWorkspace { workspace_id: cur },
+                                Some(window),
+                                cx,
+                            );
+                        } else {
+                            self.open_workspace_management_palette(
+                                PaletteMode::PickWorkspaceForDelete,
+                                Some(window),
+                                cx,
+                            );
                         }
+                        return;
                     }
                     "pal-cmd-rename" => {
                         if let Some(key) = explicit_tab_target {

@@ -293,6 +293,19 @@ impl MultibotView {
             .and_then(|s| s.cwd.clone())
             .filter(|cwd| !cwd.trim().is_empty() && cwd != ".");
         let host = self.active_session_host().to_string();
+        // A draft started inside a real workspace is assigned to it on spawn.
+        let workspace_id = {
+            let active = self.sidebar_state.active_workspace_id.clone();
+            (self
+                .sidebar_state
+                .workspace_store
+                .is_real_workspace_id(&active)
+                && !WorkspaceStore::is_smart_filter_scope(
+                    &active,
+                    self.sidebar_state.active_workspace_view,
+                ))
+            .then_some(active)
+        };
         let return_session = self.selection.selected_session.clone();
         self.clear_active_session_view(cx);
         self.chat_state.pending_draft_content = None;
@@ -303,6 +316,7 @@ impl MultibotView {
             agent,
             cwd,
             host,
+            workspace_id,
             return_session,
             open_picker: None,
         });
@@ -418,10 +432,27 @@ impl MultibotView {
             self.selection.pending_spawn_open = true;
             self.chat_state.pending_spawn_options = options;
             self.selection.pending_spawn_host = Some(self.active_session_host().to_string());
+            self.selection.pending_spawn_workspace_id =
+                self.pending_spawn_workspace_id_for_active_scope();
             self.notice = Some(format!("Starting new {} session...", agent.label()));
         }
         cx.notify();
         ok
+    }
+
+    /// Real workspace a freshly spawned session should join, if the sidebar is showing
+    /// one (never a smart filter or the `General` catch-all).
+    pub(crate) fn pending_spawn_workspace_id_for_active_scope(&self) -> Option<String> {
+        let active = &self.sidebar_state.active_workspace_id;
+        (self
+            .sidebar_state
+            .workspace_store
+            .is_real_workspace_id(active)
+            && !WorkspaceStore::is_smart_filter_scope(
+                active,
+                self.sidebar_state.active_workspace_view,
+            ))
+        .then(|| active.clone())
     }
 
     pub(crate) fn unarchive_session_on_host(
@@ -460,12 +491,13 @@ impl MultibotView {
         let layout = self
             .sidebar_state
             .workspace_store
-            .compute_sidebar_layout_with_options(
+            .compute_sidebar_layout_in_scope(
                 &self.sidebar_state.active_workspace_id,
                 self.sidebar_state.active_workspace_view,
                 &inputs,
                 self.sidebar_state.unread_only,
                 active_key.as_deref(),
+                self.sidebar_state.frozen_frequent_order.as_deref(),
                 now_unix_ms(),
             );
         layout.ctrl_digit_order

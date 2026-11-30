@@ -293,10 +293,12 @@ pub struct Workspace {
 
 impl Workspace {
     /// True when [`WorkspaceStore::rename_workspace`] can rename this workspace.
-    /// Starred is a view rather than a stored workspace, and "Other" is reserved.
+    /// Starred is a view rather than a stored workspace, `General` is the catch-all
+    /// bucket, and "Other" is reserved.
     pub fn is_renamable(&self) -> bool {
         !self.archived
             && self.id != STARRED_WORKSPACE_ID
+            && self.id != DEFAULT_WORKSPACE_ID
             && !self.name.trim().eq_ignore_ascii_case(RESERVED_OTHER_NAME)
     }
 
@@ -802,16 +804,26 @@ impl WorkspaceStore {
             || view != WorkspaceView::All
     }
 
+    /// True only for a user-created workspace. `All`, `Starred` and the `General`
+    /// catch-all bucket are never real workspaces.
     pub fn is_real_workspace_id(&self, workspace_id: &str) -> bool {
         workspace_id != ALL_WORKSPACES_ID
             && workspace_id != STARRED_WORKSPACE_ID
-            && self.workspace_by_id(workspace_id).is_some()
+            && workspace_id != DEFAULT_WORKSPACE_ID
+            && self
+                .workspace_by_id(workspace_id)
+                .is_some_and(|w| !w.name.trim().eq_ignore_ascii_case(RESERVED_OTHER_NAME))
     }
 
     pub fn real_workspaces(&self) -> Vec<&Workspace> {
         self.workspaces
             .iter()
-            .filter(|w| !w.archived && w.id != ALL_WORKSPACES_ID && w.id != STARRED_WORKSPACE_ID)
+            .filter(|w| {
+                !w.archived
+                    && w.id != ALL_WORKSPACES_ID
+                    && w.id != STARRED_WORKSPACE_ID
+                    && w.id != DEFAULT_WORKSPACE_ID
+            })
             .collect()
     }
 
@@ -895,7 +907,14 @@ impl WorkspaceStore {
     }
 
     pub fn set_workspace_favicon(&mut self, workspace_id: &str, filename: Option<String>) -> bool {
-        if !self.is_real_workspace_id(workspace_id) {
+        // `General` is the catch-all bucket: it may never own a workspace favicon, but
+        // clearing a legacy one stays allowed so an old file can be removed cleanly.
+        let is_general = workspace_id == DEFAULT_WORKSPACE_ID;
+        if filename.is_some() {
+            if !self.is_real_workspace_id(workspace_id) {
+                return false;
+            }
+        } else if !is_general && !self.is_real_workspace_id(workspace_id) {
             return false;
         }
         let Some(workspace) = self.workspaces.iter_mut().find(|w| w.id == workspace_id) else {
@@ -913,13 +932,20 @@ impl WorkspaceStore {
     }
 
     pub fn resolve_session_favicon(&self, session_key: &str) -> Option<&str> {
-        self.session_meta
+        if let Some(favicon) = self
+            .session_meta
             .get(session_key)
             .and_then(|m| m.favicon.as_deref())
-            .or_else(|| {
-                self.workspace_by_id(&self.effective_workspace_id(session_key))
-                    .and_then(|w| w.favicon.as_deref())
-            })
+        {
+            return Some(favicon);
+        }
+        // Unassigned sessions in `General` never inherit a workspace favicon.
+        let workspace_id = self.effective_workspace_id(session_key);
+        if workspace_id == DEFAULT_WORKSPACE_ID {
+            return None;
+        }
+        self.workspace_by_id(&workspace_id)
+            .and_then(|w| w.favicon.as_deref())
     }
 
     pub fn replace_session_key(&mut self, old: &str, new: &str) {
@@ -980,7 +1006,30 @@ impl WorkspaceStore {
         {
             parsed.ensure_default_workspace();
         }
+        parsed.sanitize_general_workspace();
         Ok(parsed)
+    }
+
+    /// `General` is the unassigned catch-all bucket, so a favicon or folder rule
+    /// saved on it by an older build is dropped on load.
+    pub fn sanitize_general_workspace(&mut self) -> bool {
+        let Some(general) = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == DEFAULT_WORKSPACE_ID)
+        else {
+            return false;
+        };
+        let mut changed = false;
+        if general.favicon.is_some() {
+            general.favicon = None;
+            changed = true;
+        }
+        if !general.folders.is_empty() {
+            general.folders.clear();
+            changed = true;
+        }
+        changed
     }
 
     pub fn load_or_default(path: &Path) -> Self {
@@ -1188,11 +1237,13 @@ impl WorkspaceStore {
     pub fn reconcile_session(&mut self, host: &str, summary: &SessionSummary) -> usize {
         let key = canonical_session_key(host, summary.agent, &summary.id);
         let before = self.session_meta.get(&key).cloned().unwrap_or_default();
+        // A manual move sticks against folder rules, including a manual move back
+        // to the `General` unassigned bucket.
         if before.workspace_source == WorkspaceAssignmentSource::Manual
             && before
                 .workspace_id
                 .as_deref()
-                .is_some_and(|id| self.is_real_workspace_id(id))
+                .is_some_and(|id| id == DEFAULT_WORKSPACE_ID || self.is_real_workspace_id(id))
         {
             return 0;
         }
@@ -1541,6 +1592,9 @@ impl WorkspaceStore {
         id: &str,
         new_name: &str,
     ) -> std::result::Result<(), WorkspaceError> {
+        if id == DEFAULT_WORKSPACE_ID {
+            return Err(WorkspaceError::ReservedName);
+        }
         let ws = self
             .workspaces
             .iter_mut()
@@ -1580,6 +1634,9 @@ impl WorkspaceStore {
         id: &str,
         new_index: usize,
     ) -> std::result::Result<(), WorkspaceError> {
+        if id == DEFAULT_WORKSPACE_ID {
+            return Err(WorkspaceError::NotFound(id.to_string()));
+        }
         let idx = self
             .workspaces
             .iter()
@@ -1590,6 +1647,64 @@ impl WorkspaceStore {
         self.workspaces.insert(clamped, ws);
         self.normalize_workspace_positions();
         Ok(())
+    }
+
+    /// Moves a real workspace one slot up or down in the real-workspace order and
+    /// returns whether the list actually changed. `General`, `All`, `Starred` and
+    /// archived workspaces keep their slots.
+    pub fn move_workspace(
+        &mut self,
+        id: &str,
+        delta: isize,
+    ) -> std::result::Result<bool, WorkspaceError> {
+        if id == DEFAULT_WORKSPACE_ID || id == ALL_WORKSPACES_ID || id == STARRED_WORKSPACE_ID {
+            return Err(WorkspaceError::NotFound(id.to_string()));
+        }
+        let mut order: Vec<String> = self
+            .real_workspaces()
+            .iter()
+            .map(|w| w.id.clone())
+            .collect();
+        let Some(index) = order.iter().position(|candidate| candidate == id) else {
+            return Err(WorkspaceError::NotFound(id.to_string()));
+        };
+        let target = index as isize + delta;
+        if target < 0 || target as usize >= order.len() {
+            return Ok(false);
+        }
+        order.swap(index, target as usize);
+        self.apply_real_workspace_order(&order);
+        Ok(true)
+    }
+
+    /// Writes `order` into the slots the real workspaces already occupy, so reordering
+    /// never disturbs the `General` bucket or an archived workspace.
+    fn apply_real_workspace_order(&mut self, order: &[String]) {
+        let slots: Vec<usize> = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                !w.archived
+                    && w.id != DEFAULT_WORKSPACE_ID
+                    && w.id != ALL_WORKSPACES_ID
+                    && w.id != STARRED_WORKSPACE_ID
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let mut reordered: Vec<Workspace> = order
+            .iter()
+            .filter_map(|id| self.workspaces.iter().find(|w| &w.id == id).cloned())
+            .collect();
+        let mut remaining = order.len();
+        for slot in slots {
+            if remaining == 0 {
+                break;
+            }
+            self.workspaces[slot] = reordered.remove(0);
+            remaining -= 1;
+        }
+        self.normalize_workspace_positions();
     }
 
     pub fn sort_workspaces_by_name(&mut self) {
@@ -1609,6 +1724,9 @@ impl WorkspaceStore {
     }
 
     pub fn archive_workspace(&mut self, id: &str) -> std::result::Result<(), WorkspaceError> {
+        if id == DEFAULT_WORKSPACE_ID {
+            return Err(WorkspaceError::NotFound(id.to_string()));
+        }
         let ws = self
             .workspaces
             .iter_mut()
@@ -1642,17 +1760,13 @@ impl WorkspaceStore {
             self.dissolve_session(&key, now_ms);
         }
         // Keep a landing workspace without restoring the one being dissolved.
-        if !self
-            .workspaces
-            .iter()
-            .any(|w| w.id != id && !w.archived && !w.snoozed)
-        {
-            self.create_workspace(DEFAULT_WORKSPACE_NAME, None)?;
-        }
         self.archive_workspace(id)
     }
 
     pub fn restore_workspace(&mut self, id: &str) -> std::result::Result<(), WorkspaceError> {
+        if id == DEFAULT_WORKSPACE_ID || id == ALL_WORKSPACES_ID || id == STARRED_WORKSPACE_ID {
+            return Err(WorkspaceError::NotFound(id.to_string()));
+        }
         let ws = self
             .workspaces
             .iter_mut()
@@ -1660,6 +1774,18 @@ impl WorkspaceStore {
             .ok_or_else(|| WorkspaceError::NotFound(id.to_string()))?;
         ws.archived = false;
         Ok(())
+    }
+
+    /// Archived real workspaces ordered by `(position, original_index)`.
+    pub fn archived_workspaces(&self) -> Vec<&Workspace> {
+        let mut archived: Vec<(usize, &Workspace)> = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.archived && w.id != DEFAULT_WORKSPACE_ID)
+            .collect();
+        archived.sort_by_key(|(idx, w)| (w.position, *idx));
+        archived.into_iter().map(|(_, w)| w).collect()
     }
 
     pub fn can_snooze_workspace(&self, id: &str, now_ms: i64) -> bool {
@@ -1720,7 +1846,7 @@ impl WorkspaceStore {
         id: &str,
         move_sessions_to: Option<&str>,
     ) -> std::result::Result<DeleteWorkspaceOutcome, WorkspaceError> {
-        if id == STARRED_WORKSPACE_ID || id == ALL_WORKSPACES_ID {
+        if id == STARRED_WORKSPACE_ID || id == ALL_WORKSPACES_ID || id == DEFAULT_WORKSPACE_ID {
             return Err(WorkspaceError::CannotDeleteStarred);
         }
         let ws_idx = self
@@ -2072,6 +2198,9 @@ impl WorkspaceStore {
     // Sidebar Two-Tier Auto-Sort, Layout & Manual Reorder
     // =========================================================================
 
+    /// Returns the workspace a session belongs to. An unassigned session lands in the
+    /// `General` catch-all bucket (`DEFAULT_WORKSPACE_ID`), never in whatever real
+    /// workspace happens to sort first.
     pub fn effective_workspace_id(&self, session_key: &str) -> String {
         if let Some(ws_id) = self
             .session_meta
@@ -2081,7 +2210,7 @@ impl WorkspaceStore {
         {
             return ws_id.to_string();
         }
-        self.default_workspace_id()
+        DEFAULT_WORKSPACE_ID.to_string()
     }
 
     pub fn workspace_directories(
@@ -2144,6 +2273,31 @@ impl WorkspaceStore {
         sessions: &[SessionInput<'_>],
         unread_only: bool,
         active_session_key: Option<&str>,
+        now_ms: i64,
+    ) -> SidebarLayout {
+        self.compute_sidebar_layout_in_scope(
+            workspace_id,
+            workspace_view,
+            sessions,
+            unread_only,
+            active_session_key,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Same as [`Self::compute_sidebar_layout_with_options`], but `frozen_order` pins
+    /// the ranked order of `Frequent` rows so a click near the bottom of the list
+    /// cannot re-sort the row out from under the cursor. Keys that no longer
+    /// qualify drop out, and newly qualifying keys append at the end.
+    pub fn compute_sidebar_layout_in_scope(
+        &self,
+        workspace_id: &str,
+        workspace_view: WorkspaceView,
+        sessions: &[SessionInput<'_>],
+        unread_only: bool,
+        active_session_key: Option<&str>,
+        frozen_order: Option<&[String]>,
         now_ms: i64,
     ) -> SidebarLayout {
         let in_starred = workspace_id == STARRED_WORKSPACE_ID;
@@ -2378,7 +2532,17 @@ impl WorkspaceStore {
         } else {
             ungrouped_recents.sort_by_key(|c| (c.manual_order.unwrap_or(usize::MAX), c.orig_pos));
         }
-        let recents: Vec<SidebarRow> = ungrouped_recents.into_iter().map(|c| c.row).collect();
+        let mut recents: Vec<SidebarRow> = ungrouped_recents.into_iter().map(|c| c.row).collect();
+        if workspace_view == WorkspaceView::Frequent
+            && let Some(frozen) = frozen_order
+        {
+            recents.sort_by_key(|row| {
+                frozen
+                    .iter()
+                    .position(|key| key == &row.session_key)
+                    .unwrap_or(usize::MAX)
+            });
+        }
 
         // Match the rendered order: Pinned -> named groups -> Recents.
         let mut flat_display_order = Vec::new();

@@ -559,7 +559,10 @@ impl MultibotView {
             return;
         };
         let cwd = self.resolve_draft_cwd(draft);
+        let workspace_id = draft.workspace_id.clone();
         if self.spawn_new_session(agent, cwd, None, prompt, cx) {
+            // The draft's workspace wins over the live sidebar scope.
+            self.selection.pending_spawn_workspace_id = workspace_id;
             self.chat_state.last_draft_agent = Some(agent);
             self.chat_state.draft_session = None;
             self.chat_state.pending_attachments.clear();
