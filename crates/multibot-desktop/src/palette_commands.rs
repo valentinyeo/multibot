@@ -173,6 +173,105 @@ impl MultibotView {
                 cx.notify();
                 return;
             }
+            PaletteMode::MoveSessionToWorkspace { session_key } => {
+                let target = match &row {
+                    PaletteRow::Command { id, .. } => id.strip_prefix("pal-move-ws-target:"),
+                    _ => None,
+                };
+                let Some(ws_id) = target.map(str::to_string) else {
+                    self.palette_state.mode = PaletteMode::MoveSessionToWorkspace { session_key };
+                    cx.notify();
+                    return;
+                };
+                self.sidebar_state
+                    .workspace_store
+                    .assign_session_workspace(&session_key, &ws_id);
+                self.cleanup_unmounted_surface_state();
+                self.persist_workspace_store_if_enabled();
+                self.sync_workspace_to_shared(cx);
+                self.close_palette();
+                let ws_name = self
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(&ws_id)
+                    .map(|ws| ws.name.clone())
+                    .unwrap_or_else(|| "workspace".into());
+                self.notice = Some(format!("Moved chat to {ws_name}."));
+                cx.notify();
+                return;
+            }
+            PaletteMode::RenameWorkspacePicker => {
+                let target = match &row {
+                    PaletteRow::Command { id, .. } => id.strip_prefix("pal-rename-ws-pick:"),
+                    _ => None,
+                };
+                let Some(workspace_id) = target.map(str::to_string) else {
+                    self.palette_state.mode = PaletteMode::RenameWorkspacePicker;
+                    cx.notify();
+                    return;
+                };
+                let Some(name) = self
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(&workspace_id)
+                    .map(|ws| ws.name.clone())
+                else {
+                    self.notice = Some("That workspace no longer exists.".into());
+                    self.palette_state.mode = PaletteMode::RenameWorkspacePicker;
+                    cx.notify();
+                    return;
+                };
+                self.palette_state.mode = PaletteMode::RenameWorkspace { workspace_id };
+                self.palette_state.selected_index = 0;
+                self.palette_state.scroll_handle.scroll_to_item(0);
+                self.active_modal = ActiveModal::Palette;
+                if let Some(window) = window {
+                    self.inputs.palette_input.update(cx, |input, cx| {
+                        input.set_placeholder("New workspace name…", window, cx);
+                        input.set_value(name, window, cx);
+                        input.focus(window, cx);
+                    });
+                }
+                cx.notify();
+                return;
+            }
+            PaletteMode::RenameWorkspace { workspace_id } => {
+                let is_confirm = matches!(
+                    &row,
+                    PaletteRow::Command { id, .. } if id == "pal-ws-rename-confirm"
+                );
+                if !is_confirm {
+                    self.palette_state.mode = PaletteMode::RenameWorkspace { workspace_id };
+                    cx.notify();
+                    return;
+                }
+                let trimmed = self
+                    .inputs
+                    .palette_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                match self
+                    .sidebar_state
+                    .workspace_store
+                    .rename_workspace(&workspace_id, &trimmed)
+                {
+                    Ok(()) => {
+                        self.cleanup_unmounted_surface_state();
+                        self.persist_workspace_store_if_enabled();
+                        self.sync_workspace_to_shared(cx);
+                        self.close_palette();
+                        self.notice = Some(format!("Workspace renamed to “{trimmed}”."));
+                    }
+                    Err(err) => {
+                        self.notice = Some(err.to_string());
+                        self.palette_state.mode = PaletteMode::RenameWorkspace { workspace_id };
+                    }
+                }
+                cx.notify();
+                return;
+            }
             PaletteMode::DirectoryPicker(picker) => {
                 self.close_palette();
                 if let PaletteRow::Command { id, .. } = row
@@ -420,6 +519,60 @@ impl MultibotView {
                     return;
                 }
 
+                if id == "pal-cmd-move-ws-picker" {
+                    let key = explicit_tab_target
+                        .as_ref()
+                        .or(favicon_session.as_ref())
+                        .or(target_key.as_ref())
+                        .cloned();
+                    if let (Some(key), Some(window)) = (key, window) {
+                        self.open_palette(window, cx);
+                        self.palette_state.mode =
+                            PaletteMode::MoveSessionToWorkspace { session_key: key };
+                        self.inputs.palette_input.update(cx, |input, cx| {
+                            input.set_placeholder("Move session to workspace…", window, cx);
+                        });
+                        cx.notify();
+                    }
+                    return;
+                }
+
+                if id == "pal-cmd-ws-rename" {
+                    if let Some(window) = window {
+                        let active_id = self.sidebar_state.active_workspace_id.clone();
+                        let active = self
+                            .sidebar_state
+                            .workspace_store
+                            .workspace_by_id(&active_id)
+                            .filter(|ws| ws.is_renamable())
+                            .map(|ws| (ws.id.clone(), ws.name.clone()));
+                        self.open_palette(window, cx);
+                        match active {
+                            Some((workspace_id, name)) => {
+                                self.palette_state.mode =
+                                    PaletteMode::RenameWorkspace { workspace_id };
+                                self.inputs.palette_input.update(cx, |input, cx| {
+                                    input.set_placeholder("New workspace name…", window, cx);
+                                    input.set_value(name, window, cx);
+                                    input.focus(window, cx);
+                                });
+                            }
+                            None => {
+                                self.palette_state.mode = PaletteMode::RenameWorkspacePicker;
+                                self.inputs.palette_input.update(cx, |input, cx| {
+                                    input.set_placeholder(
+                                        "Choose workspace to rename…",
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
+
                 if let Some(ws_id) = id.strip_prefix("pal-cmd-wake:") {
                     self.sidebar_state.workspace_store.wake_workspace(ws_id);
                     self.sidebar_state.active_workspace_id = ws_id.to_string();
@@ -432,7 +585,11 @@ impl MultibotView {
                 }
 
                 if let Some(ws_id) = id.strip_prefix("pal-cmd-move-ws:") {
-                    if let Some(ref key) = target_key {
+                    if let Some(key) = explicit_tab_target
+                        .as_ref()
+                        .or(favicon_session.as_ref())
+                        .or(target_key.as_ref())
+                    {
                         self.sidebar_state
                             .workspace_store
                             .assign_session_workspace(key, ws_id);

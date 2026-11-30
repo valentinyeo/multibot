@@ -1190,7 +1190,10 @@ fn inbox_lifecycle_dropdown_counts_selection_dismissal_and_narrow_layout(cx: &mu
             assert!(window.find("inbox-lifecycle-menu").visible());
             for option in SessionLifecycle::ALL {
                 let id = format!("inbox-view-{}", option.label().to_lowercase());
-                let path = window.find(gpui_kit::SharedString::from(id)).path().to_vec();
+                let path = window
+                    .find(gpui_kit::SharedString::from(id))
+                    .path()
+                    .to_vec();
                 let expected = format!("{}  1", option.label());
                 assert!(
                     gpui_kit::base::test_support::texts(window)

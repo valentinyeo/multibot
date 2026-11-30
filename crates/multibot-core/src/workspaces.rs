@@ -260,6 +260,14 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// True when [`WorkspaceStore::rename_workspace`] can rename this workspace.
+    /// Starred is a view rather than a stored workspace, and "Other" is reserved.
+    pub fn is_renamable(&self) -> bool {
+        !self.archived
+            && self.id != STARRED_WORKSPACE_ID
+            && !self.name.trim().eq_ignore_ascii_case(RESERVED_OTHER_NAME)
+    }
+
     /// Returns true if the workspace is snoozed at `now_ms`.
     /// Expiry boundary is inclusive: at `now_ms == snoozed_until_ms` the workspace is awake.
     pub fn is_snoozed_at(&self, now_ms: i64) -> bool {
@@ -1218,6 +1226,20 @@ impl WorkspaceStore {
             .iter()
             .enumerate()
             .filter(|(_, w)| !w.archived && !w.is_snoozed_at(now_ms))
+            .collect();
+        indexed.sort_by_key(|(idx, w)| (w.position, *idx));
+        indexed.into_iter().map(|(_, w)| w).collect()
+    }
+
+    /// Returns non-archived workspaces whose name the user may change, ordered
+    /// by `(position, original_index)`. Excludes the Starred view and the
+    /// reserved "Other" workspace that [`Self::rename_workspace`] refuses.
+    pub fn renamable_workspaces(&self) -> Vec<&Workspace> {
+        let mut indexed: Vec<(usize, &Workspace)> = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.is_renamable())
             .collect();
         indexed.sort_by_key(|(idx, w)| (w.position, *idx));
         indexed.into_iter().map(|(_, w)| w).collect()
@@ -3489,9 +3511,7 @@ pub fn rank_palette(
                 let ws_name = match lifecycle {
                     SessionLifecycle::Done => format!("{ws_name} · Done"),
                     SessionLifecycle::Hibernated => format!("{ws_name} · Hibernated"),
-                    SessionLifecycle::Active
-                        if ws.is_some_and(|ws| ws.is_snoozed_at(now_ms)) =>
-                    {
+                    SessionLifecycle::Active if ws.is_some_and(|ws| ws.is_snoozed_at(now_ms)) => {
                         format!("{ws_name} · Hibernated")
                     }
                     _ => ws_name,

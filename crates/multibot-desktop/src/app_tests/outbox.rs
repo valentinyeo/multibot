@@ -65,9 +65,11 @@ fn dispatched_messages_survive_history_until_each_echo(cx: &mut TestAppContext) 
             assert!(!v.selection.selected_session.as_ref().unwrap().working);
             assert!(v.chat_state.busy_timer.is_none());
             assert!(v.chat_state.busy_timer_key.is_none());
-            assert!(v.history.pending_sent_messages[&key]
-                .iter()
-                .all(|sent| !sent.awaiting_reply));
+            assert!(
+                v.history.pending_sent_messages[&key]
+                    .iter()
+                    .all(|sent| !sent.awaiting_reply)
+            );
             // A second identical dispatch must not consume the first prompt's echo.
             v.selection.selected_session.as_mut().unwrap().working = false;
             v.outbox

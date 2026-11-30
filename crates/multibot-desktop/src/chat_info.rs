@@ -218,7 +218,9 @@ impl MultibotView {
                                                 .tooltip("Copy session ID")
                                                 .on_click(move |_, _, cx| {
                                                     cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(session_id.clone()),
+                                                        ClipboardItem::new_string(
+                                                            session_id.clone(),
+                                                        ),
                                                     )
                                                 }),
                                         )

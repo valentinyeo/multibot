@@ -34,7 +34,7 @@ use gpui_kit::{
 use multibot_core::SidebarMode;
 use multibot_core::workspaces::{
     DEFAULT_WORKSPACE_NAME, PaletteCategory, PaletteCommandSpec, PaletteRow, PaletteStats,
-    STARRED_WORKSPACE_ID, now_unix_ms, rank_palette,
+    RESERVED_OTHER_NAME, STARRED_WORKSPACE_ID, now_unix_ms, rank_palette,
 };
 use multibot_keys::{ALL_CATEGORIES, by_category};
 use multibot_proto::{AgentKind, ClientRequest, PermissionLevel};
@@ -93,6 +93,13 @@ pub(crate) enum PaletteMode {
         target: String,
     },
     DissolveWorkspace {
+        workspace_id: String,
+    },
+    MoveSessionToWorkspace {
+        session_key: String,
+    },
+    RenameWorkspacePicker,
+    RenameWorkspace {
         workspace_id: String,
     },
     DirectoryPicker(SessionDirectoryPicker),
@@ -521,6 +528,92 @@ impl MultibotView {
                     frecency: 0,
                 }];
             }
+            PaletteMode::MoveSessionToWorkspace { session_key } => {
+                let query = query.trim().to_lowercase();
+                let store = &self.sidebar_state.workspace_store;
+                let current_ws = store.effective_workspace_id(session_key);
+                return store
+                    .visible_workspaces(now_ms)
+                    .into_iter()
+                    .filter(|ws| query.is_empty() || ws.name.to_lowercase().contains(&query))
+                    .map(|ws| PaletteRow::Command {
+                        id: format!("pal-move-ws-target:{}", ws.id),
+                        label: format!("Move to {}", ws.name),
+                        chord: if ws.id == current_ws {
+                            "Current".into()
+                        } else {
+                            String::new()
+                        },
+                        category: PaletteCategory::WorkspacesAndWindows,
+                        destructive: false,
+                        match_rank: 0,
+                        frecency: 0,
+                    })
+                    .collect();
+            }
+            PaletteMode::RenameWorkspacePicker => {
+                let query = query.trim().to_lowercase();
+                return self
+                    .sidebar_state
+                    .workspace_store
+                    .renamable_workspaces()
+                    .into_iter()
+                    .filter(|ws| query.is_empty() || ws.name.to_lowercase().contains(&query))
+                    .map(|ws| PaletteRow::Command {
+                        id: format!("pal-rename-ws-pick:{}", ws.id),
+                        label: format!("Rename {}", ws.name),
+                        chord: "Workspace".into(),
+                        category: PaletteCategory::WorkspacesAndWindows,
+                        destructive: false,
+                        match_rank: 0,
+                        frecency: 0,
+                    })
+                    .collect();
+            }
+            PaletteMode::RenameWorkspace { workspace_id } => {
+                let hint = |id: &str, label: String| PaletteRow::Command {
+                    id: id.into(),
+                    label,
+                    chord: String::new(),
+                    category: PaletteCategory::WorkspacesAndWindows,
+                    destructive: false,
+                    match_rank: 0,
+                    frecency: 0,
+                };
+                let Some(current) = self
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(workspace_id)
+                    .map(|ws| ws.name.clone())
+                else {
+                    return vec![hint(
+                        "pal-ws-rename-hint",
+                        "Workspace no longer exists".into(),
+                    )];
+                };
+                let trimmed = query.trim();
+                if trimmed.is_empty() {
+                    return vec![hint(
+                        "pal-ws-rename-hint",
+                        "Type a new workspace name…".into(),
+                    )];
+                }
+                if trimmed.eq_ignore_ascii_case(RESERVED_OTHER_NAME) {
+                    return vec![hint(
+                        "pal-ws-rename-hint",
+                        "“Other” is a reserved workspace name".into(),
+                    )];
+                }
+                return vec![PaletteRow::Command {
+                    id: "pal-ws-rename-confirm".into(),
+                    label: format!("Rename workspace to “{trimmed}”"),
+                    chord: format!("was {current}"),
+                    category: PaletteCategory::WorkspacesAndWindows,
+                    destructive: false,
+                    match_rank: 0,
+                    frecency: 0,
+                }];
+            }
             PaletteMode::DirectoryPicker(picker) => {
                 let query = query.trim().to_lowercase();
                 return picker
@@ -697,7 +790,11 @@ impl MultibotView {
         cx.notify();
     }
 
-    fn palette_try_exit_submenu(&mut self, cx: &mut Context<Self>) -> bool {
+    fn palette_try_exit_submenu(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let query = self.inputs.palette_input.read(cx).value().to_string();
         if query.is_empty() {
             let next = match &self.palette_state.mode {
@@ -710,11 +807,20 @@ impl MultibotView {
                 | PaletteMode::PermissionPicker
                 | PaletteMode::ServerShells
                 | PaletteMode::DissolveWorkspace { .. }
+                | PaletteMode::MoveSessionToWorkspace { .. }
+                | PaletteMode::RenameWorkspacePicker
+                | PaletteMode::RenameWorkspace { .. }
                 | PaletteMode::DirectoryPicker(_)
                 | PaletteMode::Reminder { .. } => PaletteMode::Global,
             };
+            let back_to_global = matches!(next, PaletteMode::Global);
             self.palette_state.reset();
             self.palette_state.mode = next;
+            if back_to_global && let Some(window) = window {
+                self.inputs.palette_input.update(cx, |input, cx| {
+                    input.set_placeholder("Search sessions and commands...", window, cx);
+                });
+            }
             cx.notify();
             return true;
         }
@@ -782,7 +888,7 @@ impl MultibotView {
                 cx.stop_propagation();
                 cx.notify();
             }
-            "backspace" if self.palette_try_exit_submenu(cx) => {
+            "backspace" if self.palette_try_exit_submenu(Some(window), cx) => {
                 cx.stop_propagation();
             }
             _ => {}
@@ -1190,6 +1296,36 @@ impl MultibotView {
             PaletteMode::DraftProjectPicker => {
                 ("Choose project or server…".into(), "Up/Down · Enter · Esc")
             }
+            PaletteMode::MoveSessionToWorkspace { session_key } => {
+                let title = self
+                    .find_session_by_key(session_key)
+                    .map(|s| {
+                        self.sidebar_state
+                            .workspace_store
+                            .effective_title(session_key, &s.title)
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| session_key.to_string());
+                (
+                    format!("Move {title} to workspace"),
+                    "Up/Down · Enter · Backspace",
+                )
+            }
+            PaletteMode::RenameWorkspacePicker => {
+                ("Rename workspace".into(), "Up/Down · Enter · Backspace")
+            }
+            PaletteMode::RenameWorkspace { workspace_id } => {
+                let current = self
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(workspace_id)
+                    .map(|ws| ws.name.clone())
+                    .unwrap_or_else(|| "workspace".into());
+                (
+                    format!("Rename workspace: {current}"),
+                    "Enter to rename · Esc",
+                )
+            }
             PaletteMode::DirectoryPicker(picker) => (
                 format!("New {} session directory", picker.agent.label()),
                 "Up/Down · Enter · Backspace",
@@ -1307,12 +1443,12 @@ impl MultibotView {
                         this.execute_selected_palette_row(Some(window), cx);
                         cx.stop_propagation();
                     }))
-                    .capture_action(cx.listener(|this, _: &input::Backspace, _, cx| {
+                    .capture_action(cx.listener(|this, _: &input::Backspace, window, cx| {
                         if this.table_modal_state.is_open() {
                             cx.stop_propagation();
                             return;
                         }
-                        if this.palette_try_exit_submenu(cx) {
+                        if this.palette_try_exit_submenu(Some(window), cx) {
                             cx.stop_propagation();
                         }
                     }))

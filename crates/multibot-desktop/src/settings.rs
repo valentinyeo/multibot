@@ -874,7 +874,11 @@ mod tests {
             window.press("ctrl-,", cx);
             window.render_frame(cx);
 
-            let title_left = window.find("settings-nav-title-text").bounds().left().as_f32();
+            let title_left = window
+                .find("settings-nav-title-text")
+                .bounds()
+                .left()
+                .as_f32();
             for tab in SettingsTab::ALL {
                 let label_left = window.find(tab.id()).bounds().left().as_f32() + NAV_LABEL_INSET;
                 assert!(

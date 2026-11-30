@@ -23,7 +23,7 @@ pub use zigshel_import::{
 };
 pub mod crash;
 
+pub mod favicons;
+pub mod inbox;
 pub mod table;
 pub mod terminal;
-pub mod inbox;
-pub mod favicons;

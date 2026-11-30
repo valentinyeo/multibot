@@ -2261,3 +2261,405 @@ fn palette_favicon_tab_context_targets_clicked_session_and_its_workspace(cx: &mu
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn ctrl_k_moves_selected_session_to_workspace_directly_and_via_picker(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (key, destination) = view.update(cx, |v, cx| {
+            v.connection.sessions = vec![SessionSummary {
+                id: "move-me".into(),
+                title: "Move me".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            }];
+            v.selection.selected_session = Some(v.connection.sessions[0].clone());
+            let ws = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Destination", None)
+                .unwrap();
+            cx.notify();
+            (v.session_key_for(&v.connection.sessions[0]), ws.id)
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::Global);
+
+        // Both the picker and the direct per-workspace command are reachable from Ctrl+K.
+        let rows = view
+            .read(cx)
+            .build_palette_rows("move to workspace", now_unix_ms());
+        assert!(rows.iter().any(
+            |row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-move-ws-picker")
+        ));
+        let direct_id = format!("pal-cmd-move-ws:{destination}");
+        assert!(rows.iter().any(
+            |row| matches!(row, PaletteRow::Command { id, .. } if id == &direct_id)
+        ));
+
+        // The direct command moves the selected session while the palette is in Global mode.
+        let direct = view
+            .read(cx)
+            .build_palette_rows("Destination", now_unix_ms())
+            .into_iter()
+            .find(|row| matches!(row, PaletteRow::Command { id, .. } if id == &direct_id))
+            .expect("direct move command must be listed");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(direct, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .sidebar_state
+                .workspace_store
+                .effective_workspace_id(&key),
+            destination
+        );
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+
+        // Move the chat back, then drive the picker mode end to end.
+        view.update(cx, |v, _| {
+            v.sidebar_state.workspace_store.assign_session_workspace(
+                &key,
+                multibot_core::workspaces::DEFAULT_WORKSPACE_ID,
+            );
+        });
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        let picker = view
+            .read(cx)
+            .build_palette_rows("move to workspace", now_unix_ms())
+            .into_iter()
+            .find(|row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-move-ws-picker"))
+            .expect("picker command must be listed");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(picker, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::MoveSessionToWorkspace {
+                session_key: key.clone()
+            }
+        );
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+
+        let target_id = format!("pal-move-ws-target:{destination}");
+        let target = view
+            .read(cx)
+            .build_palette_rows("Destination", now_unix_ms())
+            .into_iter()
+            .find(|row| matches!(row, PaletteRow::Command { id, .. } if id == &target_id))
+            .expect("picker must list the destination workspace");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(target, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .sidebar_state
+                .workspace_store
+                .effective_workspace_id(&key),
+            destination
+        );
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_k_renames_active_workspace_prefilled(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let workspace_id = view.update(cx, |v, cx| {
+            let ws = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Alpha", None)
+                .unwrap();
+            v.sidebar_state.active_workspace_id = ws.id.clone();
+            cx.notify();
+            ws.id
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        let row = view
+            .read(cx)
+            .build_palette_rows("rename workspace", now_unix_ms())
+            .into_iter()
+            .find(|row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-ws-rename"))
+            .expect("rename workspace must be listed in Ctrl+K");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(row, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::RenameWorkspace {
+                workspace_id: workspace_id.clone()
+            }
+        );
+        assert_eq!(
+            view.read(cx).inputs.palette_input.read(cx).value().as_ref(),
+            "Alpha"
+        );
+        assert!(
+            view.read(cx)
+                .inputs
+                .palette_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "rename mode must focus the prefilled palette input"
+        );
+
+        view.update(cx, |v, cx| {
+            v.inputs
+                .palette_input
+                .update(cx, |input, cx| input.set_value("Beta", window, cx));
+        });
+        window.render_frame(cx);
+        let confirm = view
+            .read(cx)
+            .build_palette_rows("Beta", now_unix_ms())
+            .into_iter()
+            .find(
+                |row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-ws-rename-confirm"),
+            )
+            .expect("confirm row must be built from the typed name");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(confirm, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .sidebar_state
+                .workspace_store
+                .workspace_by_id(&workspace_id)
+                .unwrap()
+                .name,
+            "Beta"
+        );
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_k_renames_workspace_from_starred_via_picker(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let workspace_id = view.update(cx, |v, cx| {
+            let ws = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Gamma", None)
+                .unwrap();
+            v.sidebar_state.active_workspace_id = STARRED_WORKSPACE_ID.into();
+            cx.notify();
+            ws.id
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        let row = view
+            .read(cx)
+            .build_palette_rows("rename workspace", now_unix_ms())
+            .into_iter()
+            .find(|row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-ws-rename"))
+            .expect("rename workspace must be listed in Ctrl+K");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(row, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::RenameWorkspacePicker
+        );
+
+        let pick_id = format!("pal-rename-ws-pick:{workspace_id}");
+        let choices = view.read(cx).build_palette_rows("", now_unix_ms());
+        assert!(choices.iter().any(
+            |row| matches!(row, PaletteRow::Command { id, .. } if id == &pick_id)
+        ));
+        assert!(
+            !choices.iter().any(|row| matches!(
+                row,
+                PaletteRow::Command { id, .. }
+                    if id == &format!("pal-rename-ws-pick:{STARRED_WORKSPACE_ID}")
+            )),
+            "Starred is a view and cannot be renamed"
+        );
+        let pick = choices
+            .into_iter()
+            .find(|row| matches!(row, PaletteRow::Command { id, .. } if id == &pick_id))
+            .expect("picker must list the real workspace");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(pick, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::RenameWorkspace {
+                workspace_id: workspace_id.clone()
+            }
+        );
+        assert_eq!(
+            view.read(cx).inputs.palette_input.read(cx).value().as_ref(),
+            "Gamma"
+        );
+
+        view.update(cx, |v, cx| {
+            v.inputs
+                .palette_input
+                .update(cx, |input, cx| input.set_value("Delta", window, cx));
+        });
+        window.render_frame(cx);
+        let confirm = view
+            .read(cx)
+            .build_palette_rows("Delta", now_unix_ms())
+            .into_iter()
+            .find(
+                |row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-ws-rename-confirm"),
+            )
+            .expect("confirm row must be built from the typed name");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(confirm, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .sidebar_state
+                .workspace_store
+                .workspace_by_id(&workspace_id)
+                .unwrap()
+                .name,
+            "Delta"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn rename_workspace_rejects_blank_and_other_without_corruption(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let workspace_id = view.update(cx, |v, cx| {
+            let ws = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Alpha", None)
+                .unwrap();
+            v.sidebar_state.active_workspace_id = ws.id.clone();
+            v.sidebar_state
+                .workspace_store
+                .workspaces
+                .push(multibot_core::workspaces::Workspace {
+                    id: "legacy-other".into(),
+                    name: "Other".into(),
+                    ..Default::default()
+                });
+            assert!(
+                !v.sidebar_state
+                    .workspace_store
+                    .renamable_workspaces()
+                    .iter()
+                    .any(|ws| ws.name.eq_ignore_ascii_case("Other")),
+                "the reserved Other workspace is not renamable"
+            );
+            cx.notify();
+            ws.id
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        let row = view
+            .read(cx)
+            .build_palette_rows("rename workspace", now_unix_ms())
+            .into_iter()
+            .find(|row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-ws-rename"))
+            .expect("rename workspace must be listed in Ctrl+K");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(row, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+
+        for rejected in ["   ", "Other"] {
+            view.update(cx, |v, cx| {
+                v.inputs
+                    .palette_input
+                    .update(cx, |input, cx| input.set_value(rejected, window, cx));
+            });
+            window.render_frame(cx);
+            let rows = view.read(cx).build_palette_rows(rejected, now_unix_ms());
+            assert!(
+                rows.iter().any(
+                    |row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-ws-rename-hint")
+                ),
+                "invalid name must render a hint row instead of a confirm row"
+            );
+            assert!(
+                !rows.iter().any(
+                    |row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-ws-rename-confirm")
+                ),
+                "invalid name must not offer a confirm row"
+            );
+            let hint = rows
+                .into_iter()
+                .find(
+                    |row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-ws-rename-hint"),
+                )
+                .unwrap();
+            view.update(cx, |v, cx| {
+                v.execute_palette_row(hint, now_unix_ms(), Some(window), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).active_modal,
+                ActiveModal::Palette,
+                "palette must stay open on rejected names"
+            );
+            assert_eq!(
+                view.read(cx).palette_state.mode,
+                PaletteMode::RenameWorkspace {
+                    workspace_id: workspace_id.clone()
+                }
+            );
+            assert_eq!(
+                view.read(cx)
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(&workspace_id)
+                    .unwrap()
+                    .name,
+                "Alpha",
+                "rejected names must not corrupt the workspace name"
+            );
+        }
+
+        view.update(cx, |v, _| {
+            let blank = v
+                .sidebar_state
+                .workspace_store
+                .rename_workspace(&workspace_id, "   ")
+                .unwrap_err();
+            assert!(matches!(
+                blank,
+                multibot_core::workspaces::WorkspaceError::EmptyName
+            ));
+            let reserved = v
+                .sidebar_state
+                .workspace_store
+                .rename_workspace(&workspace_id, "Other")
+                .unwrap_err();
+            assert!(matches!(
+                reserved,
+                multibot_core::workspaces::WorkspaceError::ReservedName
+            ));
+        });
+    })
+    .unwrap();
+}

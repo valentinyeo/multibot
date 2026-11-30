@@ -2,6 +2,25 @@ use super::*;
 
 impl MultibotView {
     pub(crate) fn build_palette_command_catalog(&self, now_ms: i64) -> Vec<PaletteCommandSpec> {
+        let session_target = self
+            .palette_state
+            .mode
+            .target_session_key()
+            .map(str::to_string)
+            .or_else(|| {
+                self.selection
+                    .selected_session
+                    .as_ref()
+                    .map(|s| self.session_key_for(s))
+            });
+        let move_session_target = session_target
+            .clone()
+            .or_else(|| self.target_triage_session_key());
+        let has_renamable_workspaces = !self
+            .sidebar_state
+            .workspace_store
+            .renamable_workspaces()
+            .is_empty();
         let mut cmds = vec![
             // Sessions — `"pal-cmd-inbox"` MUST remain first safe item so empty-query open
             // keeps it at the top of the 520px palette viewport (`app.rs` headless test contract).
@@ -296,6 +315,37 @@ impl MultibotView {
                 aliases: vec!["create workspace".into()],
                 tab_context: false,
                 global: true,
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-move-ws-picker".into(),
+                label: "Move to workspace…".into(),
+                chord: String::new(),
+                category: PaletteCategory::WorkspacesAndWindows,
+                destructive: false,
+                aliases: [
+                    "move session",
+                    "assign workspace",
+                    "change workspace",
+                    "move to workspace",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                tab_context: true,
+                global: move_session_target.is_some(),
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-ws-rename".into(),
+                label: "Rename workspace".into(),
+                chord: String::new(),
+                category: PaletteCategory::WorkspacesAndWindows,
+                destructive: false,
+                aliases: vec![
+                    "edit workspace name".into(),
+                    "rename active workspace".into(),
+                ],
+                tab_context: false,
+                global: has_renamable_workspaces,
             },
             PaletteCommandSpec {
                 id: "pal-cmd-window".into(),
@@ -711,17 +761,6 @@ impl MultibotView {
             });
         }
 
-        let session_target = self
-            .palette_state
-            .mode
-            .target_session_key()
-            .map(str::to_string)
-            .or_else(|| {
-                self.selection
-                    .selected_session
-                    .as_ref()
-                    .map(|s| self.session_key_for(s))
-            });
         let workspace_target = self.favicon_workspace_target();
         let store = &self.sidebar_state.workspace_store;
         for (id, label, available) in [
@@ -798,7 +837,7 @@ impl MultibotView {
                 destructive: false,
                 aliases: vec![ws.name.clone()],
                 tab_context: true,
-                global: false,
+                global: move_session_target.is_some(),
             });
         }
 

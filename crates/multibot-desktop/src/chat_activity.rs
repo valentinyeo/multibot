@@ -419,9 +419,9 @@ impl MultibotView {
             _ => return,
         };
         if working == Some(true) || assistant_replies(messages).next().is_some() {
-            self.chat_state.turn_notices.retain(|key, _| {
-                !turn_session_matches(key, host, session_id)
-            });
+            self.chat_state
+                .turn_notices
+                .retain(|key, _| !turn_session_matches(key, host, session_id));
         }
         let keys: Vec<_> = self
             .chat_state

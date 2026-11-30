@@ -879,7 +879,10 @@ fn slash_picker_syncs_input_changes_without_key_events(cx: &mut TestAppContext) 
             let input = v.inputs.prompt_input.read(cx);
             assert_eq!(input.value().as_ref(), format!("{prefix}valentin-mode "));
             assert_eq!(input.tokens().len(), 1);
-            assert_eq!(input.tokens()[0].token().id().as_ref(), "skill:valentin-mode");
+            assert_eq!(
+                input.tokens()[0].token().id().as_ref(),
+                "skill:valentin-mode"
+            );
             assert!(!v.slash_picker_state.is_open());
         })
         .unwrap();

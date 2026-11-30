@@ -305,7 +305,8 @@ impl MultibotView {
                 .collect();
             if let Some(pending) = self.history.pending_sent_messages.get_mut(&session_key) {
                 for sent in pending {
-                    sent.baseline_user_ids.extend(older_user_ids.iter().cloned());
+                    sent.baseline_user_ids
+                        .extend(older_user_ids.iter().cloned());
                 }
             }
             self.history.chat_cache.put(key, cached.clone());

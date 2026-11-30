@@ -833,8 +833,11 @@ exec "$MULTIBOT_TEST_TMUX" "$@"
     assert_eq!(session.source_path, format!("tmux:{}", session.id));
     let environment = Command::new("tmux")
         .args(["show-environment", "-t", &session.id])
-        .env("TMUX_TMPDIR", &home).env_remove("TMUX")
-        .output().await.unwrap();
+        .env("TMUX_TMPDIR", &home)
+        .env_remove("TMUX")
+        .output()
+        .await
+        .unwrap();
     assert!(environment.status.success());
     let environment = String::from_utf8(environment.stdout).unwrap();
     assert!(environment.contains(&format!("MULTIBOT_SESSION_ID={}", session.id)));
@@ -909,9 +912,9 @@ exec "$MULTIBOT_TEST_TMUX" "$@"
         loop {
             if let ServerEvent::Sessions { sessions } =
                 decode_line::<ServerEvent>(&output.next_line().await.unwrap().unwrap()).unwrap()
-                && sessions.iter().any(|shell| {
-                    shell.id == session.id && shell.shell_attached == Some(true)
-                })
+                && sessions
+                    .iter()
+                    .any(|shell| shell.id == session.id && shell.shell_attached == Some(true))
             {
                 break;
             }
@@ -2244,25 +2247,61 @@ done
 async fn crash_report_wire_acknowledges_only_persisted_reports() {
     let home = temp_home("crash-wire");
     let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
-        .arg("--stdio").env("HOME", &home)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .kill_on_drop(true).spawn().unwrap();
+        .arg("--stdio")
+        .env("HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
     let mut input = child.stdin.take().unwrap();
     let requests = [
-        ClientRequest::ReportCrash { report_id: "../escape".into(), payload_json: "{}".into() },
-        ClientRequest::ReportCrash { report_id: "oversized".into(), payload_json: " ".repeat(65537) },
-        ClientRequest::ReportCrash { report_id: "crash-wire-1".into(), payload_json: "{\"kind\":\"panic\"}".into() },
+        ClientRequest::ReportCrash {
+            report_id: "../escape".into(),
+            payload_json: "{}".into(),
+        },
+        ClientRequest::ReportCrash {
+            report_id: "oversized".into(),
+            payload_json: " ".repeat(65537),
+        },
+        ClientRequest::ReportCrash {
+            report_id: "crash-wire-1".into(),
+            payload_json: "{\"kind\":\"panic\"}".into(),
+        },
     ];
-    for req in requests { input.write_all(encode_line(&req).unwrap().as_bytes()).await.unwrap(); }
+    for req in requests {
+        input
+            .write_all(encode_line(&req).unwrap().as_bytes())
+            .await
+            .unwrap();
+    }
     input.shutdown().await.unwrap();
     drop(input);
-    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await.unwrap().unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(output.status.success());
-    let events: Vec<ServerEvent> = String::from_utf8(output.stdout).unwrap().lines()
-        .map(|line| decode_line(line).unwrap()).collect();
-    assert_eq!(events.iter().filter(|e| matches!(e, ServerEvent::Error { code, .. } if code == "crash_report_failed")).count(), 2);
+    let events: Vec<ServerEvent> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| decode_line(line).unwrap())
+        .collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(
+                |e| matches!(e, ServerEvent::Error { code, .. } if code == "crash_report_failed")
+            )
+            .count(),
+        2
+    );
     assert_eq!(events.iter().filter(|e| matches!(e, ServerEvent::CrashRecorded { report_id } if report_id == "crash-wire-1")).count(), 1);
-    assert_eq!(fs::read_to_string(home.join(".multibot/crashes/crash-wire-1.json")).unwrap(), "{\"kind\":\"panic\"}");
+    assert_eq!(
+        fs::read_to_string(home.join(".multibot/crashes/crash-wire-1.json")).unwrap(),
+        "{\"kind\":\"panic\"}"
+    );
     assert!(!home.join(".multibot/crashes/oversized.json").exists());
     assert!(!home.join(".multibot/escape.json").exists());
     fs::remove_dir_all(home).unwrap();
@@ -2420,7 +2459,9 @@ signal.pause()
     );
     wait_for_feature_receipt(&receipt, "first turn").await;
     b.send(send("x".repeat(512 * 1024), "oversized")).await;
-    assert!(matches!(b.reply().await, ServerEvent::Error { code, message } if code == "send_failed" && message.contains("Request too large")));
+    assert!(
+        matches!(b.reply().await, ServerEvent::Error { code, message } if code == "send_failed" && message.contains("Request too large"))
+    );
     let text = format!("ordinary large prompt {}", "x".repeat(40 * 1024));
     b.send(send(text.clone(), "req-b1")).await;
     let ServerEvent::SendAccepted {

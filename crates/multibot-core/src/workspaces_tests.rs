@@ -2602,7 +2602,9 @@ fn palette_search_includes_done_and_hibernated_but_not_dissolved_sessions() {
             "waiting" => store.archive_to_waiting_session(key, now, &session),
             "hibernated" => store.hibernate_session(key, &session, Some(now + 60_000), None, false),
             "snoozed" => {
-                store.snooze_workspace(&workspace.id, now + 60_000, now).unwrap();
+                store
+                    .snooze_workspace(&workspace.id, now + 60_000, now)
+                    .unwrap();
             }
             "dissolved" => store.dissolve_session(key, now),
             "archived-workspace" => {

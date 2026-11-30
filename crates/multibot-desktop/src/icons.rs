@@ -240,7 +240,11 @@ mod tooltip_tests {
             "Send message · Enter"
         );
         assert_eq!(
-            format!("{} ({} to force send)", super::shortcut_tooltip("Queue message", "chat.send"), multibot_keys::by_id("chat.force_send").unwrap().display),
+            format!(
+                "{} ({} to force send)",
+                super::shortcut_tooltip("Queue message", "chat.send"),
+                multibot_keys::by_id("chat.force_send").unwrap().display
+            ),
             "Queue message · Enter (Ctrl+Enter to force send)"
         );
         assert_eq!(

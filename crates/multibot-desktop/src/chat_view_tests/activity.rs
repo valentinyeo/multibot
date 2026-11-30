@@ -514,9 +514,11 @@ fn awaiting_turn_ends_on_reply_error_stop_or_explicit_end_without_reply(cx: &mut
             assert!(!v.selection.selected_session.as_ref().unwrap().working);
             assert!(v.chat_state.busy_timer.is_none());
             assert!(v.chat_state.busy_timer_key.is_none());
-            assert!(v.history.pending_sent_messages[&key]
-                .iter()
-                .all(|sent| !sent.awaiting_reply));
+            assert!(
+                v.history.pending_sent_messages[&key]
+                    .iter()
+                    .all(|sent| !sent.awaiting_reply)
+            );
             v.record_pending_sent_message(&host, &session, "send3".into(), "again".into());
             v.record_send_failure("send3".into(), "again".into(), "Agent exited".into(), cx);
             assert!(!v.is_active_chat_working());
@@ -550,9 +552,11 @@ fn awaiting_turn_ends_on_reply_error_stop_or_explicit_end_without_reply(cx: &mut
             assert!(!v.selection.selected_session.as_ref().unwrap().working);
             assert!(v.chat_state.busy_timer.is_none());
             assert!(v.chat_state.busy_timer_key.is_none());
-            assert!(v.history.pending_sent_messages[&key]
-                .iter()
-                .all(|sent| !sent.awaiting_reply));
+            assert!(
+                v.history.pending_sent_messages[&key]
+                    .iter()
+                    .all(|sent| !sent.awaiting_reply)
+            );
             cx.notify();
         });
         window.render_frame(cx);
@@ -650,9 +654,7 @@ fn live_activity_flows_with_history_and_follows_above_transparent_composer(
                 ..Default::default()
             };
             let key = v.session_key_for(&session);
-            v.chat_state
-                .turn_notices
-                .insert(key, "Stopped".into());
+            v.chat_state.turn_notices.insert(key, "Stopped".into());
             v.selection.selected_session = Some(session);
             v.history.messages = chat_scroll_messages();
             v.history.messages.push(ChatMessage {
