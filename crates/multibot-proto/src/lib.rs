@@ -411,6 +411,35 @@ pub struct SubworkerInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "behavior", rename_all = "snake_case")]
+pub enum PermissionDecision {
+    AllowOnce,
+    AllowForSession,
+    Deny {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionPrompt {
+    pub session_id: String,
+    pub request_id: String,
+    pub agent: AgentKind,
+    pub tool_name: String,
+    /// Human-readable command or target summary.
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Claude supplied permission suggestions suitable for session approval.
+    #[serde(default)]
+    pub can_allow_for_session: bool,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: String,
     pub agent: AgentKind,
@@ -437,6 +466,8 @@ pub struct SessionSummary {
     pub todos_total: u32,
     #[serde(default)]
     pub needs_attention: bool,
+    #[serde(default)]
+    pub waiting_for_permission: bool,
     #[serde(default)]
     pub archived: bool,
     /// False for legacy server archives that hid a still-running agent (now Done).
@@ -476,6 +507,7 @@ impl Default for SessionSummary {
             todos_done: 0,
             todos_total: 0,
             needs_attention: false,
+            waiting_for_permission: false,
             archived: false,
             archive_kill_process: false,
             model: None,
@@ -536,6 +568,11 @@ pub fn valid_shell_session_id(id: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientRequest {
+    RespondPermission {
+        session_id: String,
+        request_id: String,
+        decision: PermissionDecision,
+    },
     ReportCrash {
         report_id: String,
         payload_json: String,
@@ -685,6 +722,13 @@ pub enum ClientRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ServerEvent {
+    PermissionRequest {
+        prompt: PermissionPrompt,
+    },
+    PermissionResolved {
+        session_id: String,
+        request_id: String,
+    },
     CrashRecorded {
         report_id: String,
     },
@@ -1341,6 +1385,7 @@ mod tests {
             todos_done: 1,
             todos_total: 2,
             needs_attention: true,
+            waiting_for_permission: false,
             archived: false,
             archive_kill_process: false,
             model: Some("claude-opus".into()),
@@ -1714,5 +1759,77 @@ mod capability_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    fn roundtrip<T>(value: T)
+    where
+        T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+    {
+        let encoded = serde_json::to_string(&value).unwrap();
+        assert_eq!(serde_json::from_str::<T>(&encoded).unwrap(), value);
+    }
+
+    #[test]
+    fn permission_shapes_roundtrip_and_legacy_defaults() {
+        let prompt = PermissionPrompt {
+            session_id: "s".into(),
+            request_id: "r".into(),
+            agent: AgentKind::Claude,
+            tool_name: "Bash".into(),
+            summary: "gh pr merge 42 --squash".into(),
+            detail: Some("target".into()),
+            reason: Some("Needs confirmation".into()),
+            can_allow_for_session: true,
+            created_at_ms: 123,
+        };
+        roundtrip(prompt.clone());
+        roundtrip(ServerEvent::PermissionRequest {
+            prompt: prompt.clone(),
+        });
+        roundtrip(ServerEvent::PermissionResolved {
+            session_id: "s".into(),
+            request_id: "r".into(),
+        });
+        for decision in [
+            PermissionDecision::AllowOnce,
+            PermissionDecision::AllowForSession,
+            PermissionDecision::Deny { message: None },
+            PermissionDecision::Deny {
+                message: Some("Not that branch".into()),
+            },
+        ] {
+            roundtrip(decision.clone());
+            roundtrip(ClientRequest::RespondPermission {
+                session_id: "s".into(),
+                request_id: "r".into(),
+                decision,
+            });
+        }
+        assert_eq!(
+            serde_json::to_value(PermissionDecision::AllowOnce).unwrap(),
+            serde_json::json!({"behavior":"allow_once"})
+        );
+        let mut minimal = serde_json::to_value(prompt).unwrap();
+        for key in ["detail", "reason", "can_allow_for_session"] {
+            minimal.as_object_mut().unwrap().remove(key);
+        }
+        let minimal: PermissionPrompt = serde_json::from_value(minimal).unwrap();
+        assert!(!minimal.can_allow_for_session);
+        assert!(minimal.detail.is_none());
+        let mut legacy = serde_json::to_value(SessionSummary::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("waiting_for_permission");
+        assert!(
+            !serde_json::from_value::<SessionSummary>(legacy)
+                .unwrap()
+                .waiting_for_permission
+        );
     }
 }

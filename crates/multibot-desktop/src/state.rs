@@ -2,7 +2,7 @@ use gpui_kit::{App, Global, Task};
 use multibot_core::outbox::ChatOutbox;
 use multibot_core::workspaces::{PaletteStats, WorkspaceStore, canonical_session_key, now_unix_ms};
 use multibot_core::{DaemonTarget, FootprintSnapshot, MultibotSettings};
-use multibot_proto::{ClientRequest, ServerEvent, SessionSummary};
+use multibot_proto::{AgentKind, ClientRequest, PermissionPrompt, ServerEvent, SessionSummary};
 use multibot_updater::{CheckOutcome, ReleaseInfo, StagedUpdate, UpdateState};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -169,6 +169,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
 /// Shared multi-window GPUI `Global` store synchronized across all OS windows (`Ctrl+N`).
 #[derive(Debug)]
 pub(crate) struct SharedAppStore {
+    pub pending_permissions: HashMap<String, Vec<PermissionPrompt>>,
     pub(crate) host_connections: HashMap<String, HostConnectionState>,
     pub(crate) host_sessions: Vec<(String, SessionSummary)>,
     pub settings: MultibotSettings,
@@ -281,6 +282,7 @@ impl SharedAppStore {
             connection_status: "Offline".to_string(),
             daemon_tx: None,
             daemon_event_tx,
+            pending_permissions: HashMap::new(),
             pending_older_page_before: HashMap::new(),
             shared_chat_outbox: Arc::new(Mutex::new(SharedChatOutbox::default())),
             connection_gen: 0,
@@ -327,6 +329,7 @@ impl SharedAppStore {
             connection_status: "Offline".to_string(),
             daemon_tx: None,
             daemon_event_tx,
+            pending_permissions: HashMap::new(),
             pending_older_page_before: HashMap::new(),
             shared_chat_outbox: Arc::new(Mutex::new(SharedChatOutbox::default())),
             connection_gen: 0,
@@ -395,7 +398,97 @@ impl SharedAppStore {
         self.bump_revision();
     }
 
+    pub(crate) fn apply_permission_event(&mut self, host: &str, event: &ServerEvent) -> bool {
+        let (session_id, key) = match event {
+            ServerEvent::PermissionRequest { prompt } => {
+                let key = canonical_session_key(host, prompt.agent, &prompt.session_id);
+                let pending = self.pending_permissions.entry(key.clone()).or_default();
+                if let Some(existing) = pending
+                    .iter_mut()
+                    .find(|p| p.request_id == prompt.request_id)
+                {
+                    *existing = prompt.clone();
+                } else {
+                    pending.push(prompt.clone());
+                }
+                (prompt.session_id.as_str(), key)
+            }
+            ServerEvent::PermissionResolved {
+                session_id,
+                request_id,
+            } => {
+                let key = canonical_session_key(host, AgentKind::Claude, session_id);
+                if let Some(pending) = self.pending_permissions.get_mut(&key) {
+                    pending.retain(|p| p.request_id != *request_id);
+                    if pending.is_empty() {
+                        self.pending_permissions.remove(&key);
+                    }
+                }
+                (session_id.as_str(), key)
+            }
+            _ => return false,
+        };
+        let waiting = self
+            .pending_permissions
+            .get(&key)
+            .is_some_and(|p| !p.is_empty());
+        if let Some(connection) = self.host_connections.get_mut(host) {
+            for session in connection
+                .sessions
+                .iter_mut()
+                .filter(|s| s.id == session_id && s.agent == AgentKind::Claude)
+            {
+                session.waiting_for_permission = waiting;
+                session.needs_attention |= waiting;
+            }
+        }
+        for (session_host, session) in &mut self.host_sessions {
+            if session_host == host
+                && session.id == session_id
+                && session.agent == AgentKind::Claude
+            {
+                session.waiting_for_permission = waiting;
+                session.needs_attention |= waiting;
+            }
+        }
+        if self.host_connections.is_empty() {
+            for session in self
+                .sessions
+                .iter_mut()
+                .filter(|s| s.id == session_id && s.agent == AgentKind::Claude)
+            {
+                session.waiting_for_permission = waiting;
+                session.needs_attention |= waiting;
+            }
+        }
+        self.bump_revision();
+        true
+    }
+
+    pub(crate) fn clear_host_permissions(&mut self, host: &str) {
+        self.pending_permissions.retain(|key, prompts| {
+            prompts
+                .first()
+                .is_none_or(|p| *key != canonical_session_key(host, p.agent, &p.session_id))
+        });
+    }
+
     pub(crate) fn rebuild_merged_sessions(&mut self) {
+        for host in self.host_connections.values_mut() {
+            for session in &mut host.sessions {
+                if self
+                    .pending_permissions
+                    .contains_key(&canonical_session_key(
+                        &host.host_label,
+                        session.agent,
+                        &session.id,
+                    ))
+                {
+                    session.waiting_for_permission = true;
+                    session.needs_attention = true;
+                }
+            }
+        }
         self.host_sessions = self
             .host_connections
             .values()

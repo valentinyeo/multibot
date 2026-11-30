@@ -13,6 +13,8 @@ mod composer;
 mod interaction;
 #[path = "chat_markdown.rs"]
 mod markdown;
+#[path = "permission_card.rs"]
+mod permission_card;
 #[path = "chat_reactions.rs"]
 mod reactions;
 #[path = "chat_send.rs"]
@@ -61,8 +63,8 @@ use multibot_core::settings::{
 use multibot_core::workspaces::{canonical_session_key, now_unix_ms};
 use multibot_proto::{
     AgentKind, ChatMessage, ClientRequest, DiffBlock, EffortLevel, MessageBlock, MessageRole,
-    PermissionLevel, PromptQuestion, SessionOptions, SessionSummary, TodoItem, TodoStatus,
-    ToolStatus,
+    PermissionDecision, PermissionLevel, PermissionPrompt, PromptQuestion, SessionOptions,
+    SessionSummary, TodoItem, TodoStatus, ToolStatus,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -245,7 +247,11 @@ impl MultibotView {
         }
     }
 
-    pub(crate) fn render_chat_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_chat_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         self.sync_chat_interaction_session(cx);
         let header_title = match &self.selection.selected_session {
             Some(s) => s.title.clone(),
@@ -1364,6 +1370,7 @@ impl MultibotView {
                             .bottom_0()
                             .left_0()
                             .right_0(),
+                        window,
                         cx,
                     )
                     .test_support(),

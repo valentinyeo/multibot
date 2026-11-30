@@ -203,6 +203,8 @@ pub(crate) enum MessageNavOutcome {
 
 #[derive(Debug)]
 pub(crate) struct ChatViewState {
+    pub pending_permissions: HashMap<String, Vec<PermissionPrompt>>,
+    pub deny_note_inputs: HashMap<(String, String), gpui_kit::Entity<input::InputState>>,
     pub scroll_handle: ScrollHandle,
     pub viewport_size: gpui_kit::Size<Pixels>,
     pub scroll_content_height: Pixels,
@@ -273,6 +275,8 @@ pub(crate) struct ChatViewState {
 impl Default for ChatViewState {
     fn default() -> Self {
         Self {
+            pending_permissions: HashMap::new(),
+            deny_note_inputs: HashMap::new(),
             scroll_handle: ScrollHandle::default(),
             viewport_size: gpui_kit::Size::default(),
             scroll_content_height: px(0.0),

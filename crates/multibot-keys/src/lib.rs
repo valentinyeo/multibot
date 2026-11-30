@@ -637,7 +637,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         gpui_key: "alt-y",
         category: ShortcutCategory::Chat,
         description: "Approve pending tool permission once",
-        wired: false,
+        wired: true,
     },
     ShortcutSpec {
         id: "chat.perm_always",
@@ -1498,7 +1498,7 @@ mod tests {
         let fullscreen = by_id("view.fullscreen").unwrap();
         assert_eq!(fullscreen.gpui_key, "ctrl-shift-f");
         assert!(fullscreen.wired);
-        assert_eq!(SHORTCUTS.iter().filter(|s| s.wired).count(), 75);
+        assert_eq!(SHORTCUTS.iter().filter(|s| s.wired).count(), 76);
         assert_eq!(by_id("chat.send").unwrap().gpui_key, "enter");
         assert_eq!(by_id("chat.newline").unwrap().gpui_key, "shift-enter");
         assert!(!by_id("browser.close_tab").unwrap().wired);
@@ -1519,4 +1519,13 @@ fn force_send_contract_is_wired_and_documented() {
     );
     assert!(shortcut.wired);
     assert!(include_str!("../../../docs/keyboard-shortcuts.md").contains(shortcut.display));
+}
+
+#[cfg(test)]
+#[test]
+fn approval_shortcut_is_wired_and_documented() {
+    let shortcut = by_id("chat.perm_allow").unwrap();
+    assert_eq!(shortcut.gpui_key, "alt-y");
+    assert!(shortcut.wired);
+    assert!(include_str!("../../../docs/keyboard-shortcuts.md").contains("Alt+Y"));
 }

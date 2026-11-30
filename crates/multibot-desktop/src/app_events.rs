@@ -77,6 +77,9 @@ impl MultibotView {
         }
         let mut changed = false;
         match event {
+            ServerEvent::PermissionRequest { .. } | ServerEvent::PermissionResolved { .. } => {
+                changed = true;
+            }
             ServerEvent::CrashRecorded { .. } => {}
             ServerEvent::BrowserCommand {
                 request_id,

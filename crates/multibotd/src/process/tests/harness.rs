@@ -39,7 +39,7 @@ async fn switch_harness_delivers_handover_to_target_only_on_first_prompt() {
             let captured = home.join(format!("arguments-{turn}"));
             let script = home.join(format!("fake-agent-{turn}"));
             fs::write(&script, format!(r#"#!/bin/sh
-{{ printf '%s\n' "$@"; if [ "$1" = --input-format ]; then IFS= read -r input; printf '%s\n' "$input"; fi; }} > '{}.tmp'
+{{ printf '%s\n' "$@"; for arg in "$@"; do if [ "$arg" = --input-format ]; then IFS= read -r input; printf '%s\n' "$input"; break; fi; done; }} > '{}.tmp'
 mv '{}.tmp' '{}'
 "#, captured.display(), captured.display(), captured.display())).unwrap();
             if target.agent == AgentKind::Codex {
@@ -1069,7 +1069,7 @@ async fn switch_harness_to_the_same_agent_restarts_with_a_fresh_id_and_handover(
         &script,
         format!(
             r#"#!/bin/sh
-{{ printf '%s\n' "$@"; }} > '{}.tmp'
+{{ printf '%s\n' "$@"; IFS= read -r input; printf '%s\n' "$input"; }} > '{}.tmp'
 mv '{}.tmp' '{}'
 "#,
             captured.display(),

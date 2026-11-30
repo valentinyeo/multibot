@@ -99,7 +99,17 @@ impl MultibotView {
                             .host_sessions
                             .iter()
                             .filter(|(h, _)| h == host)
-                            .map(|(_, s)| s.clone())
+                            .map(|(_, s)| {
+                                let mut session = s.clone();
+                                // Approval flags come from daemon events, not window snapshots.
+                                if let Some(current) = entry.sessions.iter().find(|current| {
+                                    current.id == session.id && current.agent == session.agent
+                                }) {
+                                    session.waiting_for_permission = current.waiting_for_permission;
+                                    session.needs_attention |= current.waiting_for_permission;
+                                }
+                                session
+                            })
                             .collect();
                     }
                     store.rebuild_merged_sessions();
@@ -251,6 +261,18 @@ impl MultibotView {
 
         if rev != self.sync.last_synced_revision {
             let store = cx.global::<SharedAppStore>();
+            if self.chat_state.pending_permissions != store.pending_permissions {
+                self.chat_state.pending_permissions = store.pending_permissions.clone();
+                self.chat_state
+                    .deny_note_inputs
+                    .retain(|(key, request), _| {
+                        store
+                            .pending_permissions
+                            .get(key)
+                            .is_some_and(|prompts| prompts.iter().any(|p| p.request_id == *request))
+                    });
+                changed = true;
+            }
             if self.connection.host_sessions != store.host_sessions
                 || self.connection.host_statuses != store.host_status_snapshots()
             {

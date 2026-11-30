@@ -296,7 +296,7 @@ impl MultibotView {
             cx.notify();
             return true;
         }
-        false
+        self.deny_active_permission(cx)
     }
 
     pub(super) fn handle_chat_capture_key_down(
@@ -325,6 +325,22 @@ impl MultibotView {
         }
         self.sync_chat_interaction_session(cx);
         let ks = &ev.keystroke;
+        if ks.modifiers.alt
+            && !ks.modifiers.control
+            && !ks.modifiers.platform
+            && !ks.modifiers.shift
+            && ks.key.eq_ignore_ascii_case("y")
+            && !self.mention_picker_state.is_open()
+            && !self.slash_picker_state.is_open()
+            && let Some(prompt) = self.active_permission_prompt().cloned()
+        {
+            if !ev.is_held {
+                self.respond_to_permission(&prompt, PermissionDecision::AllowOnce, cx);
+            }
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
         let control_only = ks.modifiers.control
             && !ks.modifiers.alt
             && !ks.modifiers.platform

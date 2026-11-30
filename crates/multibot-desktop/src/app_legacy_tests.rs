@@ -73,6 +73,13 @@ impl MultibotView {
                         );
                     }
                 }
+                let host = cx
+                    .global::<SharedAppStore>()
+                    .connected_host
+                    .clone()
+                    .unwrap_or_else(|| "local".into());
+                cx.global_mut::<SharedAppStore>()
+                    .apply_permission_event(&host, &server_ev);
                 match &server_ev {
                     ServerEvent::HelloAck {
                         hostname,

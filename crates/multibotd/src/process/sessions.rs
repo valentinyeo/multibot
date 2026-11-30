@@ -511,6 +511,7 @@ impl ProcessManager {
     pub(crate) async fn stop_session(&self, session_id: &str) {
         let (pid_opt, cancelled_ids) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.clear_permissions(&mut guard, session_id);
             let pid = guard
                 .active
                 .remove(session_id)

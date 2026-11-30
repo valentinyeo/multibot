@@ -64,7 +64,6 @@ pub(super) fn build_pi_cursor_args(
 
 pub(super) fn build_claude_args(
     session_id: &str,
-    text: &str,
     is_new_session: bool,
     options: Option<&SessionOptions>,
 ) -> Result<Vec<String>> {
@@ -83,6 +82,10 @@ pub(super) fn build_claude_args(
         "--output-format".into(),
         "stream-json".into(),
         "--verbose".into(),
+        "--input-format".into(),
+        "stream-json".into(),
+        "--permission-prompt-tool".into(),
+        "stdio".into(),
     ];
     if let Some(options) = options {
         if let Some(model) = &options.model {
@@ -96,12 +99,11 @@ pub(super) fn build_claude_args(
         .and_then(|o| o.permission)
         .unwrap_or(PermissionLevel::FullAccess)
     {
-        PermissionLevel::Ask => "manual",
-        PermissionLevel::Auto => "acceptEdits",
+        PermissionLevel::Ask => "default",
+        PermissionLevel::Auto => "auto",
         PermissionLevel::FullAccess => "bypassPermissions",
     };
     args.extend(["--permission-mode".into(), mode.into()]);
-    args.extend(["--".into(), text.into()]);
     Ok(args)
 }
 

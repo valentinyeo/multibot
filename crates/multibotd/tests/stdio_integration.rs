@@ -1936,7 +1936,7 @@ async fn sessions_cli_lists_routes_names_ids_shells_and_stops_agent_ping_pong() 
     for (name, script) in [
         (
             "claude",
-            "#!/bin/sh\nprintf '%s\\n' \"$MULTIBOT_SESSION_ID\" \"$@\" >> \"$HOME/delivered\"\n",
+            "#!/bin/sh\nIFS= read -r frame\nprintf '%s\\n' \"$MULTIBOT_SESSION_ID\" \"$frame\" >> \"$HOME/delivered\"\n",
         ),
         (
             "tmux",
@@ -2320,6 +2320,10 @@ async fn cross_session_all_harness_pairs_resolve_aliases_and_inherit_cli_env() {
 receipt="$HOME/receipt-$MULTIBOT_SESSION_ID"
 printf 'BIN %s\n' "$MULTIBOT_BIN" >> "$receipt"
 case "$0" in
+  */claude)
+    IFS= read -r frame
+    printf '%s\n' "$frame" >> "$receipt"
+    printf '{"type":"result","subtype":"success"}\n' ;;
   */agy)
     while IFS= read -r frame; do
       printf '%s\n' "$frame" >> "$receipt"
@@ -2434,7 +2438,7 @@ async fn two_stdio_daemons_forward_user_queue_cancel_steer_interrupt_and_archive
 import json, os, signal, sys
 signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 with open(os.path.join(os.environ['HOME'], 'delivered'), 'a') as out:
-    out.write(json.dumps({'pid': os.getpid(), 'text': sys.argv[-1]}) + '\n')
+    out.write(json.dumps({'pid': os.getpid(), 'text': json.loads(sys.stdin.readline())['message']['content']}) + '\n')
     out.flush()
 signal.pause()
 "#,
@@ -2804,4 +2808,136 @@ printf '%s\n' '{"type":"thread.started","thread_id":"native-codex-thread"}' '{"t
     assert_eq!(fs::read_dir(native.parent().unwrap()).unwrap().count(), 1);
     daemon.stop().await;
     fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn claude_stdio_approval_requests_replay_and_accept_allow_and_deny() {
+    use multibot_proto::{PermissionDecision, PermissionLevel, SessionOptions};
+    use std::os::unix::fs::PermissionsExt;
+    for (mode, text, decision) in [
+        (
+            PermissionLevel::Auto,
+            "allow",
+            PermissionDecision::AllowOnce,
+        ),
+        (
+            PermissionLevel::Ask,
+            "deny",
+            PermissionDecision::Deny {
+                message: Some("Not this command".into()),
+            },
+        ),
+    ] {
+        let home = temp_home("stdio-approval");
+        let bins = home.join(".local/bin");
+        fs::create_dir_all(&bins).unwrap();
+        let bin = bins.join("claude");
+        fs::write(&bin, r#"#!/usr/bin/python3
+import json, os, sys
+args = sys.argv[1:]
+assert args[args.index('--input-format') + 1] == 'stream-json'
+assert args[args.index('--permission-prompt-tool') + 1] == 'stdio'
+message = json.loads(sys.stdin.readline())
+text = message['message']['content']
+assert message['type'] == 'user'
+assert args[args.index('--permission-mode') + 1] == ('auto' if text == 'allow' else 'default')
+print(json.dumps({'type':'control_request','request_id':'approval','request':{'subtype':'can_use_tool','tool_name':'Bash','input':{'command':'echo safe'},'permission_suggestions':[{'type':'setMode','mode':'acceptEdits','destination':'session'}]}}), flush=True)
+response = json.loads(sys.stdin.readline())
+assert response['type'] == 'control_response'
+assert response['response']['request_id'] == 'approval'
+assert response['response']['subtype'] == 'success'
+result = response['response']['response']
+if text == 'allow':
+    assert result == {'behavior':'allow','updatedInput':{'command':'echo safe'}}
+else:
+    assert result == {'behavior':'deny','message':'Not this command'}
+print('{"type":"result","subtype":"success"}', flush=True)
+assert sys.stdin.read() == ''
+with open(os.path.join(os.environ['HOME'], 'approval-receipt'), 'w') as out:
+    out.write(text)
+"#).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut daemon = FeatureDaemon::start(&home).await;
+        daemon
+            .send(ClientRequest::SpawnSession {
+                agent: AgentKind::Claude,
+                cwd: home.to_string_lossy().into(),
+                title: Some("Approval".into()),
+                initial_prompt: None,
+                options: None,
+            })
+            .await;
+        let ServerEvent::SessionSpawned { session } = daemon.reply().await else {
+            panic!("spawn failed");
+        };
+        daemon
+            .send(ClientRequest::SendPrompt {
+                session_id: session.id.clone(),
+                agent: AgentKind::Claude,
+                cwd: session.cwd.clone(),
+                text: text.into(),
+                options: Some(SessionOptions {
+                    permission: Some(mode),
+                    ..Default::default()
+                }),
+                client_request_id: None,
+            })
+            .await;
+        let prompt = loop {
+            if let ServerEvent::PermissionRequest { prompt } = daemon.next().await {
+                break prompt;
+            }
+        };
+        assert_eq!(prompt.session_id, session.id);
+        assert_eq!(prompt.summary, "echo safe");
+        assert!(prompt.can_allow_for_session);
+        daemon
+            .send(ClientRequest::WatchSession {
+                session_id: session.id.clone(),
+                source_path: session.source_path.clone(),
+                agent: session.agent,
+            })
+            .await;
+        assert!(
+            matches!(daemon.next().await, ServerEvent::PermissionRequest { prompt:replayed } if replayed == prompt)
+        );
+        daemon
+            .send(ClientRequest::ListSessions {
+                limit: Some(50),
+                include_archived: Some(true),
+            })
+            .await;
+        loop {
+            if let ServerEvent::Sessions { sessions } = daemon.next().await {
+                let listed = sessions
+                    .iter()
+                    .find(|s| s.id == session.id)
+                    .expect("pending chat missing from listing");
+                assert!(listed.waiting_for_permission);
+                assert!(listed.needs_attention);
+                break;
+            }
+        }
+        daemon
+            .send(ClientRequest::RespondPermission {
+                session_id: session.id.clone(),
+                request_id: prompt.request_id.clone(),
+                decision,
+            })
+            .await;
+        loop {
+            if let ServerEvent::PermissionResolved {
+                session_id,
+                request_id,
+            } = daemon.next().await
+            {
+                assert_eq!(session_id, session.id);
+                assert_eq!(request_id, prompt.request_id);
+                break;
+            }
+        }
+        wait_for_feature_receipt(&home.join("approval-receipt"), text).await;
+        daemon.stop().await;
+        fs::remove_dir_all(home).unwrap();
+    }
 }

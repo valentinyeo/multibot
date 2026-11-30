@@ -9,8 +9,8 @@ use crate::providers::{
 };
 use anyhow::{Context, Result, anyhow};
 use multibot_proto::{
-    AgentKind, EffortLevel, PermissionLevel, ServerEvent, SessionOptions, SessionSummary,
-    ToolStatus,
+    AgentKind, EffortLevel, PermissionDecision, PermissionLevel, PermissionPrompt, ServerEvent,
+    SessionOptions, SessionSummary, ToolStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -32,7 +32,9 @@ mod args;
 mod dispatch;
 mod external_claude;
 mod harness_rename;
+mod permissions;
 mod queue_store;
+use permissions::PendingPermission;
 mod sessions;
 mod shell;
 mod stream;
@@ -113,6 +115,7 @@ struct QueuedPrompt {
 
 #[derive(Default)]
 struct ProcessState {
+    permissions: HashMap<(String, String), PendingPermission>,
     active: HashMap<String, ActiveSlot>,
     queues: HashMap<String, VecDeque<QueuedPrompt>>,
 }
@@ -137,6 +140,7 @@ impl ProcessManager {
             home,
             out_tx,
             state: Arc::new(Mutex::new(ProcessState {
+                permissions: HashMap::new(),
                 active: HashMap::new(),
                 queues,
             })),
@@ -689,6 +693,7 @@ impl ProcessManager {
                 .is_some_and(|p| p.pid == exited_pid)
             {
                 guard.active.remove(session_id);
+                self.clear_permissions(&mut guard, session_id);
                 true
             } else {
                 false
@@ -770,6 +775,7 @@ impl ProcessManager {
     ) -> ServerEvent {
         let (pid, cancelled_launch) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.clear_permissions(&mut state, &session_id);
             match state.active.get_mut(&session_id) {
                 Some(ActiveSlot::Starting { .. }) => {
                     state.active.remove(&session_id);

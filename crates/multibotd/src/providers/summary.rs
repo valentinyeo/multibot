@@ -141,6 +141,7 @@ pub fn summarize_session(
     let todos_total = tail.todos.len() as u32;
 
     SessionSummary {
+        waiting_for_permission: false,
         id: id.clone(),
         agent: provider.kind(),
         title,

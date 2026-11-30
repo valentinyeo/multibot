@@ -48,6 +48,12 @@ impl MultibotView {
                         .host_project_dirs
                         .insert(event_host.clone(), directories);
                 }
+                ServerEvent::PermissionRequest { .. } | ServerEvent::PermissionResolved { .. } => {
+                    cx.global_mut::<SharedAppStore>()
+                        .apply_permission_event(&event_host, &server_ev);
+                    self.sync_from_shared_store(cx);
+                    cx.notify();
+                }
                 ServerEvent::CrashRecorded { .. } => {}
                 ServerEvent::BrowserCommand {
                     request_id,
@@ -533,6 +539,8 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         let host = self.active_session_host().to_string();
+        cx.global_mut::<SharedAppStore>()
+            .apply_permission_event(&host, &event);
         self.handle_daemon_server_event_with_hint(&host, event, false, cx);
     }
 

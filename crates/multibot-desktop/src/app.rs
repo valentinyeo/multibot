@@ -832,9 +832,13 @@ impl Render for MultibotView {
                             {
                                 self.render_shell_panel(cx).into_any_element()
                             }
-                            MainSurface::Chat => self.render_chat_panel(cx).into_any_element(),
+                            MainSurface::Chat => {
+                                self.render_chat_panel(window, cx).into_any_element()
+                            }
                             MainSurface::Inbox => self.render_inbox_panel(cx).into_any_element(),
-                            MainSurface::Settings => self.render_chat_panel(cx).into_any_element(),
+                            MainSurface::Settings => {
+                                self.render_chat_panel(window, cx).into_any_element()
+                            }
                         };
                         #[cfg(windows)]
                         let surface = if let Some(pane) = browser_pane {

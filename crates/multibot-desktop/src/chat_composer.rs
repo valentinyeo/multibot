@@ -533,8 +533,9 @@ impl MultibotView {
     }
 
     pub(super) fn render_composer(
-        &self,
+        &mut self,
         root: gpui_kit::Stateful<gpui_kit::Div>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let lifecycle = self
@@ -741,6 +742,7 @@ impl MultibotView {
             );
         }
 
+        let permission_card = self.render_permission_card(window, cx);
         let geometry_view = cx.entity().downgrade();
         root
             .child(gpui_kit::canvas(move |bounds, _, cx| {
@@ -752,6 +754,7 @@ impl MultibotView {
                     }
                 });
             }, |_, _, _, _| {}).absolute().inset_0().size_full())
+            .when_some(permission_card, |el, card| el.child(card))
             .when_some(self.notice.clone(), |el, note| {
                 el.child(
                     div()

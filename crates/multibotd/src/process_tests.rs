@@ -143,3 +143,6 @@ mod shell;
 mod slots;
 #[path = "process/tests/stream.rs"]
 mod stream;
+
+#[path = "process/tests/permissions.rs"]
+mod permissions;

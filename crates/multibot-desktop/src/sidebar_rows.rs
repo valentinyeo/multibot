@@ -369,6 +369,23 @@ impl MultibotView {
                                     )
                                 },
                             )
+                            .when(
+                                session.as_ref().is_some_and(|s| s.waiting_for_permission),
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .id(format!("sidebar-approval-{}", row.session_key))
+                                            .test_support()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(RADIUS_CHIP)
+                                            .bg(gpui_kit::rgba(0xFBBF2418))
+                                            .text_xs()
+                                            .text_color(theme::accent_amber())
+                                            .child("Approval"),
+                                    )
+                                },
+                            )
                             .when(row.favorite, |el| {
                                 el.child(
                                     lucide_icon(icons::BOOKMARK_FILLED, 14.0)

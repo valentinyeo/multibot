@@ -467,13 +467,8 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
             .unwrap()
             .unwrap();
         mgr.on_process_exit("force-resume", pid);
-        let needle = if agent == AgentKind::Antigravity {
-            "STDIN "
-        } else {
-            "ARGV "
-        };
         assert!(
-            wait_for_log_line(&log, needle)
+            wait_for_log_line(&log, "STDIN ")
                 .await
                 .contains("force this first")
         );

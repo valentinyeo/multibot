@@ -403,6 +403,13 @@ Read chats open at the bottom. Unread chats open at the NEW divider above the fi
 | Ctrl+C / Ctrl+Shift+C | Copy selection / send interrupt |
 | Ctrl+Click | Open URL under cursor |
 
+### Chat approvals
+
+| Keys | Action |
+| --- | --- |
+| Alt+Y | Allow the pending Claude action once |
+| Esc | Deny the pending action after closing chat overlays |
+
 <!-- SHORTCUT_ROWS:END -->
 
 ### Chat View status and todos

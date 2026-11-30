@@ -253,7 +253,7 @@ async fn async_main(
                 let active_ids = process_mgr.active_session_ids();
                 let connected_ids = process_mgr.connected_session_ids();
                 let active_pids = process_mgr.active_session_pids();
-                let tx = out_tx.clone();
+                let mgr = Arc::clone(&process_mgr);
                 let lim = limit.unwrap_or(50);
                 let _ = disk_tx.send(Box::new(move || {
                     let metadata = MetadataStore::load(&home_c);
@@ -276,7 +276,7 @@ async fn async_main(
                     } else {
                         discover_live_sessions_with_ctx(&home_c, lim, &ctx)
                     };
-                    let _ = tx.send(ServerEvent::Sessions { sessions });
+                    mgr.send_sessions_with_permissions(sessions);
                 }));
             }
             ClientRequest::ReadHistory {
@@ -333,6 +333,7 @@ async fn async_main(
                 source_path,
                 agent,
             } => {
+                process_mgr.replay_permissions(&session_id);
                 let path = PathBuf::from(&source_path);
                 if let Err(err) = watch_mgr.watch_session(session_id, path, agent).await {
                     let _ = out_tx.send(ServerEvent::Error {
@@ -432,6 +433,19 @@ async fn async_main(
                             message: format!("{target_session_id}: {err}"),
                         });
                     }
+                }
+            }
+            ClientRequest::RespondPermission {
+                session_id,
+                request_id,
+                decision,
+            } => {
+                if let Err(err) = process_mgr.respond_permission(&session_id, &request_id, decision)
+                {
+                    let _ = out_tx.send(ServerEvent::Error {
+                        code: "permission_failed".into(),
+                        message: err.to_string(),
+                    });
                 }
             }
             ClientRequest::InterruptSession { session_id, agent } => {

@@ -108,7 +108,7 @@ fn default_permissions_bypass_for_claude_and_codex_with_or_without_other_options
     };
     for options in [None, Some(&defaults), Some(&model_only)] {
         for is_new in [true, false] {
-            let claude = build_claude_args("session", "hello", is_new, options).unwrap();
+            let claude = build_claude_args("session", is_new, options).unwrap();
             assert!(
                 claude
                     .windows(2)
@@ -230,15 +230,22 @@ fn composer_options_map_to_provider_flags_before_prompt_separator() {
         permission: Some(PermissionLevel::Auto),
     };
     for is_new in [true, false] {
-        let args = build_claude_args("session", "--unsafe-looking prompt", is_new, Some(&options))
-            .unwrap();
+        let args = build_claude_args("session", is_new, Some(&options)).unwrap();
         assert!(args.windows(2).any(|a| a == ["--model", "opus"]));
         assert!(args.windows(2).any(|a| a == ["--effort", "high"]));
+        assert!(args.windows(2).any(|a| a == ["--permission-mode", "auto"]));
+        for pair in [
+            ["--input-format", "stream-json"],
+            ["--output-format", "stream-json"],
+            ["--permission-prompt-tool", "stdio"],
+        ] {
+            assert!(args.windows(2).any(|a| a == pair));
+        }
         assert!(
-            args.windows(2)
-                .any(|a| a == ["--permission-mode", "acceptEdits"])
+            !args
+                .iter()
+                .any(|a| a == "--unsafe-looking prompt" || a == "--")
         );
-        assert_eq!(&args[args.len() - 2..], ["--", "--unsafe-looking prompt"]);
         for (permission, sandbox, approval) in [
             (PermissionLevel::Ask, "read-only", "on-request"),
             (PermissionLevel::Auto, "workspace-write", "on-request"),
@@ -258,14 +265,14 @@ fn composer_options_map_to_provider_flags_before_prompt_separator() {
         }
     }
     for (permission, mode) in [
-        (PermissionLevel::Ask, "manual"),
+        (PermissionLevel::Ask, "default"),
         (PermissionLevel::FullAccess, "bypassPermissions"),
     ] {
         let options = SessionOptions {
             permission: Some(permission),
             ..Default::default()
         };
-        let args = build_claude_args("session", "hello", false, Some(&options)).unwrap();
+        let args = build_claude_args("session", false, Some(&options)).unwrap();
         assert!(args.windows(2).any(|a| a == ["--permission-mode", mode]));
     }
 }
@@ -279,11 +286,11 @@ fn claude_max_effort_and_ask_permission_are_valid_and_forwarded() {
     };
     assert!(validate_options(AgentKind::Claude, Some(&options)).is_ok());
     for is_new in [true, false] {
-        let args = build_claude_args("session", "hello", is_new, Some(&options)).unwrap();
+        let args = build_claude_args("session", is_new, Some(&options)).unwrap();
         assert!(args.windows(2).any(|a| a == ["--effort", "max"]));
         assert!(
             args.windows(2)
-                .any(|a| a == ["--permission-mode", "manual"])
+                .any(|a| a == ["--permission-mode", "default"])
         );
     }
 }
@@ -337,17 +344,15 @@ async fn composer_unsupported_options_fail_without_spawning_or_writing_metadata(
 
 #[test]
 fn cli_arg_builders_insert_double_dash_and_reject_leading_dash_session_id() {
-    let c_new = build_claude_args("sess-1", "--help", true, None).unwrap();
-    assert_eq!(c_new[c_new.len() - 2], "--");
-    assert_eq!(c_new[c_new.len() - 1], "--help");
+    let c_new = build_claude_args("sess-1", true, None).unwrap();
+    assert!(!c_new.iter().any(|a| a == "--help" || a == "--"));
 
-    let c_res = build_claude_args("sess-1", "- bullet item", false, None).unwrap();
+    let c_res = build_claude_args("sess-1", false, None).unwrap();
     assert_eq!(c_res[0], "--resume");
-    assert_eq!(c_res[c_res.len() - 2], "--");
-    assert_eq!(c_res[c_res.len() - 1], "- bullet item");
+    assert!(!c_res.iter().any(|a| a == "- bullet item" || a == "--"));
 
-    assert!(build_claude_args("-bad", "hello", false, None).is_err());
-    assert!(build_claude_args("", "hello", true, None).is_err());
+    assert!(build_claude_args("-bad", false, None).is_err());
+    assert!(build_claude_args("", true, None).is_err());
 
     let x_new = build_codex_args("ignored", "- fix tests", true, None).unwrap();
     assert_eq!(x_new[0], "exec");

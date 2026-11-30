@@ -3820,3 +3820,18 @@ fn general_bucket_never_owns_a_favicon_or_folder_rule_and_drops_stray_legacy_ico
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn pending_permission_keeps_read_sessions_in_attention() {
+    let mut store = WorkspaceStore::new();
+    let mut session = SessionSummary {
+        id: "approval".into(),
+        waiting_for_permission: true,
+        ..Default::default()
+    };
+    let key = canonical_session_key("host", session.agent, &session.id);
+    store.mark_session_read(&key, &session);
+    assert!(store.is_session_unread(&key, &session));
+    session.waiting_for_permission = false;
+    assert!(!store.is_session_unread(&key, &session));
+}

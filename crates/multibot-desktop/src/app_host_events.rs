@@ -62,6 +62,7 @@ impl MultibotView {
                 if let Ok(mut shared) = store.shared_chat_outbox.lock() {
                     shared.outbox.clear_dispatch_for_host(host_label);
                 }
+                store.clear_host_permissions(host_label);
                 let entry = store.host_connections.get_mut(host_label).unwrap();
                 if !entry.connected && entry.shutdown_tx.is_none() {
                     return false;
@@ -108,6 +109,8 @@ impl MultibotView {
                 if let Ok(mut shared) = cx.global::<SharedAppStore>().shared_chat_outbox.lock() {
                     shared.outbox.observe_server_event(host_label, &server_ev);
                 }
+                cx.global_mut::<SharedAppStore>()
+                    .apply_permission_event(host_label, &server_ev);
                 match &server_ev {
                     ServerEvent::CrashRecorded { report_id } => {
                         crate::crash_capture::recorded(host_label, report_id);

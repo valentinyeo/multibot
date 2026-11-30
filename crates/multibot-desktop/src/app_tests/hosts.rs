@@ -431,3 +431,111 @@ fn multi_host_connections_live_until_last_window_closes(cx: &mut TestAppContext)
         Err(oneshot::error::TryRecvError::Closed)
     ));
 }
+
+#[gpui_kit::test]
+fn permission_host_events_stay_resolved_when_windows_lag(cx: &mut TestAppContext) {
+    use multibot_proto::PermissionPrompt;
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    let (_rx_a, _shutdown_a) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let (_rx_b, _shutdown_b) = cx.update(|cx| install_test_host(cx, "host-b"));
+    let session = make_session("approval", AgentKind::Claude, "Approval", false);
+    cx.update(|cx| {
+        for host in ["host-a", "host-b"] {
+            MultibotView::apply_host_bridge_event_to_app(
+                host,
+                1,
+                UiBridgeEvent::Server(ServerEvent::Sessions {
+                    sessions: vec![session.clone()],
+                }),
+                &rt,
+                cx,
+            );
+            for request_id in ["one", "two"] {
+                let prompt = PermissionPrompt {
+                    session_id: session.id.clone(),
+                    request_id: request_id.into(),
+                    agent: AgentKind::Claude,
+                    tool_name: "Bash".into(),
+                    summary: "echo safe".into(),
+                    detail: None,
+                    reason: None,
+                    can_allow_for_session: false,
+                    created_at_ms: 0,
+                };
+                MultibotView::apply_host_bridge_event_to_app(
+                    host,
+                    1,
+                    UiBridgeEvent::Server(ServerEvent::PermissionRequest { prompt }),
+                    &rt,
+                    cx,
+                );
+            }
+        }
+        for request_id in ["one", "two"] {
+            MultibotView::apply_host_bridge_event_to_app(
+                "host-a",
+                1,
+                UiBridgeEvent::Server(ServerEvent::PermissionResolved {
+                    session_id: session.id.clone(),
+                    request_id: request_id.into(),
+                }),
+                &rt,
+                cx,
+            );
+            let waiting = cx.global::<SharedAppStore>().host_connections["host-a"].sessions[0]
+                .waiting_for_permission;
+            assert_eq!(waiting, request_id == "one");
+        }
+        // A stale connection cannot resurrect an approval.
+        assert!(!MultibotView::apply_host_bridge_event_to_app(
+            "host-a",
+            0,
+            UiBridgeEvent::Server(ServerEvent::PermissionRequest {
+                prompt: PermissionPrompt {
+                    session_id: session.id.clone(),
+                    request_id: "stale".into(),
+                    agent: AgentKind::Claude,
+                    tool_name: "Bash".into(),
+                    summary: "ignored".into(),
+                    detail: None,
+                    reason: None,
+                    can_allow_for_session: false,
+                    created_at_ms: 0
+                }
+            }),
+            &rt,
+            cx
+        ));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            let a = canonical_session_key("host-a", session.agent, &session.id);
+            let b = canonical_session_key("host-b", session.agent, &session.id);
+            assert!(!v.chat_state.pending_permissions.contains_key(&a));
+            assert_eq!(v.chat_state.pending_permissions[&b].len(), 2);
+            for (host, summary) in &mut v.connection.host_sessions {
+                if host == "host-a" {
+                    summary.waiting_for_permission = true;
+                }
+            }
+            v.sync_sessions_to_shared(cx);
+            assert!(
+                !cx.global::<SharedAppStore>().host_connections["host-a"].sessions[0]
+                    .waiting_for_permission
+            );
+            assert!(
+                cx.global::<SharedAppStore>().host_connections["host-b"].sessions[0]
+                    .waiting_for_permission
+            );
+            MultibotView::disconnect_host_on_app("host-b", cx);
+            v.sync_from_shared_store(cx);
+            assert!(v.chat_state.pending_permissions.is_empty());
+        })
+    })
+    .unwrap();
+}

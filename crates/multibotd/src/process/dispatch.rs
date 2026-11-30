@@ -28,36 +28,65 @@ impl ProcessManager {
                 let source_path = self.resolve_session_source_path(session_id, agent, cwd);
                 let has_transcript =
                     source_path.is_file() && source_path.metadata().is_ok_and(|m| m.len() > 0);
-                let args = build_claude_args(
-                    session_id,
-                    text,
-                    is_new_session || !has_transcript,
-                    options,
-                )?;
+                let args =
+                    build_claude_args(session_id, is_new_session || !has_transcript, options)?;
                 let mut cmd = Command::new(&bin_path);
                 cmd.kill_on_drop(true);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
-                    .env("MULTIBOT_BIN", self.multibot_bin());
-                cmd.args(&args)
-                    .stdin(Stdio::null())
+                    .env("MULTIBOT_BIN", self.multibot_bin())
+                    .args(&args)
+                    .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
-                if let Some(dir) = cwd
-                    && !dir.trim().is_empty()
-                {
+                if let Some(dir) = cwd.filter(|dir| !dir.trim().is_empty()) {
                     cmd.current_dir(dir);
                 }
-                let child = spawn_with_retry(&mut cmd)
+                let mut child = spawn_with_retry(&mut cmd)
                     .with_context(|| format!("spawning {}", bin_path.display()))?;
                 let pid = child.id().unwrap_or(0);
-                let source_path = self.resolve_session_source_path(session_id, agent, cwd);
-                self.register_one_shot_child(
-                    session_id.to_string(),
-                    cwd.map(String::from),
-                    source_path,
-                    child,
+                let mut stdin = child.stdin.take().expect("piped Claude stdin");
+                let stdout = child.stdout.take().expect("piped Claude stdout");
+                let stderr = child.stderr.take().expect("piped Claude stderr");
+                let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+                let wire = serde_json::to_string(
+                    &json!({"type":"user", "message":{"role":"user", "content":text}}),
+                )? + "\n";
+                let _ = stdin_tx.send(wire);
+                let mut child = self.promote_child(
+                    session_id,
                     token,
+                    ActiveProcess {
+                        options: options.cloned().unwrap_or_default(),
+                        pid,
+                        cwd: cwd.map(String::from),
+                        source_path,
+                        stdin_tx: Some(stdin_tx),
+                        busy: true,
+                        awaiting_result: false,
+                        interrupted: false,
+                    },
+                    child,
                 )?;
+                tokio::spawn(async move {
+                    while let Some(line) = stdin_rx.recv().await {
+                        if stdin.write_all(line.as_bytes()).await.is_err()
+                            || stdin.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                let mgr = Arc::clone(self);
+                let sid = session_id.to_string();
+                tokio::spawn(async move {
+                    let (status, stdout, stderr) = tokio::join!(
+                        child.wait(),
+                        mgr.read_claude_output(&sid, pid, stdout),
+                        stream::read_codex_stderr(stderr)
+                    );
+                    mgr.report_child_failure(&sid, pid, status, stdout.or(stderr));
+                    mgr.on_process_exit(&sid, pid);
+                });
                 Ok(format!("dispatched claude (pid {pid})"))
             }
             AgentKind::Codex => {

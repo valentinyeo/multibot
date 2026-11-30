@@ -697,6 +697,7 @@ pub struct InboxRow {
     pub workspace_position: usize,
     pub unread: bool,
     pub working: bool,
+    pub waiting_for_permission: bool,
     pub favorite: bool,
     pub last_activity_ms: i64,
     pub last_visit_ms: i64,
@@ -2843,6 +2844,9 @@ impl WorkspaceStore {
     }
 
     pub fn is_session_unread(&self, session_key: &str, summary: &SessionSummary) -> bool {
+        if summary.waiting_for_permission {
+            return true;
+        }
         if let Some(boundary) = self.unread_boundaries.get(session_key) {
             let has_new_id = summary.last_assistant_id.is_some()
                 && summary.last_assistant_id != boundary.last_read_assistant_id;
@@ -3244,6 +3248,7 @@ impl WorkspaceStore {
                 workspace_position: ws_pos,
                 unread,
                 working: input.summary.working || !input.summary.subworkers.is_empty(),
+                waiting_for_permission: input.summary.waiting_for_permission,
                 favorite: self.favorites.contains(&input.key),
                 last_activity_ms,
                 last_visit_ms,
