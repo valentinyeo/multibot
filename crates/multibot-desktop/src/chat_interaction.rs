@@ -14,7 +14,111 @@ pub(crate) fn clamp_chat_popover(
     }
 }
 
+pub(super) fn chat_drag_scroll_delta(y: Pixels, bounds: gpui_kit::Bounds<Pixels>) -> Pixels {
+    let zone = px(40.0).min(bounds.size.height / 2.0);
+    let distance = if y < bounds.top() + zone {
+        y - (bounds.top() + zone)
+    } else if y > bounds.bottom() - zone {
+        y - (bounds.bottom() - zone)
+    } else {
+        return px(0.0);
+    };
+    px((f32::from(distance) / 104.0).clamp(-1.0, 1.0) * 32.0)
+}
+
 impl MultibotView {
+    pub(super) fn defer_drag_selection_projection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().downgrade();
+        let generation = self.chat_state.drag_generation;
+        window.defer(cx, move |window, cx| {
+            let position = view
+                .update(cx, |this, _| {
+                    let state = &mut this.chat_state;
+                    if !state.drag_selecting || state.drag_generation != generation {
+                        return None;
+                    }
+                    let bounds = state.drag_selection_viewport()?;
+                    let pointer = state.drag_pointer?;
+                    state.drag_projecting = true;
+                    Some(Point {
+                        x: pointer.x.clamp(bounds.left(), bounds.right()),
+                        y: pointer.y.clamp(bounds.top(), bounds.bottom()),
+                    })
+                })
+                .ok()
+                .flatten();
+            if let Some(position) = position {
+                // Forward only the visible endpoint to native selection. Its own edge
+                // timer must not compete with the overlay-aware chat scroll task.
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                        position,
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                let _ = view.update(cx, |this, _| this.chat_state.drag_projecting = false);
+            }
+        });
+    }
+
+    pub(super) fn update_drag_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.chat_state;
+        let delta = state
+            .drag_pointer
+            .zip(state.drag_selection_viewport())
+            .filter(|_| state.drag_selecting)
+            .map(|(pointer, bounds)| chat_drag_scroll_delta(pointer.y, bounds))
+            .unwrap_or(px(0.0));
+        if delta == px(0.0) {
+            state.drag_scroll_task = None;
+        } else if state.drag_scroll_task.is_none() {
+            state.drag_scroll_task = Some(cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(16))
+                        .await;
+                    if !this
+                        .update_in(cx, |this, _, cx| this.tick_drag_scroll(cx))
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn tick_drag_scroll(&mut self, cx: &mut Context<Self>) -> bool {
+        let state = &mut self.chat_state;
+        let delta = state
+            .drag_pointer
+            .zip(state.drag_selection_viewport())
+            .filter(|_| state.drag_selecting)
+            .map(|(pointer, bounds)| chat_drag_scroll_delta(pointer.y, bounds))
+            .unwrap_or(px(0.0));
+        let mut offset = state.scroll_handle.offset();
+        let previous = offset;
+        offset.y = (offset.y - delta).clamp(-state.scroll_handle.max_offset().y, px(0.0));
+        if delta == px(0.0) || offset == previous {
+            state.drag_scroll_task = None;
+            return false;
+        }
+        state.scroll_handle.set_offset(offset);
+        state
+            .scroll
+            .sync_position(f32::from(state.scroll_handle.max_offset().y + offset.y));
+        state.drag_scroll_reproject = true;
+        self.load_history_near_top(cx);
+        cx.notify();
+        true
+    }
+
     pub(super) fn sync_chat_interaction_session(&mut self, cx: &mut Context<Self>) {
         let key = self.tool_chat_key();
         if self.chat_state.interaction_session_key.as_ref() != Some(&key) {
@@ -255,7 +359,7 @@ impl MultibotView {
             return self.handle_slash_picker_control_key("escape", window, cx);
         }
         if self.chat_state.drag_selecting {
-            self.chat_state.drag_selecting = false;
+            self.chat_state.stop_drag_selection();
             TextSelection::end(window, cx);
             cx.notify();
             return true;
@@ -305,6 +409,16 @@ impl MultibotView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.chat_state.drag_selecting && ev.keystroke.key.eq_ignore_ascii_case("escape") {
+            self.chat_state.stop_drag_selection();
+            TextSelection::end(window, cx);
+            cx.notify();
+            if !self.has_higher_priority_modal() {
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
+        }
         if self.has_higher_priority_modal() {
             self.chat_state.newest_chord.reset();
             let ks = &ev.keystroke;

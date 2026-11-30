@@ -237,6 +237,11 @@ pub(crate) struct ChatViewState {
     pub interaction_session_key: Option<String>,
     pub interaction_window: Option<gpui_kit::AnyWindowHandle>,
     pub drag_selecting: bool,
+    pub drag_pointer: Option<Point<Pixels>>,
+    pub drag_scroll_task: Option<gpui_kit::Task<()>>,
+    pub drag_scroll_reproject: bool,
+    pub drag_projecting: bool,
+    pub drag_generation: u64,
     pub composer_height: f32,
     pub header_height: f32,
     pub panel_bounds: gpui_kit::Bounds<Pixels>,
@@ -309,6 +314,11 @@ impl Default for ChatViewState {
             interaction_session_key: None,
             interaction_window: None,
             drag_selecting: false,
+            drag_pointer: None,
+            drag_scroll_task: None,
+            drag_scroll_reproject: false,
+            drag_projecting: false,
+            drag_generation: 0,
             composer_height: 120.0,
             header_height: 72.0,
             panel_bounds: gpui_kit::Bounds::default(),
@@ -347,6 +357,33 @@ impl Default for ChatViewState {
 }
 
 impl ChatViewState {
+    pub(crate) fn stop_drag_selection(&mut self) {
+        self.drag_selecting = false;
+        self.drag_pointer = None;
+        self.drag_scroll_task = None;
+        self.drag_scroll_reproject = false;
+        self.drag_generation = self.drag_generation.wrapping_add(1);
+    }
+
+    pub(super) fn drag_selection_viewport(&self) -> Option<gpui_kit::Bounds<Pixels>> {
+        let bounds = self.scroll_handle.bounds().intersect(&self.panel_bounds);
+        // Keep native selection away from its physical-edge auto-scroll zones.
+        let top = bounds.top() + px(self.header_height.max(18.0));
+        let bottom = bounds.bottom() - px(self.composer_height.max(18.0));
+        (bottom > top && bounds.size.width > px(2.0)).then(|| {
+            gpui_kit::Bounds::from_corners(
+                Point {
+                    x: bounds.left() + px(1.0),
+                    y: top,
+                },
+                Point {
+                    x: bounds.right() - px(1.0),
+                    y: bottom,
+                },
+            )
+        })
+    }
+
     pub(crate) fn advance_busy_tick(&mut self) {
         self.busy_tick_phase = (self.busy_tick_phase + 1) % 3;
     }
@@ -376,7 +413,7 @@ impl ChatViewState {
         }
         self.interaction_session_key = Some(session_key);
         self.selection_quote_popover = None;
-        self.drag_selecting = false;
+        self.stop_drag_selection();
         self.close_message_menu();
     }
 

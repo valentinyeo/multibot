@@ -308,7 +308,7 @@ impl MultibotView {
         let view = cx.entity().downgrade();
         // Visible messages come first so unread-divider indices remain exact.
         let mut msg_col = v_flex()
-            .on_children_prepainted(move |_, _, cx| {
+            .on_children_prepainted(move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     let handle = &this.chat_state.scroll_handle;
                     let size = handle.bounds().size;
@@ -346,6 +346,9 @@ impl MultibotView {
                         }
                     }
                     this.load_history_near_top(cx);
+                    if std::mem::take(&mut this.chat_state.drag_scroll_reproject) {
+                        this.defer_drag_selection_projection(window, cx);
+                    }
                 });
             })
             .id("chat-scroll")
@@ -370,8 +373,10 @@ impl MultibotView {
             }))
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 if ev.button == MouseButton::Left {
+                    this.chat_state.stop_drag_selection();
                     this.chat_state.drag_selecting =
                         TextSelection::is_selectable_at(ev.position, window, cx);
+                    this.chat_state.drag_pointer = Some(ev.position);
                     this.chat_state.selection_quote_popover = None;
                 }
             }));
@@ -1234,13 +1239,21 @@ impl MultibotView {
                             return;
                         }
                         let _ = view.update(cx, |this, cx| {
-                            if this.chat_state.drag_selecting
-                                && (event.pressed_button != Some(MouseButton::Left)
-                                    || !this.chat_state.panel_bounds.contains(&event.position))
-                            {
-                                this.chat_state.drag_selecting = false;
-                                TextSelection::end(window, cx);
+                            if !this.chat_state.drag_selecting || this.chat_state.drag_projecting {
+                                return;
                             }
+                            let bounds = this.chat_state.panel_bounds;
+                            if event.pressed_button != Some(MouseButton::Left)
+                                || event.position.x < bounds.left()
+                                || event.position.x > bounds.right()
+                            {
+                                this.chat_state.stop_drag_selection();
+                                TextSelection::end(window, cx);
+                                return;
+                            }
+                            this.chat_state.drag_pointer = Some(event.position);
+                            this.update_drag_scroll(window, cx);
+                            this.defer_drag_selection_projection(window, cx);
                         });
                     },
                 );
@@ -1253,7 +1266,7 @@ impl MultibotView {
                         if !this.chat_state.drag_selecting {
                             return;
                         }
-                        this.chat_state.drag_selecting = false;
+                        this.chat_state.stop_drag_selection();
                         TextSelection::end(window, cx);
                         this.show_selection_quote(event.position, window, cx);
                     });
@@ -1263,7 +1276,7 @@ impl MultibotView {
                     if !phase.capture() {
                         return;
                     }
-                    let _ = view.update(cx, |this, _| this.chat_state.drag_selecting = false);
+                    let _ = view.update(cx, |this, _| this.chat_state.stop_drag_selection());
                     TextSelection::end(window, cx);
                 });
             },

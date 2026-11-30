@@ -56,7 +56,7 @@ impl MultibotView {
         self.chat_state.pending_attachments = draft.pending_attachments;
         self.chat_state.image_viewer = None;
         self.chat_state.selection_quote_popover = None;
-        self.chat_state.drag_selecting = false;
+        self.chat_state.stop_drag_selection();
         self.chat_state.close_message_menu();
     }
 

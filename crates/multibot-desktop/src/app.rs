@@ -304,6 +304,10 @@ impl MultibotView {
             }
         });
         let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.chat_state.stop_drag_selection();
+                gpui_kit::base::TextSelection::end(window, cx);
+            }
             this.restore_embedded_shell_focus(window, cx);
         });
         let _prompt_change_sub = cx.subscribe(&prompt_input, |this, input, event, cx| {
