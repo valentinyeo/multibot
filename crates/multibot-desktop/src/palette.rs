@@ -34,7 +34,8 @@ use gpui_kit::{
 use multibot_core::SidebarMode;
 use multibot_core::workspaces::{
     DEFAULT_WORKSPACE_NAME, PaletteCategory, PaletteCommandSpec, PaletteRow, PaletteStats,
-    RESERVED_OTHER_NAME, STARRED_WORKSPACE_ID, now_unix_ms, rank_palette,
+    RESERVED_OTHER_NAME, STARRED_WORKSPACE_ID, WorkspaceStore, WorkspaceView,
+    normalize_folder_path, now_unix_ms, rank_palette,
 };
 use multibot_keys::{ALL_CATEGORIES, by_category};
 use multibot_proto::{AgentKind, ClientRequest, PermissionLevel};
@@ -82,6 +83,13 @@ pub(crate) enum PaletteMode {
     #[default]
     Global,
     Workspaces,
+    PickWorkspaceForFavicon {
+        clear: bool,
+    },
+    PickWorkspaceForFolders,
+    ManageWorkspaceFolders {
+        workspace_id: String,
+    },
     TabContext {
         target_session_key: String,
     },
@@ -272,17 +280,44 @@ impl MultibotView {
         self.palette_state.mode = PaletteMode::Workspaces;
     }
 
+    pub(super) fn open_workspace_management_palette(
+        &mut self,
+        mode: PaletteMode,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = match &mode {
+            PaletteMode::PickWorkspaceForFavicon { clear: false } => {
+                "Choose workspace to set favicon…"
+            }
+            PaletteMode::PickWorkspaceForFavicon { clear: true } => {
+                "Choose workspace to clear favicon…"
+            }
+            PaletteMode::PickWorkspaceForFolders => "Choose workspace to manage folders…",
+            PaletteMode::ManageWorkspaceFolders { .. } => "Filter folders or type a path to add…",
+            _ => unreachable!(),
+        };
+        self.palette_state.reset();
+        self.palette_state.mode = mode;
+        self.active_modal = ActiveModal::Palette;
+        if let Some(window) = window {
+            self.inputs.palette_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.set_placeholder(placeholder, window, cx);
+                input.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
     pub(crate) fn request_dissolve_workspace(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = self.sidebar_state.active_workspace_id.clone();
-        if self
-            .sidebar_state
-            .workspace_store
-            .workspace_by_id(&id)
-            .is_none()
+        if WorkspaceStore::is_smart_filter_scope(&id, self.sidebar_state.active_workspace_view)
+            || !self.sidebar_state.workspace_store.is_real_workspace_id(&id)
         {
             self.notice = Some("Choose a workspace before dissolving it.".into());
             cx.notify();
@@ -389,6 +424,128 @@ impl MultibotView {
 
     pub(crate) fn build_palette_rows(&self, query: &str, now_ms: i64) -> Vec<PaletteRow> {
         let rank_mode = match &self.palette_state.mode {
+            PaletteMode::PickWorkspaceForFavicon { .. } | PaletteMode::PickWorkspaceForFolders => {
+                let clear = matches!(
+                    self.palette_state.mode,
+                    PaletteMode::PickWorkspaceForFavicon { clear: true }
+                );
+                let query = query.trim().to_lowercase();
+                return self
+                    .sidebar_state
+                    .workspace_store
+                    .real_workspaces()
+                    .into_iter()
+                    .filter(|w| {
+                        (!clear || w.favicon.is_some()) && w.name.to_lowercase().contains(&query)
+                    })
+                    .map(|w| PaletteRow::Workspace {
+                        workspace_id: w.id.clone(),
+                        view: WorkspaceView::All,
+                        name: w.name.clone(),
+                        archived: false,
+                        match_rank: 0,
+                    })
+                    .collect();
+            }
+            PaletteMode::ManageWorkspaceFolders { workspace_id } => {
+                let Some(workspace) = self
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(workspace_id)
+                else {
+                    return Vec::new();
+                };
+                let trimmed = query.trim();
+                let query = trimmed.to_lowercase();
+                let command = |id, label, chord| PaletteRow::Command {
+                    id,
+                    label,
+                    chord,
+                    category: PaletteCategory::WorkspacesAndWindows,
+                    destructive: false,
+                    match_rank: 0,
+                    frecency: 0,
+                };
+                let mut rows = Vec::new();
+                if (trimmed.starts_with('/') || trimmed.starts_with("~/"))
+                    && let Some(path) = normalize_folder_path(trimmed)
+                    && !workspace
+                        .folders
+                        .iter()
+                        .any(|f| f.host.is_none() && f.path == path)
+                {
+                    rows.push(command(
+                        format!("pal-ws-folder-add-custom:{trimmed}"),
+                        format!("Add folder rule: {trimmed}"),
+                        String::new(),
+                    ));
+                }
+                rows.push(PaletteRow::Header("Attached folders".into()));
+                for (index, folder) in workspace.folders.iter().enumerate() {
+                    let label = match &folder.host {
+                        Some(host) => format!("{} · {host}", folder.path),
+                        None => folder.path.clone(),
+                    };
+                    if label.to_lowercase().contains(&query) {
+                        rows.push(command(
+                            format!("pal-ws-folder-remove:{index}"),
+                            label,
+                            "Remove".into(),
+                        ));
+                    }
+                }
+                rows.push(PaletteRow::Header("Discovered project folders".into()));
+                let mut discovered: Vec<_> = self
+                    .session_inputs()
+                    .iter()
+                    .filter_map(|input| {
+                        Some((
+                            input.host.to_string(),
+                            normalize_folder_path(input.summary.cwd.as_deref()?)?,
+                        ))
+                    })
+                    .chain(
+                        self.connection
+                            .host_project_dirs
+                            .iter()
+                            .filter(|(host, _)| {
+                                self.connection
+                                    .host_txs
+                                    .get(*host)
+                                    .is_some_and(|tx| !tx.is_closed())
+                                    || (self.connection.host_txs.is_empty()
+                                        && host.as_str() == self.current_host_label()
+                                        && self
+                                            .connection
+                                            .daemon_tx
+                                            .as_ref()
+                                            .is_some_and(|tx| !tx.is_closed()))
+                            })
+                            .flat_map(|(host, dirs)| {
+                                dirs.iter().filter_map(move |path| {
+                                    Some((host.clone(), normalize_folder_path(path)?))
+                                })
+                            }),
+                    )
+                    .collect();
+                discovered.sort();
+                discovered.dedup();
+                for (host, path) in discovered {
+                    let label = format!("{path} · {host}");
+                    if workspace.folders.iter().any(|f| {
+                        f.path == path && (f.host.is_none() || f.host.as_ref() == Some(&host))
+                    }) || !label.to_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    let id = format!(
+                        "pal-ws-folder-add-discovered:{}",
+                        serde_json::to_string(&(&host, &path)).unwrap()
+                    );
+                    rows.push(command(id, label, "Add".into()));
+                }
+                return rows;
+            }
             PaletteMode::DraftProjectPicker => {
                 let query = query.trim().to_lowercase();
                 return self
@@ -800,7 +957,10 @@ impl MultibotView {
             let next = match &self.palette_state.mode {
                 PaletteMode::Global => return false,
                 PaletteMode::ShellKillConfirm { .. } => PaletteMode::ServerShells,
-                PaletteMode::Workspaces
+                PaletteMode::ManageWorkspaceFolders { .. } => PaletteMode::PickWorkspaceForFolders,
+                PaletteMode::PickWorkspaceForFavicon { .. }
+                | PaletteMode::PickWorkspaceForFolders
+                | PaletteMode::Workspaces
                 | PaletteMode::TabContext { .. }
                 | PaletteMode::DraftProjectPicker
                 | PaletteMode::ProviderPicker
@@ -813,6 +973,10 @@ impl MultibotView {
                 | PaletteMode::DirectoryPicker(_)
                 | PaletteMode::Reminder { .. } => PaletteMode::Global,
             };
+            if matches!(next, PaletteMode::PickWorkspaceForFolders) {
+                self.open_workspace_management_palette(next, window, cx);
+                return true;
+            }
             let back_to_global = matches!(next, PaletteMode::Global);
             self.palette_state.reset();
             self.palette_state.mode = next;
@@ -1338,6 +1502,28 @@ impl MultibotView {
                 target: ReminderTarget::Workspace(_),
                 ..
             } => ("Snooze workspace".into(), "Up/Down · Enter · Backspace"),
+            PaletteMode::PickWorkspaceForFavicon { clear } => (
+                if *clear {
+                    "Clear workspace favicon".into()
+                } else {
+                    "Set workspace favicon".into()
+                },
+                "Up/Down · Enter · Backspace",
+            ),
+            PaletteMode::PickWorkspaceForFolders => {
+                ("Workspace folders".into(), "Up/Down · Enter · Backspace")
+            }
+            PaletteMode::ManageWorkspaceFolders { workspace_id } => (
+                format!(
+                    "Folders for {}",
+                    self.sidebar_state
+                        .workspace_store
+                        .workspace_by_id(workspace_id)
+                        .map(|w| w.name.as_str())
+                        .unwrap_or("workspace")
+                ),
+                "Up/Down · Enter · Backspace",
+            ),
             PaletteMode::Workspaces => ("Workspaces".into(), "Up/Down · Enter · Backspace"),
             PaletteMode::TabContext {
                 target_session_key: key,

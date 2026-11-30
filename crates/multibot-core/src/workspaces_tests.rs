@@ -3512,3 +3512,186 @@ fn workspace_favicon_import_supports_all_approved_image_formats() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn smart_filter_scopes_are_not_workspace_targets() {
+    let mut store = WorkspaceStore::new();
+    for id in [ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID] {
+        store.workspaces.push(Workspace {
+            id: id.into(),
+            ..Default::default()
+        });
+        assert!(WorkspaceStore::is_smart_filter_scope(
+            id,
+            WorkspaceView::All
+        ));
+        assert!(!store.is_real_workspace_id(id));
+        assert!(!store.set_workspace_favicon(id, Some("icon.png".into())));
+        assert!(store.dissolve_workspace(id, &[], 0).is_err());
+        assert!(store.delete_workspace(id, None).is_err());
+        assert!(store.add_workspace_folder(id, None, "/repo").is_err());
+    }
+    assert!(!store.set_workspace_favicon("missing", None));
+    assert!(store.is_real_workspace_id(DEFAULT_WORKSPACE_ID));
+    assert!(!WorkspaceStore::is_smart_filter_scope(
+        DEFAULT_WORKSPACE_ID,
+        WorkspaceView::All
+    ));
+    for view in [WorkspaceView::Frequent, WorkspaceView::Favorites] {
+        assert!(WorkspaceStore::is_smart_filter_scope(
+            DEFAULT_WORKSPACE_ID,
+            view
+        ));
+    }
+    assert_eq!(store.real_workspaces().len(), 1);
+}
+
+#[test]
+fn folder_rules_normalize_match_boundaries_and_choose_most_specific_workspace() {
+    assert_eq!(normalize_folder_path(" "), None);
+    assert_eq!(normalize_folder_path(" // "), Some("/".into()));
+    assert_eq!(
+        normalize_folder_path(" C:\\repo\\child\\ "),
+        Some("C:/repo/child".into())
+    );
+    let mut store = WorkspaceStore::new();
+    let parent = store.create_workspace("Projects", None).unwrap().id;
+    let repo = store.create_workspace("Repo", None).unwrap().id;
+    let scoped = store.create_workspace("Scoped", None).unwrap().id;
+    assert!(
+        store
+            .add_workspace_folder(&parent, None, "/home/inne//projects/")
+            .unwrap()
+    );
+    assert!(
+        !store
+            .add_workspace_folder(&parent, Some(" ".into()), "/home/inne/projects")
+            .unwrap()
+    );
+    assert!(store.add_workspace_folder(&parent, None, " ").is_err());
+    store
+        .add_workspace_folder(&repo, None, "/home/inne/projects/inne-cro")
+        .unwrap();
+    store
+        .add_workspace_folder(
+            &scoped,
+            Some(" VPS ".into()),
+            "/home/inne/projects/inne-cro/",
+        )
+        .unwrap();
+    assert_eq!(
+        store.match_folder_workspace("other", "/home/inne/projects"),
+        Some(parent.clone())
+    );
+    assert_eq!(
+        store.match_folder_workspace("other", "/home/inne/projects/inne-cro"),
+        Some(repo.clone())
+    );
+    assert_eq!(
+        store.match_folder_workspace("other", "/home/inne/projects/inne-cro/.worktrees/fix"),
+        Some(repo.clone())
+    );
+    assert_eq!(
+        store.match_folder_workspace("VPS", "/home/inne/projects/inne-cro/src"),
+        Some(scoped.clone())
+    );
+    assert_eq!(
+        store.match_folder_workspace("other", "/home/inne/projects-extra"),
+        None
+    );
+    store
+        .add_workspace_folder(&scoped, None, "/home/inne/projects/inne-cro")
+        .unwrap();
+    assert_eq!(
+        store.match_folder_workspace("other", "/home/inne/projects/inne-cro"),
+        Some(repo.clone())
+    );
+    store
+        .workspaces
+        .iter_mut()
+        .find(|w| w.id == repo)
+        .unwrap()
+        .archived = true;
+    assert_eq!(
+        store.match_folder_workspace("other", "/home/inne/projects/inne-cro"),
+        Some(scoped)
+    );
+    store.add_workspace_folder(&parent, None, "/").unwrap();
+    assert_eq!(
+        store.match_folder_workspace("other", "/unrelated"),
+        Some(parent)
+    );
+}
+
+#[test]
+fn folder_routing_reapplies_without_overriding_manual_moves_including_general() {
+    let mut store = WorkspaceStore::new();
+    let repo = store.create_workspace("Repo", None).unwrap().id;
+    let mut session = SessionSummary {
+        id: "folder-session".into(),
+        cwd: Some("/repo/worktree".into()),
+        ..Default::default()
+    };
+    let key = canonical_session_key("VPS", session.agent, &session.id);
+    store.add_workspace_folder(&repo, None, "/repo").unwrap();
+    assert_eq!(store.reconcile_live_sessions([("VPS", &session)]), 1);
+    assert_eq!(store.effective_workspace_id(&key), repo);
+    assert_eq!(
+        store.session_meta[&key].workspace_source,
+        WorkspaceAssignmentSource::Folder
+    );
+    assert!(store.remove_workspace_folder(&repo, None, "/repo/"));
+    store.reapply_folder_routing([("VPS", &session)]);
+    assert_eq!(store.session_meta[&key].workspace_id, None);
+    assert_eq!(store.effective_workspace_id(&key), DEFAULT_WORKSPACE_ID);
+    session.workspace = Some("Server project".into());
+    store.reconcile_session("VPS", &session);
+    assert_eq!(
+        store.session_meta[&key].workspace_source,
+        WorkspaceAssignmentSource::ServerHint
+    );
+    store.add_workspace_folder(&repo, None, "/repo").unwrap();
+    store.reconcile_session("VPS", &session);
+    assert_eq!(store.effective_workspace_id(&key), repo);
+    store.remove_workspace_folder(&repo, None, "/repo");
+    store.reconcile_session("VPS", &session);
+    assert_eq!(
+        store.session_meta[&key].workspace_source,
+        WorkspaceAssignmentSource::ServerHint
+    );
+    for manual in [&repo, DEFAULT_WORKSPACE_ID] {
+        store.assign_session_workspace(&key, manual);
+        store.add_workspace_folder(&repo, None, "/repo").unwrap();
+        store.reconcile_live_sessions([("VPS", &session)]);
+        assert_eq!(store.effective_workspace_id(&key), manual);
+        assert_eq!(
+            store.session_meta[&key].workspace_source,
+            WorkspaceAssignmentSource::Manual
+        );
+        store.remove_workspace_folder(&repo, None, "/repo");
+        store.reconcile_session("VPS", &session);
+        assert_eq!(store.effective_workspace_id(&key), manual);
+    }
+}
+
+#[test]
+fn workspace_folder_serialization_preserves_old_manual_assignments() {
+    let mut store = WorkspaceStore::new();
+    store
+        .add_workspace_folder(DEFAULT_WORKSPACE_ID, Some("VPS".into()), "/repo")
+        .unwrap();
+    let json = serde_json::to_value(&store).unwrap();
+    assert_eq!(
+        serde_json::from_value::<WorkspaceStore>(json.clone()).unwrap(),
+        store
+    );
+    let mut old = json;
+    old["workspaces"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("folders");
+    let restored: WorkspaceStore = serde_json::from_value(old).unwrap();
+    assert!(restored.workspaces[0].folders.is_empty());
+    let meta: SessionMeta = serde_json::from_str(r#"{"workspace_id":"general"}"#).unwrap();
+    assert_eq!(meta.workspace_source, WorkspaceAssignmentSource::Manual);
+}

@@ -1994,3 +1994,42 @@ fn sidebar_favicons_use_workspace_default_session_override_and_rail(cx: &mut Tes
     .unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[gpui_kit::test]
+fn favicon_workspace_target_distinguishes_real_workspaces_from_smart_filters(
+    cx: &mut TestAppContext,
+) {
+    use crate::palette::PaletteMode;
+    use multibot_core::workspaces::{ALL_WORKSPACES_ID, WorkspaceView};
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, _| {
+            let session = sample_sessions().remove(0);
+            let key = v.session_key_for(&session);
+            v.selection.selected_session = Some(session);
+            let workspace = v.sidebar_state.workspace_store.create_workspace("Exact workspace", None).unwrap();
+            for (id, filter) in [
+                (ALL_WORKSPACES_ID, WorkspaceView::All),
+                (ALL_WORKSPACES_ID, WorkspaceView::Frequent),
+                (STARRED_WORKSPACE_ID, WorkspaceView::Favorites),
+                (workspace.id.as_str(), WorkspaceView::Favorites),
+            ] {
+                v.sidebar_state.active_workspace_id = id.into();
+                v.sidebar_state.active_workspace_view = filter;
+                v.palette_state.mode = PaletteMode::Global;
+                assert_eq!(v.favicon_workspace_target(), None);
+            }
+            v.sidebar_state.active_workspace_id = workspace.id.clone();
+            v.sidebar_state.active_workspace_view = WorkspaceView::All;
+            assert_eq!(v.favicon_workspace_target(), Some(workspace.id.clone()));
+            assert!(v.build_palette_rows("favicon", now_unix_ms()).iter().any(|row| matches!(row,
+                multibot_core::workspaces::PaletteRow::Command { id, label, .. }
+                if id == "pal-cmd-set-workspace-favicon" && label == "Set favicon for workspace: Exact workspace..."
+            )));
+            v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
+            v.sidebar_state.workspace_store.assign_session_workspace(&key, &workspace.id);
+            v.palette_state.mode = PaletteMode::TabContext { target_session_key: key };
+            assert_eq!(v.favicon_workspace_target(), Some(workspace.id));
+        });
+    }).unwrap();
+}

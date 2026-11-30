@@ -109,6 +109,7 @@ impl MultibotView {
                     && matches!(
                         self.palette_state.mode,
                         crate::palette::PaletteMode::DraftProjectPicker
+                            | crate::palette::PaletteMode::ManageWorkspaceFolders { .. }
                     );
             }
             ServerEvent::Sessions { .. } => {

@@ -1,6 +1,28 @@
 use super::*;
 
 impl MultibotView {
+    pub(crate) fn workspace_folders_changed(&mut self, cx: &mut Context<Self>) {
+        let sessions = if cx.has_global::<SharedAppStore>()
+            && !cx.global::<SharedAppStore>().host_sessions.is_empty()
+        {
+            cx.global::<SharedAppStore>().host_sessions.clone()
+        } else {
+            self.session_inputs()
+                .into_iter()
+                .map(|input| (input.host.to_string(), input.summary.clone()))
+                .collect()
+        };
+        self.sidebar_state.workspace_store.reconcile_live_sessions(
+            sessions
+                .iter()
+                .map(|(host, summary)| (host.as_str(), summary)),
+        );
+        self.cleanup_unmounted_surface_state();
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+        cx.notify();
+    }
+
     pub(crate) fn apply_host_bridge_event_to_app(
         host_label: &str,
         conn_gen: u64,

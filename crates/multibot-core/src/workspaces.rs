@@ -239,8 +239,40 @@ pub enum WorkspaceView {
     Favorites,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WorkspaceFolder {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub path: String,
+}
+
+pub fn normalize_folder_path(raw: &str) -> Option<String> {
+    let mut path = String::new();
+    for ch in raw.trim().chars() {
+        let ch = if ch == '\\' { '/' } else { ch };
+        if ch != '/' || !path.ends_with('/') {
+            path.push(ch);
+        }
+    }
+    if path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+    (!path.is_empty()).then_some(path)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceAssignmentSource {
+    #[default]
+    Manual,
+    Folder,
+    ServerHint,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Workspace {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<WorkspaceFolder>,
     #[serde(default, deserialize_with = "crate::favicons::deserialize_favicon")]
     pub favicon: Option<String>,
     pub id: String,
@@ -315,6 +347,8 @@ pub struct SessionMeta {
     #[serde(default)]
     pub workspace_id: Option<String>,
     #[serde(default)]
+    pub workspace_source: WorkspaceAssignmentSource,
+    #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
     pub starred_pinned: bool,
@@ -354,6 +388,7 @@ impl Default for SessionMeta {
             remind_at_ms: None,
             reminder_note: None,
             workspace_id: None,
+            workspace_source: WorkspaceAssignmentSource::Manual,
             pinned: false,
             starred_pinned: false,
             pin_overridden: false,
@@ -761,7 +796,108 @@ pub fn frequent_order_key(visits: &[i64], last_input_ms: Option<i64>, now_ms: i6
 // =============================================================================
 
 impl WorkspaceStore {
+    pub fn is_smart_filter_scope(workspace_id: &str, view: WorkspaceView) -> bool {
+        workspace_id == ALL_WORKSPACES_ID
+            || workspace_id == STARRED_WORKSPACE_ID
+            || view != WorkspaceView::All
+    }
+
+    pub fn is_real_workspace_id(&self, workspace_id: &str) -> bool {
+        workspace_id != ALL_WORKSPACES_ID
+            && workspace_id != STARRED_WORKSPACE_ID
+            && self.workspace_by_id(workspace_id).is_some()
+    }
+
+    pub fn real_workspaces(&self) -> Vec<&Workspace> {
+        self.workspaces
+            .iter()
+            .filter(|w| !w.archived && w.id != ALL_WORKSPACES_ID && w.id != STARRED_WORKSPACE_ID)
+            .collect()
+    }
+
+    pub fn add_workspace_folder(
+        &mut self,
+        workspace_id: &str,
+        host: Option<String>,
+        path: &str,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            self.is_real_workspace_id(workspace_id),
+            "Choose a real workspace"
+        );
+        let path = normalize_folder_path(path).context("Folder path is empty")?;
+        let host = host.map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
+        let folder = WorkspaceFolder { host, path };
+        let workspace = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == workspace_id)
+            .unwrap();
+        if workspace.folders.contains(&folder) {
+            return Ok(false);
+        }
+        workspace.folders.push(folder);
+        Ok(true)
+    }
+
+    pub fn remove_workspace_folder(
+        &mut self,
+        workspace_id: &str,
+        host: Option<&str>,
+        path: &str,
+    ) -> bool {
+        if !self.is_real_workspace_id(workspace_id) {
+            return false;
+        }
+        let Some(path) = normalize_folder_path(path) else {
+            return false;
+        };
+        let host = host.map(str::trim).filter(|h| !h.is_empty());
+        let workspace = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == workspace_id)
+            .unwrap();
+        let before = workspace.folders.len();
+        workspace
+            .folders
+            .retain(|f| f.path != path || f.host.as_deref() != host);
+        before != workspace.folders.len()
+    }
+
+    pub fn match_folder_workspace(&self, host: &str, cwd: &str) -> Option<String> {
+        let cwd = normalize_folder_path(cwd)?;
+        self.real_workspaces()
+            .into_iter()
+            .flat_map(|w| w.folders.iter().map(move |f| (w, f)))
+            .filter(|(_, f)| {
+                (f.host.is_none() || f.host.as_deref() == Some(host))
+                    && (cwd == f.path || f.path == "/" || cwd.starts_with(&format!("{}/", f.path)))
+            })
+            .max_by_key(|(w, f)| {
+                (
+                    f.path.len(),
+                    f.host.is_some(),
+                    std::cmp::Reverse(w.position),
+                )
+            })
+            .map(|(w, _)| w.id.clone())
+    }
+
+    pub fn reapply_folder_routing<'a, I>(&mut self, sessions: I) -> usize
+    where
+        I: IntoIterator<Item = (&'a str, &'a SessionSummary)>,
+    {
+        sessions
+            .into_iter()
+            .map(|(host, summary)| self.reconcile_session(host, summary))
+            .sum()
+    }
+
     pub fn set_workspace_favicon(&mut self, workspace_id: &str, filename: Option<String>) -> bool {
+        if !self.is_real_workspace_id(workspace_id) {
+            return false;
+        }
         let Some(workspace) = self.workspaces.iter_mut().find(|w| w.id == workspace_id) else {
             return false;
         };
@@ -976,9 +1112,8 @@ impl WorkspaceStore {
     ///
     /// `hints` pairs each live session key with the server-side workspace name for that chat.
     /// The workspace is created (or matched by name) on first sight, so a session lands in the
-    /// workspace it belongs to instead of the catch-all bucket. A session the user already put
-    /// in some workspace keeps its explicit choice: only sessions without any workspace yet are
-    /// assigned, exactly like the legacy ZigShell import.
+    /// workspace it belongs to instead of the catch-all bucket. Manual assignments and folder
+    /// matches take precedence; existing server-hint assignments may follow a newer hint.
     ///
     /// Returns the number of sessions whose workspace changed.
     pub fn apply_server_workspace_hints<S: AsRef<str>>(&mut self, hints: &[(String, S)]) -> usize {
@@ -990,8 +1125,9 @@ impl WorkspaceStore {
             let explicit = self
                 .session_meta
                 .get(session_key)
+                .filter(|m| m.workspace_source != WorkspaceAssignmentSource::ServerHint)
                 .and_then(|m| m.workspace_id.as_deref())
-                .is_some_and(|id| self.workspaces.iter().any(|w| w.id == id));
+                .is_some_and(|id| self.is_real_workspace_id(id));
             if explicit {
                 continue;
             }
@@ -999,6 +1135,7 @@ impl WorkspaceStore {
             let meta = self.session_meta.entry(session_key.clone()).or_default();
             if meta.workspace_id.as_deref() != Some(workspace_id.as_str()) {
                 meta.workspace_id = Some(workspace_id);
+                meta.workspace_source = WorkspaceAssignmentSource::ServerHint;
                 meta.group_id = None;
                 assigned += 1;
             }
@@ -1030,46 +1167,65 @@ impl WorkspaceStore {
             position,
             last_active_session: None,
             favicon: None,
+            folders: Vec::new(),
         });
         id
     }
 
-    /// Reconciles a live session list against everything Multibot knows about where those
-    /// sessions belong: legacy ZigShell assignments first (across host and agent key variants),
-    /// then the workspace names the server recorded for each chat.
-    ///
-    /// The legacy assignment wins when both exist, because the user curated it by hand.
-    /// Returns the number of sessions whose workspace or metadata changed.
+    /// Restores legacy aliases before applying folder rules and server hints.
     pub fn reconcile_live_sessions<'a, I>(&mut self, sessions: I) -> usize
     where
         I: IntoIterator<Item = (&'a str, &'a SessionSummary)>,
     {
-        let mut live_keys: Vec<String> = Vec::new();
-        let mut hints: Vec<(String, String)> = Vec::new();
-        for (host, summary) in sessions {
-            let key = canonical_session_key(host, summary.agent, &summary.id);
-            if let Some(workspace) = summary.workspace.as_deref() {
-                hints.push((key.clone(), workspace.to_string()));
-            }
-            live_keys.push(key);
-        }
-        let mut changed = self.reconcile_live_session_keys(&live_keys);
-        changed += self.apply_server_workspace_hints(&hints);
-        changed
+        let sessions: Vec<_> = sessions.into_iter().collect();
+        let keys: Vec<_> = sessions
+            .iter()
+            .map(|(host, summary)| canonical_session_key(host, summary.agent, &summary.id))
+            .collect();
+        self.reconcile_live_session_keys(&keys) + self.reapply_folder_routing(sessions)
     }
 
-    /// Applies the server's workspace name to one session that just spawned or changed.
-    ///
-    /// [`Self::reconcile_live_sessions`] also rescans every known session key for legacy
-    /// aliases, which is right for a full refresh and too costly for a per-transcript-append
-    /// event. This does only the O(1) part: place the one session that has a recorded
-    /// workspace, and leave everything else alone.
     pub fn reconcile_session(&mut self, host: &str, summary: &SessionSummary) -> usize {
-        let Some(workspace) = summary.workspace.as_deref() else {
-            return 0;
-        };
         let key = canonical_session_key(host, summary.agent, &summary.id);
-        self.apply_server_workspace_hints(&[(key, workspace)])
+        let before = self.session_meta.get(&key).cloned().unwrap_or_default();
+        if before.workspace_source == WorkspaceAssignmentSource::Manual
+            && before
+                .workspace_id
+                .as_deref()
+                .is_some_and(|id| self.is_real_workspace_id(id))
+        {
+            return 0;
+        }
+        let assignment = summary
+            .cwd
+            .as_deref()
+            .and_then(|cwd| self.match_folder_workspace(host, cwd))
+            .map(|id| (Some(id), WorkspaceAssignmentSource::Folder))
+            .or_else(|| {
+                let name = canonical_workspace_name(summary.workspace.as_deref()?).ok()?;
+                Some((
+                    Some(self.ensure_named_workspace(&name)),
+                    WorkspaceAssignmentSource::ServerHint,
+                ))
+            });
+        let (workspace_id, source) = match assignment {
+            Some(assignment) => assignment,
+            None if before.workspace_source == WorkspaceAssignmentSource::Folder => {
+                (None, WorkspaceAssignmentSource::Manual)
+            }
+            None => return 0,
+        };
+        let meta = self.session_meta.entry(key).or_default();
+        if meta.workspace_id != workspace_id {
+            meta.group_id = None;
+        }
+        meta.workspace_id = workspace_id;
+        meta.workspace_source = source;
+        let changed = usize::from(*meta != before);
+        if changed > 0 {
+            self.prune_empty_groups();
+        }
+        changed
     }
 
     /// Restores imported state when host aliases or legacy agent guesses differ from live keys.
@@ -1145,6 +1301,7 @@ impl WorkspaceStore {
                     let mut meta = self.session_meta.get(live_key).cloned().unwrap_or_default();
                     let before = meta.clone();
                     if let Some(imported) = self.session_meta.get(*source) {
+                        meta.workspace_source = imported.workspace_source;
                         meta.workspace_id = imported
                             .workspace_id
                             .clone()
@@ -1215,6 +1372,7 @@ impl WorkspaceStore {
             position: next_pos,
             last_active_session: None,
             favicon: None,
+            folders: Vec::new(),
         });
         true
     }
@@ -1330,6 +1488,7 @@ impl WorkspaceStore {
             position: self.workspaces.len(),
             last_active_session: None,
             favicon: None,
+            folders: Vec::new(),
         };
         self.workspaces.push(ws.clone());
         Ok(ws)
@@ -1468,7 +1627,7 @@ impl WorkspaceStore {
         session_keys: &[String],
         now_ms: i64,
     ) -> std::result::Result<(), WorkspaceError> {
-        if self.workspace_by_id(id).is_none() {
+        if !self.is_real_workspace_id(id) {
             return Err(WorkspaceError::NotFound(id.to_string()));
         }
         let keys: HashSet<String> = self
@@ -1561,7 +1720,7 @@ impl WorkspaceStore {
         id: &str,
         move_sessions_to: Option<&str>,
     ) -> std::result::Result<DeleteWorkspaceOutcome, WorkspaceError> {
-        if id == STARRED_WORKSPACE_ID {
+        if id == STARRED_WORKSPACE_ID || id == ALL_WORKSPACES_ID {
             return Err(WorkspaceError::CannotDeleteStarred);
         }
         let ws_idx = self
@@ -1664,6 +1823,7 @@ impl WorkspaceStore {
             .session_meta
             .entry(session_key.to_string())
             .or_default();
+        meta.workspace_source = WorkspaceAssignmentSource::Manual;
         if meta.workspace_id.as_deref() != Some(workspace_id) {
             meta.workspace_id = Some(workspace_id.to_string());
             meta.group_id = None;

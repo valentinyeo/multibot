@@ -119,16 +119,12 @@ impl MultibotView {
         let store = &self.sidebar_state.workspace_store;
         if let Some(key) = self.palette_state.mode.target_session_key() {
             let id = store.effective_workspace_id(key);
-            return store.workspace_by_id(&id).map(|w| w.id.clone());
+            return store.is_real_workspace_id(&id).then_some(id);
         }
-        store
-            .workspace_by_id(&self.sidebar_state.active_workspace_id)
-            .map(|w| w.id.clone())
-            .or_else(|| {
-                let session = self.selection.selected_session.as_ref()?;
-                let id = store.effective_workspace_id(&self.session_key_for(session));
-                store.workspace_by_id(&id).map(|w| w.id.clone())
-            })
+        let id = &self.sidebar_state.active_workspace_id;
+        (!WorkspaceStore::is_smart_filter_scope(id, self.sidebar_state.active_workspace_view)
+            && store.is_real_workspace_id(id))
+        .then(|| id.clone())
     }
 
     pub(crate) fn prompt_favicon_file(

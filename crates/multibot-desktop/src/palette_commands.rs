@@ -75,6 +75,88 @@ impl MultibotView {
         let mode = self.palette_state.mode.clone();
         self.palette_state.reset();
         match mode {
+            PaletteMode::PickWorkspaceForFavicon { clear } => {
+                self.close_palette();
+                if let PaletteRow::Workspace { workspace_id, .. } = row
+                    && self
+                        .sidebar_state
+                        .workspace_store
+                        .is_real_workspace_id(&workspace_id)
+                {
+                    if clear {
+                        self.clear_workspace_favicon(&workspace_id, cx);
+                    } else {
+                        self.prompt_favicon_file(workspace_id, true, cx);
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            PaletteMode::PickWorkspaceForFolders => {
+                if let PaletteRow::Workspace { workspace_id, .. } = row
+                    && self
+                        .sidebar_state
+                        .workspace_store
+                        .is_real_workspace_id(&workspace_id)
+                {
+                    self.open_workspace_management_palette(
+                        PaletteMode::ManageWorkspaceFolders { workspace_id },
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
+            PaletteMode::ManageWorkspaceFolders { workspace_id } => {
+                if let PaletteRow::Command { id, .. } = row {
+                    let result = if let Some(path) = id.strip_prefix("pal-ws-folder-add-custom:") {
+                        self.sidebar_state.workspace_store.add_workspace_folder(
+                            &workspace_id,
+                            None,
+                            path,
+                        )
+                    } else if let Some((host, path)) = id
+                        .strip_prefix("pal-ws-folder-add-discovered:")
+                        .and_then(|value| serde_json::from_str::<(String, String)>(value).ok())
+                    {
+                        self.sidebar_state.workspace_store.add_workspace_folder(
+                            &workspace_id,
+                            Some(host),
+                            &path,
+                        )
+                    } else if let Some(folder) = id
+                        .strip_prefix("pal-ws-folder-remove:")
+                        .and_then(|index| index.parse::<usize>().ok())
+                        .and_then(|index| {
+                            self.sidebar_state
+                                .workspace_store
+                                .workspace_by_id(&workspace_id)?
+                                .folders
+                                .get(index)
+                                .cloned()
+                        })
+                    {
+                        Ok(self.sidebar_state.workspace_store.remove_workspace_folder(
+                            &workspace_id,
+                            folder.host.as_deref(),
+                            &folder.path,
+                        ))
+                    } else {
+                        Ok(false)
+                    };
+                    match result {
+                        Ok(true) => self.workspace_folders_changed(cx),
+                        Ok(false) => {}
+                        Err(err) => self.notice = Some(format!("Could not attach folder: {err}")),
+                    }
+                }
+                self.open_workspace_management_palette(
+                    PaletteMode::ManageWorkspaceFolders { workspace_id },
+                    window,
+                    cx,
+                );
+                return;
+            }
             PaletteMode::DraftProjectPicker => {
                 self.close_palette();
                 if let PaletteRow::Command { id, .. } = row
@@ -443,6 +525,39 @@ impl MultibotView {
             }
             cx.notify();
             return;
+        }
+        if let PaletteRow::Command { id, .. } = &row {
+            let mode = match id.as_str() {
+                "pal-cmd-ws-folders" => {
+                    self.request_project_dirs();
+                    let workspace_id = &self.sidebar_state.active_workspace_id;
+                    let store = &self.sidebar_state.workspace_store;
+                    Some(
+                        if !WorkspaceStore::is_smart_filter_scope(
+                            workspace_id,
+                            self.sidebar_state.active_workspace_view,
+                        ) && store.is_real_workspace_id(workspace_id)
+                        {
+                            PaletteMode::ManageWorkspaceFolders {
+                                workspace_id: workspace_id.clone(),
+                            }
+                        } else {
+                            PaletteMode::PickWorkspaceForFolders
+                        },
+                    )
+                }
+                "pal-cmd-set-workspace-favicon" if self.favicon_workspace_target().is_none() => {
+                    Some(PaletteMode::PickWorkspaceForFavicon { clear: false })
+                }
+                "pal-cmd-clear-workspace-favicon" if self.favicon_workspace_target().is_none() => {
+                    Some(PaletteMode::PickWorkspaceForFavicon { clear: true })
+                }
+                _ => None,
+            };
+            if let Some(mode) = mode {
+                self.open_workspace_management_palette(mode, window, cx);
+                return;
+            }
         }
         let explicit_tab_target = self
             .palette_state
@@ -830,6 +945,16 @@ impl MultibotView {
                     }
                     "workspace.delete" => {
                         let cur = self.sidebar_state.active_workspace_id.clone();
+                        if WorkspaceStore::is_smart_filter_scope(
+                            &cur,
+                            self.sidebar_state.active_workspace_view,
+                        ) || !self
+                            .sidebar_state
+                            .workspace_store
+                            .is_real_workspace_id(&cur)
+                        {
+                            return;
+                        }
                         let keys: Vec<_> = self
                             .session_inputs()
                             .into_iter()

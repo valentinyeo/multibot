@@ -2143,7 +2143,14 @@ fn palette_favicon_upload_and_clear_commands_use_native_dialog(cx: &mut TestAppC
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.press("ctrl-k", cx);
-            window.input(&format!("Set {scope} favicon"), cx);
+            window.input(
+                if scope == "workspace" {
+                    "Set favicon for workspace"
+                } else {
+                    "Set session favicon"
+                },
+                cx,
+            );
             window.render_frame(cx);
             window.click(
                 gpui_kit::ElementId::Name(format!("pal-cmd-set-{scope}-favicon").into()),
@@ -2186,7 +2193,14 @@ fn palette_favicon_upload_and_clear_commands_use_native_dialog(cx: &mut TestAppC
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.press("ctrl-k", cx);
-            window.input(&format!("Clear {scope} favicon"), cx);
+            window.input(
+                if scope == "workspace" {
+                    "Clear favicon for workspace"
+                } else {
+                    "Clear session favicon"
+                },
+                cx,
+            );
             window.render_frame(cx);
             window.click(
                 gpui_kit::ElementId::Name(format!("pal-cmd-clear-{scope}-favicon").into()),
@@ -2662,4 +2676,356 @@ fn rename_workspace_rejects_blank_and_other_without_corruption(cx: &mut TestAppC
         });
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn smart_filters_pick_real_workspace_before_setting_or_clearing_favicon(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::{ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID};
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            let selected = SessionSummary { id: "general-selected".into(), ..Default::default() };
+            v.connection.sessions = vec![selected.clone()];
+            v.selection.selected_session = Some(selected);
+            v.sidebar_state.workspace_store.create_workspace("Project", None).unwrap();
+            let archived = v.sidebar_state.workspace_store.create_workspace("Archived", None).unwrap();
+            v.sidebar_state.workspace_store.archive_workspace(&archived.id).unwrap();
+            for id in [ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID] {
+                v.sidebar_state.workspace_store.workspaces.push(multibot_core::workspaces::Workspace {
+                    id: id.into(), name: "Not real".into(), ..Default::default()
+                });
+            }
+        });
+        for (id, filter) in [
+            (ALL_WORKSPACES_ID, WorkspaceView::All),
+            (ALL_WORKSPACES_ID, WorkspaceView::Frequent),
+            (STARRED_WORKSPACE_ID, WorkspaceView::Favorites),
+            (DEFAULT_WORKSPACE_ID, WorkspaceView::Frequent),
+        ] {
+            view.update(cx, |v, _| {
+                v.sidebar_state.active_workspace_id = id.into();
+                v.sidebar_state.active_workspace_view = filter;
+                v.sidebar_state.workspace_store.set_workspace_favicon(DEFAULT_WORKSPACE_ID, Some("stray.png".into()));
+                assert_eq!(v.favicon_workspace_target(), None);
+            });
+            window.render_frame(cx);
+            window.press("ctrl-k", cx);
+            window.input("Set workspace favicon", cx);
+            window.render_frame(cx);
+            assert!(window.find("pal-cmd-set-workspace-favicon").visible());
+            window.click("pal-cmd-set-workspace-favicon", cx);
+            view.read_with(cx, |v, cx| {
+                assert_eq!(v.palette_state.mode, PaletteMode::PickWorkspaceForFavicon { clear: false });
+                assert!(v.inputs.palette_input.read(cx).value().is_empty());
+                let rows = v.build_palette_rows("", now_unix_ms());
+                let ids: Vec<_> = rows.iter().map(|row| match row { PaletteRow::Workspace { workspace_id, .. } => workspace_id.as_str(), _ => panic!("unexpected row") }).collect();
+                assert_eq!(ids, vec![DEFAULT_WORKSPACE_ID, "project"]);
+                assert_eq!(v.build_palette_rows("Project", now_unix_ms()).len(), 1);
+                assert_eq!(v.sidebar_state.workspace_store.workspace_by_id(DEFAULT_WORKSPACE_ID).unwrap().favicon.as_deref(), Some("stray.png"));
+            });
+            window.press("escape", cx);
+            window.press("ctrl-k", cx);
+            window.input("Clear workspace favicon", cx);
+            window.render_frame(cx);
+            window.click("pal-cmd-clear-workspace-favicon", cx);
+            view.read_with(cx, |v, _| {
+                assert_eq!(v.palette_state.mode, PaletteMode::PickWorkspaceForFavicon { clear: true });
+                assert!(matches!(&v.build_palette_rows("", now_unix_ms())[..], [PaletteRow::Workspace { workspace_id, .. }] if workspace_id == DEFAULT_WORKSPACE_ID));
+            });
+            window.render_frame(cx);
+            window.press("enter", cx);
+            view.read_with(cx, |v, _| {
+                assert_eq!(v.active_modal, ActiveModal::None);
+                assert!(v.sidebar_state.workspace_store.workspace_by_id(DEFAULT_WORKSPACE_ID).unwrap().favicon.is_none());
+            });
+        }
+    }).unwrap();
+    assert!(!cx.did_prompt_for_paths());
+}
+
+#[gpui_kit::test]
+fn smart_filter_favicon_picker_uploads_to_chosen_workspace_not_general(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::{ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID};
+    let dir = std::env::temp_dir().join(format!("multibot-picked-favicon-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("icon.png");
+    std::fs::write(&source, include_bytes!("test_fixtures/favicon-red.png")).unwrap();
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.sidebar_state.favicon_dir_override = Some(dir.join("cache"));
+            v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
+            v.sidebar_state
+                .workspace_store
+                .create_workspace("Project", None)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Set workspace favicon", cx);
+        window.render_frame(cx);
+        window.click("pal-cmd-set-workspace-favicon", cx);
+        window.input("Project", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![source.clone()]));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.sidebar_state
+                .workspace_store
+                .workspace_by_id("project")
+                .unwrap()
+                .favicon
+                .is_some()
+        );
+        assert!(
+            v.sidebar_state
+                .workspace_store
+                .workspace_by_id(DEFAULT_WORKSPACE_ID)
+                .unwrap()
+                .favicon
+                .is_none()
+        );
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[gpui_kit::test]
+fn workspace_folders_palette_routes_live_sessions_on_add_and_remove(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::{
+        ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, canonical_session_key,
+    };
+    let (handle, view) = open_view(cx);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.sidebar_state.workspace_store.create_workspace("Project", None).unwrap();
+            v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
+            v.connection.host_sessions = vec![
+                ("VPS".into(), SessionSummary { id: "discovered".into(), cwd: Some("/repo".into()), ..Default::default() }),
+                ("VPS".into(), SessionSummary { id: "nested".into(), cwd: Some("/repo/worktree".into()), ..Default::default() }),
+                ("VPS".into(), SessionSummary { id: "custom".into(), cwd: Some("/custom-repo/src".into()), ..Default::default() }),
+                ("Other".into(), SessionSummary { id: "other-host".into(), cwd: Some("/repo".into()), ..Default::default() }),
+            ];
+            let summary = &v.connection.host_sessions[1].1;
+            let manual = canonical_session_key("VPS", summary.agent, &summary.id);
+            v.sidebar_state.workspace_store.assign_session_workspace(&manual, DEFAULT_WORKSPACE_ID);
+            v.connection.host_txs.insert("VPS".into(), tx);
+            v.connection.host_project_dirs.insert("VPS".into(), vec!["/cached/repo".into(), "/repo/".into()]);
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Manage workspace folders", cx);
+        window.render_frame(cx);
+        window.click("pal-cmd-ws-folders", cx);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::PickWorkspaceForFolders);
+        window.input("Project", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::ManageWorkspaceFolders { workspace_id: "project".into() });
+        view.read_with(cx, |v, _| {
+            let rows = v.build_palette_rows("", now_unix_ms());
+            assert!(rows.iter().any(|r| matches!(r, PaletteRow::Command { label, .. } if label == "/cached/repo · VPS")));
+            assert_eq!(rows.iter().filter(|r| matches!(r, PaletteRow::Command { label, .. } if label == "/repo · VPS")).count(), 1);
+        });
+        let discovered_id = format!("pal-ws-folder-add-discovered:{}", serde_json::to_string(&("VPS", "/repo")).unwrap());
+        window.render_frame(cx);
+        window.click(gpui_kit::ElementId::Name(discovered_id.into()), cx);
+        view.read_with(cx, |v, cx| {
+            assert!(v.inputs.palette_input.read(cx).value().is_empty());
+            for (host, summary) in &v.connection.host_sessions {
+                let key = canonical_session_key(host, summary.agent, &summary.id);
+                assert_eq!(v.sidebar_state.workspace_store.effective_workspace_id(&key), if summary.id == "discovered" { "project" } else { DEFAULT_WORKSPACE_ID });
+            }
+            assert!(!v.build_palette_rows("", now_unix_ms()).iter().any(|r| matches!(r, PaletteRow::Command { id, label, .. } if id.starts_with("pal-ws-folder-add-discovered:") && label == "/repo · VPS")));
+        });
+        window.input("/custom-repo", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        view.read_with(cx, |v, _| {
+            let summary = &v.connection.host_sessions[2].1;
+            assert_eq!(v.sidebar_state.workspace_store.effective_workspace_id(&canonical_session_key("VPS", summary.agent, &summary.id)), "project");
+            assert!(v.sidebar_state.workspace_store.workspace_by_id("project").unwrap().folders.iter().any(|f| f.path == "/custom-repo" && f.host.is_none()));
+        });
+        window.render_frame(cx);
+        window.click("pal-ws-folder-remove:0", cx);
+        window.render_frame(cx);
+        window.click("pal-ws-folder-remove:0", cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.active_modal, ActiveModal::Palette);
+            assert!(v.sidebar_state.workspace_store.workspace_by_id("project").unwrap().folders.is_empty());
+            for (host, summary) in &v.connection.host_sessions {
+                assert_eq!(v.sidebar_state.workspace_store.effective_workspace_id(&canonical_session_key(host, summary.agent, &summary.id)), DEFAULT_WORKSPACE_ID);
+            }
+        });
+        window.press("escape", cx);
+        view.update(cx, |v, _| v.sidebar_state.active_workspace_id = "project".into());
+        window.press("ctrl-k", cx);
+        window.input("repo folders", cx);
+        window.render_frame(cx);
+        window.click("pal-cmd-ws-folders", cx);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::ManageWorkspaceFolders { workspace_id: "project".into() });
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn workspace_folder_routing_updates_shared_store_and_sibling_window(cx: &mut TestAppContext) {
+    use crate::state::SharedAppStore;
+    use multibot_core::workspaces::{DEFAULT_WORKSPACE_ID, canonical_session_key};
+    cx.update(|cx| SharedAppStore::init(cx, multibot_core::MultibotSettings::default()));
+    let (handle, view) = open_view(cx);
+    let (sibling_handle, sibling) = open_view(cx);
+    let summary = SessionSummary {
+        id: "shared-folder".into(),
+        cwd: Some("/shared/project/src".into()),
+        ..Default::default()
+    };
+    let key = canonical_session_key("VPS", summary.agent, &summary.id);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let shared = cx.global_mut::<SharedAppStore>();
+            shared
+                .workspace_store
+                .create_workspace("Project", None)
+                .unwrap();
+            shared.host_sessions = vec![("VPS".into(), summary.clone())];
+            shared.sessions = vec![summary.clone()];
+            shared.bump_revision();
+            v.sync_from_shared_store(cx);
+            v.sidebar_state.active_workspace_id = "project".into();
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Manage workspace folders", cx);
+        window.render_frame(cx);
+        window.click("pal-cmd-ws-folders", cx);
+        window.input("/shared/project", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        assert_eq!(
+            cx.global::<SharedAppStore>()
+                .workspace_store
+                .effective_workspace_id(&key),
+            "project"
+        );
+        assert_eq!(
+            view.read(cx)
+                .sidebar_state
+                .workspace_store
+                .effective_workspace_id(&key),
+            "project"
+        );
+    })
+    .unwrap();
+    cx.update_window(sibling_handle, |_, _, cx| {
+        sibling.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            assert_eq!(
+                v.sidebar_state.workspace_store.effective_workspace_id(&key),
+                "project"
+            );
+        });
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("pal-ws-folder-remove:0", cx);
+        assert_eq!(
+            cx.global::<SharedAppStore>()
+                .workspace_store
+                .effective_workspace_id(&key),
+            DEFAULT_WORKSPACE_ID
+        );
+    })
+    .unwrap();
+    cx.update_window(sibling_handle, |_, _, cx| {
+        sibling.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            assert_eq!(
+                v.sidebar_state.workspace_store.effective_workspace_id(&key),
+                DEFAULT_WORKSPACE_ID
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn smart_filter_workspace_commands_cannot_delete_or_dissolve_general(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::{ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID};
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            for (workspace_id, filter) in [
+                (ALL_WORKSPACES_ID, WorkspaceView::All),
+                (STARRED_WORKSPACE_ID, WorkspaceView::Favorites),
+                (DEFAULT_WORKSPACE_ID, WorkspaceView::Frequent),
+            ] {
+                v.sidebar_state.active_workspace_id = workspace_id.into();
+                v.sidebar_state.active_workspace_view = filter;
+                for id in ["workspace.delete", "workspace.dissolve"] {
+                    v.open_palette(window, cx);
+                    assert!(
+                        !v.build_palette_rows("workspace", now_unix_ms()).iter().any(
+                            |r| matches!(r, PaletteRow::Command { id: found, .. } if found == id)
+                        )
+                    );
+                    v.execute_palette_row(
+                        PaletteRow::Command {
+                            id: id.into(),
+                            label: String::new(),
+                            chord: String::new(),
+                            category: PaletteCategory::WorkspacesAndWindows,
+                            destructive: true,
+                            match_rank: 0,
+                            frecency: 0,
+                        },
+                        now_unix_ms(),
+                        Some(window),
+                        cx,
+                    );
+                    assert!(
+                        v.sidebar_state
+                            .workspace_store
+                            .is_real_workspace_id(DEFAULT_WORKSPACE_ID)
+                    );
+                    assert_eq!(v.active_modal, ActiveModal::None);
+                }
+            }
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn workspace_folders_discover_direct_host_projects_when_directory_response_arrives(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_view(cx);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.connection.daemon_tx = Some(tx);
+            v.sidebar_state.active_workspace_id = multibot_core::workspaces::DEFAULT_WORKSPACE_ID.into();
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Manage workspace folders", cx);
+        window.render_frame(cx);
+        window.click("pal-cmd-ws-folders", cx);
+        view.update(cx, |v, cx| {
+            let host = v.current_host_label().to_string();
+            v.handle_daemon_server_event_with_hint(&host, multibot_proto::ServerEvent::ProjectDirs { directories: vec!["/arrived/project".into()] }, false, cx);
+        });
+        window.render_frame(cx);
+        let rows = view.read(cx).build_palette_rows("/arrived/project", now_unix_ms());
+        assert!(rows.iter().any(|r| matches!(r, PaletteRow::Command { id, .. } if id.starts_with("pal-ws-folder-add-discovered:"))));
+        window.press("backspace", cx);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::PickWorkspaceForFolders);
+    }).unwrap();
 }

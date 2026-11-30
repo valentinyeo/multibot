@@ -375,7 +375,7 @@ impl MultibotView {
                 destructive: true,
                 aliases: vec!["stop workspace agents".into()],
                 tab_context: false,
-                global: true,
+                global: self.favicon_workspace_target().is_some(),
             },
             PaletteCommandSpec {
                 id: "workspace.delete".into(),
@@ -385,7 +385,7 @@ impl MultibotView {
                 destructive: true,
                 aliases: vec!["remove workspace".into()],
                 tab_context: false,
-                global: true,
+                global: self.favicon_workspace_target().is_some(),
             },
             // Sidebar and tabs
             PaletteCommandSpec {
@@ -763,15 +763,18 @@ impl MultibotView {
 
         let workspace_target = self.favicon_workspace_target();
         let store = &self.sidebar_state.workspace_store;
+        let target_workspace = workspace_target
+            .as_deref()
+            .and_then(|id| store.workspace_by_id(id));
         for (id, label, available) in [
             (
                 "pal-cmd-set-session-favicon",
-                "Set session favicon...",
+                "Set session favicon...".to_string(),
                 session_target.is_some(),
             ),
             (
                 "pal-cmd-clear-session-favicon",
-                "Clear session favicon",
+                "Clear session favicon".to_string(),
                 session_target
                     .as_ref()
                     .and_then(|k| store.session_meta.get(k))
@@ -779,31 +782,58 @@ impl MultibotView {
             ),
             (
                 "pal-cmd-set-workspace-favicon",
-                "Set workspace favicon...",
-                workspace_target.is_some(),
+                target_workspace
+                    .map(|ws| format!("Set favicon for workspace: {}...", ws.name))
+                    .unwrap_or_else(|| "Set workspace favicon...".into()),
+                target_workspace.is_some() || !store.real_workspaces().is_empty(),
             ),
             (
                 "pal-cmd-clear-workspace-favicon",
-                "Clear workspace favicon",
-                workspace_target
-                    .as_ref()
-                    .and_then(|id| store.workspace_by_id(id))
-                    .is_some_and(|w| w.favicon.is_some()),
+                target_workspace
+                    .map(|ws| format!("Clear favicon for workspace: {}", ws.name))
+                    .unwrap_or_else(|| "Clear workspace favicon...".into()),
+                target_workspace
+                    .map(|w| w.favicon.is_some())
+                    .unwrap_or_else(|| store.real_workspaces().iter().any(|w| w.favicon.is_some())),
             ),
         ] {
             if available {
                 cmds.push(PaletteCommandSpec {
                     id: id.into(),
-                    label: label.into(),
+                    label,
                     chord: String::new(),
                     category: PaletteCategory::Sessions,
                     destructive: false,
-                    aliases: vec!["icon".into(), "image".into()],
+                    aliases: vec![
+                        "icon".into(),
+                        "image".into(),
+                        "workspace favicon".into(),
+                        "favicon".into(),
+                    ],
                     tab_context: true,
                     global: true,
                 });
             }
         }
+        cmds.push(PaletteCommandSpec {
+            id: "pal-cmd-ws-folders".into(),
+            label: "Manage workspace folders…".into(),
+            chord: String::new(),
+            category: PaletteCategory::WorkspacesAndWindows,
+            destructive: false,
+            aliases: [
+                "add folder",
+                "repo folders",
+                "workspace directories",
+                "bind folder",
+                "auto sort",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            tab_context: false,
+            global: !store.real_workspaces().is_empty(),
+        });
 
         // Dynamic "Wake <ws>" commands for snoozed workspaces
         for ws in self
