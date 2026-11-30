@@ -909,7 +909,7 @@ fn standalone_detached_agent_processes_show_as_workers() {
             &snapshot,
             DETACHED_CHAT,
             AgentKind::Antigravity,
-            HashMap::new(),
+            HashMap::from([(DETACHED_CHAT.into(), 10)]),
             HashMap::new(),
         );
         assert_eq!(session.subworkers.len(), 1, "{command}");
