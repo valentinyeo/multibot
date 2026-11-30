@@ -98,8 +98,15 @@ fn chat_session_favicons_follow_shared_resolution_on_all_surfaces(cx: &mut TestA
                         cx.notify();
                     });
                     window.render_frame(cx);
-                    window.input("@Hel", cx);
+                    for key in ["@", "h", "e", "l"] {
+                        window.press(key, cx);
+                    }
                     window.render_frame(cx);
+                    assert!(
+                        view.read(cx).mention_picker_state.is_open(),
+                        "picker closed at stage {stage}, {role:?}, blocks={with_blocks}, input={:?}",
+                        view.read(cx).inputs.prompt_input.read(cx).value(),
+                    );
                     assert!(window.find("mention-picker").visible());
                     for (prefix, size) in [
                         ("chat-mention", 14.0),
