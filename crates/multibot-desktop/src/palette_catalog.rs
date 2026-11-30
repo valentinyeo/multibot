@@ -552,7 +552,7 @@ impl MultibotView {
                 destructive: false,
                 aliases: vec!["group".into(), "ungroup".into(), "new group".into()],
                 tab_context: true,
-                global: true,
+                global: move_session_target.is_some(),
             },
             // Look and settings
             PaletteCommandSpec {

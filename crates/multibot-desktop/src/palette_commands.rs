@@ -402,6 +402,54 @@ impl MultibotView {
                 cx.notify();
                 return;
             }
+            PaletteMode::AssignSessionGroup { session_key } => {
+                if let PaletteRow::Command { id, .. } = row {
+                    if id == "pal-group-create" {
+                        self.open_workspace_management_palette(
+                            PaletteMode::CreateSessionGroup { session_key },
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    let group_id = id.strip_prefix("pal-group-target:");
+                    if (group_id.is_some() || id == "pal-group-remove")
+                        && self
+                            .sidebar_state
+                            .workspace_store
+                            .assign_session_group(&session_key, group_id)
+                    {
+                        self.cleanup_unmounted_surface_state();
+                        self.persist_workspace_store_if_enabled();
+                        self.sync_workspace_to_shared(cx);
+                        self.close_palette();
+                        cx.notify();
+                        return;
+                    }
+                }
+                self.palette_state.mode = PaletteMode::AssignSessionGroup { session_key };
+                cx.notify();
+                return;
+            }
+            PaletteMode::CreateSessionGroup { session_key } => {
+                let name = self.inputs.palette_input.read(cx).value().trim().to_string();
+                if !name.is_empty()
+                    && matches!(&row, PaletteRow::Command { id, .. } if id == "pal-group-create-confirm")
+                {
+                    let store = &mut self.sidebar_state.workspace_store;
+                    let workspace_id = store.effective_workspace_id(&session_key);
+                    let group = store.create_group(&workspace_id, &name, None);
+                    store.assign_session_group(&session_key, Some(&group.id));
+                    self.cleanup_unmounted_surface_state();
+                    self.persist_workspace_store_if_enabled();
+                    self.sync_workspace_to_shared(cx);
+                    self.close_palette();
+                } else {
+                    self.palette_state.mode = PaletteMode::CreateSessionGroup { session_key };
+                }
+                cx.notify();
+                return;
+            }
             PaletteMode::RenameWorkspacePicker => {
                 let target = match &row {
                     PaletteRow::Command { id, .. } => id.strip_prefix("pal-rename-ws-pick:"),
@@ -1088,22 +1136,16 @@ impl MultibotView {
                         }
                     }
                     "pal-cmd-group-assign" => {
-                        if let Some(ref key) = target_key {
-                            let ws_id = if self.sidebar_state.active_workspace_id
-                                == multibot_core::workspaces::ALL_WORKSPACES_ID
-                            {
-                                self.sidebar_state
-                                    .workspace_store
-                                    .effective_workspace_id(key)
-                            } else {
-                                self.sidebar_state.active_workspace_id.clone()
-                            };
-                            self.sidebar_state
-                                .workspace_store
-                                .toggle_group_for_session(key, &ws_id, None, "Group");
-                            self.cleanup_unmounted_surface_state();
-                            self.persist_workspace_store_if_enabled();
+                        if let Some(session_key) =
+                            explicit_tab_target.or(favicon_session).or(target_key)
+                        {
+                            self.open_workspace_management_palette(
+                                PaletteMode::AssignSessionGroup { session_key },
+                                window,
+                                cx,
+                            );
                         }
+                        return;
                     }
                     "pal-cmd-window" => {
                         self.open_extra_window(cx);

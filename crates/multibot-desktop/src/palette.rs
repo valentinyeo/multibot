@@ -106,6 +106,12 @@ pub(crate) enum PaletteMode {
     MoveSessionToWorkspace {
         session_key: String,
     },
+    AssignSessionGroup {
+        session_key: String,
+    },
+    CreateSessionGroup {
+        session_key: String,
+    },
     RenameWorkspacePicker,
     RenameWorkspace {
         workspace_id: String,
@@ -307,6 +313,8 @@ impl MultibotView {
             PaletteMode::PickWorkspaceForDelete => "Choose workspace to delete…",
             PaletteMode::ConfirmDeleteWorkspace { .. } => "Confirm the delete, or Esc to cancel…",
             PaletteMode::ReorderWorkspaces => "Filter workspaces or move them…",
+            PaletteMode::AssignSessionGroup { .. } => "Choose a session group…",
+            PaletteMode::CreateSessionGroup { .. } => "New group name…",
             _ => unreachable!(),
         };
         self.palette_state.reset();
@@ -805,6 +813,78 @@ impl MultibotView {
                     })
                     .collect();
             }
+            PaletteMode::AssignSessionGroup { session_key } => {
+                let store = &self.sidebar_state.workspace_store;
+                let workspace_id = store.effective_workspace_id(session_key);
+                let current_group = store
+                    .session_meta
+                    .get(session_key)
+                    .and_then(|meta| meta.group_id.as_deref());
+                let query = query.trim().to_lowercase();
+                let mut groups: Vec<_> = store
+                    .groups
+                    .iter()
+                    .filter(|group| group.workspace_id == workspace_id)
+                    .collect();
+                groups.sort_by_key(|group| group.position);
+                let mut rows: Vec<_> = groups
+                    .into_iter()
+                    .filter(|group| group.name.to_lowercase().contains(&query))
+                    .map(|group| PaletteRow::Command {
+                        id: format!("pal-group-target:{}", group.id),
+                        label: group.name.clone(),
+                        chord: if current_group == Some(group.id.as_str()) {
+                            "✓".into()
+                        } else {
+                            String::new()
+                        },
+                        category: PaletteCategory::SidebarAndTabs,
+                        destructive: false,
+                        match_rank: 0,
+                        frecency: 0,
+                    })
+                    .collect();
+                for (id, label) in [
+                    ("pal-group-create", "Create new group..."),
+                    ("pal-group-remove", "Remove from group"),
+                ] {
+                    if (id != "pal-group-remove" || current_group.is_some())
+                        && label.to_lowercase().contains(&query)
+                    {
+                        rows.push(PaletteRow::Command {
+                            id: id.into(),
+                            label: label.into(),
+                            chord: String::new(),
+                            category: PaletteCategory::SidebarAndTabs,
+                            destructive: false,
+                            match_rank: 0,
+                            frecency: 0,
+                        });
+                    }
+                }
+                return rows;
+            }
+            PaletteMode::CreateSessionGroup { .. } => {
+                let name = query.trim();
+                return vec![PaletteRow::Command {
+                    id: if name.is_empty() {
+                        "pal-group-name-hint"
+                    } else {
+                        "pal-group-create-confirm"
+                    }
+                    .into(),
+                    label: if name.is_empty() {
+                        "Type a group name…".into()
+                    } else {
+                        format!("Create group “{name}”")
+                    },
+                    chord: String::new(),
+                    category: PaletteCategory::SidebarAndTabs,
+                    destructive: false,
+                    match_rank: 0,
+                    frecency: 0,
+                }];
+            }
             PaletteMode::RenameWorkspacePicker => {
                 let query = query.trim().to_lowercase();
                 return self
@@ -1134,6 +1214,9 @@ impl MultibotView {
                 PaletteMode::Global => return false,
                 PaletteMode::ShellKillConfirm { .. } => PaletteMode::ServerShells,
                 PaletteMode::ManageWorkspaceFolders { .. } => PaletteMode::PickWorkspaceForFolders,
+                PaletteMode::CreateSessionGroup { session_key } => PaletteMode::AssignSessionGroup {
+                    session_key: session_key.clone(),
+                },
                 PaletteMode::PickWorkspaceForFavicon { .. }
                 | PaletteMode::PickWorkspaceForFolders
                 | PaletteMode::Workspaces
@@ -1144,6 +1227,7 @@ impl MultibotView {
                 | PaletteMode::ServerShells
                 | PaletteMode::DissolveWorkspace { .. }
                 | PaletteMode::MoveSessionToWorkspace { .. }
+                | PaletteMode::AssignSessionGroup { .. }
                 | PaletteMode::RenameWorkspacePicker
                 | PaletteMode::RenameWorkspace { .. }
                 | PaletteMode::PickWorkspaceForArchive
@@ -1154,7 +1238,10 @@ impl MultibotView {
                 | PaletteMode::DirectoryPicker(_)
                 | PaletteMode::Reminder { .. } => PaletteMode::Global,
             };
-            if matches!(next, PaletteMode::PickWorkspaceForFolders) {
+            if matches!(
+                next,
+                PaletteMode::PickWorkspaceForFolders | PaletteMode::AssignSessionGroup { .. }
+            ) {
                 self.open_workspace_management_palette(next, window, cx);
                 return true;
             }
@@ -1653,6 +1740,31 @@ impl MultibotView {
                     .unwrap_or_else(|| session_key.to_string());
                 (
                     format!("Move {title} to workspace"),
+                    "Up/Down · Enter · Backspace",
+                )
+            }
+            PaletteMode::AssignSessionGroup { session_key }
+            | PaletteMode::CreateSessionGroup { session_key } => {
+                let workspace_id = self
+                    .sidebar_state
+                    .workspace_store
+                    .effective_workspace_id(session_key);
+                let workspace_name = self
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(&workspace_id)
+                    .map(|ws| ws.name.as_str())
+                    .unwrap_or("workspace");
+                let action = if matches!(
+                    self.palette_state.mode,
+                    PaletteMode::CreateSessionGroup { .. }
+                ) {
+                    "Create group"
+                } else {
+                    "Session group"
+                };
+                (
+                    format!("{action}: {workspace_name}"),
                     "Up/Down · Enter · Backspace",
                 )
             }

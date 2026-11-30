@@ -2140,6 +2140,33 @@ impl WorkspaceStore {
         });
     }
 
+    /// Assigns a normal workspace group without toggling existing membership.
+    pub fn assign_session_group(&mut self, session_key: &str, group_id: Option<&str>) -> bool {
+        let workspace_id = self.effective_workspace_id(session_key);
+        if let Some(group_id) = group_id
+            && !self
+                .groups
+                .iter()
+                .any(|g| g.id == group_id && g.workspace_id == workspace_id)
+        {
+            return false;
+        }
+        let meta = self.session_meta.entry(session_key.to_string()).or_default();
+        let previous_group = meta.group_id.clone();
+        meta.group_id = group_id.map(str::to_string);
+        meta.pinned = false;
+        meta.pin_overridden = true;
+        meta.manual_order = None;
+        // Only prune the group being left; unrelated empty groups remain available.
+        if previous_group.as_deref() != group_id {
+            self.groups.retain(|g| {
+                Some(&g.id) != previous_group.as_ref()
+                    || self.session_meta.values().any(|m| m.group_id.as_ref() == Some(&g.id))
+            });
+        }
+        true
+    }
+
     /// Toggles group membership for `session_key` inside `workspace_id`.
     /// If already grouped in this scope, ungroups and prunes empty groups;
     /// otherwise assigns to `preferred_group_id` (if valid in this scope) or creates a new group.

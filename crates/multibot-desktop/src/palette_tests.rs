@@ -2298,6 +2298,212 @@ fn palette_favicon_tab_context_targets_clicked_session_and_its_workspace(cx: &mu
 }
 
 #[gpui_kit::test]
+fn ctrl_k_group_picker_scopes_to_target_workspace_not_active_filter(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::{ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID};
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![
+                SessionSummary { id: "target".into(), agent: AgentKind::Claude, ..Default::default() },
+                SessionSummary { id: "selected".into(), agent: AgentKind::Claude, ..Default::default() },
+            ];
+            v.selection.selected_session = Some(v.connection.sessions[1].clone());
+            let target = v.session_key_for(&v.connection.sessions[0]);
+            let selected = v.session_key_for(&v.connection.sessions[1]);
+            let store = &mut v.sidebar_state.workspace_store;
+            let workspace = store.create_workspace("Target workspace", None).unwrap();
+            let other = store.create_workspace("Other workspace", None).unwrap();
+            store.assign_session_workspace(&target, &workspace.id);
+            store.assign_session_workspace(&selected, &other.id);
+            let current = store.create_group(&workspace.id, "Current group", None);
+            store.assign_session_group(&target, Some(&current.id));
+            let available = store.create_group(&workspace.id, "Available group", None);
+            let foreign = store.create_group(&other.id, "Foreign group", None);
+            store.create_group(STARRED_WORKSPACE_ID, "Starred group", None);
+
+            for active in [other.id.as_str(), ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID] {
+                v.sidebar_state.active_workspace_id = active.to_string();
+                v.open_palette_tab_context(target.clone(), window, cx);
+                let action = v.build_palette_rows("group", 100).into_iter().find(|row| {
+                    matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-group-assign")
+                }).unwrap();
+                v.execute_palette_row(action, 100, Some(window), cx);
+                assert_eq!(v.palette_state.mode, PaletteMode::AssignSessionGroup { session_key: target.clone() });
+                let rows = v.build_palette_rows("", 100);
+                let labels: Vec<_> = rows.iter().filter_map(|row| match row {
+                    PaletteRow::Command { label, .. } => Some(label.as_str()),
+                    _ => None,
+                }).collect();
+                assert_eq!(labels, vec!["Current group", "Available group", "Create new group...", "Remove from group"]);
+                assert!(rows.iter().any(|row| matches!(row,
+                    PaletteRow::Command { id, chord, .. } if id == &format!("pal-group-target:{}", current.id) && chord == "✓"
+                )));
+                assert!(v.build_palette_rows("available", 100).iter().any(|row| matches!(row,
+                    PaletteRow::Command { id, .. } if id == &format!("pal-group-target:{}", available.id)
+                )));
+                // A stale or forged row from another workspace must also be rejected on execution.
+                let mut invalid = rows[0].clone();
+                if let PaletteRow::Command { id, .. } = &mut invalid {
+                    *id = format!("pal-group-target:{}", foreign.id);
+                }
+                v.execute_palette_row(invalid, 100, Some(window), cx);
+                assert_eq!(v.sidebar_state.workspace_store.session_meta[&target].group_id.as_deref(), Some(current.id.as_str()));
+                assert!(v.sidebar_state.workspace_store.session_meta[&selected].group_id.is_none());
+                assert_eq!(v.active_modal, ActiveModal::Palette);
+            }
+        });
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_k_group_picker_moves_between_groups_and_preserves_sync_clocks(cx: &mut TestAppContext) {
+    use multibot_core::sync_store::export_sidebar_state;
+    use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![SessionSummary {
+                id: "move-group".into(), agent: AgentKind::Claude, ..Default::default()
+            }];
+            v.selection.selected_session = Some(v.connection.sessions[0].clone());
+            let key = v.session_key_for(&v.connection.sessions[0]);
+            let store = &mut v.sidebar_state.workspace_store;
+            let first = store.create_group(DEFAULT_WORKSPACE_ID, "First", None);
+            let second = store.create_group(DEFAULT_WORKSPACE_ID, "Second", None);
+            store.assign_session_group(&key, Some(&first.id));
+            store.assign_session_group("other-member", Some(&first.id));
+            store.toggle_pin(&key, false);
+            let favicon_dir = std::env::temp_dir();
+            let baseline = export_sidebar_state(store, &[], &favicon_dir, &Default::default(), 100);
+
+            v.open_palette(window, cx);
+            let action = v.build_palette_rows("group", 150).into_iter().find(|row| {
+                matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-group-assign")
+            }).unwrap();
+            v.execute_palette_row(action, 150, Some(window), cx);
+            let row = v.build_palette_rows("Second", 150).into_iter().find(|row| {
+                matches!(row, PaletteRow::Command { id, .. } if id == &format!("pal-group-target:{}", second.id))
+            }).unwrap();
+            v.execute_palette_row(row.clone(), 150, Some(window), cx);
+            assert_eq!(v.active_modal, ActiveModal::None);
+            let store = &v.sidebar_state.workspace_store;
+            assert_eq!(store.session_meta[&key].group_id.as_deref(), Some(second.id.as_str()));
+            assert!(!store.session_meta[&key].pinned);
+            let layout = store.compute_sidebar_layout(DEFAULT_WORKSPACE_ID, &v.session_inputs(), false, 150);
+            assert!(layout.groups.iter().any(|group| group.group.id == second.id && group.items.iter().any(|item| item.session_key == key)));
+            let changed = export_sidebar_state(store, &[], &favicon_dir, &baseline, 150);
+            assert_eq!(changed.groups, baseline.groups);
+            assert_eq!(changed.workspaces, baseline.workspaces);
+            assert_eq!(changed.session_meta["other-member"], baseline.session_meta["other-member"]);
+            assert_eq!(changed.session_meta[&key].updated_at_ms, 150);
+
+            // Selecting the current group again is idempotent, not an ungroup toggle.
+            v.open_workspace_management_palette(PaletteMode::AssignSessionGroup { session_key: key.clone() }, Some(window), cx);
+            v.execute_palette_row(row, 200, Some(window), cx);
+            assert_eq!(v.sidebar_state.workspace_store.session_meta[&key].group_id.as_deref(), Some(second.id.as_str()));
+            assert_eq!(export_sidebar_state(&v.sidebar_state.workspace_store, &[], &favicon_dir, &changed, 200), changed);
+        });
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_k_group_picker_creates_named_group_and_rejects_blank(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (key, workspace_id) = view.update(cx, |v, cx| {
+            v.connection.sessions = vec![SessionSummary {
+                id: "new-group".into(), agent: AgentKind::Claude, ..Default::default()
+            }];
+            v.selection.selected_session = Some(v.connection.sessions[0].clone());
+            let key = v.session_key_for(&v.connection.sessions[0]);
+            let ws = v.sidebar_state.workspace_store.create_workspace("Project", None).unwrap();
+            v.sidebar_state.workspace_store.assign_session_workspace(&key, &ws.id);
+            v.open_palette(window, cx);
+            let action = v.build_palette_rows("group", 100).into_iter().find(|row| {
+                matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-group-assign")
+            }).unwrap();
+            v.execute_palette_row(action, 100, Some(window), cx);
+            let row = v.build_palette_rows("", 100).into_iter().find(|row| {
+                matches!(row, PaletteRow::Command { id, .. } if id == "pal-group-create")
+            }).unwrap();
+            v.execute_palette_row(row, 100, Some(window), cx);
+            (key, ws.id)
+        });
+        window.render_frame(cx);
+        window.input("   ", cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::CreateSessionGroup { session_key: key.clone() });
+        assert!(view.read(cx).sidebar_state.workspace_store.groups.is_empty());
+        assert!(view.read(cx).sidebar_state.workspace_store.session_meta[&key].group_id.is_none());
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.press("backspace", cx);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::AssignSessionGroup { session_key: key.clone() });
+        view.update(cx, |v, cx| {
+            let row = v.build_palette_rows("", 100).into_iter().find(|row| {
+                matches!(row, PaletteRow::Command { id, .. } if id == "pal-group-create")
+            }).unwrap();
+            v.execute_palette_row(row, 100, Some(window), cx);
+        });
+        window.input("  Backend  ", cx);
+        window.press("enter", cx);
+        let v = view.read(cx);
+        assert_eq!(v.active_modal, ActiveModal::None);
+        let store = &v.sidebar_state.workspace_store;
+        assert_eq!(store.groups.len(), 1);
+        assert_eq!(store.groups[0].name, "Backend");
+        assert_eq!(store.groups[0].workspace_id, workspace_id);
+        assert_eq!(store.session_meta[&key].group_id.as_deref(), Some(store.groups[0].id.as_str()));
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_k_group_picker_removes_session_to_recents_and_syncs_other_windows(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
+    use crate::state::SharedAppStore;
+    cx.update(|cx| SharedAppStore::init(cx, multibot_core::MultibotSettings::default()));
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![SessionSummary {
+                id: "remove-group".into(), agent: AgentKind::Claude, ..Default::default()
+            }];
+            v.selection.selected_session = Some(v.connection.sessions[0].clone());
+            let key = v.session_key_for(&v.connection.sessions[0]);
+            let store = &mut v.sidebar_state.workspace_store;
+            let group = store.create_group(DEFAULT_WORKSPACE_ID, "Team", None);
+            store.assign_session_group(&key, Some(&group.id));
+            store.toggle_pin(&key, false);
+            v.open_palette(window, cx);
+            let action = v.build_palette_rows("group", 100).into_iter().find(|row| {
+                matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-group-assign")
+            }).unwrap();
+            v.execute_palette_row(action, 100, Some(window), cx);
+            let row = v.build_palette_rows("", 100).into_iter().find(|row| {
+                matches!(row, PaletteRow::Command { id, .. } if id == "pal-group-remove")
+            }).unwrap();
+            v.execute_palette_row(row, 100, Some(window), cx);
+            let store = &v.sidebar_state.workspace_store;
+            assert_eq!(v.active_modal, ActiveModal::None);
+            assert!(store.session_meta[&key].group_id.is_none());
+            assert!(store.groups.iter().all(|g| g.id != group.id));
+            let layout = store.compute_sidebar_layout(DEFAULT_WORKSPACE_ID, &v.session_inputs(), false, 100);
+            assert!(layout.recents.iter().any(|row| row.session_key == key));
+            assert!(layout.pinned_tiles.is_empty());
+            assert_eq!(&cx.global::<SharedAppStore>().workspace_store, store);
+            v.open_palette(window, cx);
+            let action = v.build_palette_rows("group", 100).into_iter().find(|row| {
+                matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-group-assign")
+            }).unwrap();
+            v.execute_palette_row(action, 100, Some(window), cx);
+            let rows = v.build_palette_rows("", 100);
+            assert!(!rows.iter().any(|row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-group-remove")));
+            assert!(rows.iter().any(|row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-group-create")));
+        });
+    }).unwrap();
+}
+
+#[gpui_kit::test]
 fn ctrl_k_moves_selected_session_to_workspace_directly_and_via_picker(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {
