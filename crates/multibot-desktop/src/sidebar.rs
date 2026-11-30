@@ -847,7 +847,7 @@ impl MultibotView {
                     .test_support()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev, window, cx| {
+                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, window, cx| {
                             if ev.click_count == 2 && this.sidebar_state.group_rename.is_none() {
                                 this.start_group_rename(group_id.clone(), window, cx);
                                 cx.stop_propagation();
