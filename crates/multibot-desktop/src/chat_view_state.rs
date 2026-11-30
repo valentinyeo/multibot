@@ -23,6 +23,15 @@ pub(crate) struct FailedSend {
     pub message_id: String,
     pub text: String,
     pub reason: String,
+    /// Set when a newer turn reached the agent while this send never did.
+    pub skipped: Option<SkippedSend>,
+}
+
+/// Where a skipped send stays shown: just above the newer user message that overtook it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SkippedSend {
+    pub session_key: String,
+    pub before_message_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

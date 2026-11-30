@@ -151,6 +151,8 @@ impl MultibotView {
     ) -> Vec<ChatMessage> {
         self.observe_turn_snapshot(session_key, &server_msgs);
         let mut out = server_msgs;
+        let mut unconfirmed = Vec::new();
+        let mut newly_skipped = Vec::new();
         if let Some(pending) = self.history.pending_sent_messages.get_mut(session_key) {
             let users: Vec<_> = out.iter().filter(|m| m.role == MessageRole::User).collect();
             let mut consumed_user_ids = HashSet::new();
@@ -168,11 +170,44 @@ impl MultibotView {
                     true
                 }
             });
-            out.extend(pending.iter().map(|p| p.message.clone()));
+            pending.retain(|sent| {
+                match overtaking_user_message(&out, sent, &consumed_user_ids) {
+                    Some(before_message_id) => {
+                        newly_skipped.push((sent.message.clone(), before_message_id));
+                        false
+                    }
+                    None => true,
+                }
+            });
+            unconfirmed.extend(pending.iter().map(|p| p.message.clone()));
             if pending.is_empty() {
                 self.history.pending_sent_messages.remove(session_key);
             }
         }
+        for (message, before_message_id) in newly_skipped {
+            if self
+                .chat_state
+                .awaiting_reply_sessions
+                .get(session_key)
+                .is_some_and(|turn| turn.message_id == message.id)
+            {
+                self.chat_state.awaiting_reply_sessions.remove(session_key);
+            }
+            self.chat_state.failed_sends.insert(
+                message.id.clone(),
+                FailedSend {
+                    message_id: message.id,
+                    text: message.text,
+                    reason: SKIPPED_SEND_REASON.into(),
+                    skipped: Some(crate::chat_view::SkippedSend {
+                        session_key: session_key.into(),
+                        before_message_id,
+                    }),
+                },
+            );
+        }
+        self.place_skipped_sends(session_key, &mut out);
+        out.extend(unconfirmed);
         if self
             .selection
             .selected_session
@@ -189,6 +224,62 @@ impl MultibotView {
             }
         }
         out
+    }
+
+    /// Puts each skipped send of `session_key` just above the newer user message that
+    /// overtook it, so it never shows below a turn it never reached. A skipped send whose
+    /// echo landed after all (an interrupt can legitimately reorder a queue) is cleared.
+    fn place_skipped_sends(&mut self, session_key: &str, out: &mut Vec<ChatMessage>) {
+        let mut skipped: Vec<_> = self
+            .chat_state
+            .failed_sends
+            .values()
+            .filter_map(|failed| {
+                let anchor = failed
+                    .skipped
+                    .as_ref()
+                    .filter(|s| s.session_key == session_key)?;
+                Some((
+                    failed.message_id.clone(),
+                    failed.text.clone(),
+                    anchor.before_message_id.clone(),
+                ))
+            })
+            .collect();
+        skipped.sort_by(|a, b| local_send_order(&a.0).cmp(&local_send_order(&b.0)));
+        let mut front = 0;
+        for (id, text, before) in skipped {
+            let at = match out.iter().position(|m| m.id == before) {
+                Some(anchor) => {
+                    let echoed_late = out[anchor..].iter().any(|m| {
+                        m.role == MessageRole::User
+                            && !self.chat_state.failed_sends.contains_key(&m.id)
+                            && m.text.trim() == text.trim()
+                    });
+                    if echoed_late {
+                        self.chat_state.failed_sends.remove(&id);
+                        continue;
+                    }
+                    anchor
+                }
+                // The overtaking turn is outside the loaded window, so everything shown is
+                // newer: keep the skipped send above it.
+                None => {
+                    let at = front;
+                    front += 1;
+                    at
+                }
+            };
+            out.insert(
+                at,
+                ChatMessage {
+                    id,
+                    role: MessageRole::User,
+                    text,
+                    ..Default::default()
+                },
+            );
+        }
     }
 
     pub(super) fn apply_history_event(
@@ -823,4 +914,51 @@ impl MultibotView {
         cx.notify();
         ok
     }
+}
+
+const SKIPPED_SEND_REASON: &str =
+    "Not delivered (skipped before a newer reply) — click Retry to resend";
+
+/// The newer confirmed user message that proves `sent` never reached the agent, if any.
+///
+/// `sent` matched no echo. A newer user message a later pending send already consumed is
+/// proof on its own. One no pending send claims only counts when it sits after a message
+/// known at send time that is still loaded, and the agent already answered it. That keeps a
+/// re-read transcript with new ids, or a history not loaded at send time, from flagging it.
+fn overtaking_user_message(
+    messages: &[ChatMessage],
+    sent: &PendingSentMessage,
+    consumed_user_ids: &HashSet<String>,
+) -> Option<String> {
+    let newer =
+        |m: &ChatMessage| m.role == MessageRole::User && !sent.baseline_user_ids.contains(&m.id);
+    if let Some(consumed) = messages
+        .iter()
+        .find(|m| newer(*m) && consumed_user_ids.contains(&m.id))
+    {
+        return Some(consumed.id.clone());
+    }
+    let after_known = messages
+        .iter()
+        .rposition(|m| sent.baseline_user_ids.contains(&m.id))?
+        + 1;
+    let (index, user) = messages
+        .iter()
+        .enumerate()
+        .skip(after_known)
+        .find(|(_, m)| newer(*m))?;
+    messages[index + 1..]
+        .iter()
+        .any(|m| m.role == MessageRole::Assistant)
+        .then(|| user.id.clone())
+}
+
+/// Send order of a local message id (`local-msg-<n>`), so skipped sends keep their order.
+fn local_send_order(id: &str) -> (u64, &str) {
+    let n = id
+        .rsplit('-')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(u64::MAX);
+    (n, id)
 }

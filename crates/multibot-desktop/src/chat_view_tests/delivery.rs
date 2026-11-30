@@ -464,3 +464,290 @@ fn delivery_escape_before_working_releases_dispatch_for_next_send(cx: &mut TestA
         });
     }).unwrap();
 }
+
+fn delivery_user(id: &str, text: &str) -> ChatMessage {
+    ChatMessage {
+        id: id.into(),
+        role: MessageRole::User,
+        text: text.into(),
+        ..Default::default()
+    }
+}
+
+fn delivery_reply(id: &str, text: &str) -> ChatMessage {
+    ChatMessage {
+        id: id.into(),
+        role: MessageRole::Assistant,
+        text: text.into(),
+        ..Default::default()
+    }
+}
+
+fn delivery_history(session_id: &str, messages: Vec<ChatMessage>) -> multibot_proto::ServerEvent {
+    multibot_proto::ServerEvent::History {
+        session_id: session_id.into(),
+        messages,
+        oldest_offset: None,
+        latest_offset: None,
+        has_more: false,
+        file_size: None,
+        file_mtime_ms: None,
+        probe_sha256: None,
+        todos: vec![],
+    }
+}
+
+fn message_ids(v: &MultibotView) -> Vec<&str> {
+    v.history.messages.iter().map(|m| m.id.as_str()).collect()
+}
+
+/// Two sends lost in a daemon restart must not drop below the newer turn that did reach the
+/// agent. They stay where they were sent, flagged for Retry.
+#[gpui_kit::test]
+fn skipped_sends_stay_above_newer_local_turn_and_offer_retry(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "skipped-local".into(),
+                agent: AgentKind::Antigravity,
+                ..Default::default()
+            };
+            v.selection.selected_session = Some(session.clone());
+            let host = v.active_session_host().to_string();
+            let key = v.session_key_for(&session);
+            let earlier = vec![delivery_user("u0", "start"), delivery_reply("r0", "ok")];
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, earlier.clone()),
+                false,
+                cx,
+            );
+            v.record_pending_sent_message(&host, &session, "local-msg-1".into(), "A".into());
+            v.record_pending_sent_message(&host, &session, "local-msg-2".into(), "B".into());
+            v.record_pending_sent_message(
+                &host,
+                &session,
+                "local-msg-3".into(),
+                "you are unresponsive!".into(),
+            );
+            let mut transcript = earlier;
+            transcript.push(delivery_user("u3", "you are unresponsive!"));
+            transcript.push(delivery_reply("r3", "Sorry, here now."));
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript),
+                false,
+                cx,
+            );
+            assert!(!v.history.pending_sent_messages.contains_key(&key));
+            assert_eq!(
+                message_ids(v),
+                ["u0", "r0", "local-msg-1", "local-msg-2", "u3", "r3"]
+            );
+            for id in ["local-msg-1", "local-msg-2"] {
+                let failed = &v.chat_state.failed_sends[id];
+                assert!(failed.reason.starts_with("Not delivered"));
+                assert_eq!(
+                    failed.skipped.as_ref().unwrap().before_message_id,
+                    "u3"
+                );
+            }
+            assert!(!v.chat_state.failed_sends.contains_key("local-msg-3"));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("retry-send-2").visible());
+        assert!(window.find("retry-send-3").visible());
+        let texts = gpui_kit::base::test_support::texts(window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.text() == "Not delivered · click to retry")
+        );
+        view.update(cx, |v, cx| {
+            // A refresh keeps them anchored instead of appending them after the reply.
+            let session = v.selection.selected_session.clone().unwrap();
+            let host = v.active_session_host().to_string();
+            let mut transcript = vec![delivery_user("u0", "start"), delivery_reply("r0", "ok")];
+            transcript.push(delivery_user("u3", "you are unresponsive!"));
+            transcript.push(delivery_reply("r3", "Sorry, here now."));
+            transcript.push(delivery_reply("r4", "Anything else?"));
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript),
+                false,
+                cx,
+            );
+            assert_eq!(
+                message_ids(v),
+                ["u0", "r0", "local-msg-1", "local-msg-2", "u3", "r3", "r4"]
+            );
+        });
+    })
+    .unwrap();
+}
+
+/// The newer turn can come from another device. Once the agent answered it, the older
+/// unechoed sends are flagged and stay in order above it.
+#[gpui_kit::test]
+fn skipped_sends_stay_above_answered_turn_from_another_client(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "skipped-remote".into(),
+                agent: AgentKind::Antigravity,
+                ..Default::default()
+            };
+            v.selection.selected_session = Some(session.clone());
+            let host = v.active_session_host().to_string();
+            let key = v.session_key_for(&session);
+            let earlier = vec![delivery_user("u0", "start"), delivery_reply("r0", "ok")];
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, earlier.clone()),
+                false,
+                cx,
+            );
+            v.record_pending_sent_message(&host, &session, "local-msg-1".into(), "A".into());
+            v.record_pending_sent_message(&host, &session, "local-msg-2".into(), "B".into());
+
+            // A newer user turn with no answer yet is not proof: keep both pending.
+            let mut transcript = earlier;
+            transcript.push(delivery_user("c", "from my phone"));
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript.clone()),
+                false,
+                cx,
+            );
+            assert_eq!(v.history.pending_sent_messages[&key].len(), 2);
+            assert!(v.chat_state.failed_sends.is_empty());
+            assert_eq!(
+                message_ids(v),
+                ["u0", "r0", "c", "local-msg-1", "local-msg-2"]
+            );
+
+            transcript.push(delivery_reply("rc", "Answer to the phone"));
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript),
+                false,
+                cx,
+            );
+            assert!(!v.history.pending_sent_messages.contains_key(&key));
+            assert_eq!(
+                message_ids(v),
+                ["u0", "r0", "local-msg-1", "local-msg-2", "c", "rc"]
+            );
+            assert!(
+                ["local-msg-1", "local-msg-2"]
+                    .iter()
+                    .all(|id| v.chat_state.failed_sends[*id].skipped.is_some())
+            );
+        });
+    })
+    .unwrap();
+}
+
+/// In-order delivery never flags anything, including a second send still in flight while the
+/// first one is already echoed and answered.
+#[gpui_kit::test]
+fn in_order_delivery_has_no_false_skipped_sends(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "in-order".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            v.selection.selected_session = Some(session.clone());
+            let host = v.active_session_host().to_string();
+            let key = v.session_key_for(&session);
+            let mut transcript = vec![delivery_user("u0", "start"), delivery_reply("r0", "ok")];
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript.clone()),
+                false,
+                cx,
+            );
+            v.record_pending_sent_message(&host, &session, "local-msg-1".into(), "A".into());
+            v.record_pending_sent_message(&host, &session, "local-msg-2".into(), "B".into());
+            transcript.push(delivery_user("ua", "A"));
+            transcript.push(delivery_reply("ra", "Answer A"));
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript.clone()),
+                false,
+                cx,
+            );
+            assert!(v.chat_state.failed_sends.is_empty());
+            assert_eq!(v.history.pending_sent_messages[&key].len(), 1);
+            assert_eq!(message_ids(v), ["u0", "r0", "ua", "ra", "local-msg-2"]);
+
+            transcript.push(delivery_user("ub", "B"));
+            transcript.push(delivery_reply("rb", "Answer B"));
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript),
+                false,
+                cx,
+            );
+            assert!(v.chat_state.failed_sends.is_empty());
+            assert!(!v.history.pending_sent_messages.contains_key(&key));
+            assert_eq!(message_ids(v), ["u0", "r0", "ua", "ra", "ub", "rb"]);
+        });
+    })
+    .unwrap();
+}
+
+/// An interrupt can let a newer prompt overtake a queued one on purpose. When the older one
+/// is echoed after all, its Retry flag clears on its own so it is never sent twice.
+#[gpui_kit::test]
+fn skipped_send_clears_when_its_echo_lands_late(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "late-echo".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            v.selection.selected_session = Some(session.clone());
+            let host = v.active_session_host().to_string();
+            let mut transcript = vec![delivery_user("u0", "start"), delivery_reply("r0", "ok")];
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript.clone()),
+                false,
+                cx,
+            );
+            v.record_pending_sent_message(&host, &session, "local-msg-1".into(), "A".into());
+            v.record_pending_sent_message(&host, &session, "local-msg-2".into(), "B".into());
+            transcript.push(delivery_user("ub", "B"));
+            transcript.push(delivery_reply("rb", "Answer B"));
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript.clone()),
+                false,
+                cx,
+            );
+            assert!(v.chat_state.failed_sends.contains_key("local-msg-1"));
+            assert_eq!(message_ids(v), ["u0", "r0", "local-msg-1", "ub", "rb"]);
+
+            transcript.push(delivery_user("ua", "A"));
+            transcript.push(delivery_reply("ra", "Answer A"));
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript),
+                false,
+                cx,
+            );
+            assert!(v.chat_state.failed_sends.is_empty());
+            assert_eq!(message_ids(v), ["u0", "r0", "ub", "rb", "ua", "ra"]);
+        });
+    })
+    .unwrap();
+}

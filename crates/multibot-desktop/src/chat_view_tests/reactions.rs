@@ -890,6 +890,7 @@ fn message_context_menu_reactions_copy_reply_quote_and_outside_dismiss(cx: &mut 
                     message_id: "waiting-message".into(),
                     text: "Waiting prompt".into(),
                     reason: "Offline".into(),
+                    skipped: None,
                 },
             );
             cx.notify();

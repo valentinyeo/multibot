@@ -118,6 +118,9 @@ struct ProcessState {
     permissions: HashMap<(String, String), PendingPermission>,
     active: HashMap<String, ActiveSlot>,
     queues: HashMap<String, VecDeque<QueuedPrompt>>,
+    /// The queued prompt a drain popped and is dispatching right now. It stays on disk, ahead
+    /// of `queues`, until the dispatch is confirmed or reported failed.
+    dispatching: HashMap<String, QueuedPrompt>,
 }
 
 pub struct ProcessManager {
@@ -143,6 +146,7 @@ impl ProcessManager {
                 permissions: HashMap::new(),
                 active: HashMap::new(),
                 queues,
+                dispatching: HashMap::new(),
             })),
             seq: AtomicU64::new(1),
             #[cfg(test)]
@@ -208,8 +212,8 @@ impl ProcessManager {
 
     /// Dispatches prompts that survived in `~/.multibot/queues/` across a restart.
     ///
-    /// Called once when the daemon starts serving. A prompt is removed from disk before it is
-    /// dispatched, so a crash mid-dispatch never sends the same message twice.
+    /// Called once when the daemon starts serving. A prompt leaves disk only once its dispatch
+    /// succeeded or was reported failed, so a crash mid-dispatch never loses it.
     pub fn resume_persisted_queues(self: &Arc<Self>) {
         let pending: Vec<String> = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -225,8 +229,16 @@ impl ProcessManager {
         }
     }
 
-    fn persist_queue(&self, session_id: &str, queue: &VecDeque<QueuedPrompt>) {
-        if let Err(err) = queue_store::save(&self.home, session_id, queue) {
+    /// Writes the in-flight prompt, then everything still waiting, for `session_id`.
+    fn persist_queue(&self, state: &ProcessState, session_id: &str) {
+        let prompts: VecDeque<QueuedPrompt> = state
+            .dispatching
+            .get(session_id)
+            .into_iter()
+            .chain(state.queues.get(session_id).into_iter().flatten())
+            .cloned()
+            .collect();
+        if let Err(err) = queue_store::save(&self.home, session_id, &prompts) {
             eprintln!("failed to persist prompt queue for {session_id}: {err:#}");
         }
     }
@@ -396,14 +408,24 @@ impl ProcessManager {
         validate_options(agent, options)?;
         let prepared = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            match self.prepare_dispatch(&mut state, session_id, agent, options) {
+            let interrupted = state
+                .active
+                .get(session_id)
+                .and_then(ActiveSlot::running)
+                .is_some_and(|p| p.interrupted);
+            // Prompts already waiting go first, even when the chat looks idle (right after a
+            // restart or a turn end, before the drain ran). Only an interrupt may steer ahead.
+            let backlog = !interrupted
+                && (state.dispatching.contains_key(session_id)
+                    || state.queues.get(session_id).is_some_and(|q| !q.is_empty()));
+            let prepared = if backlog {
+                None
+            } else {
+                self.prepare_dispatch(&mut state, session_id, agent, options)
+            };
+            match prepared {
                 Some(prepared) => prepared,
                 None => {
-                    let interrupted = state
-                        .active
-                        .get(session_id)
-                        .and_then(ActiveSlot::running)
-                        .is_some_and(|p| p.interrupted);
                     let queue = state.queues.entry(session_id.into()).or_default();
                     if queue.len() >= MAX_QUEUED_PROMPTS_PER_SESSION {
                         return Err(anyhow!(
@@ -423,7 +445,13 @@ impl ProcessManager {
                     } else {
                         queue.push_back(prompt);
                     }
-                    self.persist_queue(session_id, queue);
+                    self.persist_queue(&state, session_id);
+                    let drain_backlog =
+                        backlog && !state.active.get(session_id).is_some_and(ActiveSlot::busy);
+                    drop(state);
+                    if drain_backlog {
+                        self.drain_next_queued(session_id);
+                    }
                     return Ok(("queued behind active turn".into(), Some(message_id)));
                 }
             }
@@ -728,15 +756,20 @@ impl ProcessManager {
         loop {
             let next = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.active.get(session_id).is_some_and(ActiveSlot::busy) {
+                // A drain already dispatching this chat keeps draining once it finishes.
+                if guard.dispatching.contains_key(session_id)
+                    || guard.active.get(session_id).is_some_and(ActiveSlot::busy)
+                {
                     return;
                 }
                 let popped = guard.queues.get_mut(session_id).and_then(|q| q.pop_front());
                 if guard.queues.get(session_id).is_some_and(|q| q.is_empty()) {
                     guard.queues.remove(session_id);
                 }
-                let remaining = guard.queues.get(session_id).cloned().unwrap_or_default();
-                self.persist_queue(session_id, &remaining);
+                if let Some(qp) = &popped {
+                    guard.dispatching.insert(session_id.into(), qp.clone());
+                }
+                self.persist_queue(&guard, session_id);
                 popped.map(|qp| {
                     let prepared = self
                         .prepare_dispatch(&mut guard, session_id, qp.agent, qp.options.as_ref())
@@ -767,7 +800,6 @@ impl ProcessManager {
                         status: "sent".to_string(),
                         detail,
                     });
-                    return;
                 }
                 Err(err) => {
                     let _ = self.out_tx.send(ServerEvent::PromptStatus {
@@ -776,9 +808,13 @@ impl ProcessManager {
                         status: "failed".to_string(),
                         detail: err.to_string(),
                     });
-                    // Continue draining remaining queued prompts instead of stranding the queue.
                 }
             }
+            // Delivered or reported failed: only now may the prompt leave disk. The loop then
+            // stops at a busy slot, or keeps draining when the turn already ended or failed.
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.dispatching.remove(session_id);
+            self.persist_queue(&guard, session_id);
         }
     }
 
@@ -898,8 +934,7 @@ impl ProcessManager {
                     if q.is_empty() {
                         guard.queues.remove(&session_id);
                     }
-                    let remaining = guard.queues.get(&session_id).cloned().unwrap_or_default();
-                    self.persist_queue(&session_id, &remaining);
+                    self.persist_queue(&guard, &session_id);
                     true
                 } else {
                     false

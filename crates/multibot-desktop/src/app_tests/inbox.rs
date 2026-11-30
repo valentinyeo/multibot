@@ -383,6 +383,7 @@ fn lifecycle_dissolved_peek_keeps_workspace_and_reactivates_exact_history(cx: &m
             while rx.try_recv().is_ok() {}
             v.chat_state.failed_sends.insert("retry-saved".into(), FailedSend {
                 message_id: "retry-saved".into(), text: "Retry saved chat".into(), reason: "offline".into(),
+                skipped: None,
             });
             assert!(v.retry_failed_send("retry-saved", cx));
             assert!(!v.selection.selected_session.as_ref().unwrap().archived);

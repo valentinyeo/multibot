@@ -142,6 +142,7 @@ fn focused_composer_capture_actions_nav_paste_end_and_normal_editing(cx: &mut Te
                     message_id: "m1".into(),
                     text: "Waiting message".into(),
                     reason: "offline".into(),
+                    skipped: None,
                 },
             );
             v.inputs.prompt_input.update(cx, |inp, cx| {

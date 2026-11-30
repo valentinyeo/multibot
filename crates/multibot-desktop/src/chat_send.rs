@@ -54,6 +54,7 @@ impl MultibotView {
                 message_id: msg_id,
                 text,
                 reason,
+                skipped: None,
             },
         );
         self.sync_busy_dots_timer(cx);

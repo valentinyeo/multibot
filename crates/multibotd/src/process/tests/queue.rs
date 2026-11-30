@@ -664,3 +664,120 @@ fn connected_sessions_include_nonempty_queues_without_active_child() {
     );
     fs::remove_dir_all(home).unwrap();
 }
+
+/// Prompts saved on disk before a restart still go first. A new prompt for the now idle chat
+/// waits behind them instead of jumping ahead, and every prompt leaves disk only once sent.
+#[cfg(unix)]
+#[tokio::test]
+async fn new_prompt_waits_behind_persisted_queue_on_idle_session() {
+    let home = temp_home("fifo-after-restart");
+    let sid = "agy-fifo";
+    let saved: VecDeque<QueuedPrompt> = ["older one", "older two"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| QueuedPrompt {
+            message_id: format!("q-older-{i}"),
+            agent: AgentKind::Antigravity,
+            cwd: None,
+            text: text.into(),
+            options: None,
+        })
+        .collect();
+    queue_store::save(&home, sid, &saved).unwrap();
+    let gated = fake_agy_gated(&home);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(gated.bin.clone()));
+    assert_eq!(mgr.state.lock().unwrap().queues[sid].len(), 2);
+    assert!(!mgr.state.lock().unwrap().active.contains_key(sid));
+
+    let (detail, queued) = mgr
+        .send_prompt(sid, AgentKind::Antigravity, None, "newest", None)
+        .await
+        .unwrap();
+    assert_eq!(detail, "queued behind active turn");
+    let queued = queued.expect("the new prompt must wait behind the saved queue");
+
+    wait_for_log_line(&gated.log, "older one").await;
+    let log = fs::read_to_string(&gated.log).unwrap();
+    assert!(!log.contains("older two"), "{log}");
+    assert!(!log.contains("newest"), "{log}");
+    {
+        let state = mgr.state.lock().unwrap();
+        let waiting: Vec<_> = state.queues[sid].iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(waiting, ["older two", "newest"]);
+        assert_eq!(state.queues[sid].back().unwrap().message_id, queued);
+        assert!(!state.dispatching.contains_key(sid));
+    }
+    let on_disk: Vec<_> = queue_store::load_all(&home)[sid]
+        .iter()
+        .map(|p| p.text.clone())
+        .collect();
+    assert_eq!(on_disk, ["older two", "newest"]);
+
+    fs::write(&gated.release, "").unwrap();
+    wait_for_log_line(&gated.log, "newest").await;
+    let log = fs::read_to_string(&gated.log).unwrap();
+    let position = |needle: &str| log.find(needle).unwrap_or_else(|| panic!("{needle}: {log}"));
+    assert!(position("older one") < position("older two"), "{log}");
+    assert!(position("older two") < position("newest"), "{log}");
+    let queue_file = home.join(".multibot/queues").join(format!("{sid}.json"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while queue_file.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("queue file outlived the delivered prompts");
+
+    let pid = mgr.state.lock().unwrap().active[sid].running().unwrap().pid;
+    Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .await
+        .unwrap();
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// A drained prompt stays on disk while it is being dispatched, so a crash in that window
+/// replays it on the next boot instead of losing it.
+#[test]
+fn in_flight_prompt_stays_persisted_until_dispatch_finishes() {
+    let home = temp_home("in-flight-persist");
+    let sid = "in-flight";
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    let prompt = |id: &str| QueuedPrompt {
+        message_id: id.into(),
+        agent: AgentKind::Claude,
+        cwd: None,
+        text: id.into(),
+        options: None,
+    };
+    {
+        let mut state = mgr.state.lock().unwrap();
+        state.dispatching.insert(sid.into(), prompt("front"));
+        state
+            .queues
+            .entry(sid.into())
+            .or_default()
+            .push_back(prompt("behind"));
+        mgr.persist_queue(&state, sid);
+    }
+    let ids = |home: &Path| -> Vec<String> {
+        queue_store::load_all(home)
+            .remove(sid)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.message_id)
+            .collect()
+    };
+    assert_eq!(ids(&home), ["front", "behind"]);
+    {
+        let mut state = mgr.state.lock().unwrap();
+        state.dispatching.remove(sid);
+        mgr.persist_queue(&state, sid);
+    }
+    assert_eq!(ids(&home), ["behind"]);
+    let _ = fs::remove_dir_all(&home);
+}

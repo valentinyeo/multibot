@@ -174,6 +174,7 @@ impl MultibotView {
                         message_id: msg_id,
                         text,
                         reason: err.to_string(),
+                        skipped: None,
                     },
                 );
             }

@@ -943,7 +943,11 @@ impl MultibotView {
                                         this.retry_failed_send(&retry_id, cx);
                                     }),
                                 )
-                                .child("Not sent · click to retry"),
+                                .child(if failed.skipped.is_some() {
+                                    "Not delivered · click to retry"
+                                } else {
+                                    "Not sent · click to retry"
+                                }),
                         ),
                     );
                 }
