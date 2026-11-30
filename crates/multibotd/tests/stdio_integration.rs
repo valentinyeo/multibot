@@ -2133,16 +2133,20 @@ async fn sessions_cli_routes_to_the_owning_daemon_and_preserves_cross_daemon_dep
     let bins = home.join(".local/bin");
     fs::create_dir_all(&bins).unwrap();
     let agy = bins.join("agy");
+    // The first turn stays open until the test releases it, like a real `agy` that is still
+    // working: a prompt sent meanwhile must queue, not vanish into unread stdin.
     fs::write(
         &agy,
         r#"#!/bin/sh
 printf '{"event":"init","conversation_id":"%s"}\n' "$MULTIBOT_SESSION_ID"
+first=1
 while IFS= read -r frame; do
     printf '%s\n' "$frame" >> "$HOME/receipt-$MULTIBOT_SESSION_ID"
-    case "$frame" in
-        *"Start first"*|*"Start second"*) ;;
-        *) printf '{"event":"result","result":{"status":"SUCCESS"}}\n' ;;
-    esac
+    if [ "$first" = 1 ]; then
+        first=0
+        while [ ! -f "$HOME/release-$MULTIBOT_SESSION_ID" ]; do sleep 0.02; done
+    fi
+    printf '{"event":"result","result":{"status":"SUCCESS"}}\n'
 done
 "#,
     )
@@ -2176,16 +2180,6 @@ done
         panic!("second spawn");
     };
     wait_for_feature_receipt(&home.join(format!("receipt-{}", b.id)), "Start second").await;
-    for session in [&a, &b] {
-        writeln!(
-            OpenOptions::new()
-                .append(true)
-                .open(&session.source_path)
-                .unwrap(),
-            "{{\"type\":\"multibot_turn_end\",\"status\":\"SUCCESS\"}}"
-        )
-        .unwrap();
-    }
     let list = Command::new(env!("CARGO_BIN_EXE_multibotd"))
         .args(["sessions", "list", "--json"])
         .env("HOME", &home)
@@ -2220,6 +2214,11 @@ done
         if !succeeds {
             assert!(String::from_utf8_lossy(&result.stderr).contains("depth"));
         }
+    }
+    // Both hosts still hold their first turn open, so the cross-daemon sends above queued.
+    // Ending the turn must flush each queue into the same live process.
+    for session in [&a, &b] {
+        fs::write(home.join(format!("release-{}", session.id)), "").unwrap();
     }
     wait_for_feature_receipt(&home.join(format!("receipt-{}", a.id)), "depth 4/4").await;
     wait_for_feature_receipt(&home.join(format!("receipt-{}", b.id)), "depth 3/4").await;

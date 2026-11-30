@@ -74,6 +74,7 @@ async fn done_keeps_process_alive_and_dissolve_stops_it_without_touching_history
                 source_path: transcript.clone(),
                 stdin_tx: None,
                 busy: true,
+                awaiting_result: false,
                 interrupted: false,
             }),
         );
@@ -412,6 +413,7 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
                 source_path: hosted_history_path(&home, "force-resume"),
                 stdin_tx: Some(stdin_tx),
                 busy: true,
+                awaiting_result: false,
                 interrupted: false,
             }),
         );
@@ -567,6 +569,7 @@ async fn session_shutdown_terminates_only_owned_idle_hosts() {
                 source_path: home.join(id),
                 stdin_tx: stdin,
                 busy: is_busy,
+                awaiting_result: false,
                 interrupted: false,
             }),
         );

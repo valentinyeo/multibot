@@ -154,6 +154,8 @@ async fn hosted_agy_reports_turn_complete_while_the_process_stays_connected() {
     })
     .await
     .unwrap();
+    // The spinner stops when the reply lands; the turn is only done once `agy` emits `result`.
+    wait_for_running_flag(&mgr, "turn-session", false).await;
     assert!(mgr.connected_session_ids().contains("turn-session"));
     assert!(!mgr.is_session_busy("turn-session"));
     mgr.archive_session(

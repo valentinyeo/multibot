@@ -56,6 +56,8 @@ mv '{}.tmp' '{}'
 IFS= read -r input
 printf '%s\n' "$input" > '{}.tmp'
 mv '{}.tmp' '{}'
+printf '%s\n' '{{"event":"step_update","step_update":{{"step_type":"agent_response","step_index":1,"state":"DONE","text_delta":"reply"}}}}'
+printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS"}}}}'
 IFS= read -r input
 printf '%s\n' "$input" > '{}.tmp'
 mv '{}.tmp' '{}'

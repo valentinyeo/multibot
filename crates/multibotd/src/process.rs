@@ -12,6 +12,7 @@ use multibot_proto::{
     AgentKind, EffortLevel, PermissionLevel, ServerEvent, SessionOptions, SessionSummary,
     ToolStatus,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -31,6 +32,7 @@ mod args;
 mod dispatch;
 mod external_claude;
 mod harness_rename;
+mod queue_store;
 mod sessions;
 mod shell;
 mod stream;
@@ -38,6 +40,8 @@ mod stream;
 use args::*;
 #[cfg(test)]
 use shell::{switch_shell_client_at, validate_client_tty};
+#[cfg(test)]
+pub use stream::AgyTurnSignal;
 pub use stream::apply_agy_stream_output;
 use stream::{append_agy_user_row, read_harness_output};
 
@@ -47,7 +51,13 @@ struct ActiveProcess {
     cwd: Option<String>,
     source_path: PathBuf,
     stdin_tx: Option<mpsc::UnboundedSender<String>>,
+    /// The agent is producing this turn's reply.
     busy: bool,
+    /// `agy` has not emitted `event == "result"` yet, so its stdin is not being read.
+    ///
+    /// The CLI only reads the next stream-json frame from stdin once the active turn ends and
+    /// emits `result`; writing earlier lands in an unread pipe buffer and is lost.
+    awaiting_result: bool,
     interrupted: bool,
 }
 
@@ -74,7 +84,7 @@ impl ActiveSlot {
     fn busy(&self) -> bool {
         match self {
             Self::Starting { .. } => true,
-            Self::Running(p) => p.busy || p.interrupted,
+            Self::Running(p) => p.busy || p.awaiting_result || p.interrupted,
         }
     }
 }
@@ -92,7 +102,7 @@ enum PreparedDispatch {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct QueuedPrompt {
     message_id: String,
     agent: AgentKind,
@@ -120,10 +130,16 @@ pub struct ProcessManager {
 
 impl ProcessManager {
     pub fn new(home: PathBuf, out_tx: mpsc::UnboundedSender<ServerEvent>) -> Arc<Self> {
+        // Prompts queued before a daemon upgrade or restart are still on disk. Loading them
+        // here keeps them for the next dispatch instead of dropping them on the floor.
+        let queues = queue_store::load_all(&home);
         Arc::new(Self {
             home,
             out_tx,
-            state: Arc::new(Mutex::new(ProcessState::default())),
+            state: Arc::new(Mutex::new(ProcessState {
+                active: HashMap::new(),
+                queues,
+            })),
             seq: AtomicU64::new(1),
             #[cfg(test)]
             test_bin_override: Mutex::new(None),
@@ -165,7 +181,7 @@ impl ProcessManager {
             let Some(process) = slot.running_mut() else {
                 return true;
             };
-            if !process.busy && process.stdin_tx.is_some() {
+            if !process.busy && !process.awaiting_result && process.stdin_tx.is_some() {
                 process.stdin_tx.take();
                 if process.pid != 0 {
                     let _ = std::process::Command::new("kill")
@@ -184,6 +200,31 @@ impl ProcessManager {
 
     fn multibot_bin(&self) -> PathBuf {
         std::env::current_exe().unwrap_or_else(|_| self.home.join(".multibot/multibotd"))
+    }
+
+    /// Dispatches prompts that survived in `~/.multibot/queues/` across a restart.
+    ///
+    /// Called once when the daemon starts serving. A prompt is removed from disk before it is
+    /// dispatched, so a crash mid-dispatch never sends the same message twice.
+    pub fn resume_persisted_queues(self: &Arc<Self>) {
+        let pending: Vec<String> = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .queues
+                .iter()
+                .filter(|(id, queue)| !queue.is_empty() && !guard.active.contains_key(*id))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for session_id in pending {
+            self.drain_next_queued(&session_id);
+        }
+    }
+
+    fn persist_queue(&self, session_id: &str, queue: &VecDeque<QueuedPrompt>) {
+        if let Err(err) = queue_store::save(&self.home, session_id, queue) {
+            eprintln!("failed to persist prompt queue for {session_id}: {err:#}");
+        }
     }
 
     pub fn active_session_ids(&self) -> HashSet<String> {
@@ -275,22 +316,34 @@ impl ProcessManager {
         options: Option<&SessionOptions>,
     ) -> Option<PreparedDispatch> {
         if let Some(slot) = state.active.get_mut(session_id) {
-            if let Some(p) = slot.running_mut()
-                && agent == AgentKind::Antigravity
-                && !p.interrupted
-                && let Some(tx) = &p.stdin_tx
-            {
-                if options.is_none_or(|o| o == &p.options) {
+            if let Some(p) = slot.running_mut() {
+                let live = agent == AgentKind::Antigravity && !p.interrupted;
+                let same_options = options.is_none_or(|o| o == &p.options);
+                // `agy` only reads stdin once the active turn emitted `result`. Writing
+                // earlier fills an unread pipe buffer and loses the message.
+                if live
+                    && same_options
+                    && let Some(tx) = p.stdin_tx.clone()
+                {
+                    if p.busy || p.awaiting_result {
+                        return None;
+                    }
                     p.busy = true;
+                    p.awaiting_result = true;
                     return Some(PreparedDispatch::Live {
-                        tx: tx.clone(),
+                        tx,
                         path: p.source_path.clone(),
                         pid: p.pid,
                         cwd: p.cwd.clone(),
                     });
                 }
-                // An option change deliberately replaces even a busy live host.
+                // An option change replaces a live host even mid-turn so the next turn uses
+                // the new settings. Every other running turn keeps the prompt in the queue.
+                if slot.busy() && !(live && !same_options) {
+                    return None;
+                }
             } else if slot.busy() {
+                // A launch is already in flight and will host this turn.
                 return None;
             }
         }
@@ -347,6 +400,7 @@ impl ProcessManager {
                     } else {
                         queue.push_back(prompt);
                     }
+                    self.persist_queue(session_id, queue);
                     return Ok(("queued behind active turn".into(), Some(message_id)));
                 }
             }
@@ -554,6 +608,7 @@ impl ProcessManager {
                 source_path,
                 stdin_tx: None,
                 busy: true,
+                awaiting_result: false,
                 interrupted: false,
             },
             child,
@@ -656,6 +711,8 @@ impl ProcessManager {
                 if guard.queues.get(session_id).is_some_and(|q| q.is_empty()) {
                     guard.queues.remove(session_id);
                 }
+                let remaining = guard.queues.get(session_id).cloned().unwrap_or_default();
+                self.persist_queue(session_id, &remaining);
                 popped.map(|qp| {
                     let prepared = self
                         .prepare_dispatch(&mut guard, session_id, qp.agent, qp.options.as_ref())
@@ -816,6 +873,8 @@ impl ProcessManager {
                     if q.is_empty() {
                         guard.queues.remove(&session_id);
                     }
+                    let remaining = guard.queues.get(&session_id).cloned().unwrap_or_default();
+                    self.persist_queue(&session_id, &remaining);
                     true
                 } else {
                     false

@@ -169,6 +169,9 @@ async fn async_main(
         Arc::clone(&process_mgr),
         disk_tx.clone(),
     );
+    // A prompt queued before the last restart still belongs to its chat. Send it now that
+    // the daemon can host the agent again.
+    process_mgr.resume_persisted_queues();
 
     while let Some(line) = in_rx.recv().await {
         if line.trim().is_empty() {

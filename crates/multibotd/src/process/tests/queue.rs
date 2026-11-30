@@ -90,6 +90,7 @@ async fn agy_stale_stdin_fallback_does_not_duplicate_user_history_row() {
                 source_path: hp.clone(),
                 stdin_tx: Some(stale_tx),
                 busy: false,
+                awaiting_result: false,
                 interrupted: false,
             }),
         );
@@ -118,67 +119,87 @@ async fn agy_stale_stdin_fallback_does_not_duplicate_user_history_row() {
     let _ = fs::remove_dir_all(&home);
 }
 
-/// Writes a stand-in `agy` that behaves like the real CLI in stream-json mode: it answers
-/// every stdin frame with a turn and records each frame plus its own argv.
-///
-/// The real CLI keeps reading stdin after a turn ends and while background tools run, which
-/// is exactly the state where a chat looks like it "cannot take new messages".
+/// The real `agy` only reads stdin after it emits `event == "result"`. A prompt typed while
+/// the turn is still open must wait in the queue, then land in the same live process.
 #[cfg(unix)]
 #[tokio::test]
-async fn steer_session_writes_to_live_agy_stdin_while_busy() {
-    let home = temp_home("agy-steer-live");
-    let (bin, log) = fake_agy(&home);
+async fn steering_while_agy_turn_is_open_queues_until_result() {
+    let home = temp_home("agy-queue-mid-turn");
+    let gated = fake_agy_gated(&home);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
-    mgr.set_test_bin_override(Some(bin));
+    mgr.set_test_bin_override(Some(gated.bin));
 
     mgr.send_prompt("agy-1", AgentKind::Antigravity, None, "first message", None)
         .await
         .unwrap();
+    let pid = mgr.state.lock().unwrap().active["agy-1"]
+        .running()
+        .unwrap()
+        .pid;
     assert!(mgr.is_session_busy("agy-1"));
-    wait_for_log_line(&log, "STDIN ").await;
 
     mgr.steer_session(
         "agy-1".into(),
         AgentKind::Antigravity,
         None,
-        "follow-up while working".into(),
+        "follow-up while mid-turn".into(),
         None,
     )
     .await;
 
-    loop {
-        match rx.recv().await.unwrap() {
-            ServerEvent::PromptStatus { status, detail, .. } => {
-                assert_eq!(status, "sent", "follow-up must not be queued: {detail}");
-                break;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Some(ServerEvent::PromptStatus { status, detail, .. }) => {
+                    assert_eq!(status, "queued", "follow-up must queue: {detail}");
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before the queue status"),
             }
-            ServerEvent::HistoryAppend {
-                messages,
-                working: Some(_),
-                ..
-            } if messages.is_empty() => {}
-            other => panic!("expected PromptStatus(sent), got {other:?}"),
         }
-    }
+    })
+    .await
+    .expect("no queue status for the follow-up");
+    assert!(
+        !fs::read_to_string(&gated.log)
+            .unwrap_or_default()
+            .contains("follow-up while mid-turn"),
+        "queued prompt was written into agy's unread stdin"
+    );
+    assert_eq!(mgr.state.lock().unwrap().queues["agy-1"].len(), 1);
 
-    let frame = wait_for_log_line(&log, "follow-up while working").await;
-    let payload = frame
-        .split_once("STDIN ")
-        .map(|(_, rest)| rest)
-        .expect("log line carries the stdin frame");
-    let parsed: serde_json::Value = serde_json::from_str(payload).unwrap();
-    assert_eq!(parsed["event"], "user");
-    assert_eq!(parsed["message"]["role"], "user");
-    assert_eq!(parsed["message"]["content"], "follow-up while working");
+    fs::write(&gated.release, "").unwrap();
+    wait_for_log_line(&gated.log, "follow-up while mid-turn").await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Some(ServerEvent::PromptStatus { status, .. }) if status == "sent" => break,
+                Some(_) => {}
+                None => panic!("event stream closed before the queued prompt was sent"),
+            }
+        }
+    })
+    .await
+    .expect("queued prompt was never drained after result");
+
+    assert_eq!(
+        mgr.state.lock().unwrap().active["agy-1"]
+            .running()
+            .unwrap()
+            .pid,
+        pid,
+        "the follow-up must reuse the live agy process"
+    );
     assert!(
         !mgr.state.lock().unwrap().queues.contains_key("agy-1"),
-        "the follow-up was trapped in the queue"
+        "queue must be empty once the prompt is delivered"
     );
 
     let _ = fs::remove_dir_all(&home);
 }
-
 /// Resuming a chat the daemon never spawned still hands its uuid to `agy`, and its replies
 /// land in the transcript the desktop is watching instead of a parallel hosted file.
 #[tokio::test]
@@ -195,6 +216,7 @@ async fn send_prompt_queues_behind_busy_chat_and_enforces_queue_limit() {
             source_path: home.join("chat.jsonl"),
             stdin_tx: None,
             busy: true,
+            awaiting_result: false,
             interrupted: false,
         }),
     );
@@ -230,53 +252,201 @@ async fn send_prompt_queues_behind_busy_chat_and_enforces_queue_limit() {
     fs::remove_dir_all(home).unwrap();
 }
 
+/// A reply that landed while a background task still runs is not the end of the turn:
+/// `agy` has not emitted `result` yet and is not reading stdin yet.
+#[cfg(unix)]
 #[tokio::test]
-async fn send_and_steer_bypass_queue_on_busy_live_agy() {
-    let home = temp_home("agy-busy-stdin");
+async fn send_after_agent_response_but_before_result_queues_until_result() {
+    let home = temp_home("agy-queue-before-result");
+    let gated = fake_agy_gated(&home);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(gated.bin));
+
+    mgr.send_prompt("agy-2", AgentKind::Antigravity, None, "first message", None)
+        .await
+        .unwrap();
+    let pid = mgr.state.lock().unwrap().active["agy-2"]
+        .running()
+        .unwrap()
+        .pid;
+    wait_for_running_flag(&mgr, "agy-2", true).await;
+
+    let (_, queued_id) = mgr
+        .send_prompt(
+            "agy-2",
+            AgentKind::Antigravity,
+            None,
+            "follow-up during background task",
+            None,
+        )
+        .await
+        .unwrap();
+    let queued_id = queued_id.expect("a prompt sent before result must queue");
+    assert!(
+        !fs::read_to_string(&gated.log)
+            .unwrap_or_default()
+            .contains("follow-up during background task"),
+        "queued prompt was written into agy's unread stdin"
+    );
+
+    fs::write(&gated.release, "").unwrap();
+    wait_for_log_line(&gated.log, "follow-up during background task").await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Some(ServerEvent::PromptStatus {
+                    message_id, status, ..
+                }) if status == "sent" => {
+                    assert_eq!(message_id, queued_id);
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before the queued prompt was sent"),
+            }
+        }
+    })
+    .await
+    .expect("queued prompt was never drained after result");
+
+    assert_eq!(
+        mgr.state.lock().unwrap().active["agy-2"]
+            .running()
+            .unwrap()
+            .pid,
+        pid,
+        "the follow-up must reuse the live agy process"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// Once `agy` emitted `result` it is back at its stdin reader, so a follow-up reuses the live
+/// process instead of spawning a new one.
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_agy_reuses_live_stdin_without_respawning() {
+    let home = temp_home("agy-idle-live");
+    let gated = fake_agy_gated(&home);
+    // Skip the background gate: the first turn completes immediately.
+    fs::write(&gated.release, "").unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(gated.bin));
+
+    mgr.send_prompt("agy-3", AgentKind::Antigravity, None, "first message", None)
+        .await
+        .unwrap();
+    let pid = mgr.state.lock().unwrap().active["agy-3"]
+        .running()
+        .unwrap()
+        .pid;
+    wait_for_running_flag(&mgr, "agy-3", false).await;
+
+    let (detail, queued) = mgr
+        .send_prompt(
+            "agy-3",
+            AgentKind::Antigravity,
+            None,
+            "second message",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        queued.is_none(),
+        "idle agy must take the prompt live: {detail}"
+    );
+    wait_for_log_line(&gated.log, "second message").await;
+
+    assert_eq!(
+        mgr.state.lock().unwrap().active["agy-3"]
+            .running()
+            .unwrap()
+            .pid,
+        pid,
+        "an idle follow-up must not respawn agy"
+    );
+    let argv_lines = fs::read_to_string(&gated.log)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("ARGV "))
+        .count();
+    assert_eq!(argv_lines, 1, "agy was spawned more than once");
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// A prompt queued behind an open `agy` turn must survive a daemon upgrade and dispatch on the
+/// next boot instead of disappearing with daemon memory.
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_prompts_survive_daemon_restart() {
+    let home = temp_home("agy-durable-queue");
+    let (tx, _rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.state.lock().unwrap().active.insert(
-        "s1".into(),
+        "agy-durable".into(),
         ActiveSlot::Running(ActiveProcess {
             options: SessionOptions::default(),
             pid: 999_998,
             cwd: None,
-            source_path: hosted_history_path(&home, "s1"),
-            stdin_tx: Some(stdin_tx),
+            source_path: hosted_history_path(&home, "agy-durable"),
+            stdin_tx: None,
             busy: true,
+            awaiting_result: true,
             interrupted: false,
         }),
     );
-    mgr.send_prompt("s1", AgentKind::Antigravity, None, "send while busy", None)
+    let (_, queued_id) = mgr
+        .send_prompt(
+            "agy-durable",
+            AgentKind::Antigravity,
+            None,
+            "survive restart",
+            None,
+        )
         .await
         .unwrap();
-    assert!(mgr.is_session_busy("s1"));
-    mgr.steer_session(
-        "s1".into(),
-        AgentKind::Antigravity,
-        None,
-        "steer while busy".into(),
-        None,
-    )
-    .await;
-    for expected in ["send while busy", "steer while busy"] {
-        let frame: serde_json::Value = serde_json::from_str(
-            &stdin_rx
-                .try_recv()
-                .expect("prompt must reach live stdin immediately"),
-        )
-        .unwrap();
-        assert_eq!(frame["message"]["content"], expected);
-    }
-    assert!(matches!(rx.try_recv(), Ok(ServerEvent::HistoryAppend {
-            working: Some(true), messages, ..
-        }) if messages.is_empty()));
-    assert!(
-        matches!(rx.try_recv().unwrap(), ServerEvent::PromptStatus { status, .. } if status == "sent")
-    );
-    assert!(!mgr.state.lock().unwrap().queues.contains_key("s1"));
-    fs::remove_dir_all(home).unwrap();
+    let queued_id = queued_id.expect("busy agy must queue the prompt");
+    let queue_file = home.join(".multibot/queues/agy-durable.json");
+    assert!(queue_file.is_file(), "queue was not persisted");
+
+    // Simulate a daemon upgrade killing the old process and losing memory state.
+    drop(mgr);
+
+    let gated = fake_agy_gated(&home);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(gated.bin));
+    assert_eq!(mgr.state.lock().unwrap().queues["agy-durable"].len(), 1);
+    mgr.resume_persisted_queues();
+
+    wait_for_log_line(&gated.log, "survive restart").await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while queue_file.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("queue file survived a dispatched prompt");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Some(ServerEvent::PromptStatus {
+                    message_id, status, ..
+                }) if status == "sent" => {
+                    assert_eq!(message_id, queued_id);
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("event stream closed before resume sent the prompt"),
+            }
+        }
+    })
+    .await
+    .expect("resumed queue never reported the prompt as sent");
+    let _ = fs::remove_dir_all(&home);
 }
 
 #[tokio::test]
@@ -295,6 +465,7 @@ async fn steer_session_on_busy_claude_still_queues() {
                 source_path: home.join("s1.jsonl"),
                 stdin_tx: None,
                 busy: true,
+                awaiting_result: false,
                 interrupted: false,
             }),
         );
@@ -318,7 +489,12 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
     fs::write(
         &bin,
         format!(
-            "#!/bin/sh\nIFS= read -r line\nexec 0<&-\ntouch '{}'\nexec sleep 30\n",
+            concat!(
+                "#!/bin/sh\nIFS= read -r line\n",
+                "printf '{{\"event\":\"step_update\",\"step_update\":{{\"step_type\":\"agent_response\",\"step_index\":1,\"state\":\"DONE\",\"text_delta\":\"reply\"}}}}\\n'\n",
+                "printf '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\"}}}}\\n'\n",
+                "exec 0<&-\ntouch '{}'\nexec sleep 30\n",
+            ),
             ready.display()
         ),
     )
@@ -334,7 +510,9 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
         .running()
         .unwrap()
         .pid;
-    // Wait until the child has closed the pipe, without relying on process scheduling.
+    // The turn has to end before the daemon may write again; only then is the closed pipe
+    // touched by the next live prompt.
+    wait_for_running_flag(&mgr, "broken", false).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while !ready.exists() {
             tokio::task::yield_now().await;
@@ -376,13 +554,20 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
     })
     .await
     .unwrap();
-    assert!(matches!(
-        rx.recv().await,
-        Some(ServerEvent::HistoryAppend {
-            working: Some(false),
-            ..
-        })
-    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(ServerEvent::HistoryAppend {
+                    working: Some(false),
+                    ..
+                }) => break,
+                Some(_) => {}
+                None => panic!("event stream closed before working stopped"),
+            }
+        }
+    })
+    .await
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(ServerEvent::PromptStatus {
@@ -407,9 +592,9 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
 }
 
 #[tokio::test]
-async fn cross_session_send_preserves_busy_antigravity_host_options() {
+async fn cross_session_send_queues_on_busy_antigravity_host_and_keeps_options() {
     let home = temp_home("cross-session-agy-options");
-    let (out, _) = mpsc::unbounded_channel();
+    let (out, _rx) = mpsc::unbounded_channel();
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), out);
     let options = SessionOptions {
@@ -425,24 +610,31 @@ async fn cross_session_send_preserves_busy_antigravity_host_options() {
             source_path: hosted_history_path(&home, "hosted"),
             stdin_tx: Some(stdin_tx),
             busy: true,
+            awaiting_result: false,
             interrupted: false,
         }),
     );
-    mgr.send_prompt(
-        "hosted",
-        AgentKind::Antigravity,
-        None,
-        "Incoming message",
-        None,
-    )
-    .await
-    .unwrap();
-    let frame: serde_json::Value = serde_json::from_str(&stdin_rx.try_recv().unwrap()).unwrap();
-    assert_eq!(frame["message"]["content"], "Incoming message");
+    let (detail, queued) = mgr
+        .send_prompt(
+            "hosted",
+            AgentKind::Antigravity,
+            None,
+            "Incoming message",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail, "queued behind active turn");
+    assert!(queued.is_some(), "a busy agy host must not take stdin");
+    assert!(
+        stdin_rx.try_recv().is_err(),
+        "prompt was written into the busy host's stdin"
+    );
     let state = mgr.state.lock().unwrap();
     assert_eq!(state.active["hosted"].running().unwrap().pid, 999_998);
     assert_eq!(state.active["hosted"].running().unwrap().options, options);
-    assert!(!state.queues.contains_key("hosted"));
+    assert_eq!(state.queues["hosted"].len(), 1);
+    drop(state);
     fs::remove_dir_all(home).unwrap();
 }
 

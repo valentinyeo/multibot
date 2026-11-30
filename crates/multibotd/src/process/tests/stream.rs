@@ -64,7 +64,7 @@ fn agy_stream_writer_persists_and_parses_back_rich_messages() {
     let mut saw_end = false;
     for ev in events {
         for out in acc.feed_value(&ev, Some(1000), None) {
-            if apply_agy_stream_output(&home, sid, &hp, out, seq) {
+            if apply_agy_stream_output(&home, sid, &hp, out, seq).result_emitted {
                 saw_end = true;
             }
             seq += 1;
@@ -87,25 +87,27 @@ fn agy_stream_writer_persists_and_parses_back_rich_messages() {
 }
 
 #[tokio::test]
-async fn completed_agent_response_ends_turn_before_result_event() {
+async fn completed_agent_response_finishes_reply_without_ending_turn() {
     let home = temp_home("agy-early-end");
     let sid = "agy-early-1";
     let hp = hosted_history_path(&home, sid);
     let mut acc = AgyStreamAccumulator::new();
 
-    let mut ended = false;
+    let mut signal = AgyTurnSignal::default();
     for ev in [
         json!({"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"DONE","text_delta":"Done already"}}),
     ] {
         for out in acc.feed_value(&ev, Some(1000), None) {
-            if apply_agy_stream_output(&home, sid, &hp, out, 1) {
-                ended = true;
-            }
+            signal = apply_agy_stream_output(&home, sid, &hp, out, 1);
         }
     }
     assert!(
-        ended,
-        "a completed agent_response must end the turn without waiting for event == \"result\""
+        signal.response_finished,
+        "a completed agent_response must stop the desktop spinner"
+    );
+    assert!(
+        !signal.result_emitted,
+        "only event == \"result\" ends the turn and reopens agy's stdin"
     );
     let page = read_history_page(AgentKind::Antigravity, &hp, None, None, None, None).unwrap();
     assert_eq!(page.messages.last().unwrap().text, "Done already");

@@ -110,6 +110,7 @@ async fn failed_interrupt_drains_queued_prompts_for_zero_and_dead_pids() {
                 source_path: home.join("dead.jsonl"),
                 stdin_tx: None,
                 busy: true,
+                awaiting_result: false,
                 interrupted: false,
             }),
         );
@@ -226,6 +227,7 @@ async fn cancelled_promotion_reaps_child_without_removing_replacement_slot() {
             source_path: home.join("cancel.jsonl"),
             stdin_tx: None,
             busy: true,
+            awaiting_result: false,
             interrupted: false,
         },
         child,

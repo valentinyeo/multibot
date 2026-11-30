@@ -215,20 +215,44 @@ pub(super) fn append_agy_user_row(
     append_history_record(history_path, &rec)
 }
 
+/// What one decoded `AgyStreamOutput` event says about the turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgyTurnSignal {
+    /// The assistant finished answering. The desktop spinner can stop here.
+    pub response_finished: bool,
+    /// `agy` emitted `event == "result"`, so it is back at its stdin reader.
+    pub result_emitted: bool,
+}
+
+impl AgyTurnSignal {
+    fn response() -> Self {
+        Self {
+            response_finished: true,
+            result_emitted: false,
+        }
+    }
+
+    fn result() -> Self {
+        Self {
+            response_finished: true,
+            result_emitted: true,
+        }
+    }
+}
+
 /// Applies one decoded `AgyStreamOutput` event to daemon-owned `~/.multibot/history/`
 /// and `~/.multibot/metadata.json`.
 ///
-/// Returns `true` when the assistant has finished answering. That is a completed
-/// `agent_response` step as well as `event == "result"`: `result` can wait on background tasks,
-/// and a chat that stays `busy` until then cannot take a follow-up and shows "Working" for
-/// minutes after the reply already landed. The turn-end marker is written once, at `result`.
+/// A completed `agent_response` step only means the reply text landed; `agy` can still be
+/// waiting on background tasks. `event == "result"` is the only signal that the CLI is back at
+/// its stdin reader, so only `result_emitted` may open the live queue for the next prompt.
 pub fn apply_agy_stream_output(
     home: &Path,
     session_id: &str,
     history_path: &Path,
     out: AgyStreamOutput,
     seq: u64,
-) -> bool {
+) -> AgyTurnSignal {
     let ts = now_ms();
     if let AgyStreamOutput::Init {
         conversation_id: Some(ref cid),
@@ -259,10 +283,11 @@ pub fn apply_agy_stream_output(
     if (!matches!(out, AgyStreamOutput::Init { .. }) && native != history_path)
         || !history_path.starts_with(home.join(".multibot/history"))
     {
-        return matches!(
-            out,
-            AgyStreamOutput::AssistantMessage(_) | AgyStreamOutput::TurnEnded { .. }
-        );
+        return match out {
+            AgyStreamOutput::AssistantMessage(_) => AgyTurnSignal::response(),
+            AgyStreamOutput::TurnEnded { .. } => AgyTurnSignal::result(),
+            _ => AgyTurnSignal::default(),
+        };
     }
     match out {
         AgyStreamOutput::Init {
@@ -279,9 +304,9 @@ pub fn apply_agy_stream_output(
                     "model": model,
                 }),
             );
-            false
+            AgyTurnSignal::default()
         }
-        AgyStreamOutput::UserAccepted { .. } => false,
+        AgyStreamOutput::UserAccepted { .. } => AgyTurnSignal::default(),
         AgyStreamOutput::AssistantMessage(msg) => {
             let _ = append_history_record(
                 history_path,
@@ -296,7 +321,7 @@ pub fn apply_agy_stream_output(
                     }
                 }),
             );
-            true
+            AgyTurnSignal::response()
         }
         AgyStreamOutput::ToolStarted {
             call_id,
@@ -325,7 +350,7 @@ pub fn apply_agy_stream_output(
                     }
                 }),
             );
-            false
+            AgyTurnSignal::default()
         }
         AgyStreamOutput::ToolFinished {
             call_id,
@@ -355,7 +380,7 @@ pub fn apply_agy_stream_output(
                     }
                 }),
             );
-            false
+            AgyTurnSignal::default()
         }
         AgyStreamOutput::TurnEnded {
             status,
@@ -384,7 +409,7 @@ pub fn apply_agy_stream_output(
                     "timestamp_ms": ts,
                 }),
             );
-            true
+            AgyTurnSignal::result()
         }
     }
 }

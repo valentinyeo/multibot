@@ -44,6 +44,42 @@ fn fake_agy(home: &Path) -> (PathBuf, PathBuf) {
     (bin, log)
 }
 
+#[cfg(unix)]
+struct GatedAgy {
+    bin: PathBuf,
+    log: PathBuf,
+    release: PathBuf,
+}
+
+/// Fake `agy` that keeps its first turn open until `release` exists, the way the real CLI keeps
+/// running background tasks before it emits `result`. Every stdin frame it actually reads is
+/// logged, so a test can prove nothing was written early.
+#[cfg(unix)]
+fn fake_agy_gated(home: &Path) -> GatedAgy {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = home.join("fake-agy-gated");
+    let log = home.join("fake-agy-gated.log");
+    let release = home.join("fake-agy-release");
+    let mut script = String::from("#!/bin/sh\n");
+    script.push_str(&format!("log='{}'\n", log.display()));
+    script.push_str(&format!("release='{}'\n", release.display()));
+    script.push_str("printf 'ARGV %s\\n' \"$*\" >> \"$log\"\n");
+    script.push_str("first=1\n");
+    script.push_str("printf '{\"event\":\"init\",\"conversation_id\":\"fake-conv\"}\\n'\n");
+    script.push_str("while IFS= read -r line; do\n");
+    script.push_str("  printf 'STDIN %s\\n' \"$line\" >> \"$log\"\n");
+    script.push_str("  printf '{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"step_index\":1,\"state\":\"DONE\",\"text_delta\":\"reply\"}}\\n'\n");
+    script.push_str("  if [ \"$first\" = 1 ]; then\n");
+    script.push_str("    first=0\n");
+    script.push_str("    while [ ! -f \"$release\" ]; do sleep 0.02; done\n");
+    script.push_str("  fi\n");
+    script.push_str("  printf '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\"}}\\n'\n");
+    script.push_str("done\n");
+    fs::write(&bin, script).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    GatedAgy { bin, log, release }
+}
+
 /// Waits for the process that owns the log to write `needle`.
 ///
 /// The child runs on its own process and its stdin writer is a task on this runtime, so the
@@ -63,6 +99,31 @@ async fn wait_for_log_line(log: &Path, needle: &str) -> String {
         log.display(),
         fs::read_to_string(log).unwrap_or_default()
     );
+}
+
+/// Waits until the `agy` host reports the reply landed with (`want_awaiting`)
+/// or without (`!want_awaiting`) the turn still open for background work.
+#[cfg(unix)]
+async fn wait_for_running_flag(mgr: &Arc<ProcessManager>, session_id: &str, want_awaiting: bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        let seen = {
+            let guard = mgr.state.lock().unwrap();
+            guard
+                .active
+                .get(session_id)
+                .and_then(ActiveSlot::running)
+                .map(|p| (p.busy, p.awaiting_result))
+        };
+        if let Some((busy, awaiting)) = seen
+            && !busy
+            && awaiting == want_awaiting
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{session_id} never reached awaiting_result == {want_awaiting}");
 }
 
 #[path = "process/tests/antigravity.rs"]

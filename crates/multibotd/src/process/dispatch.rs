@@ -124,6 +124,7 @@ impl ProcessManager {
                             source_path,
                             stdin_tx: None,
                             busy: true,
+                            awaiting_result: false,
                             interrupted: false,
                         },
                         child,
@@ -266,6 +267,7 @@ impl ProcessManager {
                             source_path: sink.clone(),
                             stdin_tx: None,
                             busy: true,
+                            awaiting_result: false,
                             interrupted: false,
                         },
                         child,
@@ -373,6 +375,7 @@ impl ProcessManager {
                         source_path: history_path.clone(),
                         stdin_tx: Some(stdin_tx),
                         busy: true,
+                        awaiting_result: true,
                         interrupted: false,
                     },
                     child,
@@ -445,32 +448,40 @@ impl ProcessManager {
                         }
                         let outputs = acc.feed_value(&val, Some(now_ms()), None);
                         for out in outputs {
-                            let turn_ended = apply_agy_stream_output(
+                            let signal = apply_agy_stream_output(
                                 &mgr_stdout.home,
                                 &sid_stdout,
                                 &hp_stdout,
                                 out,
                                 mgr_stdout.next_seq(),
                             );
-                            if turn_ended {
-                                let matched_pid = {
-                                    let mut guard =
-                                        mgr_stdout.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(p) = guard
-                                        .active
-                                        .get_mut(&sid_stdout)
-                                        .and_then(ActiveSlot::running_mut)
-                                        && p.pid == pid
-                                        && !p.interrupted
-                                    {
-                                        p.busy = false;
-                                        true
-                                    } else {
-                                        false
+                            if !signal.response_finished && !signal.result_emitted {
+                                continue;
+                            }
+                            let mut matched = false;
+                            {
+                                let mut guard =
+                                    mgr_stdout.state.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(p) = guard
+                                    .active
+                                    .get_mut(&sid_stdout)
+                                    .and_then(ActiveSlot::running_mut)
+                                    && p.pid == pid
+                                    && !p.interrupted
+                                {
+                                    // The reply landed, but `agy` may still be waiting on
+                                    // background work and not reading stdin. Only `result`
+                                    // ends the turn and frees the live stdin for the queue.
+                                    p.busy = false;
+                                    if signal.result_emitted {
+                                        p.awaiting_result = false;
                                     }
-                                };
-                                if matched_pid {
-                                    mgr_stdout.notify_session_working(&sid_stdout, false);
+                                    matched = true;
+                                }
+                            }
+                            if matched {
+                                mgr_stdout.notify_session_working(&sid_stdout, false);
+                                if signal.result_emitted {
                                     mgr_stdout.drain_next_queued(&sid_stdout);
                                 }
                             }
