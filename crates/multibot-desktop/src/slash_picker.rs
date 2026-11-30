@@ -687,7 +687,8 @@ pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
             make_builtin("personality", "Configure assistant style", true),
             make_builtin("subagents", "Inspect subagents", true),
         ],
-        AgentKind::Pi | AgentKind::Cursor => vec![],
+        AgentKind::Pi => vec![make_builtin("rename", "Rename this chat session", false)],
+        AgentKind::Cursor => vec![],
         AgentKind::Antigravity => vec![
             make_builtin("rename", "Rename this chat session", false),
             make_builtin("clear", "Clear conversation and start fresh", false),
@@ -1092,13 +1093,29 @@ mod tests {
 
     #[test]
     fn offline_fallback_builtins_and_daemon_merging() {
+        for agent in [
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::Antigravity,
+        ] {
+            let catalog = builtin_commands_for(agent);
+            let rename = catalog
+                .iter()
+                .find(|c| c.name == "rename")
+                .unwrap_or_else(|| panic!("{agent:?} offline fallback lacks /rename"));
+            assert_eq!(rename.trigger, "/");
+            assert_eq!(rename.source, "builtin");
+            assert!(!rename.opens_in_terminal, "{agent:?} /rename stays live");
+        }
         for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity] {
             let catalog = builtin_commands_for(agent);
             let names: Vec<&str> = catalog.iter().map(|c| c.name.as_str()).collect();
-            assert!(names.contains(&"rename"));
             assert!(names.contains(&"clear"));
             assert!(names.contains(&"plan"));
         }
+        // Cursor keeps no builtins at all.
+        assert!(builtin_commands_for(AgentKind::Cursor).is_empty());
 
         // Antigravity specific builtins present offline.
         let agy_names: Vec<String> = builtin_commands_for(AgentKind::Antigravity)

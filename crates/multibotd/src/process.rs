@@ -29,6 +29,8 @@ pub const MAX_SESSION_TITLE_CHARS: usize = 63;
 mod antigravity;
 mod args;
 mod dispatch;
+mod external_claude;
+mod harness_rename;
 mod sessions;
 mod shell;
 mod stream;

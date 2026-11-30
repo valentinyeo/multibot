@@ -80,15 +80,19 @@ pub(crate) fn read_proc_snapshot() -> Vec<ProcInfo> {
                 return None;
             }
             let argv = args(&cmdline);
-            let session_id = if runtime(executable(&argv)).is_some() && owner_id(&argv).is_none() {
-                fs::File::open(path.join("environ")).ok().and_then(|file| {
-                    let mut raw = Vec::new();
-                    file.take(64 * 1024).read_to_end(&mut raw).ok()?;
-                    parse_multibot_session_id_from_environ(&raw)
-                })
-            } else {
-                None
-            };
+            let exe = executable(&argv);
+            // Antigravity runs its commands in transient systemd scopes, so a worker's only link
+            // to its chat is the inherited variable. Launchers carry it too.
+            let session_id =
+                if (runtime(exe).is_some() || launcher(exe, &argv)) && owner_id(&argv).is_none() {
+                    fs::File::open(path.join("environ")).ok().and_then(|file| {
+                        let mut raw = Vec::new();
+                        file.take(64 * 1024).read_to_end(&mut raw).ok()?;
+                        parse_multibot_session_id_from_environ(&raw)
+                    })
+                } else {
+                    None
+                };
             let cwd = fs::read_link(path.join("cwd"))
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned());
@@ -279,6 +283,38 @@ impl<'a> ProcessTree<'a> {
             }
             current = child;
         }
+        self.collect(owner, &primary_pids)
+    }
+
+    /// The chains hanging off a worker that is no PID descendant of its chat.
+    ///
+    /// Antigravity starts commands in transient systemd scopes, so the root has no owning
+    /// process above it. Nothing is a primary PID, so the root opens its own chain and
+    /// `plan-pick --run -> bash -> pi` collapses into one worker.
+    fn workers_from_detached_root(&self, root_pid: u32) -> Vec<SubworkerInfo> {
+        self.collect(root_pid, &HashSet::new())
+    }
+
+    /// True when one of `set` sits above `pid`, so `pid` is already inside that chain.
+    fn has_ancestor_in(&self, pid: u32, set: &HashSet<u32>) -> bool {
+        let mut current = pid;
+        for _ in 0..4096 {
+            let Some(p) = self.processes.get(&current) else {
+                return false;
+            };
+            let parent = p.ppid;
+            if parent == current || parent == 0 {
+                return false;
+            }
+            if set.contains(&parent) {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    fn collect(&self, owner: u32, primary_pids: &HashSet<u32>) -> Vec<SubworkerInfo> {
         let mut workers: Vec<(SubworkerInfo, Option<String>, usize)> = Vec::new();
         let mut stack = vec![(owner, None, 0, false)];
         let mut seen = HashSet::new();
@@ -379,29 +415,75 @@ pub(crate) fn populate_from_snapshot(
     snapshot: &[ProcInfo],
 ) {
     let tree = ProcessTree::new(snapshot);
-    let mut owners: HashMap<&str, Vec<u32>> = HashMap::new();
+    // Ownership stated in argv (`agy --conversation <id>`) beats an inherited variable.
+    let mut argv_owners: HashMap<&str, Vec<u32>> = HashMap::new();
+    let mut env_procs: Vec<&ProcInfo> = Vec::new();
     for p in snapshot {
-        if let Some(id) = owner_id(&args(&p.cmdline)).or(p.session_id.as_deref()) {
-            owners.entry(id).or_default().push(p.pid);
+        let argv = args(&p.cmdline);
+        match owner_id(&argv) {
+            Some(id) => argv_owners.entry(id).or_default().push(p.pid),
+            None if p.session_id.is_some() => env_procs.push(p),
+            None => {}
         }
     }
     for session in sessions {
         let native = metadata
             .get(&session.id)
             .and_then(|m| m.native_session_id.as_deref());
+        let ids: Vec<&str> = std::iter::once(session.id.as_str()).chain(native).collect();
         let mut pids = Vec::new();
-        for id in std::iter::once(session.id.as_str()).chain(native) {
-            pids.extend(active.get(id).copied());
-            pids.extend(owners.get(id).into_iter().flatten().copied());
+        for id in &ids {
+            pids.extend(active.get(*id).copied());
+            pids.extend(argv_owners.get(id).into_iter().flatten().copied());
         }
         if session.agent == AgentKind::Shell {
             pids.extend(panes.get(&session.id).into_iter().flatten().copied());
         }
         pids.sort_unstable();
         pids.dedup();
+
+        // A process that only inherited the session id is a worker of this chat. It is the
+        // chat's own CLI only when nothing else owns the chat and the runtimes agree.
+        let has_explicit_owner = !pids.is_empty();
+        let mut detached = Vec::new();
+        for p in env_procs
+            .iter()
+            .filter(|p| p.session_id.as_deref().is_some_and(|id| ids.contains(&id)))
+        {
+            let argv = args(&p.cmdline);
+            let exe = executable(&argv);
+            if launcher(exe, &argv) {
+                detached.push(p.pid);
+                continue;
+            }
+            let Some(agent) = runtime(exe) else {
+                continue;
+            };
+            if has_explicit_owner || !runtime_matches_agent(agent, session.agent) {
+                detached.push(p.pid);
+            } else {
+                pids.push(p.pid);
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        detached.sort_unstable();
+        detached.dedup();
+
+        let owner_pids: HashSet<u32> = pids.iter().copied().collect();
+        let candidates: HashSet<u32> = detached.iter().copied().collect();
         let mut workers = HashMap::new();
-        for pid in pids {
-            for info in tree.workers(pid) {
+        for pid in &pids {
+            for info in tree.workers(*pid) {
+                workers.entry(info.pid).or_insert(info);
+            }
+        }
+        for pid in detached {
+            // Counting a nested root again would double-count the chain it belongs to.
+            if tree.has_ancestor_in(pid, &owner_pids) || tree.has_ancestor_in(pid, &candidates) {
+                continue;
+            }
+            for info in tree.workers_from_detached_root(pid) {
                 workers.entry(info.pid).or_insert(info);
             }
         }
@@ -409,6 +491,18 @@ pub(crate) fn populate_from_snapshot(
         session
             .subworkers
             .sort_by_key(|info| (info.started_at_ms, info.pid));
+    }
+}
+
+/// Whether a runtime is the harness the chat itself runs.
+fn runtime_matches_agent(runtime: &str, agent: AgentKind) -> bool {
+    match agent {
+        AgentKind::Claude => runtime == "claude",
+        AgentKind::Antigravity => runtime == "agy",
+        AgentKind::Codex => runtime == "codex",
+        AgentKind::Pi => runtime == "pi",
+        AgentKind::Cursor => runtime == "cursor",
+        AgentKind::Shell => false,
     }
 }
 

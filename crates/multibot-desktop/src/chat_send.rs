@@ -386,18 +386,15 @@ impl MultibotView {
             return;
         }
 
-        // Intercept `/rename <new title>` locally to rename and sync with `multibotd`.
-        if let Some(new_title) = trimmed
-            .strip_prefix("/rename ")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        // Intercept `/rename <new title>` locally for every harness, so the rename goes to
+        // `multibotd` (which mirrors it natively) instead of the CLI's own slash handler.
+        if let Some(new_title) = rename_title_from_input(&trimmed) {
             let key = self.session_key_for(&session);
             self.inputs.prompt_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
             });
             self.slash_picker_state.close();
-            self.commit_session_rename(&key, new_title, cx);
+            self.commit_session_rename(&key, &new_title, cx);
             return;
         }
 
@@ -607,5 +604,50 @@ impl MultibotView {
             });
         }
         cx.notify();
+    }
+}
+
+/// The title a `/rename <title>` line asks for, or `None` when this is not a rename.
+///
+/// Shared by every harness: Claude, Pi, Codex and Antigravity all rename the same way here,
+/// so the daemon can mirror the name into that harness's own storage.
+pub(crate) fn rename_title_from_input(input: &str) -> Option<String> {
+    input
+        .strip_prefix("/rename ")
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_input_is_recognised_with_its_title_for_every_harness() {
+        assert_eq!(
+            rename_title_from_input("/rename  Inne Design Lead ").as_deref(),
+            Some("Inne Design Lead")
+        );
+        assert_eq!(
+            rename_title_from_input("/rename Fix the sidebar").as_deref(),
+            Some("Fix the sidebar")
+        );
+        // The bare picker insert is not a rename, and neither is a different command.
+        for input in ["/rename ", "/rename", "/renamed x", "rename x", "/clear"] {
+            assert_eq!(rename_title_from_input(input), None, "{input:?}");
+        }
+        // Every harness reads the same composer, so the same line renames all four.
+        for agent in [
+            multibot_proto::AgentKind::Claude,
+            multibot_proto::AgentKind::Codex,
+            multibot_proto::AgentKind::Pi,
+            multibot_proto::AgentKind::Antigravity,
+        ] {
+            assert!(
+                rename_title_from_input("/rename Shared Name").is_some(),
+                "{agent:?}"
+            );
+        }
     }
 }

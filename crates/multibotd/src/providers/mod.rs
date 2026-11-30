@@ -277,6 +277,9 @@ mod history;
 pub use history::*;
 mod history_io;
 pub use history_io::*;
+/// Native Codex thread names, read from `~/.codex/session_index.jsonl`.
+mod codex_index;
+pub(crate) use codex_index::codex_thread_names;
 mod scrubber;
 pub(crate) use scrubber::*;
 mod messages;

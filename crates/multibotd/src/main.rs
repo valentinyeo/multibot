@@ -3,6 +3,7 @@ mod browser_bridge;
 mod commands;
 mod continuity;
 mod crash;
+mod feedback;
 mod process;
 mod project_dirs;
 mod providers;
@@ -36,14 +37,20 @@ fn main() -> Result<()> {
     {
         ensure_cli_alias(&home);
     }
-    #[cfg(unix)]
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if args.first().is_some_and(|arg| arg == "sessions") {
-            return sessions::cli(&args[1..]);
+        #[cfg(unix)]
+        {
+            if args.first().is_some_and(|arg| arg == "sessions") {
+                return sessions::cli(&args[1..]);
+            }
+            if args.first().is_some_and(|arg| arg == "browser") {
+                return browser_bridge::cli(&args[1..]);
+            }
         }
-        if args.first().is_some_and(|arg| arg == "browser") {
-            return browser_bridge::cli(&args[1..]);
+        // Feedback is recorded on every host, including one without a session socket.
+        if args.first().is_some_and(|arg| arg == "feedback") {
+            return feedback::cli(&args[1..]);
         }
     }
     if std::env::args()

@@ -646,3 +646,151 @@ fn new_agent_environ_owns_workers_after_daemon_restart() {
         );
     }
 }
+
+/// Antigravity starts commands in transient systemd scopes, so the worker's only link to
+/// its chat is `MULTIBOT_SESSION_ID` in its environment.
+fn systemd_detached(pid: u32, cmdline: &str, cwd: &str, session_id: &str) -> ProcInfo {
+    let mut info = process(pid, 1, cmdline, cwd);
+    info.session_id = Some(session_id.into());
+    info
+}
+
+const DETACHED_CHAT: &str = "61d2820a-0000-0000-0000-0000000000aa";
+
+#[test]
+fn detached_systemd_run_plan_pick_chain_shows_as_one_worker() {
+    let mut snapshot = vec![
+        process(10, 1, "agy --conversation native-id", "/repo"),
+        systemd_detached(
+            30,
+            "/home/valentin/.local/bin/plan-pick --run",
+            "/home/valentin/projects/multibot-wt-detached",
+            DETACHED_CHAT,
+        ),
+        process(
+            31,
+            30,
+            "bash",
+            "/home/valentin/projects/multibot-wt-detached",
+        ),
+        {
+            let mut pi = process(
+                32,
+                31,
+                "pi --provider commandcode --model deepseek/deepseek-v4.1-flash -p work",
+                "/home/valentin/projects/multibot-wt-detached",
+            );
+            pi.session_id = Some(DETACHED_CHAT.into());
+            pi
+        },
+    ];
+    snapshot[0].session_id = Some(DETACHED_CHAT.into());
+    let session = discover(
+        &snapshot,
+        DETACHED_CHAT,
+        AgentKind::Antigravity,
+        HashMap::new(),
+        HashMap::new(),
+    );
+    assert_eq!(session.subworkers.len(), 1, "{:?}", session.subworkers);
+    let worker = &session.subworkers[0];
+    assert_eq!(worker.pid, 30);
+    assert_eq!(worker.runtime.as_deref(), Some("commandcode"));
+    assert_eq!(
+        worker.model.as_deref(),
+        Some("deepseek/deepseek-v4.1-flash")
+    );
+    assert_eq!(worker.label, "multibot-wt-detached");
+    assert!(!session.working);
+}
+
+#[test]
+fn argv_owner_and_detached_workers_both_show_up() {
+    // The chat owns a child chain through argv, and a scope-detached worker through the
+    // variable. Neither may hide the other.
+    let snapshot = vec![
+        process(10, 1, "agy --conversation argv-owner", "/repo"),
+        process(11, 10, "plan-pick --run", "/repo/wt-child"),
+        process(
+            12,
+            11,
+            "pi --provider commandcode --model deepseek/deepseek-v4.1-flash -p work",
+            "/repo/wt-child",
+        ),
+        systemd_detached(40, "pi -p do the work", "/repo/wt-detached", "argv-owner"),
+    ];
+    let session = discover(
+        &snapshot,
+        "argv-owner",
+        AgentKind::Antigravity,
+        HashMap::new(),
+        HashMap::new(),
+    );
+    assert_eq!(
+        session
+            .subworkers
+            .iter()
+            .map(|w| (w.pid, w.runtime.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![(11, Some("commandcode")), (40, Some("pi"))]
+    );
+}
+
+#[test]
+fn standalone_detached_agent_processes_show_as_workers() {
+    for command in [
+        "claude -p do the work",
+        "pi -p do the work",
+        "codex exec do the work",
+    ] {
+        let mut snapshot = vec![
+            process(10, 1, "agy --conversation native-id", "/repo"),
+            systemd_detached(40, command, "/repo/detached-worker", DETACHED_CHAT),
+        ];
+        snapshot[0].session_id = Some(DETACHED_CHAT.into());
+        let session = discover(
+            &snapshot,
+            DETACHED_CHAT,
+            AgentKind::Antigravity,
+            HashMap::new(),
+            HashMap::new(),
+        );
+        assert_eq!(session.subworkers.len(), 1, "{command}");
+        assert_eq!(session.subworkers[0].pid, 40);
+        assert_eq!(session.subworkers[0].label, "detached-worker");
+    }
+}
+
+#[test]
+fn detached_worker_that_is_still_a_child_of_the_chat_counts_once() {
+    let mut snapshot = vec![
+        process(10, 1, "agy --conversation native-id", "/repo"),
+        systemd_detached(20, "plan-pick --run", "/repo/wt-once", DETACHED_CHAT),
+        process(21, 20, "bash", "/repo/wt-once"),
+        systemd_detached(
+            22,
+            "pi --provider commandcode --model deepseek/deepseek-v4.1-flash -p work",
+            "/repo/wt-once",
+            DETACHED_CHAT,
+        ),
+    ];
+    snapshot[0].session_id = Some(DETACHED_CHAT.into());
+    // The worker is a real child of the chat, and it also carries the variable.
+    snapshot[1].ppid = 10;
+    snapshot[2].ppid = 20;
+    snapshot[3].ppid = 21;
+    let session = discover(
+        &snapshot,
+        DETACHED_CHAT,
+        AgentKind::Antigravity,
+        HashMap::new(),
+        HashMap::new(),
+    );
+    assert_eq!(session.subworkers.len(), 1, "{:?}", session.subworkers);
+    assert_eq!(session.subworkers[0].pid, 20);
+    assert_eq!(
+        session.subworkers[0].runtime.as_deref(),
+        Some("commandcode"),
+        "the nested pi must be folded into the plan-pick chain"
+    );
+}

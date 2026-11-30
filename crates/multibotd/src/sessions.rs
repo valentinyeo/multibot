@@ -218,9 +218,7 @@ impl Sessions {
                     from.into()
                 }
             });
-        let envelope = format!(
-            "[Message from {sender}]: {text}\n[Multibot cross-session depth {depth}/{MAX_DEPTH}; do not auto-reply without useful new information.]"
-        );
+        let envelope = cross_session_envelope(&sender, text, depth, from);
         if target.agent == AgentKind::Shell {
             #[cfg(unix)]
             {
@@ -265,6 +263,23 @@ impl Sessions {
             .await
             .map(|(detail, _)| detail)
     }
+}
+
+/// Builds the envelope a receiving agent reads, including the exact command it replies with.
+///
+/// Without the hint a Claude receiver reaches for its own subagent-only `SendMessage` tool
+/// and the answer never leaves the chat.
+pub(crate) fn cross_session_envelope(sender: &str, text: &str, depth: u8, from: &str) -> String {
+    let reply_hint = if !from.is_empty() && from != "CLI" {
+        format!(
+            " Reply via `\"$MULTIBOT_BIN\" sessions send {from} \"<message>\"` (list sessions with `\"$MULTIBOT_BIN\" sessions list`)."
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "[Message from {sender}]: {text}\n[Multibot cross-session depth {depth}/{MAX_DEPTH}; do not auto-reply without useful new information.{reply_hint}]"
+    )
 }
 
 #[cfg(unix)]
@@ -349,6 +364,26 @@ mod tests {
             resolve(&sessions[..1], "postbox", &metadata).unwrap().id,
             "owned"
         );
+    }
+
+    #[test]
+    fn cross_session_envelope_carries_the_real_reply_command() {
+        let envelope = cross_session_envelope("Postbox (abc-123)", "ping", 2, "abc-123");
+        assert!(envelope.contains("[Message from Postbox (abc-123)]: ping"));
+        assert!(envelope.contains("depth 2/4"));
+        assert!(
+            envelope.contains("\"$MULTIBOT_BIN\" sessions send abc-123"),
+            "{envelope}"
+        );
+        assert!(
+            envelope.contains("\"$MULTIBOT_BIN\" sessions list"),
+            "{envelope}"
+        );
+        // A CLI sender has no session to reply to, so no command is printed.
+        for from in ["", "CLI"] {
+            let envelope = cross_session_envelope("CLI", "ping", 1, from);
+            assert!(!envelope.contains("sessions send"), "{from:?}: {envelope}");
+        }
     }
 
     #[tokio::test]

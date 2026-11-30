@@ -627,3 +627,45 @@ fn pi_discovers_symlinked_user_skill() {
     assert_eq!(item.trigger, "/");
     fs::remove_dir_all(home).unwrap();
 }
+
+/// `/rename` must be a live command (never terminal-only) for every harness Multibot syncs
+/// a rename into, so the picker inserts it into the composer instead of launching a CLI.
+#[test]
+fn rename_is_a_live_builtin_for_all_synced_harnesses() {
+    for agent in [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Pi,
+        AgentKind::Antigravity,
+    ] {
+        let home = temp_home("rename-live");
+        let commands = list_commands(&home, agent, None);
+        let rename = commands
+            .iter()
+            .find(|c| c.name == "rename")
+            .unwrap_or_else(|| panic!("{agent:?} has no /rename builtin"));
+        assert_eq!(rename.trigger, "/", "{agent:?}");
+        assert_eq!(rename.source, "builtin", "{agent:?}");
+        assert!(!rename.opens_in_terminal, "{agent:?} /rename stays live");
+        assert_eq!(rename.description, "Rename current session", "{agent:?}");
+        // Exactly one entry, so the picker never shows a terminal twin.
+        assert_eq!(
+            commands.iter().filter(|c| c.name == "rename").count(),
+            1,
+            "{agent:?}"
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[test]
+fn pi_and_cursor_differ_only_on_rename() {
+    let home = temp_home("pi-cursor");
+    let pi: Vec<String> = list_commands(&home, AgentKind::Pi, None)
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(pi, vec!["rename".to_string()]);
+    assert!(list_commands(&home, AgentKind::Cursor, None).is_empty());
+    fs::remove_dir_all(home).unwrap();
+}

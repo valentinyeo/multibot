@@ -150,6 +150,19 @@ async fn rename_archive_unarchive_preserves_jsonl_and_validates_title() {
         other => panic!("expected SessionUpdated, got {other:?}"),
     }
 
+    // The rename mirrors the capped title into the Claude transcript, so archive is
+    // measured against what the rename left behind.
+    let renamed_body = fs::read_to_string(&transcript).unwrap();
+    assert!(
+        renamed_body.starts_with(&original_body),
+        "a rename appends and never rewrites: {renamed_body}"
+    );
+    assert!(
+        renamed_body.contains("custom-title")
+            && renamed_body.contains(&"A".repeat(MAX_SESSION_TITLE_CHARS)),
+        "the capped title must be mirrored into the transcript: {renamed_body}"
+    );
+
     // Archive preserves transcript untouched
     mgr.archive_session(
         "s1".into(),
@@ -168,7 +181,7 @@ async fn rename_archive_unarchive_preserves_jsonl_and_validates_title() {
         }
         other => panic!("expected SessionArchived, got {other:?}"),
     }
-    assert_eq!(fs::read_to_string(&transcript).unwrap(), original_body);
+    assert_eq!(fs::read_to_string(&transcript).unwrap(), renamed_body);
     assert!(ArchiveStore::load(&home).is_archived("s1"));
 
     // Unarchive clears flag

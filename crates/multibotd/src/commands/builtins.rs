@@ -100,6 +100,7 @@ pub(super) fn builtin_commands(agent: AgentKind) -> Vec<SlashCommandItem> {
                 ("pwd", "Show current working directory"),
                 ("raw", "Show raw output"),
                 ("recap", "Summarize recent work"),
+                ("rename", "Rename current session"),
                 ("review", "Review code changes"),
                 ("status", "Show session status"),
                 ("stop", "Stop active turn"),
@@ -125,7 +126,6 @@ pub(super) fn builtin_commands(agent: AgentKind) -> Vec<SlashCommandItem> {
                 "pets",
                 "plan",
                 "plugins",
-                "rename",
                 "resume",
                 "side",
                 "skills",
@@ -145,9 +145,11 @@ pub(super) fn builtin_commands(agent: AgentKind) -> Vec<SlashCommandItem> {
             }
             out
         }
-        AgentKind::Pi | AgentKind::Cursor => Vec::new(),
+        AgentKind::Pi => vec![builtin_item("rename", "Rename current session", false)],
+        AgentKind::Cursor => Vec::new(),
         AgentKind::Antigravity => {
             let live = [
+                ("rename", "Rename current session"),
                 ("compact", "Compact conversation context"),
                 ("plan", "Plan complex multi-step work"),
                 ("goal", "Run long-running autonomous goal"),

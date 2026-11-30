@@ -166,6 +166,16 @@ pub(crate) fn with_file_lock<R>(path: &Path, f: impl FnOnce() -> Result<R>) -> R
 /// chat, so a live session can be surfaced with the workspace it belongs to instead of
 /// landing in the desktop's catch-all bucket.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let data = serde_json::to_vec_pretty(value)?;
+    write_bytes_atomic(path, &data)
+}
+
+/// Writes `body` beside `path` and renames it into place, so a reader never sees a half file.
+pub fn write_text_atomic(path: &Path, body: &str) -> Result<()> {
+    write_bytes_atomic(path, body.as_bytes())
+}
+
+fn write_bytes_atomic(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
@@ -193,8 +203,7 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 
     let write_res = (|| -> Result<()> {
         let mut file = opts.open(&tmp_path)?;
-        let data = serde_json::to_vec_pretty(value)?;
-        file.write_all(&data)?;
+        file.write_all(data)?;
         file.sync_all()?;
         Ok(())
     })();
@@ -213,6 +222,26 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_text_atomic_replaces_body_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "multibot-storage-text-{}-{}",
+            std::process::id(),
+            ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("conv.pbtxt");
+        write_text_atomic(&path, "title:\"One\"\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "title:\"One\"\n");
+        write_text_atomic(&path, "plan_execute:true title:\"Two\"").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "plan_execute:true title:\"Two\""
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn storage_updates_fail_closed_and_initialize_missing_files() {

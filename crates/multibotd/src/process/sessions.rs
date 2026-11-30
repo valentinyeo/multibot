@@ -357,6 +357,19 @@ impl ProcessManager {
             return;
         }
 
+        // Mirror the name into the harness so the same chat reads the same title there.
+        // Best-effort: native storage that is missing or foreign never fails the rename.
+        let native_session_id = MetadataStore::load(&self.home)
+            .get(&session_id)
+            .and_then(|entry| entry.native_session_id.clone());
+        self.sync_harness_rename(
+            &session_id,
+            agent,
+            &source_path,
+            &clean_title,
+            native_session_id.as_deref(),
+        );
+
         let meta = MetadataStore::load(&self.home);
         let archive = ArchiveStore::load(&self.home);
         let live = LiveActivity::load(&self.home);
@@ -462,6 +475,9 @@ impl ProcessManager {
         }
         if kill_process {
             self.stop_session(&session_id).await;
+            if agent == AgentKind::Claude {
+                self.stop_external_claude_processes(&session_id).await;
+            }
         }
 
         // HARD RULE: NEVER delete or modify the underlying `.jsonl` transcript file!

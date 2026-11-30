@@ -52,6 +52,31 @@ impl AgentProvider for CodexProvider {
     }
 
     fn extract_header_meta(&self, path: &Path) -> HeaderMeta {
+        let mut meta = codex_header_meta(path);
+        // A thread renamed inside Codex only carries that name in
+        // `~/.codex/session_index.jsonl`, so fall back to it when the transcript is silent.
+        if meta.title_hint.is_none()
+            && let Some(id) = meta.session_id_hint.clone()
+        {
+            meta.title_hint = codex_index_candidates(path)
+                .into_iter()
+                .find_map(|index| {
+                    let names = crate::providers::codex_thread_names(&index)?;
+                    names.get(id.as_str()).cloned()
+                })
+                .map(|name| truncate_title(&name.as_str(), 64));
+        }
+        meta
+    }
+
+    fn parse_lines(&self, lines: &[LineSlice<'_>]) -> ParsedSlice {
+        self.parse_lines_impl(lines)
+    }
+}
+
+/// The plain transcript header scan, without any native thread-index fallback.
+fn codex_header_meta(path: &Path) -> HeaderMeta {
+    {
         let mut meta = HeaderMeta::default();
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             meta.session_id_hint = extract_uuid_from_rollout_stem(stem);
@@ -144,8 +169,10 @@ impl AgentProvider for CodexProvider {
         }
         meta
     }
+}
 
-    fn parse_lines(&self, lines: &[LineSlice<'_>]) -> ParsedSlice {
+impl CodexProvider {
+    fn parse_lines_impl(&self, lines: &[LineSlice<'_>]) -> ParsedSlice {
         let mut parsed = ParsedSlice::default();
         let mut open_tools: HashMap<String, OpenCodexTool> = HashMap::new();
         let mut completed_tool_ids: HashSet<String> = HashSet::new();
@@ -592,4 +619,20 @@ impl AgentProvider for CodexProvider {
         populate_last_assistant_fields(&mut parsed);
         parsed
     }
+}
+
+/// The `session_index.jsonl` files a Codex transcript could be renamed through, nearest first.
+fn codex_index_candidates(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for ancestor in path.ancestors() {
+        if ancestor.file_name().and_then(|name| name.to_str()) == Some(".codex") {
+            out.push(ancestor.join("session_index.jsonl"));
+        }
+    }
+    if let Ok(home) = std::env::var("CODEX_HOME")
+        && !home.trim().is_empty()
+    {
+        out.push(PathBuf::from(home.trim()).join("session_index.jsonl"));
+    }
+    out
 }
