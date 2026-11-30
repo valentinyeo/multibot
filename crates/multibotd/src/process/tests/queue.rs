@@ -520,6 +520,17 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
     })
     .await
     .unwrap();
+    mgr.set_test_bin_override(Some("/bin/true".into()));
+    mgr.send_prompt(
+        "broken",
+        AgentKind::Antigravity,
+        None,
+        "must report failure",
+        None,
+    )
+    .await
+    .unwrap();
+    // Queued behind the live turn that is now open, so it may only drain after the failure.
     mgr.state
         .lock()
         .unwrap()
@@ -533,16 +544,6 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
             text: "must drain".into(),
             options: None,
         });
-    mgr.set_test_bin_override(Some("/bin/true".into()));
-    mgr.send_prompt(
-        "broken",
-        AgentKind::Antigravity,
-        None,
-        "must report failure",
-        None,
-    )
-    .await
-    .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(ServerEvent::PromptStatus { status, detail, .. }) = rx.recv().await {

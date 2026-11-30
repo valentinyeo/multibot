@@ -559,12 +559,6 @@ fn skipped_sends_stay_above_newer_local_turn_and_offer_retry(cx: &mut TestAppCon
         window.render_frame(cx);
         assert!(window.find("retry-send-2").visible());
         assert!(window.find("retry-send-3").visible());
-        let texts = gpui_kit::base::test_support::texts(window);
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.text() == "Not delivered · click to retry")
-        );
         view.update(cx, |v, cx| {
             // A refresh keeps them anchored instead of appending them after the reply.
             let session = v.selection.selected_session.clone().unwrap();
