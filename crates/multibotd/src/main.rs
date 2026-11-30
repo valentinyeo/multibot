@@ -350,6 +350,7 @@ impl Daemon {
                 let connected_ids = process_mgr.connected_session_ids();
                 let active_pids = process_mgr.active_session_pids();
                 let mgr = Arc::clone(&process_mgr);
+                let tx = out_tx.clone();
                 let lim = limit.unwrap_or(50);
                 let _ = disk_tx.send(Box::new(move || {
                     let metadata = MetadataStore::load(&home_c);
@@ -372,7 +373,7 @@ impl Daemon {
                     } else {
                         discover_live_sessions_with_ctx(&home_c, lim, &ctx)
                     };
-                    mgr.send_sessions_with_permissions(sessions);
+                    mgr.send_sessions_with_permissions(&tx, sessions);
                 }));
             }
             ClientRequest::ReadHistory {
@@ -430,6 +431,7 @@ impl Daemon {
                 agent,
             } => {
                 process_mgr.replay_permissions(&session_id);
+                process_mgr.replay_queued_prompts(&session_id);
                 let path = PathBuf::from(&source_path);
                 if let Err(err) = watch_mgr
                     .watch_session(out_tx.clone(), session_id, path, agent)

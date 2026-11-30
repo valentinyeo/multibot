@@ -93,10 +93,13 @@ async fn permission_bridge_case(decision: PermissionDecision, expected: serde_js
     assert_eq!(prompt.summary, "echo safe");
     assert!(prompt.can_allow_for_session);
     // Reconnect listing preserves sidebar attention and replays the card.
-    mgr.send_sessions_with_permissions(vec![SessionSummary {
-        id: "s".into(),
-        ..Default::default()
-    }]);
+    mgr.send_sessions_with_permissions(
+        &mgr.out_tx,
+        vec![SessionSummary {
+            id: "s".into(),
+            ..Default::default()
+        }],
+    );
     match rx.recv().await.unwrap() {
         ServerEvent::Sessions { sessions } => {
             assert!(sessions[0].waiting_for_permission);

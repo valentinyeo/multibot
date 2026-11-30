@@ -275,6 +275,20 @@ impl ProcessManager {
         !state.active.is_empty() || state.queues.values().any(|queue| !queue.is_empty())
     }
 
+    pub fn replay_queued_prompts(&self, session_id: &str) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(queue) = state.queues.get(session_id) {
+            for prompt in queue {
+                let _ = self.out_tx.send(ServerEvent::PromptStatus {
+                    session_id: session_id.into(),
+                    message_id: prompt.message_id.clone(),
+                    status: "queued".into(),
+                    detail: "queued behind active turn".into(),
+                });
+            }
+        }
+    }
+
     pub fn is_session_busy(&self, session_id: &str) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.active.get(session_id).is_some_and(ActiveSlot::busy)

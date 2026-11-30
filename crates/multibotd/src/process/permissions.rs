@@ -135,7 +135,11 @@ impl ProcessManager {
         }
     }
 
-    pub fn send_sessions_with_permissions(&self, mut sessions: Vec<SessionSummary>) {
+    pub fn send_sessions_with_permissions(
+        &self,
+        reply: &mpsc::UnboundedSender<ServerEvent>,
+        mut sessions: Vec<SessionSummary>,
+    ) {
         // Send discovery and replay under the same lock as responses, so a resolved
         // card cannot be resurrected by a slow disk discovery job.
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -145,7 +149,7 @@ impl ProcessManager {
             session.needs_attention |= session.waiting_for_permission;
         }
         let listed: HashSet<_> = sessions.iter().map(|s| s.id.clone()).collect();
-        let _ = self.out_tx.send(ServerEvent::Sessions { sessions });
+        let _ = reply.send(ServerEvent::Sessions { sessions });
         for pending in state
             .permissions
             .values()

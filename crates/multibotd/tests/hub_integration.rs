@@ -209,12 +209,17 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"S
     }
     assert_eq!(sidebar.event("history_append").await["working"], true);
     // Reopening a busy chat must deliver both history and its current working state.
-    b.send(watch).await;
+    b.send(watch.clone()).await;
     b.event("history").await;
     assert_eq!(b.event("history_append").await["working"], true);
     a.send(json!({"op":"send_prompt","session_id":id,"agent":"codex","cwd":home.0,"text":"Queued message"})).await;
     assert!(a.event("send_accepted").await["queue_id"].is_string());
     assert_eq!(b.event("prompt_status").await["status"], "queued");
+    let mut late = Client::start(&home);
+    late.hello().await;
+    late.send(watch).await;
+    assert_eq!(late.event("prompt_status").await["status"], "queued");
+    late.close().await;
     a.send(json!({"op":"unwatch_session","session_id":id}))
         .await;
     a.close().await;
@@ -426,4 +431,64 @@ async fn stale_socket_recovers_and_overlong_socket_path_falls_back_to_direct_std
     client.input.take();
     assert_eq!(client.event("pong").await["nonce"], 3);
     client.close().await;
+}
+
+#[tokio::test]
+async fn approvals_replay_on_another_device_and_resolve_for_every_device() {
+    let home = Home::new();
+    let fake = home.0.join(".local/bin/claude");
+    fs::write(&fake, r#"#!/usr/bin/python3
+import json, sys
+json.loads(sys.stdin.readline())
+print(json.dumps({'type':'control_request','request_id':'shared-approval','request':{'subtype':'can_use_tool','tool_name':'Bash','input':{'command':'echo safe'}}}), flush=True)
+response = json.loads(sys.stdin.readline())
+assert response['response']['response']['behavior'] == 'allow'
+print('{"type":"result","subtype":"success"}', flush=True)
+assert sys.stdin.read() == ''
+"#).unwrap();
+    fs::set_permissions(fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let (mut a, mut b, mut late) = (
+        Client::start(&home),
+        Client::start(&home),
+        Client::start(&home),
+    );
+    a.hello().await;
+    b.hello().await;
+    late.hello().await;
+    b.send(json!({"op":"watch_directory"})).await;
+    b.send(json!({"op":"ping","nonce":1})).await;
+    b.event("pong").await;
+    a.send(json!({"op":"spawn_session","agent":"claude","cwd":home.0}))
+        .await;
+    let session = a.event("session_spawned").await["session"].clone();
+    let path = PathBuf::from(session["source_path"].as_str().unwrap());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "").unwrap();
+    let watch = json!({"op":"watch_session","agent":"claude","session_id":session["id"],"source_path":path});
+    a.send(watch.clone()).await;
+    a.event("history").await;
+    a.send(json!({"op":"send_prompt","agent":"claude","session_id":session["id"],"cwd":home.0,"text":"Confirm","options":{"permission":"ask"}})).await;
+    let request = a.event("permission_request").await;
+    assert_eq!(request["prompt"]["request_id"], "shared-approval");
+    assert_eq!(
+        b.event("permission_request").await["prompt"],
+        request["prompt"]
+    );
+    // A already owns the shared file watcher. Opening it elsewhere must still replay approvals.
+    late.send(watch).await;
+    assert_eq!(
+        late.event("permission_request").await["prompt"],
+        request["prompt"]
+    );
+    b.send(json!({"op":"respond_permission","session_id":session["id"],"request_id":"shared-approval","decision":{"behavior":"allow_once"}})).await;
+    for client in [&mut a, &mut b, &mut late] {
+        assert_eq!(
+            client.event("permission_resolved").await["request_id"],
+            "shared-approval"
+        );
+    }
+    a.close().await;
+    b.close().await;
+    late.close().await;
+    wait_stopped(&home).await;
 }

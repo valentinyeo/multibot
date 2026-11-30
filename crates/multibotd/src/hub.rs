@@ -242,7 +242,9 @@ fn session_ids(event: &ServerEvent) -> Option<Vec<&str>> {
         ServerEvent::HistoryAppend { session_id, .. }
         | ServerEvent::PromptStatus { session_id, .. }
         | ServerEvent::SessionInterrupted { session_id, .. }
-        | ServerEvent::SessionArchived { session_id, .. } => Some(vec![session_id]),
+        | ServerEvent::SessionArchived { session_id, .. }
+        | ServerEvent::PermissionResolved { session_id, .. } => Some(vec![session_id]),
+        ServerEvent::PermissionRequest { prompt } => Some(vec![&prompt.session_id]),
         ServerEvent::SessionUpdated { session } | ServerEvent::SessionSpawned { session } => {
             Some(vec![&session.id])
         }
@@ -418,6 +420,8 @@ async fn serve(root: PathBuf, disk: std::sync::mpsc::Sender<DiskJob>) -> Result<
                                 let existing = daemon.watch_mgr.is_watching(session_id);
                                 clients.lock().unwrap().get_mut(&id).unwrap().watched_sessions.insert(session_id.clone());
                                 if existing {
+                                    daemon.process_mgr.replay_permissions(session_id);
+                                    daemon.process_mgr.replay_queued_prompts(session_id);
                                     request = ClientRequest::ReadHistory { session_id: session_id.clone(), source_path: source_path.clone(), agent: *agent, tail: Some(200), before_offset: None, max_bytes: None, known_probe: None };
                                 }
                             }
