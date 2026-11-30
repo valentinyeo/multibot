@@ -74,14 +74,14 @@ fn select_chat_line(window: &mut Window, cx: &mut gpui_kit::App, text: &str) -> 
 mod activity;
 #[path = "chat_view_tests/attachments.rs"]
 mod attachments;
+#[path = "chat_view_tests/favicons.rs"]
+mod chat_favicons;
 #[path = "chat_view_tests/composer.rs"]
 mod composer;
 #[path = "chat_view_tests/composer_options.rs"]
 mod composer_options;
 #[path = "chat_view_tests/delivery.rs"]
 mod delivery;
-#[path = "chat_view_tests/favicons.rs"]
-mod favicons;
 #[path = "chat_view_tests/drag_selection.rs"]
 mod drag_selection;
 #[path = "chat_view_tests/navigation.rs"]
