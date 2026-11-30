@@ -2243,6 +2243,96 @@ done
 }
 
 #[tokio::test]
+async fn repo_favicon_discovery_streams_bytes_only_on_demand_and_reports_missing() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let home = temp_home("repo-favicon-wire");
+    let repo = home.join("repo");
+    let cwd = repo.join("src/app");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir(repo.join(".git")).unwrap();
+    fs::create_dir(repo.join("public")).unwrap();
+    let icon = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"/>";
+    fs::write(repo.join("public/favicon.svg"), icon).unwrap();
+    let expected_hash = format!("{:x}", Sha256::digest(icon));
+    let transcripts = home.join(".claude/projects/-repo");
+    fs::create_dir_all(&transcripts).unwrap();
+    fs::write(
+        transcripts.join("favicon-session.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type":"user", "uuid":"u1", "cwd":cwd, "message":{"content":"favicon"}
+            })
+        ),
+    )
+    .unwrap();
+    let cwd = cwd.to_string_lossy().into_owned();
+    let missing = home.join("missing").to_string_lossy().into_owned();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
+        .arg("--stdio")
+        .env("HOME", &home)
+        .env("TMUX_TMPDIR", &home)
+        .env_remove("TMUX")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for request in [
+        ClientRequest::ListSessions {
+            limit: Some(10),
+            include_archived: Some(true),
+        },
+        ClientRequest::GetRepoFavicon { cwd: cwd.clone() },
+        ClientRequest::GetRepoFavicon {
+            cwd: missing.clone(),
+        },
+    ] {
+        input
+            .write_all(encode_line(&request).unwrap().as_bytes())
+            .await
+            .unwrap();
+    }
+    input.shutdown().await.unwrap();
+    drop(input);
+    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success());
+    let events: Vec<ServerEvent> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| decode_line(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3);
+    let sessions = events
+        .iter()
+        .find_map(|event| match event {
+            ServerEvent::Sessions { sessions } => Some(sessions),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        sessions[0].repo_favicon_hash.as_deref(),
+        Some(expected_hash.as_str())
+    );
+    let list = serde_json::to_string(sessions).unwrap();
+    assert!(!list.contains("data_base64"));
+    assert!(events.iter().any(|event| matches!(event,
+        ServerEvent::RepoFavicon { cwd: path, hash: Some(hash), ext: Some(ext), data_base64: Some(data) }
+        if path == &cwd && hash == &expected_hash && ext == "svg" && STANDARD.decode(data).unwrap() == icon)));
+    assert!(events.iter().any(|event| matches!(event,
+        ServerEvent::RepoFavicon { cwd: path, hash: None, ext: None, data_base64: None } if path == &missing)));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
 async fn crash_report_wire_acknowledges_only_persisted_reports() {
     let home = temp_home("crash-wire");
     let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))

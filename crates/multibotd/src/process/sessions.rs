@@ -308,7 +308,7 @@ impl ProcessManager {
             }
         }
 
-        let summary = SessionSummary {
+        let mut summary = SessionSummary {
             id: session_id.clone(),
             agent,
             title: clean_title,
@@ -321,6 +321,7 @@ impl ProcessManager {
                 .map(str::to_string),
             ..Default::default()
         };
+        crate::providers::repo_favicon::populate(&self.home, std::slice::from_mut(&mut summary));
         let _ = self
             .out_tx
             .send(ServerEvent::SessionSpawned { session: summary });
@@ -389,7 +390,7 @@ impl ProcessManager {
         };
 
         let path = Path::new(&source_path);
-        let session = if path.is_file() {
+        let mut session = if path.is_file() {
             let mtime_ms = path
                 .metadata()
                 .ok()
@@ -416,6 +417,7 @@ impl ProcessManager {
             }
         };
 
+        crate::providers::repo_favicon::populate(&self.home, std::slice::from_mut(&mut session));
         let _ = self.out_tx.send(ServerEvent::SessionUpdated { session });
     }
 

@@ -313,6 +313,7 @@ pub(super) fn emit_session_updated(
     if agent == AgentKind::Codex && summary.archived {
         return;
     }
+    crate::providers::repo_favicon::populate(home, std::slice::from_mut(&mut summary));
     let _ = out_tx.send(ServerEvent::SessionUpdated { session: summary });
 }
 

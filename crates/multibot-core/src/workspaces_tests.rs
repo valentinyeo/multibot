@@ -3317,6 +3317,91 @@ fn reactivated_shell_input_promotes_it_to_top_of_all_even_with_stale_archive_fla
 }
 
 #[test]
+fn repo_favicon_import_normalizes_svg_png_ico_and_reuses_cached_files() {
+    use crate::favicons::{import_favicon_to_dir, import_repo_favicon_to_dir};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = unique_temp_dir("repo-favicons");
+    let cache = dir.join("cache");
+    let mut sources = vec![("svg", br##"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="128"><rect width="256" height="128" fill="#f00"/></svg>"##.to_vec())];
+    for (ext, format) in [
+        ("png", image::ImageFormat::Png),
+        ("ico", image::ImageFormat::Ico),
+    ] {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(16, 16)
+            .write_to(&mut out, format)
+            .unwrap();
+        sources.push((ext, out.into_inner()));
+    }
+    for (ext, bytes) in sources {
+        let hash = crate::cache::sha256_hex(&bytes);
+        let name =
+            import_repo_favicon_to_dir(&hash, ext, &STANDARD.encode(&bytes), &cache).unwrap();
+        assert_eq!(name, format!("repo-{hash}.png"));
+        let png = std::fs::read(cache.join(&name)).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap();
+        assert!(decoded.width() <= 128);
+        assert_eq!(decoded.width(), decoded.height());
+        let source = dir.join(format!("source.{ext}"));
+        std::fs::write(&source, bytes).unwrap();
+        let manual = import_favicon_to_dir(&source, &cache).unwrap();
+        assert_eq!(std::fs::read(cache.join(manual)).unwrap(), png);
+        let count = std::fs::read_dir(&cache).unwrap().count();
+        assert_eq!(
+            import_repo_favicon_to_dir(
+                &hash,
+                ext,
+                &STANDARD.encode(std::fs::read(&source).unwrap()),
+                &cache
+            )
+            .unwrap(),
+            name
+        );
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), count);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn repo_favicon_import_rejects_invalid_hash_data_extension_and_oversized_payloads() {
+    use crate::favicons::{import_repo_favicon_to_dir, repo_favicon_filename};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let dir = unique_temp_dir("repo-favicon-invalid");
+    let cache = dir.join("cache");
+    let hash = "a".repeat(64);
+    for invalid in [
+        "../escape".into(),
+        "a".repeat(63),
+        "A".repeat(64),
+        "g".repeat(64),
+    ] {
+        assert!(repo_favicon_filename(&invalid).is_none());
+        assert!(import_repo_favicon_to_dir(&invalid, "svg", "PHN2Zy8+", &cache).is_err());
+    }
+    assert!(import_repo_favicon_to_dir(&hash, "../svg", "PHN2Zy8+", &cache).is_err());
+    assert!(import_repo_favicon_to_dir(&hash, "svg", "not base64!", &cache).is_err());
+    assert!(import_repo_favicon_to_dir(&hash, "svg", "PHN2Zy8+", &cache).is_err());
+    let oversized = vec![b'a'; 64 * 1024 + 1];
+    let actual_hash = crate::cache::sha256_hex(&oversized);
+    assert!(
+        import_repo_favicon_to_dir(&actual_hash, "svg", &STANDARD.encode(oversized), &cache)
+            .is_err()
+    );
+    let invalid_image = b"not an image";
+    assert!(
+        import_repo_favicon_to_dir(
+            &crate::cache::sha256_hex(invalid_image),
+            "png",
+            &STANDARD.encode(invalid_image),
+            &cache
+        )
+        .is_err()
+    );
+    assert!(!cache.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn workspace_favicon_import_is_bounded_content_addressed_and_basename_only() {
     use crate::favicons::{import_favicon_to_dir, resolve_cached_favicon_path};
     let dir = unique_temp_dir("favicons");

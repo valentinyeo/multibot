@@ -48,6 +48,9 @@ impl MultibotView {
         match event {
             UiBridgeEvent::Connected { req_tx, .. } => {
                 let store = cx.global_mut::<SharedAppStore>();
+                store
+                    .repo_favicon_requests
+                    .retain(|_, request| request.host != host_label);
                 let entry = store.host_connections.get_mut(host_label).unwrap();
                 entry.daemon_tx = Some(req_tx);
                 entry.connected = true;
@@ -63,6 +66,9 @@ impl MultibotView {
                     shared.outbox.clear_dispatch_for_host(host_label);
                 }
                 store.clear_host_permissions(host_label);
+                store
+                    .repo_favicon_requests
+                    .retain(|_, request| request.host != host_label);
                 let entry = store.host_connections.get_mut(host_label).unwrap();
                 if !entry.connected && entry.shutdown_tx.is_none() {
                     return false;
@@ -112,6 +118,43 @@ impl MultibotView {
                 cx.global_mut::<SharedAppStore>()
                     .apply_permission_event(host_label, &server_ev);
                 match &server_ev {
+                    ServerEvent::RepoFavicon {
+                        cwd,
+                        hash: Some(hash),
+                        ext: Some(ext),
+                        data_base64: Some(data),
+                    } => {
+                        let store = cx.global_mut::<SharedAppStore>();
+                        if let Some(request) = store.repo_favicon_requests.get_mut(hash)
+                            && request.host == host_label
+                            && request.cwd == *cwd
+                            && !request.importing
+                        {
+                            request.importing = true;
+                            let dir = request.dir.clone();
+                            let hash = hash.clone();
+                            let completed_hash = hash.clone();
+                            let ext = ext.clone();
+                            let data = data.clone();
+                            let import = cx.background_executor().spawn(async move {
+                                multibot_core::favicons::import_repo_favicon_to_dir(
+                                    &hash, &ext, &data, &dir,
+                                )
+                            });
+                            cx.spawn(async move |cx| {
+                                if import.await.is_ok() {
+                                    cx.update(|cx| {
+                                        if cx.has_global::<SharedAppStore>() {
+                                            let store = cx.global_mut::<SharedAppStore>();
+                                            store.repo_favicon_requests.remove(&completed_hash);
+                                            store.bump_revision();
+                                        }
+                                    });
+                                }
+                            })
+                            .detach();
+                        }
+                    }
                     ServerEvent::CrashRecorded { report_id } => {
                         crate::crash_capture::recorded(host_label, report_id);
                     }

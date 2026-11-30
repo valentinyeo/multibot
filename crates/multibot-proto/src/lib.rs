@@ -447,6 +447,8 @@ pub struct SessionSummary {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd_exists: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_favicon_hash: Option<String>,
     pub source_path: String,
     pub updated_at_ms: i64,
     pub working: bool,
@@ -496,6 +498,7 @@ impl Default for SessionSummary {
             title: String::new(),
             cwd: None,
             cwd_exists: None,
+            repo_favicon_hash: None,
             source_path: String::new(),
             updated_at_ms: 0,
             working: false,
@@ -602,6 +605,9 @@ pub enum ClientRequest {
         limit: Option<usize>,
     },
     ListProjectDirs,
+    GetRepoFavicon {
+        cwd: String,
+    },
     ListSessions {
         #[serde(default)]
         limit: Option<usize>,
@@ -754,6 +760,15 @@ pub enum ServerEvent {
         #[serde(default)]
         directories: Vec<String>,
     },
+    RepoFavicon {
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ext: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_base64: Option<String>,
+    },
     Sessions {
         sessions: Vec<SessionSummary>,
     },
@@ -857,6 +872,60 @@ pub fn decode_line<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T, serde_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_favicons_roundtrip_and_legacy_sessions_omit_hash() {
+        fn roundtrip<T>(value: T)
+        where
+            T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+        {
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(serde_json::from_str::<T>(&json).unwrap(), value);
+        }
+        let legacy = r#"{"id":"old","agent":"claude","title":"Old","cwd":null,"source_path":"old.jsonl","updated_at_ms":0,"working":false}"#;
+        let mut session: SessionSummary = serde_json::from_str(legacy).unwrap();
+        assert!(session.repo_favicon_hash.is_none());
+        assert!(
+            serde_json::to_value(&session)
+                .unwrap()
+                .get("repo_favicon_hash")
+                .is_none()
+        );
+        session.repo_favicon_hash = Some("a".repeat(64));
+        roundtrip(session.clone());
+        let list = serde_json::to_value(ServerEvent::Sessions {
+            sessions: vec![session],
+        })
+        .unwrap();
+        assert!(list["sessions"][0].get("data_base64").is_none());
+        let request = ClientRequest::GetRepoFavicon {
+            cwd: "/home/user/repo".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["op"],
+            "get_repo_favicon"
+        );
+        roundtrip(request);
+        for ext in ["svg", "png", "ico"] {
+            roundtrip(ServerEvent::RepoFavicon {
+                cwd: "/home/user/repo".into(),
+                hash: Some("a".repeat(64)),
+                ext: Some(ext.into()),
+                data_base64: Some("PHN2Zy8+".into()),
+            });
+        }
+        let missing = ServerEvent::RepoFavicon {
+            cwd: "/missing".into(),
+            hash: None,
+            ext: None,
+            data_base64: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&missing).unwrap(),
+            serde_json::json!({"event":"repo_favicon", "cwd":"/missing"})
+        );
+        roundtrip(missing);
+    }
 
     #[test]
     fn session_stats_are_optional_and_roundtrip() {
@@ -1374,6 +1443,7 @@ mod tests {
             title: "Rich session".into(),
             cwd: Some("/repo".into()),
             cwd_exists: Some(true),
+            repo_favicon_hash: None,
             source_path: "/p.jsonl".into(),
             updated_at_ms: 999,
             working: false,

@@ -233,6 +233,19 @@ async fn async_main(
                     server_time_ms: now_ms(),
                 });
             }
+            ClientRequest::GetRepoFavicon { cwd } => {
+                let home = home.clone();
+                let tx = out_tx.clone();
+                let _ = disk_tx.send(Box::new(move || {
+                    let favicon = providers::repo_favicon::resolve(&home, &cwd);
+                    let _ = tx.send(ServerEvent::RepoFavicon {
+                        cwd,
+                        hash: favicon.as_ref().map(|f| f.sha256.clone()),
+                        ext: favicon.as_ref().map(|f| f.ext.clone()),
+                        data_base64: favicon.as_ref().map(|f| f.data_base64.clone()),
+                    });
+                }));
+            }
             ClientRequest::ListProjectDirs => {
                 let home = home.clone();
                 let tx = out_tx.clone();

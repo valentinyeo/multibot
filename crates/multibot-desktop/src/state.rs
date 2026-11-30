@@ -51,6 +51,14 @@ pub(crate) struct HostConnectionState {
     pub sessions: Vec<SessionSummary>,
 }
 
+#[derive(Debug)]
+pub(crate) struct RepoFaviconRequest {
+    pub host: String,
+    pub cwd: String,
+    pub dir: PathBuf,
+    pub importing: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HostStatusSnapshot {
     pub host_label: String,
@@ -191,6 +199,7 @@ pub(crate) struct SharedAppStore {
     /// so all sibling windows receive an exact `is_older_page_hint` without misclassifying
     /// partial trailing `.jsonl` lines.
     pub pending_older_page_before: HashMap<String, VecDeque<u64>>,
+    pub repo_favicon_requests: HashMap<String, RepoFaviconRequest>,
     /// App-scoped shared offline outbox so multi-window `HelloAck` flushes each entry exactly once.
     pub shared_chat_outbox: Arc<Mutex<SharedChatOutbox>>,
     /// Monotonic global daemon connection generation (guards against stale `UiBridgeEvent`s across windows).
@@ -284,6 +293,7 @@ impl SharedAppStore {
             daemon_event_tx,
             pending_permissions: HashMap::new(),
             pending_older_page_before: HashMap::new(),
+            repo_favicon_requests: HashMap::new(),
             shared_chat_outbox: Arc::new(Mutex::new(SharedChatOutbox::default())),
             connection_gen: 0,
             connection_shutdown_tx: None,
@@ -331,6 +341,7 @@ impl SharedAppStore {
             daemon_event_tx,
             pending_permissions: HashMap::new(),
             pending_older_page_before: HashMap::new(),
+            repo_favicon_requests: HashMap::new(),
             shared_chat_outbox: Arc::new(Mutex::new(SharedChatOutbox::default())),
             connection_gen: 0,
             connection_shutdown_tx: None,

@@ -72,10 +72,53 @@ pub fn import_favicon_to_dir(source: &Path, dir: &Path) -> Result<String> {
     let bytes = read_source_bytes(source)?;
     let png = normalized_favicon_png(&bytes)?;
     let filename = format!("{}.png", &format!("{:x}", Sha256::digest(&png))[..16]);
+    store_favicon_png(&png, dir, &filename)?;
+    Ok(filename)
+}
+
+pub fn repo_favicon_filename(hash: &str) -> Option<String> {
+    (hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| format!("repo-{hash}.png"))
+}
+
+/// Server icons use the same bounded decoder and atomic PNG cache as manual uploads.
+pub fn import_repo_favicon_to_dir(
+    hash: &str,
+    ext: &str,
+    data_base64: &str,
+    dir: &Path,
+) -> Result<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let filename = repo_favicon_filename(hash).context("invalid repo favicon hash")?;
+    ensure!(
+        matches!(ext, "svg" | "png" | "ico"),
+        "invalid repo favicon extension"
+    );
+    ensure!(
+        data_base64.len() <= (64 * 1024_usize).div_ceil(3) * 4,
+        "repo favicon exceeds 64 KiB"
+    );
+    let bytes = STANDARD
+        .decode(data_base64)
+        .context("invalid repo favicon base64")?;
+    ensure!(bytes.len() <= 64 * 1024, "repo favicon exceeds 64 KiB");
+    ensure!(
+        format!("{:x}", Sha256::digest(&bytes)) == hash,
+        "repo favicon hash mismatch"
+    );
+    let png = normalized_favicon_png(&bytes)?;
+    store_favicon_png(&png, dir, &filename)?;
+    Ok(filename)
+}
+
+fn store_favicon_png(png: &[u8], dir: &Path, filename: &str) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    let target = dir.join(&filename);
+    let target = dir.join(filename);
     if target.is_file() {
-        return Ok(filename);
+        return Ok(());
     }
     let temporary = dir.join(format!(
         ".{}-{}.tmp",
@@ -87,7 +130,7 @@ pub fn import_favicon_to_dir(source: &Path, dir: &Path) -> Result<String> {
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        file.write_all(&png)?;
+        file.write_all(png)?;
         file.sync_all()?;
         std::fs::rename(&temporary, &target)?;
         Ok(())
@@ -95,8 +138,7 @@ pub fn import_favicon_to_dir(source: &Path, dir: &Path) -> Result<String> {
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
-    result?;
-    Ok(filename)
+    result
 }
 
 fn read_source_bytes(source: &Path) -> Result<Vec<u8>> {

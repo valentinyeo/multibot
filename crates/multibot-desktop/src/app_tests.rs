@@ -185,6 +185,8 @@ mod outbox;
 mod renaming_1;
 #[path = "app_tests/renaming_2.rs"]
 mod renaming_2;
+#[path = "app_tests/repo_favicons.rs"]
+mod repo_favicons;
 #[path = "app_tests/sessions.rs"]
 mod sessions;
 #[path = "app_tests/settings.rs"]

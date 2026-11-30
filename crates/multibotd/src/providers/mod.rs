@@ -4,6 +4,7 @@ pub mod claude;
 pub mod codex;
 pub mod cursor;
 pub mod pi;
+pub mod repo_favicon;
 pub mod tmux;
 
 use crate::server_workspaces::ServerWorkspaceIndex;

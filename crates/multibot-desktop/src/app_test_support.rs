@@ -54,7 +54,7 @@ impl MultibotView {
                     self.sync_from_shared_store(cx);
                     cx.notify();
                 }
-                ServerEvent::CrashRecorded { .. } => {}
+                ServerEvent::CrashRecorded { .. } | ServerEvent::RepoFavicon { .. } => {}
                 ServerEvent::BrowserCommand {
                     request_id,
                     session_id,

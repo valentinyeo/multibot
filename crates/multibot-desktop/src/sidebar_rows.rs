@@ -37,7 +37,23 @@ impl MultibotView {
             .sidebar_state
             .workspace_store
             .resolve_session_favicon(&row.session_key)
-            .and_then(|name| self.sidebar_state.favicon_paths.get(name));
+            .and_then(|name| self.sidebar_state.favicon_paths.get(name))
+            .or_else(|| {
+                // An explicit override wins even while its local file is unavailable.
+                if self
+                    .sidebar_state
+                    .workspace_store
+                    .resolve_session_favicon(&row.session_key)
+                    .is_some()
+                {
+                    return None;
+                }
+                let session = self.find_session_by_key(&row.session_key)?;
+                let name = multibot_core::favicons::repo_favicon_filename(
+                    session.repo_favicon_hash.as_deref()?,
+                )?;
+                self.sidebar_state.favicon_paths.get(&name)
+            });
         div()
             .id(format!("{prefix}-icon-{}", row.session_key))
             .test_support()

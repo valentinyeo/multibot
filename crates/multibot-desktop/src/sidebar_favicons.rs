@@ -1,5 +1,7 @@
 use super::*;
-use multibot_core::favicons::{import_favicon_to_dir, resolve_cached_favicon_path};
+use multibot_core::favicons::{
+    import_favicon_to_dir, repo_favicon_filename, resolve_cached_favicon_path,
+};
 use std::path::PathBuf;
 
 impl MultibotView {
@@ -16,10 +18,10 @@ impl MultibotView {
         }
     }
 
-    pub(crate) fn refresh_favicon_paths(&mut self, cx: &Context<Self>) {
-        self.sidebar_state.favicon_paths.clear();
+    pub(crate) fn refresh_favicon_paths(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut paths = std::collections::HashMap::new();
         let Ok(dir) = self.favicon_directory(cx) else {
-            return;
+            return false;
         };
         let store = &self.sidebar_state.workspace_store;
         for name in store
@@ -34,9 +36,55 @@ impl MultibotView {
             )
         {
             if let Some(path) = resolve_cached_favicon_path(&dir, name) {
-                self.sidebar_state.favicon_paths.insert(name.clone(), path);
+                paths.insert(name.clone(), path);
             }
         }
+        for input in self.session_inputs() {
+            if store.resolve_session_favicon(&input.key).is_some() {
+                continue;
+            }
+            let Some(hash) = input.summary.repo_favicon_hash.as_deref() else {
+                continue;
+            };
+            let Some(name) = repo_favicon_filename(hash) else {
+                continue;
+            };
+            if let Some(path) = resolve_cached_favicon_path(&dir, &name) {
+                paths.insert(name, path);
+                continue;
+            }
+            let Some(cwd) = input.summary.cwd.as_ref() else {
+                continue;
+            };
+            if !cx.has_global::<SharedAppStore>()
+                || cx
+                    .global::<SharedAppStore>()
+                    .repo_favicon_requests
+                    .contains_key(hash)
+            {
+                continue;
+            }
+            if let Some(tx) = self.tx_for_host(input.host)
+                && tx
+                    .send(ClientRequest::GetRepoFavicon { cwd: cwd.clone() })
+                    .is_ok()
+            {
+                cx.global_mut::<SharedAppStore>()
+                    .repo_favicon_requests
+                    .insert(
+                        hash.to_string(),
+                        crate::state::RepoFaviconRequest {
+                            host: input.host.to_string(),
+                            cwd: cwd.clone(),
+                            dir: dir.clone(),
+                            importing: false,
+                        },
+                    );
+            }
+        }
+        let changed = paths != self.sidebar_state.favicon_paths;
+        self.sidebar_state.favicon_paths = paths;
+        changed
     }
 
     fn favicon_changed(&mut self, cx: &mut Context<Self>) {

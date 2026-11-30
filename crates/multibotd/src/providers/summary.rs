@@ -145,6 +145,7 @@ pub fn summarize_session(
         id: id.clone(),
         agent: provider.kind(),
         title,
+        repo_favicon_hash: None,
         cwd_exists: cwd.as_deref().map(|p| Path::new(p).is_dir()),
         cwd,
         source_path: path.to_string_lossy().to_string(),

@@ -165,6 +165,7 @@ pub fn discover_all_sessions_with_ctx(
     deduplicate_sessions(home, &mut all, ctx.metadata);
     all.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
     all.truncate(limit);
+    repo_favicon::populate(home, &mut all);
     all
 }
 
@@ -266,6 +267,7 @@ pub fn discover_lifecycle_sessions_with_ctx(
     };
     let mut sessions = discover_live_sessions_with_ctx(home, limit, &live_ctx);
     append_archived_sessions(ctx, &mut sessions);
+    repo_favicon::populate(home, &mut sessions);
     sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
     sessions
 }
@@ -290,6 +292,7 @@ pub fn discover_live_sessions_with_ctx(
     // The transcript limit must never hide a live terminal.
     sessions.extend(shells);
     crate::subworkers::populate(&mut sessions, ctx.metadata, ctx.active_session_pids);
+    repo_favicon::populate(home, &mut sessions);
     sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
     sessions
 }
