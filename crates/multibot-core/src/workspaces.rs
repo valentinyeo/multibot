@@ -2067,6 +2067,24 @@ impl WorkspaceStore {
         }
     }
 
+    pub fn rename_session_group(
+        &mut self,
+        group_id: &str,
+        new_name: &str,
+    ) -> std::result::Result<(), WorkspaceError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(WorkspaceError::EmptyName);
+        }
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|group| group.id == group_id)
+            .ok_or_else(|| WorkspaceError::NotFound(group_id.to_string()))?;
+        group.name = truncate_chars(trimmed, MAX_WORKSPACE_NAME_CHARS);
+        Ok(())
+    }
+
     pub fn toggle_group_collapsed(&mut self, group_id: &str) -> Option<bool> {
         let g = self.groups.iter_mut().find(|g| g.id == group_id)?;
         g.collapsed = !g.collapsed;

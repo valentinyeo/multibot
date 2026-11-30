@@ -24,6 +24,178 @@ fn open_view(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<Mult
 }
 
 #[gpui_kit::test]
+fn ctrl_k_renames_selected_group_prefilled_and_persists(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspaces.json");
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let group_id = view.update(cx, |v, cx| {
+            v.sidebar_state.active_workspace_id = DEFAULT_WORKSPACE_ID.into();
+            v.connection.sessions = vec![SessionSummary {
+                id: "grouped".into(),
+                agent: AgentKind::Claude,
+                title: "Chat".into(),
+                ..Default::default()
+            }];
+            let session = v.connection.sessions[0].clone();
+            let key = v.session_key_for(&session);
+            v.selection.selected_session = Some(session);
+            v.sidebar_state
+                .workspace_store
+                .create_group(DEFAULT_WORKSPACE_ID, "Other group", None);
+            let id = v
+                .sidebar_state
+                .workspace_store
+                .toggle_group_for_session(&key, DEFAULT_WORKSPACE_ID, None, "Backend")
+                .unwrap();
+            v.sidebar_state.persist_to_disk = true;
+            v.sidebar_state.workspace_path_override = Some(path.clone());
+            cx.notify();
+            id
+        });
+        let before = view.read(cx).sidebar_state.workspace_store.clone();
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Rename group", cx);
+        window.render_frame(cx);
+        assert!(window.find("pal-cmd-group-rename").visible());
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::RenameGroup {
+                group_id: group_id.clone()
+            }
+        );
+        assert_eq!(
+            view.read(cx).inputs.palette_input.read(cx).value().as_ref(),
+            "Backend"
+        );
+        assert!(
+            view.read(cx)
+                .inputs
+                .palette_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        window.input("  Platform  ", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+        let saved =
+            WorkspaceStore::load_from(&path).expect("Ctrl+K rename must persist immediately");
+        let mut expected = before;
+        expected
+            .groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+            .unwrap()
+            .name = "Platform".into();
+        assert_eq!(saved, expected);
+        assert_eq!(view.read(cx).sidebar_state.workspace_store, saved);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_k_group_rename_picker_is_scoped_and_rejects_blank_names(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.sidebar_state.active_workspace_id = STARRED_WORKSPACE_ID.into();
+            v.sidebar_state
+                .workspace_store
+                .create_group(STARRED_WORKSPACE_ID, "Backend", None);
+            v.sidebar_state
+                .workspace_store
+                .create_group(STARRED_WORKSPACE_ID, "Frontend", None);
+            v.sidebar_state.workspace_store.create_group(
+                DEFAULT_WORKSPACE_ID,
+                "Not in Starred",
+                None,
+            );
+            cx.notify();
+        });
+        let before = view.read(cx).sidebar_state.workspace_store.clone();
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Rename group", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::RenameGroupPicker {
+                workspace_id: STARRED_WORKSPACE_ID.into()
+            }
+        );
+        let rows = view.read(cx).build_palette_rows("", now_unix_ms());
+        assert_eq!(
+            rows.len(),
+            2,
+            "groups from other workspaces must not be offered"
+        );
+        window.input("Frontend", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).inputs.palette_input.read(cx).value().as_ref(),
+            "Frontend"
+        );
+        window.input("   ", cx);
+        window.render_frame(cx);
+        assert!(window.find("pal-group-rename-hint").visible());
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        assert_eq!(view.read(cx).sidebar_state.workspace_store, before);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+        assert_eq!(view.read(cx).sidebar_state.workspace_store, before);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_k_group_rename_single_group_is_prefilled_without_selection(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.sidebar_state.active_workspace_id = DEFAULT_WORKSPACE_ID.into();
+            v.sidebar_state
+                .workspace_store
+                .create_group(DEFAULT_WORKSPACE_ID, "Backend", None);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Rename group", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::RenameGroup { .. }
+        ));
+        assert_eq!(
+            view.read(cx).inputs.palette_input.read(cx).value().as_ref(),
+            "Backend"
+        );
+        window.input("Cancelled", cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).sidebar_state.workspace_store.groups[0].name,
+            "Backend"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn google_signin_is_discoverable_in_ctrl_k(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {

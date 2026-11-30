@@ -71,7 +71,9 @@ impl MultibotView {
                 .map(|s| s.id.clone()),
             slash_picker_open: self.main_surface == MainSurface::Chat
                 && (self.slash_picker_state.is_open() || self.mention_picker_state.is_open()),
-            rename_active: self.is_sidebar_rename_mounted() || self.is_inbox_rename_mounted(),
+            rename_active: self.is_sidebar_rename_mounted()
+                || self.is_inbox_rename_mounted()
+                || self.sidebar_state.group_rename.is_some(),
             sidebar_workspace_draft_active: self.is_sidebar_workspace_draft_mounted(),
             reply_quote_active: self.main_surface == MainSurface::Chat
                 && self.chat_state.reply_quote.is_some(),
@@ -95,6 +97,14 @@ impl MultibotView {
     /// whose subtree is mounted in the current render state.
     pub(crate) fn is_focused_on_mounted_known_handle(&self, window: &Window, cx: &App) -> bool {
         self.focus.root_focus_handle.is_focused(window)
+            || (self.is_group_rename_mounted()
+                && self
+                    .sidebar_state
+                    .group_rename
+                    .as_ref()
+                    .is_some_and(|rename| {
+                        rename.input.read(cx).focus_handle(cx).is_focused(window)
+                    }))
             || (self.active_modal == ActiveModal::Palette
                 && self
                     .inputs
@@ -180,6 +190,11 @@ impl MultibotView {
                 .shortcuts_search_input
                 .update(cx, |state, cx| state.focus(window, cx));
         } else if self.active_modal == ActiveModal::None
+            && self.is_group_rename_mounted()
+            && let Some(rename) = &self.sidebar_state.group_rename
+        {
+            rename.input.update(cx, |input, cx| input.focus(window, cx));
+        } else if self.active_modal == ActiveModal::None
             && self.main_surface == MainSurface::Settings
         {
             window.focus(&self.focus.settings_focus_handle, cx);
@@ -238,13 +253,19 @@ impl MultibotView {
     /// is unmounted in the current state (which would otherwise cause GPUI to fall back to
     /// `gpui_base::Root` above `#multibot-root`, breaking all global shortcuts).
     pub(super) fn has_focused_unmounted_child(&self, window: &Window, cx: &Context<Self>) -> bool {
-        (self.active_modal != ActiveModal::Shortcuts
+        (!self.is_group_rename_mounted()
             && self
-                .inputs
-                .shortcuts_search_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window))
+                .sidebar_state
+                .group_rename
+                .as_ref()
+                .is_some_and(|rename| rename.input.read(cx).focus_handle(cx).is_focused(window)))
+            || (self.active_modal != ActiveModal::Shortcuts
+                && self
+                    .inputs
+                    .shortcuts_search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
             || (self.active_modal != ActiveModal::Palette
                 && self
                     .inputs

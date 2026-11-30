@@ -269,6 +269,151 @@ fn sidebar_drag_adds_moves_and_ungroups_via_headers_and_member_rows(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn double_click_group_header_renames_and_persists_with_sync_clocks(cx: &mut TestAppContext) {
+    use multibot_core::sync_store::export_sidebar_state;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspaces.json");
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let group_id = view.update(cx, |v, cx| {
+            v.connection.sessions = sample_sessions();
+            let key = v.session_key_for(&v.connection.sessions[1]);
+            let group_id = v
+                .sidebar_state
+                .workspace_store
+                .toggle_group_for_session(&key, DEFAULT_WORKSPACE_ID, None, "Backend")
+                .unwrap();
+            v.sidebar_state
+                .workspace_store
+                .toggle_group_collapsed(&group_id);
+            v.sidebar_state.persist_to_disk = true;
+            v.sidebar_state.workspace_path_override = Some(path.clone());
+            cx.notify();
+            group_id
+        });
+        let before = view.read(cx).sidebar_state.workspace_store.clone();
+        let baseline = export_sidebar_state(&before, &[], dir.path(), &Default::default(), 100);
+        window.render_frame(cx);
+        window.double_click("sidebar-group-0", cx);
+        window.render_frame(cx);
+        let rename = view.read(cx).sidebar_state.group_rename.as_ref().unwrap();
+        assert_eq!(rename.input.read(cx).value().as_ref(), "Backend");
+        assert!(rename.input.read(cx).focus_handle(cx).is_focused(window));
+        assert!(window.find("sidebar-group-rename-input").visible());
+        window.input("  Infrastructure  ", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).sidebar_state.group_rename.is_none());
+        let saved = WorkspaceStore::load_from(&path).expect("Enter must persist immediately");
+        let mut expected = before;
+        expected
+            .groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+            .unwrap()
+            .name = "Infrastructure".into();
+        assert_eq!(
+            saved, expected,
+            "rename must preserve IDs, members, collapse and workspace state"
+        );
+        assert_eq!(view.read(cx).sidebar_state.workspace_store, saved);
+        let synced = export_sidebar_state(&saved, &[], dir.path(), &baseline, 200);
+        assert_eq!(synced.groups[&group_id].updated_at_ms, 200);
+        assert_eq!(synced.session_meta, baseline.session_meta);
+        assert_eq!(synced.workspaces, baseline.workspaces);
+        assert_eq!(synced.favorites, baseline.favorites);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn inline_group_rename_escape_cancels_and_blur_saves_only_nonblank(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspaces.json");
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.sessions = sample_sessions();
+            let key = v.session_key_for(&v.connection.sessions[1]);
+            v.sidebar_state.workspace_store.toggle_group_for_session(
+                &key,
+                DEFAULT_WORKSPACE_ID,
+                None,
+                "Backend",
+            );
+            v.sidebar_state.persist_to_disk = true;
+            v.sidebar_state.workspace_path_override = Some(path.clone());
+            v.persist_workspace_store_if_enabled();
+            cx.notify();
+        });
+        let before = WorkspaceStore::load_from(&path).unwrap();
+        window.render_frame(cx);
+        window.double_click("sidebar-group-0", cx);
+        window.render_frame(cx);
+        window.input("Cancelled", cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).sidebar_state.group_rename.is_none());
+        assert_eq!(view.read(cx).sidebar_state.workspace_store, before);
+        assert_eq!(WorkspaceStore::load_from(&path).unwrap(), before);
+
+        for draft in ["   ", "  Platform  "] {
+            window.double_click("sidebar-group-0", cx);
+            window.render_frame(cx);
+            window.input(draft, cx);
+            let root_focus = view.read(cx).focus.root_focus_handle.clone();
+            window.focus(&root_focus, cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).sidebar_state.group_rename.is_none());
+            let saved = WorkspaceStore::load_from(&path).unwrap();
+            assert_eq!(
+                saved.groups[0].name,
+                if draft.trim().is_empty() {
+                    "Backend"
+                } else {
+                    "Platform"
+                }
+            );
+            assert_eq!(saved.session_meta, before.session_meta);
+        }
+        window.double_click("sidebar-group-0", cx);
+        window.render_frame(cx);
+        window.input("   ", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).sidebar_state.workspace_store.groups[0].name,
+            "Platform"
+        );
+        assert_eq!(
+            WorkspaceStore::load_from(&path).unwrap().groups[0].name,
+            "Platform"
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn group_rename_rejects_blank_or_missing_group_without_mutation() {
+    use multibot_core::workspaces::WorkspaceError;
+    let mut store = WorkspaceStore::new();
+    let group = store.create_group(DEFAULT_WORKSPACE_ID, "Backend", None);
+    let before = store.clone();
+    for draft in ["", " \t\n", "\u{2003}"] {
+        assert_eq!(
+            store.rename_session_group(&group.id, draft),
+            Err(WorkspaceError::EmptyName)
+        );
+        assert_eq!(store, before);
+    }
+    assert_eq!(
+        store.rename_session_group("missing", "Name"),
+        Err(WorkspaceError::NotFound("missing".into()))
+    );
+    assert_eq!(store, before);
+}
+
+#[gpui_kit::test]
 fn sidebar_sessions_are_single_line_with_bare_icons(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {

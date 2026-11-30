@@ -1,5 +1,5 @@
 use super::*;
-use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
+use multibot_core::workspaces::{DEFAULT_WORKSPACE_ID, WorkspaceError};
 
 impl MultibotView {
     /// Loads persisted `workspaces.json` and `palette-stats.json` (called by M6 startup wiring).
@@ -17,8 +17,97 @@ impl MultibotView {
 
     pub(crate) fn persist_workspace_store_if_enabled(&self) {
         if self.sidebar_state.persist_to_disk {
+            #[cfg(test)]
+            if let Some(path) = &self.sidebar_state.workspace_path_override {
+                let _ = self.sidebar_state.workspace_store.save_to(path);
+                return;
+            }
             let _ = self.sidebar_state.workspace_store.save();
         }
+    }
+
+    pub(crate) fn commit_group_rename(
+        &mut self,
+        group_id: &str,
+        draft: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match self
+            .sidebar_state
+            .workspace_store
+            .rename_session_group(group_id, draft)
+        {
+            Ok(()) => {
+                self.persist_workspace_store_if_enabled();
+                self.sync_workspace_to_shared(cx);
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.notice = Some(match err {
+                    WorkspaceError::EmptyName => "Group name cannot be empty.".into(),
+                    _ => "That group no longer exists.".into(),
+                });
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub(crate) fn start_group_rename(
+        &mut self,
+        group_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self
+            .sidebar_state
+            .workspace_store
+            .groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .map(|group| group.name.clone())
+        else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx);
+            input.set_value(name, window, cx);
+            input
+        });
+        cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+            if !this
+                .sidebar_state
+                .group_rename
+                .as_ref()
+                .is_some_and(|rename| &rename.input == input)
+            {
+                return;
+            }
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let rename = this.sidebar_state.group_rename.take().unwrap();
+                let draft = input.read(cx).value().to_string();
+                if !draft.trim().is_empty() || matches!(event, InputEvent::PressEnter { .. }) {
+                    this.commit_group_rename(&rename.group_id, &draft, cx);
+                }
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.focus_active_surface_default(window, cx);
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        self.sidebar_state.rename = None;
+        self.inbox_state.rename = None;
+        self.sidebar_state.group_rename = Some(GroupRenameState {
+            group_id,
+            input: input.clone(),
+        });
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.notify();
     }
 
     pub(crate) fn sidebar_neighbor_after_removal(

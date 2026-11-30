@@ -11,10 +11,17 @@ use crate::state::{ActiveModal, MainSurface};
 use crate::theme::{self, RADIUS_CHIP, RADIUS_ROW};
 use gpui_kit::base::TestTextExt;
 use gpui_kit::{
-    Context, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Point, Render, Role,
     SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
-    component::{Sizable, button::Button, h_flex, label::Label, v_flex},
+    component::{
+        Sizable,
+        button::Button,
+        h_flex,
+        input::{Input, InputEvent, InputState},
+        label::Label,
+        v_flex,
+    },
     div,
     prelude::FluentBuilder,
     px, rgb,
@@ -213,6 +220,12 @@ pub(crate) fn should_show_jump_badges(modifiers: Modifiers) -> bool {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct GroupRenameState {
+    pub group_id: String,
+    pub input: Entity<InputState>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct SidebarState {
     pub hovered_session_key: Option<String>,
     pub favicon_paths: std::collections::HashMap<String, std::path::PathBuf>,
@@ -232,8 +245,11 @@ pub(crate) struct SidebarState {
     pub previous_session_key: Option<String>,
     pub pending_shell_dissolve: Option<(String, std::time::Instant)>,
     pub rename: Option<InlineRenameState>,
+    pub group_rename: Option<GroupRenameState>,
     pub new_workspace_draft: Option<String>,
     pub persist_to_disk: bool,
+    #[cfg(test)]
+    pub workspace_path_override: Option<std::path::PathBuf>,
     pub focus_handle: Option<FocusHandle>,
     /// Last session opened inside each workspace, so a workspace switch restores it.
     pub last_selected_session_by_workspace: std::collections::HashMap<String, String>,
@@ -262,8 +278,11 @@ impl Default for SidebarState {
             previous_session_key: None,
             pending_shell_dissolve: None,
             rename: None,
+            group_rename: None,
             new_workspace_draft: None,
             persist_to_disk: false,
+            #[cfg(test)]
+            workspace_path_override: None,
             focus_handle: None,
             last_selected_session_by_workspace: Default::default(),
             frozen_frequent_order: None,
@@ -814,11 +833,27 @@ impl MultibotView {
             let collapsed = gv.group.collapsed;
             let dot_color = gv.group.color.as_deref().and_then(parse_hex_color);
             let drop_group = gv.group.id.clone();
+            let group_id = gv.group.id.clone();
+            let rename_input = self
+                .sidebar_state
+                .group_rename
+                .as_ref()
+                .filter(|rename| rename.group_id == group_id)
+                .map(|rename| rename.input.clone());
             sessions_content = sessions_content.child(
                 div()
                     .id(SharedString::from(format!("sidebar-group-{g_idx}")))
                     .when(child_idx > 0, |el| el.mt_1())
                     .test_support()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev, window, cx| {
+                            if ev.click_count == 2 && this.sidebar_state.group_rename.is_none() {
+                                this.start_group_rename(group_id.clone(), window, cx);
+                                cx.stop_propagation();
+                            }
+                        }),
+                    )
                     .px_2()
                     .py_1()
                     .rounded(RADIUS_ROW)
@@ -845,14 +880,40 @@ impl MultibotView {
                                                 .bg(col),
                                         )
                                     })
-                                    .child(
+                                    .child(if let Some(input) = rename_input {
+                                        div()
+                                            .id("sidebar-group-rename-input")
+                                            .test_support()
+                                            .capture_key_down(cx.listener(
+                                                |this, ev: &KeyDownEvent, window, cx| {
+                                                    if ev
+                                                        .keystroke
+                                                        .key
+                                                        .eq_ignore_ascii_case("escape")
+                                                    {
+                                                        this.sidebar_state.group_rename = None;
+                                                        this.focus_active_surface_default(
+                                                            window, cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                        window.prevent_default();
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&input).small())
+                                            .into_any_element()
+                                    } else {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::text_muted())
                                             .truncate()
-                                            .child(Label::new(gv.group.name.clone())),
-                                    ),
+                                            .child(Label::new(gv.group.name.clone()))
+                                            .into_any_element()
+                                    }),
                             )
                             .child(
                                 div()
@@ -1038,7 +1099,10 @@ impl MultibotView {
                     cx.propagate();
                     return;
                 }
-                if this.is_sidebar_rename_mounted() {
+                if this.sidebar_state.group_rename.take().is_some() {
+                    this.focus_active_surface_default(window, cx);
+                    cx.notify();
+                } else if this.is_sidebar_rename_mounted() {
                     this.sidebar_state.rename = None;
                     this.focus_active_surface_default(window, cx);
                     cx.notify();

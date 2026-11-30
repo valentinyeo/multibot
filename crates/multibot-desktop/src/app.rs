@@ -794,6 +794,7 @@ impl Render for MultibotView {
             && self.chat_state.focused_message_idx.is_none()
             && !self.chat_state.message_action_menu_open
             && self.sidebar_state.rename.is_none()
+            && self.sidebar_state.group_rename.is_none()
             && self.sidebar_state.new_workspace_draft.is_none()
             && !self.computer.is_open()
         {

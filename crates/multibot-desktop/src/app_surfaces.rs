@@ -101,6 +101,35 @@ impl MultibotView {
             .is_some_and(|r| self.can_mount_sidebar_rename(&r.session_key))
     }
 
+    pub(crate) fn is_group_rename_mounted(&self) -> bool {
+        let Some(rename) = &self.sidebar_state.group_rename else {
+            return false;
+        };
+        if self.sidebar_state.mode != SidebarMode::Open || !self.sidebar_rendered() {
+            return false;
+        }
+        let inputs = self.session_inputs();
+        let active_key = self
+            .selection
+            .selected_session
+            .as_ref()
+            .map(|s| self.session_key_for(s));
+        self.sidebar_state
+            .workspace_store
+            .compute_sidebar_layout_in_scope(
+                &self.sidebar_state.active_workspace_id,
+                self.sidebar_state.active_workspace_view,
+                &inputs,
+                self.sidebar_state.unread_only,
+                active_key.as_deref(),
+                self.sidebar_state.frozen_frequent_order.as_deref(),
+                now_unix_ms(),
+            )
+            .groups
+            .iter()
+            .any(|group| group.group.id == rename.group_id)
+    }
+
     /// Returns `true` when `sidebar_state.new_workspace_draft` has a mounted input
     /// (only inside a rendered `#sidebar-open`).
     pub(crate) fn is_sidebar_workspace_draft_mounted(&self) -> bool {

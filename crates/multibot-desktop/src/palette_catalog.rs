@@ -545,6 +545,16 @@ impl MultibotView {
                 global: true,
             },
             PaletteCommandSpec {
+                id: "pal-cmd-group-rename".into(),
+                label: "Rename group".into(),
+                chord: String::new(),
+                category: PaletteCategory::SidebarAndTabs,
+                destructive: false,
+                aliases: vec!["rename session group".into()],
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
                 id: "pal-cmd-group-assign".into(),
                 label: "Add / remove session from group".into(),
                 chord: String::new(),

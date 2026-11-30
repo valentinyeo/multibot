@@ -112,6 +112,12 @@ pub(crate) enum PaletteMode {
     CreateSessionGroup {
         session_key: String,
     },
+    RenameGroupPicker {
+        workspace_id: String,
+    },
+    RenameGroup {
+        group_id: String,
+    },
     RenameWorkspacePicker,
     RenameWorkspace {
         workspace_id: String,
@@ -199,6 +205,36 @@ impl MultibotView {
             state.set_placeholder("Search sessions and commands...", window, cx);
             state.set_value("", window, cx);
             state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_group_rename_prompt(
+        &mut self,
+        group_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self
+            .sidebar_state
+            .workspace_store
+            .groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .map(|group| group.name.clone())
+        else {
+            self.notice = Some("That group no longer exists.".into());
+            cx.notify();
+            return;
+        };
+        self.palette_state.mode = PaletteMode::RenameGroup { group_id };
+        self.palette_state.selected_index = 0;
+        self.palette_state.scroll_handle.scroll_to_item(0);
+        self.inputs.palette_input.update(cx, |input, cx| {
+            input.set_placeholder("New group name…", window, cx);
+            input.set_value(name, window, cx);
+            input.focus(window, cx);
+            input.select_all(window, cx);
         });
         cx.notify();
     }
@@ -885,6 +921,54 @@ impl MultibotView {
                     frecency: 0,
                 }];
             }
+            PaletteMode::RenameGroupPicker { workspace_id } => {
+                let query = query.trim().to_lowercase();
+                return self
+                    .sidebar_state
+                    .workspace_store
+                    .groups
+                    .iter()
+                    .filter(|group| &group.workspace_id == workspace_id)
+                    .filter(|group| group.name.to_lowercase().contains(&query))
+                    .map(|group| PaletteRow::Command {
+                        id: format!("pal-rename-group-pick:{}", group.id),
+                        label: format!("Rename {}", group.name),
+                        chord: "Group".into(),
+                        category: PaletteCategory::SidebarAndTabs,
+                        destructive: false,
+                        match_rank: 0,
+                        frecency: 0,
+                    })
+                    .collect();
+            }
+            PaletteMode::RenameGroup { group_id } => {
+                let exists = self
+                    .sidebar_state
+                    .workspace_store
+                    .groups
+                    .iter()
+                    .any(|group| &group.id == group_id);
+                let trimmed = query.trim();
+                return vec![PaletteRow::Command {
+                    id: if exists && !trimmed.is_empty() {
+                        "pal-group-rename-confirm".into()
+                    } else {
+                        "pal-group-rename-hint".into()
+                    },
+                    label: if !exists {
+                        "Group no longer exists".into()
+                    } else if trimmed.is_empty() {
+                        "Type a new group name…".into()
+                    } else {
+                        format!("Rename group to “{trimmed}”")
+                    },
+                    chord: String::new(),
+                    category: PaletteCategory::SidebarAndTabs,
+                    destructive: false,
+                    match_rank: 0,
+                    frecency: 0,
+                }];
+            }
             PaletteMode::RenameWorkspacePicker => {
                 let query = query.trim().to_lowercase();
                 return self
@@ -1214,9 +1298,11 @@ impl MultibotView {
                 PaletteMode::Global => return false,
                 PaletteMode::ShellKillConfirm { .. } => PaletteMode::ServerShells,
                 PaletteMode::ManageWorkspaceFolders { .. } => PaletteMode::PickWorkspaceForFolders,
-                PaletteMode::CreateSessionGroup { session_key } => PaletteMode::AssignSessionGroup {
-                    session_key: session_key.clone(),
-                },
+                PaletteMode::CreateSessionGroup { session_key } => {
+                    PaletteMode::AssignSessionGroup {
+                        session_key: session_key.clone(),
+                    }
+                }
                 PaletteMode::PickWorkspaceForFavicon { .. }
                 | PaletteMode::PickWorkspaceForFolders
                 | PaletteMode::Workspaces
@@ -1228,6 +1314,8 @@ impl MultibotView {
                 | PaletteMode::DissolveWorkspace { .. }
                 | PaletteMode::MoveSessionToWorkspace { .. }
                 | PaletteMode::AssignSessionGroup { .. }
+                | PaletteMode::RenameGroupPicker { .. }
+                | PaletteMode::RenameGroup { .. }
                 | PaletteMode::RenameWorkspacePicker
                 | PaletteMode::RenameWorkspace { .. }
                 | PaletteMode::PickWorkspaceForArchive
@@ -1768,6 +1856,10 @@ impl MultibotView {
                     "Up/Down · Enter · Backspace",
                 )
             }
+            PaletteMode::RenameGroupPicker { .. } => {
+                ("Choose group to rename".into(), "Up/Down · Enter · Esc")
+            }
+            PaletteMode::RenameGroup { .. } => ("Rename group".into(), "Enter to rename · Esc"),
             PaletteMode::RenameWorkspacePicker => {
                 ("Rename workspace".into(), "Up/Down · Enter · Backspace")
             }

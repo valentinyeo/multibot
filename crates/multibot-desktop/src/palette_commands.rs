@@ -432,7 +432,13 @@ impl MultibotView {
                 return;
             }
             PaletteMode::CreateSessionGroup { session_key } => {
-                let name = self.inputs.palette_input.read(cx).value().trim().to_string();
+                let name = self
+                    .inputs
+                    .palette_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
                 if !name.is_empty()
                     && matches!(&row, PaletteRow::Command { id, .. } if id == "pal-group-create-confirm")
                 {
@@ -446,6 +452,39 @@ impl MultibotView {
                     self.close_palette();
                 } else {
                     self.palette_state.mode = PaletteMode::CreateSessionGroup { session_key };
+                }
+                cx.notify();
+                return;
+            }
+            PaletteMode::RenameGroupPicker { workspace_id } => {
+                self.palette_state.mode = PaletteMode::RenameGroupPicker {
+                    workspace_id: workspace_id.clone(),
+                };
+                if let PaletteRow::Command { id, .. } = &row
+                    && let Some(group_id) = id.strip_prefix("pal-rename-group-pick:")
+                    && self
+                        .sidebar_state
+                        .workspace_store
+                        .groups
+                        .iter()
+                        .any(|group| group.id == group_id && group.workspace_id == workspace_id)
+                    && let Some(window) = window
+                {
+                    self.open_group_rename_prompt(group_id.to_string(), window, cx);
+                }
+                cx.notify();
+                return;
+            }
+            PaletteMode::RenameGroup { group_id } => {
+                self.palette_state.mode = PaletteMode::RenameGroup {
+                    group_id: group_id.clone(),
+                };
+                if matches!(&row, PaletteRow::Command { id, .. } if id == "pal-group-rename-confirm")
+                {
+                    let draft = self.inputs.palette_input.read(cx).value().to_string();
+                    if self.commit_group_rename(&group_id, &draft, cx) {
+                        self.close_palette();
+                    }
                 }
                 cx.notify();
                 return;
@@ -905,6 +944,50 @@ impl MultibotView {
                             Some(window),
                             cx,
                         );
+                    }
+                    return;
+                }
+
+                if id == "pal-cmd-group-rename" {
+                    if let Some(window) = window {
+                        let workspace_id = self.sidebar_state.active_workspace_id.clone();
+                        let store = &self.sidebar_state.workspace_store;
+                        let groups: Vec<_> = store
+                            .groups
+                            .iter()
+                            .filter(|group| group.workspace_id == workspace_id)
+                            .map(|group| group.id.clone())
+                            .collect();
+                        let active_group = self
+                            .target_triage_session_key()
+                            .and_then(|key| store.session_meta.get(&key))
+                            .and_then(|meta| {
+                                if workspace_id == STARRED_WORKSPACE_ID {
+                                    meta.starred_group_id.as_ref()
+                                } else {
+                                    meta.group_id.as_ref()
+                                }
+                            })
+                            .filter(|id| groups.contains(id))
+                            .cloned();
+                        let target =
+                            active_group.or_else(|| (groups.len() == 1).then(|| groups[0].clone()));
+                        if groups.is_empty() {
+                            self.notice = Some("No groups in this workspace.".into());
+                            cx.notify();
+                            return;
+                        }
+                        self.open_palette(window, cx);
+                        if let Some(group_id) = target {
+                            self.open_group_rename_prompt(group_id, window, cx);
+                        } else {
+                            self.palette_state.mode =
+                                PaletteMode::RenameGroupPicker { workspace_id };
+                            self.inputs.palette_input.update(cx, |input, cx| {
+                                input.set_placeholder("Choose group to rename…", window, cx);
+                            });
+                        }
+                        cx.notify();
                     }
                     return;
                 }
