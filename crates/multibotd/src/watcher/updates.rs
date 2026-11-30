@@ -1,4 +1,108 @@
 use super::*;
+use serde_json::Value;
+
+/// Upper bound on the live Claude records this daemon remembers across batches.
+const MAX_TRACKED_LIVE_CLAUDE_SESSIONS: usize = 500;
+/// Cap for one `~/.claude/sessions/<pid>.json` read (the live file is under 1 KiB).
+const MAX_CLAUDE_SESSION_RECORD_BYTES: u64 = 256 * 1024;
+
+/// Where Claude Code publishes one record per running process.
+pub(super) fn claude_sessions_dir(home: &Path) -> PathBuf {
+    std::fs::canonicalize(home)
+        .unwrap_or_else(|_| home.to_path_buf())
+        .join(".claude")
+        .join("sessions")
+}
+
+/// Watches the live Claude session directory non-recursively, falling back to its nearest
+/// existing ancestor until the directory appears. `current` holds the watched path and
+/// whether it is the sessions directory itself.
+pub(super) fn sync_claude_sessions_watch(
+    watcher: &mut RecommendedWatcher,
+    dir: &Path,
+    current: &mut Option<(PathBuf, bool)>,
+) {
+    let (target, is_dir) = if dir.is_dir() {
+        (
+            std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+            true,
+        )
+    } else {
+        let Some(ancestor) = nearest_existing_ancestor(dir) else {
+            return;
+        };
+        (std::fs::canonicalize(&ancestor).unwrap_or(ancestor), false)
+    };
+    let already_watched = current.as_ref().is_some_and(|(watched, watched_is_dir)| {
+        *watched == target && (*watched_is_dir || !is_dir)
+    });
+    if already_watched {
+        return;
+    }
+    if let Some((previous, _)) = current.take() {
+        let _ = watcher.unwatch(&previous);
+    }
+    if watcher.watch(&target, RecursiveMode::NonRecursive).is_ok() {
+        *current = Some((target, is_dir));
+    }
+}
+
+/// Transcript paths for the live Claude records that just changed.
+///
+/// A record that vanished means the process exited, so its last known transcript is returned
+/// once more; re-emitting it marks the chat not working and drops it out of the inbox.
+pub(super) fn changed_live_claude_transcripts(
+    home: &Path,
+    changed: &HashSet<PathBuf>,
+    known: &mut HashMap<PathBuf, PathBuf>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in changed {
+        match live_claude_record(path).and_then(|record| claude_transcript(home, &record)) {
+            Some(transcript) => {
+                known.insert(path.clone(), transcript.clone());
+                out.push(transcript);
+            }
+            None => match known.get(path) {
+                Some(transcript) if !path.exists() => out.push(transcript.clone()),
+                _ => {}
+            },
+        }
+    }
+    if known.len() > MAX_TRACKED_LIVE_CLAUDE_SESSIONS {
+        known.retain(|path, _| path.exists());
+    }
+    out
+}
+
+fn live_claude_record(path: &Path) -> Option<Value> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CLAUDE_SESSION_RECORD_BYTES {
+        return None;
+    }
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// The transcript a live Claude record is writing, derived from the record's `cwd` exactly as
+/// the CLI encodes its project directory.
+fn claude_transcript(home: &Path, record: &Value) -> Option<PathBuf> {
+    let session_id = record
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let cwd = record
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let project_dir = crate::providers::claude::sanitize_claude_project_dir(cwd);
+    let file_name = format!("{session_id}.jsonl");
+    crate::providers::claude::claude_discovery_roots(home)
+        .into_iter()
+        .map(|root| root.join(&project_dir).join(&file_name))
+        .find(|path| path.is_file())
+}
 
 pub(super) fn session_watch_targets(
     home: &Path,

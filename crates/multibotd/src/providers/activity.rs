@@ -10,8 +10,13 @@
 //! the 66 state files that still name a running host. Only the state records (or a published
 //! name backed by one) count, otherwise dead chats leak into the listing.
 //!
-//! Hard Invariant #2: this module only ever **reads** legacy files. It never creates,
-//! writes, or deletes anything under `~/.local/state/multiprompt`.
+//! Claude Code keeps its own record per running process under `~/.claude/sessions/<pid>.json`,
+//! whether the process was started by the legacy app under another Linux user, from a tmux
+//! pane, or by a hosted stream-json run. Those records are the only trace when no legacy
+//! `agent-host` state exists, so they are read here too.
+//!
+//! Hard Invariant #2: this module only ever **reads** legacy files and `~/.claude/sessions`.
+//! It never creates, writes, or deletes anything under either location.
 
 use serde_json::Value;
 use std::collections::HashSet;
@@ -31,6 +36,10 @@ const ID_FIELDS: [&str; 5] = [
     "csid",
     "conversation",
 ];
+
+/// Upper bound on `~/.claude/sessions` records read per snapshot. A busy host keeps one
+/// small file per running Claude process, next to a `.key` file that is ignored.
+const MAX_CLAUDE_SESSION_FILES: usize = 500;
 
 /// Upper bound on the legacy archive list we will read (one entry per archived chat).
 const MAX_LEGACY_ARCHIVE_ENTRIES: usize = 4_000;
@@ -53,6 +62,10 @@ pub struct LiveActivity {
     pub legacy_archived_ids: HashSet<String>,
     /// Terminal names the legacy desktop archived.
     pub legacy_archived_tmux: HashSet<String>,
+    /// Display names the running Claude processes published in `~/.claude/sessions/<pid>.json`,
+    /// keyed by transcript id. A session launched with `-n "inne Design Lead"` carries a name
+    /// that reads far better than a UUID or a first prompt.
+    pub live_names: std::collections::HashMap<String, String>,
 }
 
 impl LiveActivity {
@@ -161,6 +174,7 @@ impl LiveActivity {
 
         activity.ids.extend(record_ids);
         activity.ids.extend(named_ids);
+        activity.collect_claude_sessions(home, &disabled_ids);
         activity.tmux_names.extend(record_tmux);
         activity.tmux_names.extend(named_tmux);
 
@@ -170,9 +184,67 @@ impl LiveActivity {
         let archived_tmux = activity.legacy_archived_tmux.clone();
         activity.ids.retain(|id| !archived_ids.contains(id));
         activity
+            .live_names
+            .retain(|id, _| !archived_ids.contains(id));
+        activity
             .tmux_names
             .retain(|name| !archived_tmux.contains(name));
         activity
+    }
+
+    /// Adds every running Claude Code process under `~/.claude/sessions`, whatever user or
+    /// terminal started it.
+    ///
+    /// A record is `{"pid":…,"sessionId":…,"cwd":…,"kind":"interactive","name":…}`. Both the
+    /// interactive CLI and the hosted `sdk-cli` stream-json runs write `"kind": "interactive"`,
+    /// while ephemeral subagent processes do not; those are skipped so they cannot flood the
+    /// inbox.
+    fn collect_claude_sessions(&mut self, home: &Path, disabled_ids: &HashSet<String>) {
+        let dir = home.join(".claude").join("sessions");
+        for path in json_files(&dir, ".json")
+            .into_iter()
+            .take(MAX_CLAUDE_SESSION_FILES)
+        {
+            let Some(record) = read_json(&path) else {
+                continue;
+            };
+            // A stale record outlives a crashed process, so the pid is the proof it is live.
+            if !record
+                .get("pid")
+                .and_then(Value::as_i64)
+                .is_some_and(pid_alive)
+            {
+                continue;
+            }
+            if record
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind != "interactive")
+            {
+                continue;
+            }
+            let Some(session_id) = record
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if disabled_ids.contains(session_id) {
+                continue;
+            }
+            self.ids.insert(session_id.to_string());
+            if let Some(name) = record
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.live_names
+                    .insert(session_id.to_string(), name.to_string());
+            }
+        }
     }
 
     /// Returns `true` when the id belongs to a live chat.
@@ -337,6 +409,11 @@ fn live_tmux_sessions() -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use multibot_proto::AgentKind;
+    use std::collections::HashMap;
+
+    const CLAUDE_SID: &str = "11111111-2222-3333-4444-555555555555";
+    const CLAUDE_CWD: &str = "/work/inne";
 
     fn temp_home(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -359,6 +436,48 @@ mod tests {
     /// A pid that is always alive for the duration of this test process.
     fn self_pid() -> i64 {
         std::process::id() as i64
+    }
+
+    fn claude_transcript_path(home: &Path) -> PathBuf {
+        home.join(".claude")
+            .join("projects")
+            .join(crate::providers::claude::sanitize_claude_project_dir(
+                CLAUDE_CWD,
+            ))
+            .join(format!("{CLAUDE_SID}.jsonl"))
+    }
+
+    /// A Claude transcript whose first prompt is its only title hint.
+    fn write_claude_transcript(home: &Path) {
+        write(
+            &claude_transcript_path(home),
+            concat!(
+                r#"{"type":"user","uuid":"u1","cwd":"/work/inne","message":{"content":"first prompt title"}}"#,
+                "\n"
+            ),
+        );
+    }
+
+    fn write_claude_session(home: &Path, pid: i64, kind: &str, name: Option<&str>) {
+        let name = name
+            .map(|name| format!(r#","name":"{name}""#))
+            .unwrap_or_default();
+        write(
+            &home
+                .join(".claude")
+                .join("sessions")
+                .join(format!("{pid}.json")),
+            &format!(
+                r#"{{"pid":{pid},"sessionId":"{CLAUDE_SID}","cwd":"{CLAUDE_CWD}","kind":"{kind}"{name}}}"#
+            ),
+        );
+    }
+
+    fn discovered_titles(home: &Path) -> HashMap<String, String> {
+        crate::providers::discover_all_sessions_owned(home, 50, false)
+            .into_iter()
+            .map(|summary| (summary.id, summary.title))
+            .collect()
     }
 
     #[test]
@@ -446,6 +565,119 @@ mod tests {
             Path::new("/tmp/x.jsonl")
         ));
         assert_eq!(fs::read_to_string(&archive).unwrap(), body);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn live_claude_session_is_discovered_without_legacy_state() {
+        let home = temp_home("claude-live");
+        write_claude_transcript(&home);
+        write_claude_session(&home, self_pid(), "interactive", Some("inne Design Lead"));
+        // The whole point: no legacy `agent-host` state exists on this host.
+        assert!(!home.join(".local/state/multiprompt/agent-host").exists());
+
+        let activity = LiveActivity::load(&home);
+        assert!(activity.is_live(CLAUDE_SID));
+        assert_eq!(
+            activity.live_names.get(CLAUDE_SID).map(String::as_str),
+            Some("inne Design Lead")
+        );
+
+        let sessions = crate::providers::discover_all_sessions_owned(&home, 50, false);
+        let found = sessions
+            .iter()
+            .find(|summary| summary.id == CLAUDE_SID)
+            .expect("live Claude session is discovered");
+        assert_eq!(found.agent, AgentKind::Claude);
+        assert_eq!(found.title, "inne Design Lead");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn live_claude_session_with_a_dead_pid_is_ignored() {
+        let home = temp_home("claude-dead-pid");
+        write_claude_transcript(&home);
+        write_claude_session(&home, 999_999_999, "interactive", Some("dead"));
+
+        let activity = LiveActivity::load(&home);
+        assert!(activity.ids.is_empty());
+        assert!(activity.live_names.is_empty());
+        assert!(discovered_titles(&home).is_empty());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn live_claude_session_with_a_non_interactive_kind_is_ignored() {
+        let home = temp_home("claude-background");
+        write_claude_transcript(&home);
+        write_claude_session(&home, self_pid(), "background", Some("subagent"));
+
+        let activity = LiveActivity::load(&home);
+        assert!(activity.ids.is_empty());
+        assert!(activity.live_names.is_empty());
+        assert!(discovered_titles(&home).is_empty());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn archived_sessions_stay_hidden_behind_a_live_claude_record() {
+        let home = temp_home("claude-archived");
+        write_claude_transcript(&home);
+        write_claude_session(&home, self_pid(), "interactive", Some("inne Design Lead"));
+        write(
+            &home.join(".multibot/archive.json"),
+            &format!(
+                r#"{{"archived":{{"{CLAUDE_SID}":{{"archived_at_ms":1,"agent":"claude","source_path":"{}"}}}}}}"#,
+                claude_transcript_path(&home).display()
+            ),
+        );
+        assert!(discovered_titles(&home).is_empty());
+
+        // The legacy archive is read after the Claude records are collected, so its ids must
+        // still drop back out of the live set.
+        write(
+            &home.join(".config/ZigShell/archive.json"),
+            &format!(r#"[{{"name":"Old Chat","csid":"{CLAUDE_SID}"}}]"#),
+        );
+        let activity = LiveActivity::load(&home);
+        assert!(!activity.is_live(CLAUDE_SID));
+        assert!(!activity.live_names.contains_key(CLAUDE_SID));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn claude_title_precedence_is_manual_legacy_name_transcript() {
+        let home = temp_home("claude-title");
+        write_claude_transcript(&home);
+        write_claude_session(&home, self_pid(), "interactive", Some("inne Design Lead"));
+        write(
+            &home.join(".local/state/multiprompt/chat-names.json"),
+            &format!(r#"{{"live-abc":{{"name":"Legacy Name","sid":"{CLAUDE_SID}"}}}}"#),
+        );
+        let metadata = home.join(".multibot/metadata.json");
+        write(
+            &metadata,
+            &format!(
+                r#"{{"sessions":{{"{CLAUDE_SID}":{{"title":"Manual Name","agent":"claude","source_path":"{}"}}}}}}"#,
+                claude_transcript_path(&home).display()
+            ),
+        );
+
+        let title = |home: &Path| discovered_titles(home).get(CLAUDE_SID).cloned();
+        // A manual rename in Multibot wins over everything.
+        assert_eq!(title(&home).as_deref(), Some("Manual Name"));
+
+        // Then the name the user gave the chat in the legacy app.
+        write(&metadata, r#"{"sessions":{}}"#);
+        assert_eq!(title(&home).as_deref(), Some("Legacy Name"));
+
+        // Then the name the Claude process published for itself.
+        fs::remove_file(home.join(".local/state/multiprompt/chat-names.json")).unwrap();
+        assert_eq!(title(&home).as_deref(), Some("inne Design Lead"));
+
+        // And only then the transcript's own first prompt.
+        write_claude_session(&home, self_pid(), "interactive", None);
+        assert_eq!(title(&home).as_deref(), Some("first prompt title"));
         let _ = fs::remove_dir_all(&home);
     }
 }

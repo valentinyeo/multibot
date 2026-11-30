@@ -222,3 +222,116 @@ async fn watch_directory_discovers_managed_codex_replies() {
     wm.unwatch_directory();
     fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test]
+async fn watch_directory_picks_up_a_started_claude_session_record() {
+    let home = temp_home("live-claude-start");
+    let sid = "11111111-2222-3333-4444-555555555555";
+    let cwd = "/work/inne";
+    let project = home
+        .join(".claude/projects")
+        .join(crate::providers::claude::sanitize_claude_project_dir(cwd));
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(home.join(".claude/sessions")).unwrap();
+    // The transcript already exists, so only the session record can raise the event.
+    fs::write(
+        project.join(format!("{sid}.jsonl")),
+        concat!(
+            r#"{"type":"user","uuid":"u1","cwd":"/work/inne","message":{"content":"first prompt"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::new(home.clone(), tx, pm);
+    wm.watch_directory();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    fs::write(
+        home.join(".claude/sessions")
+            .join(format!("{}.json", std::process::id())),
+        format!(
+            r#"{{"pid":{},"sessionId":"{sid}","cwd":"{cwd}","kind":"interactive","name":"inne Design Lead"}}"#,
+            std::process::id()
+        ),
+    )
+    .unwrap();
+
+    let ev = recv_matching(
+        &mut rx,
+        Duration::from_secs(3),
+        |e| matches!(e, ServerEvent::SessionUpdated { session } if session.id == sid),
+    )
+    .await
+    .expect("SessionUpdated from a started Claude session record");
+    if let ServerEvent::SessionUpdated { session } = ev {
+        assert_eq!(session.agent, AgentKind::Claude);
+        assert_eq!(session.title, "inne Design Lead");
+    }
+
+    wm.unwatch_directory();
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn watch_directory_refreshes_a_session_when_its_claude_record_disappears() {
+    let home = temp_home("live-claude-stop");
+    let sid = "22222222-3333-4444-5555-666666666666";
+    let cwd = "/work/inne";
+    let project = home
+        .join(".claude/projects")
+        .join(crate::providers::claude::sanitize_claude_project_dir(cwd));
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(home.join(".claude/sessions")).unwrap();
+    fs::write(
+        project.join(format!("{sid}.jsonl")),
+        concat!(
+            r#"{"type":"user","uuid":"u1","cwd":"/work/inne","message":{"content":"first prompt"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let record = home
+        .join(".claude/sessions")
+        .join(format!("{}.json", std::process::id()));
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::new(home.clone(), tx, pm);
+    wm.watch_directory();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    fs::write(
+        &record,
+        format!(
+            r#"{{"pid":{},"sessionId":"{sid}","cwd":"{cwd}","kind":"interactive"}}"#,
+            std::process::id()
+        ),
+    )
+    .unwrap();
+    recv_matching(
+        &mut rx,
+        Duration::from_secs(3),
+        |e| matches!(e, ServerEvent::SessionUpdated { session } if session.id == sid),
+    )
+    .await
+    .expect("SessionUpdated from a started Claude session record");
+
+    fs::remove_file(&record).unwrap();
+
+    let ev = recv_matching(
+        &mut rx,
+        Duration::from_secs(3),
+        |e| matches!(e, ServerEvent::SessionUpdated { session } if session.id == sid),
+    )
+    .await
+    .expect("SessionUpdated after the Claude session record went away");
+    if let ServerEvent::SessionUpdated { session } = ev {
+        assert_eq!(session.agent, AgentKind::Claude);
+    }
+
+    wm.unwatch_directory();
+    let _ = fs::remove_dir_all(&home);
+}

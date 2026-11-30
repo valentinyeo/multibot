@@ -110,6 +110,9 @@ pub fn summarize_session(
         // A chat the user renamed in the legacy app keeps that name here, so the same chat
         // reads `"Poteto"` in both apps instead of its first prompt.
         .or_else(|| ctx.server_workspaces.name_for(&id).map(str::to_string))
+        // A Claude session launched with `-n "inne Design Lead"` publishes that name under
+        // `~/.claude/sessions/<pid>.json`, which beats a raw UUID or a long first turn.
+        .or_else(|| ctx.live.live_names.get(&id).cloned().and_then(non_blank))
         .or_else(|| tail.title_hint.clone().and_then(non_blank))
         .or_else(|| header.title_hint.clone().and_then(non_blank))
         .unwrap_or_else(|| id.clone());

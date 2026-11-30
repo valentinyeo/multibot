@@ -31,6 +31,8 @@ struct ActiveSessionWatch {
 
 enum DirEvent {
     FsPath(PathBuf),
+    /// A record under `~/.claude/sessions` was written or removed, so the live list changed.
+    LiveClaudeSession(PathBuf),
     Rescan,
 }
 
@@ -316,7 +318,14 @@ impl WatchManager {
             return;
         }
         let desired_roots = desired_provider_watch_roots(&self.home);
-        if desired_roots.is_empty() {
+        // Claude Code publishes one record per running process here. It is watched
+        // non-recursively and is not a transcript root: a record tells us a chat started,
+        // stopped or was renamed, not that a transcript file changed.
+        let live_claude_dir = claude_sessions_dir(&self.home);
+        if desired_roots.is_empty()
+            && !live_claude_dir.is_dir()
+            && nearest_existing_ancestor(&live_claude_dir).is_none()
+        {
             return;
         }
 
@@ -325,6 +334,7 @@ impl WatchManager {
         let (stop_tx, mut stop_rx) = mpsc::channel::<()>(1);
 
         let callback_roots: Vec<PathBuf> = desired_roots.iter().map(|(r, _)| r.clone()).collect();
+        let callback_live_dir = live_claude_dir.clone();
         let Ok(mut watcher) = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
                 return;
@@ -333,6 +343,10 @@ impl WatchManager {
                 return;
             }
             for p in event.paths {
+                if p.starts_with(&callback_live_dir) {
+                    let _ = dir_tx.send(DirEvent::LiveClaudeSession(p));
+                    continue;
+                }
                 let is_jsonl = p.extension().and_then(|e| e.to_str()) == Some("jsonl");
                 let relevant_dir = callback_roots
                     .iter()
@@ -348,6 +362,7 @@ impl WatchManager {
         let mut watched_roots: Vec<(PathBuf, AgentKind)> = Vec::new();
         let mut watched_root_set: HashSet<PathBuf> = HashSet::new();
         let mut watched_ancestors: HashSet<PathBuf> = HashSet::new();
+        let mut watched_live_claude: Option<(PathBuf, bool)> = None;
 
         // Synchronously attach watches for existing roots + nearest existing ancestors
         // of not-yet-created roots BEFORE returning, so immediate post-call creates are caught.
@@ -359,6 +374,7 @@ impl WatchManager {
             &mut watched_ancestors,
             false,
         );
+        sync_claude_sessions_watch(&mut watcher, &live_claude_dir, &mut watched_live_claude);
 
         let home = self.home.clone();
         let out_tx = self.out_tx.clone();
@@ -367,6 +383,9 @@ impl WatchManager {
 
         let task = tokio::spawn(async move {
             let mut watcher = watcher;
+            // Records that vanished no longer carry a session id, so the transcript each one
+            // pointed at is remembered to emit the stop once.
+            let mut live_claude_transcripts: HashMap<PathBuf, PathBuf> = HashMap::new();
             loop {
                 tokio::select! {
                     _ = stop_rx.recv() => break,
@@ -396,12 +415,16 @@ impl WatchManager {
 
                         let mut dirty_jsonl = HashSet::new();
                         let mut dirty_dirs = HashSet::new();
+                        let mut dirty_live_claude = HashSet::new();
                         let mut should_sync = false;
 
                         for ev in batch {
                             match ev {
                                 DirEvent::Rescan => {
                                     should_sync = true;
+                                }
+                                DirEvent::LiveClaudeSession(p) => {
+                                    dirty_live_claude.insert(p);
                                 }
                                 DirEvent::FsPath(p) => {
                                     if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
@@ -426,6 +449,21 @@ impl WatchManager {
                                 true,
                             );
                             dirty_jsonl.extend(discovered);
+                            sync_claude_sessions_watch(
+                                &mut watcher,
+                                &live_claude_dir,
+                                &mut watched_live_claude,
+                            );
+                        }
+
+                        if !dirty_live_claude.is_empty() {
+                            // Cheap retry: a deleted sessions directory takes its watch with it,
+                            // and deleting a record is exactly when that happens.
+                            sync_claude_sessions_watch(
+                                &mut watcher,
+                                &live_claude_dir,
+                                &mut watched_live_claude,
+                            );
                         }
 
                         for dir_path in dirty_dirs {
@@ -441,7 +479,13 @@ impl WatchManager {
                             }
                         }
 
-                        if dirty_jsonl.is_empty() {
+                        let live_targets = changed_live_claude_transcripts(
+                            &home,
+                            &dirty_live_claude,
+                            &mut live_claude_transcripts,
+                        );
+
+                        if dirty_jsonl.is_empty() && live_targets.is_empty() {
                             continue;
                         }
 
@@ -452,6 +496,12 @@ impl WatchManager {
                             }
                             if let Some(agent) = classify_agent_for_path(&path, &watched_roots) {
                                 targets.push((path, agent));
+                            }
+                        }
+                        let live_set: HashSet<PathBuf> = live_targets.into_iter().collect();
+                        for path in &live_set {
+                            if path.is_file() {
+                                targets.push((path.clone(), AgentKind::Claude));
                             }
                         }
                         if targets.is_empty() {
@@ -496,6 +546,9 @@ impl WatchManager {
                                 }
                                 let summary =
                                     summarize_session_by_agent(agent, &path, mtime_ms, &ctx);
+                                if live_set.contains(&path) && summary.archived {
+                                    continue;
+                                }
                                 if (agent == AgentKind::Codex && !ctx.is_shown(&summary))
                                     || (matches!(agent, AgentKind::Pi | AgentKind::Cursor)
                                         && summary.archived && summary.archive_kill_process) {
