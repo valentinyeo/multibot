@@ -870,7 +870,7 @@ impl MultibotView {
                         id: format!("pal-group-target:{}", group.id),
                         label: group.name.clone(),
                         chord: if current_group == Some(group.id.as_str()) {
-                            "✓".into()
+                            "Current".into()
                         } else {
                             String::new()
                         },

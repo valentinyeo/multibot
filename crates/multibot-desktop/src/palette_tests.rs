@@ -2508,7 +2508,7 @@ fn ctrl_k_group_picker_scopes_to_target_workspace_not_active_filter(cx: &mut Tes
                 }).collect();
                 assert_eq!(labels, vec!["Current group", "Available group", "Create new group...", "Remove from group"]);
                 assert!(rows.iter().any(|row| matches!(row,
-                    PaletteRow::Command { id, chord, .. } if id == &format!("pal-group-target:{}", current.id) && chord == "✓"
+                    PaletteRow::Command { id, chord, .. } if id == &format!("pal-group-target:{}", current.id) && chord == "Current"
                 )));
                 assert!(v.build_palette_rows("available", 100).iter().any(|row| matches!(row,
                     PaletteRow::Command { id, .. } if id == &format!("pal-group-target:{}", available.id)
