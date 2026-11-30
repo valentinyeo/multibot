@@ -126,14 +126,11 @@ impl Sessions {
 
     /// Records that `target` received a message at `depth` from `from`.
     ///
-    /// The target's depth is overwritten, not accumulated: unrelated fresh pings from
-    /// different chats to one hub chat must not add up against each other. A bot-to-bot
-    /// loop still climbs one hop per reply through `next_depth` and stops at `MAX_DEPTH`.
-    fn admit(&self, from: &str, target: &str, depth: u8) -> Result<u8> {
-        ensure!(
-            (1..=MAX_DEPTH).contains(&depth),
-            "Cross-session message depth limit reached; send a new user prompt to reset it"
-        );
+    /// For a known session the target's depth is overwritten, not accumulated: unrelated
+    /// fresh pings from different chats to one hub chat must not add up against each other,
+    /// and a bot-to-bot loop still climbs one hop per reply through `next_depth`. An unknown
+    /// sender has no user turn to reset it, so its messages keep stacking on the target.
+    fn admit(&self, from: &str, target: &str, depth: u8, known_sender: bool) -> Result<u8> {
         {
             let mut rates = self.rates.lock().unwrap();
             rates.retain(|_, (start, _)| start.elapsed() < RATE_WINDOW);
@@ -155,6 +152,17 @@ impl Sessions {
         ensure!(
             depths.len() < MAX_TRACKED || depths.contains_key(target),
             "Too many cross-session conversations"
+        );
+        let depth = if known_sender {
+            depth
+        } else {
+            depths
+                .get(target)
+                .map_or(depth, |(previous, _)| depth.max(previous.saturating_add(1)))
+        };
+        ensure!(
+            (1..=MAX_DEPTH).contains(&depth),
+            "Cross-session message depth limit reached; send a new user prompt to reset it"
         );
         depths.insert(target.to_owned(), (depth, Instant::now()));
         Ok(depth)
@@ -221,8 +229,9 @@ impl Sessions {
                 || self.manager.connected_session_ids().contains(&target.id),
             "Antigravity session is busy outside this daemon; reconnect its owning Multibot session before sending"
         );
-        let depth = self.admit(from, &target.id, depth)?;
         let sessions = self.list().await?;
+        let known_sender = sessions.iter().any(|s| s.id == from);
+        let depth = self.admit(from, &target.id, depth, known_sender)?;
         let sender = sessions
             .iter()
             .find(|s| s.id == from)
@@ -445,7 +454,7 @@ mod tests {
     /// One cross-session send as `send` performs it: depth from the sender, then delivery bookkeeping.
     fn hop(sessions: &Sessions, from: &str, target: &str) -> Result<u8> {
         let depth = sessions.next_depth(from)?;
-        sessions.admit(from, target, depth)
+        sessions.admit(from, target, depth, true)
     }
 
     #[test]
@@ -495,8 +504,20 @@ mod tests {
     #[test]
     fn admit_rejects_depths_outside_the_guard() {
         let sessions = router();
-        assert!(sessions.admit("a", "b", 0).is_err());
-        assert!(sessions.admit("a", "b", MAX_DEPTH + 1).is_err());
+        assert!(sessions.admit("a", "b", 0, true).is_err());
+        assert!(sessions.admit("a", "b", MAX_DEPTH + 1, true).is_err());
         assert!(sessions.depths.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unknown_sender_stacks_on_its_target_because_nothing_resets_it() {
+        let sessions = router();
+        for expected in 1..=MAX_DEPTH {
+            let depth = sessions.next_depth("external").unwrap();
+            let admitted = sessions.admit("external", "hub", depth, false).unwrap();
+            assert_eq!(admitted, expected);
+        }
+        let depth = sessions.next_depth("external").unwrap();
+        assert!(sessions.admit("external", "hub", depth, false).is_err());
     }
 }
