@@ -51,6 +51,7 @@ async fn new_agy_session_first_prompt_uses_hosted_path_and_records_conversation(
         let mgr = ProcessManager::new(home.clone(), tx);
         mgr.set_test_bin_override(Some(bin));
         mgr.spawn_session(
+            &mgr.out_tx,
             AgentKind::Antigravity,
             home.to_string_lossy().into(),
             Some("New AGY".into()),
@@ -118,6 +119,7 @@ async fn new_agy_session_first_prompt_uses_hosted_path_and_records_conversation(
             Some("fake-conv")
         );
         mgr.archive_session(
+            &mgr.out_tx,
             session.id,
             AgentKind::Antigravity,
             session.source_path,
@@ -159,6 +161,7 @@ async fn hosted_agy_reports_turn_complete_while_the_process_stays_connected() {
     assert!(mgr.connected_session_ids().contains("turn-session"));
     assert!(!mgr.is_session_busy("turn-session"));
     mgr.archive_session(
+        &mgr.out_tx,
         "turn-session".into(),
         AgentKind::Antigravity,
         hosted_history_path(&home, "turn-session")
@@ -375,6 +378,7 @@ async fn persistent_agy_restarts_on_each_option_change_and_resumes_conversation(
         );
     }
     mgr.archive_session(
+        &mgr.out_tx,
         sid.into(),
         AgentKind::Antigravity,
         hosted_history_path(&home, sid).to_string_lossy().into(),

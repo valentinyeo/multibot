@@ -270,6 +270,11 @@ impl ProcessManager {
             .collect()
     }
 
+    pub fn has_live_work(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !state.active.is_empty() || state.queues.values().any(|queue| !queue.is_empty())
+    }
+
     pub fn is_session_busy(&self, session_id: &str) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.active.get(session_id).is_some_and(ActiveSlot::busy)

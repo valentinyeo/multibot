@@ -40,7 +40,7 @@ async fn shell_client_invalid_requests_emit_correlated_errors() {
         ("client", "bad\nname"),
     ] {
         manager
-            .switch_shell_client(client.into(), session.into())
+            .switch_shell_client(&manager.out_tx, client.into(), session.into())
             .await;
         assert!(
             matches!(rx.recv().await, Some(ServerEvent::Error { code, message })
@@ -51,7 +51,7 @@ async fn shell_client_invalid_requests_emit_correlated_errors() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("client.tty"), "/tmp/not-a-tty\n").unwrap();
     manager
-        .switch_shell_client("client".into(), "ok".into())
+        .switch_shell_client(&manager.out_tx, "client".into(), "ok".into())
         .await;
     assert!(
         matches!(rx.recv().await, Some(ServerEvent::Error { code, .. }) if code == "switch_shell_client_failed")

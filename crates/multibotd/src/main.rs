@@ -4,6 +4,8 @@ mod commands;
 mod continuity;
 mod crash;
 mod feedback;
+#[cfg(unix)]
+mod hub;
 mod process;
 mod project_dirs;
 mod providers;
@@ -59,6 +61,19 @@ fn main() -> Result<()> {
     {
         println!("multibotd {}", build_version());
         return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        if std::env::args().any(|a| a == "--hub") {
+            return hub::run();
+        }
+        if std::env::var("MULTIBOT_DISABLE_HUB").as_deref() != Ok("1") {
+            match hub::connect() {
+                Ok(stream) => return hub::bridge(stream),
+                Err(err) => eprintln!("Shared hub unavailable, using direct stdio: {err:#}"),
+            }
+        }
     }
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerEvent>();
@@ -130,14 +145,6 @@ async fn async_main(
     out_tx: mpsc::UnboundedSender<ServerEvent>,
     disk_tx: std::sync::mpsc::Sender<DiskJob>,
 ) -> Result<()> {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(unix)]
-    let browser_bridge = browser_bridge::BrowserBridge::default();
-    #[cfg(unix)]
-    let _browser_socket = browser_bridge.listen(&home, out_tx.clone())?;
-    let binary_hash = compute_binary_hash();
-    let hostname = read_hostname();
-
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<String>();
     let stdin_handle = std::thread::Builder::new()
         .name("stdin-reader".into())
@@ -159,35 +166,111 @@ async fn async_main(
             }
         })?;
 
-    let process_mgr = ProcessManager::new(home.clone(), out_tx.clone());
-    let sessions = sessions::Sessions::new(home.clone(), Arc::clone(&process_mgr), disk_tx.clone());
-    #[cfg(unix)]
-    let _session_socket = sessions.listen().await?;
-    let mut watch_mgr = WatchManager::with_disk_worker(
-        home.clone(),
-        out_tx.clone(),
-        Arc::clone(&process_mgr),
-        disk_tx.clone(),
-    );
-    // A prompt queued before the last restart still belongs to its chat. Send it now that
-    // the daemon can host the agent again.
-    process_mgr.resume_persisted_queues();
-
+    let mut daemon = Daemon::new(out_tx.clone(), disk_tx).await?;
     while let Some(line) = in_rx.recv().await {
         if line.trim().is_empty() {
             continue;
         }
-        let req = match decode_line::<ClientRequest>(&line) {
-            Ok(req) => req,
+        match decode_line::<ClientRequest>(&line) {
+            Ok(req) => daemon.handle(req, out_tx.clone()).await,
             Err(err) => {
                 let _ = out_tx.send(ServerEvent::Error {
                     code: "bad_request".into(),
                     message: format!("Invalid request JSON: {err}"),
                 });
-                continue;
             }
-        };
+        }
+    }
+    daemon.shutdown().await;
+    let _ = stdin_handle.join();
+    Ok(())
+}
 
+struct Daemon {
+    home: PathBuf,
+    binary_hash: String,
+    hostname: String,
+    process_mgr: Arc<ProcessManager>,
+    sessions: sessions::Sessions,
+    watch_mgr: WatchManager,
+    disk_tx: std::sync::mpsc::Sender<DiskJob>,
+    #[cfg(unix)]
+    browser_bridge: browser_bridge::BrowserBridge,
+    #[cfg(unix)]
+    _browser_socket: Option<browser_bridge::SocketGuard>,
+    #[cfg(unix)]
+    _session_socket: Option<sessions::SocketGuard>,
+}
+
+impl Daemon {
+    async fn new(
+        events: mpsc::UnboundedSender<ServerEvent>,
+        disk_tx: std::sync::mpsc::Sender<DiskJob>,
+    ) -> Result<Self> {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        #[cfg(unix)]
+        let browser_bridge = browser_bridge::BrowserBridge::default();
+        #[cfg(unix)]
+        let browser_socket = browser_bridge
+            .listen(&home, events.clone())
+            .map_err(|error| {
+                eprintln!("Browser control socket unavailable: {error:#}");
+            })
+            .ok();
+        let binary_hash = compute_binary_hash();
+        let hostname = read_hostname();
+
+        let process_mgr = ProcessManager::new(home.clone(), events.clone());
+        let sessions =
+            sessions::Sessions::new(home.clone(), Arc::clone(&process_mgr), disk_tx.clone());
+        #[cfg(unix)]
+        let session_socket = sessions
+            .listen()
+            .await
+            .map_err(|error| {
+                eprintln!("Session control socket unavailable: {error:#}");
+            })
+            .ok();
+        let watch_mgr = WatchManager::with_disk_worker(
+            home.clone(),
+            events.clone(),
+            Arc::clone(&process_mgr),
+            disk_tx.clone(),
+        );
+        // A prompt queued before the last restart still belongs to its chat. Send it now that
+        // the daemon can host the agent again.
+        process_mgr.resume_persisted_queues();
+
+        Ok(Self {
+            home,
+            binary_hash,
+            hostname,
+            process_mgr,
+            sessions,
+            watch_mgr,
+            disk_tx,
+            #[cfg(unix)]
+            browser_bridge,
+            #[cfg(unix)]
+            _browser_socket: browser_socket,
+            #[cfg(unix)]
+            _session_socket: session_socket,
+        })
+    }
+
+    async fn handle(&mut self, req: ClientRequest, out_tx: mpsc::UnboundedSender<ServerEvent>) {
+        let Self {
+            home,
+            binary_hash,
+            hostname,
+            process_mgr,
+            sessions,
+            watch_mgr,
+            disk_tx,
+            ..
+        } = self;
+        #[cfg(unix)]
+        let browser_bridge = &self.browser_bridge;
         match req {
             ClientRequest::ReportCrash {
                 report_id,
@@ -303,7 +386,7 @@ async fn async_main(
             } => {
                 if agent == multibot_proto::AgentKind::Shell {
                     let _ = out_tx.send(providers::tmux::empty_history(session_id));
-                    continue;
+                    return;
                 }
                 let tx = out_tx.clone();
                 let history_home = home.clone();
@@ -348,7 +431,10 @@ async fn async_main(
             } => {
                 process_mgr.replay_permissions(&session_id);
                 let path = PathBuf::from(&source_path);
-                if let Err(err) = watch_mgr.watch_session(session_id, path, agent).await {
+                if let Err(err) = watch_mgr
+                    .watch_session(out_tx.clone(), session_id, path, agent)
+                    .await
+                {
                     let _ = out_tx.send(ServerEvent::Error {
                         code: "watch_failed".into(),
                         message: format!("Failed to watch {source_path}: {err}"),
@@ -402,6 +488,14 @@ async fn async_main(
                 .await;
                 match result {
                     Ok((detail, queue_id)) => {
+                        if let Some(id) = &queue_id {
+                            let _ = out_tx.send(ServerEvent::PromptStatus {
+                                session_id: session_id.clone(),
+                                message_id: id.clone(),
+                                status: "queued".into(),
+                                detail: detail.clone(),
+                            });
+                        }
                         let _ = out_tx.send(ServerEvent::SendAccepted {
                             queue_id,
                             client_request_id,
@@ -421,7 +515,9 @@ async fn async_main(
                 client_id,
                 session_id,
             } => {
-                process_mgr.switch_shell_client(client_id, session_id).await;
+                process_mgr
+                    .switch_shell_client(&out_tx, client_id, session_id)
+                    .await;
             }
             ClientRequest::SendCrossSession {
                 from_session_id,
@@ -598,7 +694,10 @@ async fn async_main(
                 context,
             } => {
                 let previous_id = session.id.clone();
-                if let Err(err) = process_mgr.switch_harness(session, target, context).await {
+                if let Err(err) = process_mgr
+                    .switch_harness(&out_tx, session, target, context)
+                    .await
+                {
                     let _ = out_tx.send(ServerEvent::Error {
                         code: "switch_harness_failed".into(),
                         message: err.to_string(),
@@ -626,7 +725,7 @@ async fn async_main(
                 options,
             } => {
                 process_mgr
-                    .spawn_session(agent, cwd, title, initial_prompt, options)
+                    .spawn_session(&out_tx, agent, cwd, title, initial_prompt, options)
                     .await;
             }
             ClientRequest::RenameSession {
@@ -635,7 +734,7 @@ async fn async_main(
                 source_path,
                 title,
             } => {
-                process_mgr.rename_session(session_id, agent, source_path, title);
+                process_mgr.rename_session(&out_tx, session_id, agent, source_path, title);
             }
             ClientRequest::ArchiveSession {
                 session_id,
@@ -665,16 +764,16 @@ async fn async_main(
                                     )
                                 ),
                             });
-                            continue;
+                            return;
                         }
                     }
                 }
                 process_mgr
-                    .archive_session(session_id, agent, source_path, kill_process)
+                    .archive_session(&out_tx, session_id, agent, source_path, kill_process)
                     .await;
             }
             ClientRequest::UnarchiveSession { session_id } => {
-                process_mgr.unarchive_session(session_id);
+                process_mgr.unarchive_session(&out_tx, session_id);
             }
             ClientRequest::SearchHistory {
                 request_id,
@@ -717,15 +816,10 @@ async fn async_main(
         }
     }
 
-    // Clean shutdown: stop and await all watchers, drop senders, and join stdin reader.
-    watch_mgr.shutdown().await;
-    drop(watch_mgr);
-    process_mgr.shutdown_idle_hosts();
-    drop(process_mgr);
-    drop(disk_tx);
-    drop(out_tx);
-    let _ = stdin_handle.join();
-    Ok(())
+    async fn shutdown(&mut self) {
+        self.watch_mgr.shutdown().await;
+        self.process_mgr.shutdown_idle_hosts();
+    }
 }
 
 /// Computes the 12-char lowercase hex SHA-256 prefix of the running daemon binary

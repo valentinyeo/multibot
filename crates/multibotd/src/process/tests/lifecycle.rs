@@ -79,6 +79,7 @@ async fn done_keeps_process_alive_and_dissolve_stops_it_without_touching_history
             }),
         );
         mgr.archive_session(
+            &mgr.out_tx,
             "saved".into(),
             agent,
             transcript.to_string_lossy().into(),
@@ -89,6 +90,7 @@ async fn done_keeps_process_alive_and_dissolve_stops_it_without_touching_history
         assert!(mgr.active_session_ids().contains("saved"));
         assert!(!ArchiveStore::load(&home).archived["saved"].kill_process);
         mgr.archive_session(
+            &mgr.out_tx,
             "saved".into(),
             agent,
             transcript.to_string_lossy().into(),
@@ -104,7 +106,7 @@ async fn done_keeps_process_alive_and_dissolve_stops_it_without_touching_history
             transcript.to_str()
         );
         assert_eq!(fs::read(&transcript).unwrap(), original);
-        mgr.unarchive_session("saved".into());
+        mgr.unarchive_session(&mgr.out_tx, "saved".into());
         assert!(!ArchiveStore::load(&home).is_archived("saved"));
         assert_eq!(fs::read(&transcript).unwrap(), original);
         let _ = fs::remove_dir_all(&home);
@@ -125,6 +127,7 @@ async fn rename_archive_unarchive_preserves_jsonl_and_validates_title() {
 
     // Blank title rejected
     mgr.rename_session(
+        &mgr.out_tx,
         "s1".into(),
         AgentKind::Claude,
         transcript.to_string_lossy().into(),
@@ -138,6 +141,7 @@ async fn rename_archive_unarchive_preserves_jsonl_and_validates_title() {
     // >63 chars capped to 63 and persisted atomically
     let long_title = format!("  {}  ", "A".repeat(80));
     mgr.rename_session(
+        &mgr.out_tx,
         "s1".into(),
         AgentKind::Claude,
         transcript.to_string_lossy().into(),
@@ -166,6 +170,7 @@ async fn rename_archive_unarchive_preserves_jsonl_and_validates_title() {
 
     // Archive preserves transcript untouched
     mgr.archive_session(
+        &mgr.out_tx,
         "s1".into(),
         AgentKind::Claude,
         transcript.to_string_lossy().into(),
@@ -186,7 +191,7 @@ async fn rename_archive_unarchive_preserves_jsonl_and_validates_title() {
     assert!(ArchiveStore::load(&home).is_archived("s1"));
 
     // Unarchive clears flag
-    mgr.unarchive_session("s1".into());
+    mgr.unarchive_session(&mgr.out_tx, "s1".into());
     match rx.recv().await.unwrap() {
         ServerEvent::SessionArchived {
             session_id,
@@ -213,6 +218,7 @@ async fn spawn_session_validates_cwd_and_creates_agy_history() {
 
     // Reject '..' and nonexistent dir
     mgr.spawn_session(
+        &mgr.out_tx,
         AgentKind::Antigravity,
         "/tmp/../etc".into(),
         None,
@@ -226,6 +232,7 @@ async fn spawn_session_validates_cwd_and_creates_agy_history() {
     }
 
     mgr.spawn_session(
+        &mgr.out_tx,
         AgentKind::Antigravity,
         home.join("does-not-exist").to_string_lossy().into(),
         None,
@@ -240,6 +247,7 @@ async fn spawn_session_validates_cwd_and_creates_agy_history() {
 
     // Valid spawn without initial_prompt creates daemon-owned history file
     mgr.spawn_session(
+        &mgr.out_tx,
         AgentKind::Antigravity,
         workdir.to_string_lossy().into(),
         Some("My Agy Chat".into()),
@@ -483,7 +491,7 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
             assert_ne!(active.pid, pid);
             assert!(!active.interrupted);
         }
-        mgr.archive_session("force-resume".into(), agent, "".into(), true)
+        mgr.archive_session(&mgr.out_tx, "force-resume".into(), agent, "".into(), true)
             .await;
         fs::remove_dir_all(home).unwrap();
     }
@@ -500,6 +508,7 @@ async fn spawn_session_antigravity_failure_cleans_up_orphaned_history_file() {
     mgr.set_test_bin_override(Some(home.join("nonexistent-agy-binary")));
 
     mgr.spawn_session(
+        &mgr.out_tx,
         AgentKind::Antigravity,
         workdir.to_string_lossy().into(),
         Some("ShouldRollback".into()),

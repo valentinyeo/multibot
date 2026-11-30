@@ -316,6 +316,7 @@ async fn composer_unsupported_options_fail_without_spawning_or_writing_metadata(
         .is_err()
     );
     mgr.spawn_session(
+        &mgr.out_tx,
         AgentKind::Cursor,
         home.to_string_lossy().into(),
         None,

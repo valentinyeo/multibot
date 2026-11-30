@@ -113,7 +113,12 @@ pub(super) async fn switch_shell_client_at(
 }
 
 impl ProcessManager {
-    pub async fn switch_shell_client(&self, client_id: String, session_id: String) {
+    pub async fn switch_shell_client(
+        &self,
+        reply: &mpsc::UnboundedSender<ServerEvent>,
+        client_id: String,
+        session_id: String,
+    ) {
         let socket = std::env::var("TMUX").ok().and_then(|value| {
             value
                 .split(',')
@@ -124,7 +129,7 @@ impl ProcessManager {
         if let Err(error) =
             switch_shell_client_at(&self.home, &client_id, &session_id, socket.as_deref()).await
         {
-            let _ = self.out_tx.send(ServerEvent::Error {
+            let _ = reply.send(ServerEvent::Error {
                 code: "switch_shell_client_failed".into(),
                 // Correlate failures without changing the existing Error wire shape.
                 message: format!("{client_id}: {error}"),

@@ -15,9 +15,14 @@ async fn watch_session_drains_single_burst_exceeding_4mib_without_stranding() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pm = ProcessManager::new(home.clone(), tx.clone());
     let mut wm = WatchManager::new(home.clone(), tx, pm);
-    wm.watch_session("burst".into(), path.clone(), AgentKind::Claude)
-        .await
-        .unwrap();
+    wm.watch_session(
+        wm.out_tx.clone(),
+        "burst".into(),
+        path.clone(),
+        AgentKind::Claude,
+    )
+    .await
+    .unwrap();
     let _ = recv_matching(&mut rx, Duration::from_secs(2), |e| {
         matches!(e, ServerEvent::History { .. })
     })
@@ -82,9 +87,14 @@ async fn watch_session_does_not_wedge_on_single_line_exceeding_4mib() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pm = ProcessManager::new(home.clone(), tx.clone());
     let mut wm = WatchManager::new(home.clone(), tx, pm);
-    wm.watch_session("giant_single".into(), path.clone(), AgentKind::Claude)
-        .await
-        .unwrap();
+    wm.watch_session(
+        wm.out_tx.clone(),
+        "giant_single".into(),
+        path.clone(),
+        AgentKind::Claude,
+    )
+    .await
+    .unwrap();
     let _ = recv_matching(&mut rx, Duration::from_secs(2), |e| {
         matches!(e, ServerEvent::History { .. })
     })
@@ -167,9 +177,14 @@ async fn watch_session_streams_live_400kib_and_1_5mib_base64_image_lines() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pm = ProcessManager::new(home.clone(), tx.clone());
     let mut wm = WatchManager::new(home.clone(), tx, pm);
-    wm.watch_session("live_b64".into(), path.clone(), AgentKind::Claude)
-        .await
-        .unwrap();
+    wm.watch_session(
+        wm.out_tx.clone(),
+        "live_b64".into(),
+        path.clone(),
+        AgentKind::Claude,
+    )
+    .await
+    .unwrap();
     let init_offset = match recv_matching(&mut rx, Duration::from_secs(2), |e| {
         matches!(e, ServerEvent::History { .. })
     })

@@ -1,0 +1,429 @@
+#![cfg(unix)]
+
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::Stdio,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout, Command},
+};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct Home(PathBuf);
+impl Home {
+    fn new() -> Self {
+        let path = PathBuf::from(format!(
+            "/tmp/mbh-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(path.join(".local/bin")).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Client {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: Lines<BufReader<ChildStdout>>,
+}
+impl Client {
+    fn start(home: &Home) -> Self {
+        Self::start_binary(home, std::path::Path::new(env!("CARGO_BIN_EXE_multibotd")))
+    }
+    fn start_binary(home: &Home, binary: &std::path::Path) -> Self {
+        let mut child = Command::new(binary)
+            .arg("--stdio")
+            .env("HOME", &home.0)
+            .env("MULTIBOT_HUB_IDLE_MS", "500")
+            .env_remove("MULTIBOT_DISABLE_HUB")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("TMUX")
+            .env("TMUX_TMPDIR", &home.0)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", home.0.join(".local/bin").display()),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        Self {
+            input: child.stdin.take(),
+            output: BufReader::new(child.stdout.take().unwrap()).lines(),
+            child,
+        }
+    }
+    async fn send(&mut self, value: Value) {
+        self.input
+            .as_mut()
+            .unwrap()
+            .write_all(format!("{value}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    async fn event(&mut self, op: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let line = self
+                    .output
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("daemon closed stdout");
+                let event: Value = serde_json::from_str(&line).unwrap();
+                assert_ne!(event["event"], "error", "{event}");
+                if event["event"] == op {
+                    return event;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {op}"))
+    }
+    async fn hello(&mut self) -> Value {
+        self.send(json!({"op":"hello","client_version":"0.1.0"}))
+            .await;
+        self.event("hello_ack").await
+    }
+    async fn close(mut self) {
+        self.input.take();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), self.child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+async fn wait_stopped(home: &Home) {
+    // A socket connection is not needed to observe idle shutdown (and would reset its timer).
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while home.0.join(".multibot/hub.sock").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("hub did not stop after its idle grace period");
+}
+
+#[tokio::test]
+async fn clients_share_hub_and_eof_drains_hello_and_ping() {
+    let home = Home::new();
+    let (mut a, mut b) = (Client::start(&home), Client::start(&home));
+    let (ha, hb) = tokio::join!(a.hello(), b.hello());
+    assert_eq!(ha["pid"], hb["pid"]);
+    assert_ne!(ha["pid"].as_u64().unwrap(), a.child.id().unwrap() as u64);
+    assert_eq!(ha["binary_hash"].as_str().unwrap().len(), 12);
+    assert_eq!(
+        fs::metadata(home.0.join(".multibot"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(home.0.join(".multibot/hub.sock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    a.send(json!({"op":"hello","client_version":"0.1.0"})).await;
+    a.send(json!({"op":"ping","nonce":42})).await;
+    a.input.take();
+    a.event("hello_ack").await;
+    assert_eq!(a.event("pong").await["nonce"], 42);
+    a.close().await;
+    b.close().await;
+    wait_stopped(&home).await;
+}
+
+#[tokio::test]
+async fn live_messages_queue_and_watch_refcounts_survive_other_client_leaving() {
+    let home = Home::new();
+    let fake = home.0.join(".local/bin/codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+IFS= read -r release < "$HOME/gate"
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Shared live reply"}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(fake, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(home.0.join("gate"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (mut a, mut b, mut sidebar) = (
+        Client::start(&home),
+        Client::start(&home),
+        Client::start(&home),
+    );
+    a.hello().await;
+    b.hello().await;
+    sidebar.hello().await;
+    a.send(json!({"op":"spawn_session","agent":"codex","cwd":home.0,"title":"Shared"}))
+        .await;
+    let session = a.event("session_spawned").await["session"].clone();
+    let id = session["id"].as_str().unwrap();
+    let watch = json!({"op":"watch_session","session_id":id,"source_path":session["source_path"],"agent":"codex"});
+    a.send(watch.clone()).await;
+    a.event("history").await;
+    b.send(watch.clone()).await;
+    b.event("history").await;
+    sidebar.send(json!({"op":"watch_directory"})).await;
+    sidebar.send(json!({"op":"ping","nonce":1})).await;
+    sidebar.event("pong").await;
+    a.send(json!({"op":"send_prompt","session_id":id,"agent":"codex","cwd":home.0,"text":"Shared user message"})).await;
+    a.event("send_accepted").await;
+    let mut saw_working = false;
+    let mut saw_user = false;
+    while !saw_working || !saw_user {
+        let ev = b.event("history_append").await;
+        saw_working |= ev["working"] == true;
+        saw_user |= ev["messages"].to_string().contains("Shared user message");
+    }
+    assert_eq!(sidebar.event("history_append").await["working"], true);
+    // Reopening a busy chat must deliver both history and its current working state.
+    b.send(watch).await;
+    b.event("history").await;
+    assert_eq!(b.event("history_append").await["working"], true);
+    a.send(json!({"op":"send_prompt","session_id":id,"agent":"codex","cwd":home.0,"text":"Queued message"})).await;
+    assert!(a.event("send_accepted").await["queue_id"].is_string());
+    assert_eq!(b.event("prompt_status").await["status"], "queued");
+    a.send(json!({"op":"unwatch_session","session_id":id}))
+        .await;
+    a.close().await;
+    // The shared watcher must remain attached after A's unwatch and disconnect.
+    let gate = home.0.join("gate");
+    tokio::task::spawn_blocking(move || fs::write(gate, "go\n").unwrap())
+        .await
+        .unwrap();
+    let mut reply = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !reply {
+            let ev = b.event("history_append").await;
+            let messages = ev["messages"].to_string();
+            reply |= messages.contains("Shared live reply");
+        }
+    })
+    .await
+    .unwrap();
+    // The queued second turn also uses the shared manager.
+    let gate = home.0.join("gate");
+    tokio::task::spawn_blocking(move || fs::write(gate, "go\n").unwrap())
+        .await
+        .unwrap();
+    b.close().await;
+    sidebar.close().await;
+    wait_stopped(&home).await;
+}
+
+#[tokio::test]
+async fn replies_are_private_but_renames_and_archives_reach_all_subscribers() {
+    let home = Home::new();
+    let (mut a, mut b, mut unrelated) = (
+        Client::start(&home),
+        Client::start(&home),
+        Client::start(&home),
+    );
+    a.hello().await;
+    b.hello().await;
+    unrelated.hello().await;
+    b.send(json!({"op":"watch_directory"})).await;
+    b.send(json!({"op":"ping","nonce":1})).await;
+    b.event("pong").await;
+    a.send(json!({"op":"spawn_session","agent":"codex","cwd":home.0,"title":"Before"}))
+        .await;
+    let s = a.event("session_spawned").await["session"].clone();
+    b.event("session_spawned").await;
+    a.send(json!({"op":"rename_session","session_id":s["id"],"agent":"codex","source_path":s["source_path"],"title":"After"})).await;
+    assert_eq!(
+        a.event("session_updated").await["session"]["title"],
+        "After"
+    );
+    assert_eq!(
+        b.event("session_updated").await["session"]["title"],
+        "After"
+    );
+    a.send(json!({"op":"archive_session","session_id":s["id"],"agent":"codex","source_path":s["source_path"],"kill_process":false})).await;
+    assert_eq!(a.event("session_archived").await["archived"], true);
+    assert_eq!(b.event("session_archived").await["archived"], true);
+    a.send(json!({"op":"unarchive_session","session_id":s["id"]}))
+        .await;
+    assert_eq!(a.event("session_archived").await["archived"], false);
+    assert_eq!(b.event("session_archived").await["archived"], false);
+    b.send(json!({"op":"unwatch_directory"})).await;
+    b.send(json!({"op":"ping","nonce":10})).await;
+    b.event("pong").await;
+    a.send(json!({"op":"list_sessions","include_archived":true}))
+        .await;
+    a.event("sessions").await;
+    a.send(json!({"op":"ping","nonce":99})).await;
+    assert_eq!(a.event("pong").await["nonce"], 99);
+    a.send(json!({"op":"rename_session","session_id":s["id"],"agent":"codex","source_path":s["source_path"],"title":" "})).await;
+    let line = tokio::time::timeout(Duration::from_secs(2), a.output.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let error: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(error["event"], "error");
+    assert_eq!(error["code"], "invalid_title");
+    // Neither a request-specific reply nor an unrelated session event may escape.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), unrelated.output.next_line())
+            .await
+            .is_err()
+    );
+    b.send(json!({"op":"ping","nonce":2})).await;
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(2), b.output.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let event: Value = serde_json::from_str(&line).unwrap();
+        assert_ne!(event["event"], "sessions");
+        assert_ne!(event["event"], "error");
+        if event["event"] == "pong" {
+            assert_eq!(event["nonce"], 2);
+            break;
+        }
+    }
+    a.close().await;
+    b.close().await;
+    unrelated.close().await;
+    wait_stopped(&home).await;
+}
+
+#[tokio::test]
+async fn a_different_binary_replaces_an_idle_hub_without_interrupting_busy_work() {
+    use std::io::Write;
+    let home = Home::new();
+    let old_binary = home.0.join("old-multibotd");
+    fs::copy(env!("CARGO_BIN_EXE_multibotd"), &old_binary).unwrap();
+    // An ELF trailer changes the deployed hash while keeping a runnable old daemon.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&old_binary)
+        .unwrap()
+        .write_all(b"old-deployment")
+        .unwrap();
+    let fake = home.0.join(".local/bin/codex");
+    fs::write(&fake, "#!/bin/sh\nIFS= read -r release < \"$HOME/gate\"\n").unwrap();
+    fs::set_permissions(fake, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(home.0.join("gate"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut old = Client::start_binary(&home, &old_binary);
+    let before = old.hello().await;
+    old.send(
+        json!({"op":"spawn_session","agent":"codex","cwd":home.0,"initial_prompt":"Keep running"}),
+    )
+    .await;
+    old.event("session_spawned").await;
+    let mut current = Client::start(&home);
+    let busy = current.hello().await;
+    assert_eq!(
+        before["pid"], busy["pid"],
+        "a busy hub must not be replaced"
+    );
+    let gate = home.0.join("gate");
+    tokio::task::spawn_blocking(move || fs::write(gate, "go\n").unwrap())
+        .await
+        .unwrap();
+    // Wait on the hub's own process state, not an assumed agent duration.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let stream = tokio::net::UnixStream::connect(home.0.join(".multibot/hub.sock"))
+                .await
+                .unwrap();
+            let (read, mut write) = stream.into_split();
+            write
+                .write_all(b"{\"__hub_op\":\"handshake\"}\n")
+                .await
+                .unwrap();
+            let line = BufReader::new(read)
+                .lines()
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap();
+            if serde_json::from_str::<Value>(&line).unwrap()["busy"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut replacement = Client::start(&home);
+    let after = replacement.hello().await;
+    assert_ne!(before["pid"], after["pid"]);
+    assert_ne!(
+        after["pid"].as_u64().unwrap(),
+        replacement.child.id().unwrap() as u64,
+        "replacement must remain hub-backed"
+    );
+    assert_ne!(before["binary_hash"], after["binary_hash"]);
+    old.close().await;
+    current.close().await;
+    replacement.close().await;
+    wait_stopped(&home).await;
+}
+
+#[tokio::test]
+async fn stale_socket_recovers_and_overlong_socket_path_falls_back_to_direct_stdio() {
+    let home = Home::new();
+    fs::create_dir_all(home.0.join(".multibot")).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(home.0.join(".multibot/hub.sock")).unwrap());
+    let mut client = Client::start(&home);
+    let hello = client.hello().await;
+    assert_ne!(
+        hello["pid"].as_u64().unwrap(),
+        client.child.id().unwrap() as u64
+    );
+    client.close().await;
+    wait_stopped(&home).await;
+    let nested = Home(home.0.join("x".repeat(100)));
+    fs::create_dir_all(&nested.0).unwrap();
+    let mut client = Client::start(&nested);
+    let hello = client.hello().await;
+    assert_eq!(
+        hello["pid"].as_u64().unwrap(),
+        client.child.id().unwrap() as u64
+    );
+    client.send(json!({"op":"ping","nonce":3})).await;
+    client.input.take();
+    assert_eq!(client.event("pong").await["nonce"], 3);
+    client.close().await;
+}

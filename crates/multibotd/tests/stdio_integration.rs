@@ -106,6 +106,7 @@ async fn multibotd_stdio_full_wire_roundtrip() {
 
     let mut child = Command::new(bin)
         .arg("--stdio")
+        .env("MULTIBOT_DISABLE_HUB", "1")
         .env("HOME", &home)
         .env("TMUX_TMPDIR", &home)
         .env_remove("TMUX")
@@ -491,6 +492,7 @@ async fn multibotd_stdio_huge_base64_and_20mib_non_base64_stay_under_10mb_vmhwm(
 
     let mut child = Command::new(bin)
         .arg("--stdio")
+        .env("MULTIBOT_DISABLE_HUB", "1")
         .env("HOME", &home)
         .env("TMUX_TMPDIR", &home)
         .env_remove("TMUX")
@@ -780,6 +782,7 @@ exec "$MULTIBOT_TEST_TMUX" "$@"
     let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
         .env("PATH", path)
         .env("MULTIBOT_TEST_TMUX", tmux)
+        .env("MULTIBOT_DISABLE_HUB", "1")
         .env("HOME", &home)
         .env("TMUX_TMPDIR", &home)
         .env_remove("TMUX")
@@ -1190,6 +1193,7 @@ async fn pi_cursor_active_discovery_history_live_updates_stay_under_10mb() {
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
         .arg("--stdio")
+        .env("MULTIBOT_DISABLE_HUB", "1")
         .env("HOME", &home)
         .env("TMUX_TMPDIR", &tmux_home)
         .env_remove("TMUX")
@@ -1389,6 +1393,7 @@ done
     fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
         .arg("--stdio")
+        .env("MULTIBOT_DISABLE_HUB", "1")
         .env("HOME", &home)
         .env(
             "PATH",
@@ -1595,6 +1600,7 @@ async fn browser_cli_roundtrip_through_connected_daemon() {
     let bin = env!("CARGO_BIN_EXE_multibotd");
     let mut daemon = Command::new(bin)
         .arg("--stdio")
+        .env("MULTIBOT_DISABLE_HUB", "1")
         .env("HOME", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1655,6 +1661,7 @@ async fn browser_cli_roundtrip_through_connected_daemon() {
         let mut cli = Command::new(bin)
             .args(["browser", "--session", "session-a"])
             .args(args)
+            .env("MULTIBOT_DISABLE_HUB", "1")
             .env("HOME", &home)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1706,6 +1713,7 @@ async fn browser_cli_roundtrip_through_connected_daemon() {
     }
     let rejected = Command::new(bin)
         .args(["browser", "--session", "not-bound", "tabs"])
+        .env("MULTIBOT_DISABLE_HUB", "1")
         .env("HOME", &home)
         .output()
         .await
@@ -1737,6 +1745,7 @@ impl FeatureDaemon {
     async fn start(home: &std::path::Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
             .arg("--stdio")
+            .env("MULTIBOT_DISABLE_HUB", "1")
             .env("HOME", home)
             .env(
                 "PATH",
@@ -1976,6 +1985,7 @@ async fn sessions_cli_lists_routes_names_ids_shells_and_stops_agent_ping_pong() 
         command
             .arg("sessions")
             .args(args)
+            .env("MULTIBOT_DISABLE_HUB", "1")
             .env("HOME", &home)
             .kill_on_drop(true);
         command
@@ -2182,6 +2192,7 @@ done
     wait_for_feature_receipt(&home.join(format!("receipt-{}", b.id)), "Start second").await;
     let list = Command::new(env!("CARGO_BIN_EXE_multibotd"))
         .args(["sessions", "list", "--json"])
+        .env("MULTIBOT_DISABLE_HUB", "1")
         .env("HOME", &home)
         .output()
         .await
@@ -2199,6 +2210,7 @@ done
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_multibotd"))
             .args(["sessions", "send", target, "New cross-daemon information"])
+            .env("MULTIBOT_DISABLE_HUB", "1")
             .env("HOME", &home)
             .env("MULTIBOT_SESSION_ID", from)
             .kill_on_drop(true)
@@ -2337,6 +2349,7 @@ async fn crash_report_wire_acknowledges_only_persisted_reports() {
     let home = temp_home("crash-wire");
     let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
         .arg("--stdio")
+        .env("MULTIBOT_DISABLE_HUB", "1")
         .env("HOME", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2485,6 +2498,7 @@ esac
             let text = format!("Pair {source_index}-{target_index}");
             let result = Command::new(env!("CARGO_BIN_EXE_multibotd"))
                 .args(["sessions", "send", &lookup, &text])
+                .env("MULTIBOT_DISABLE_HUB", "1")
                 .env("HOME", &home)
                 .env("MULTIBOT_SESSION_ID", &source.id)
                 .kill_on_drop(true)

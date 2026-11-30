@@ -107,16 +107,19 @@ impl WatchManager {
         }
     }
 
+    pub fn is_watching(&self, session_id: &str) -> bool {
+        self.sessions.contains_key(session_id)
+    }
+
     pub async fn watch_session(
         &mut self,
+        reply: mpsc::UnboundedSender<ServerEvent>,
         session_id: String,
         source_path: PathBuf,
         agent: AgentKind,
     ) -> Result<()> {
         if agent == AgentKind::Shell {
-            let _ = self
-                .out_tx
-                .send(crate::providers::tmux::empty_history(session_id));
+            let _ = reply.send(crate::providers::tmux::empty_history(session_id));
             return Ok(());
         }
 
@@ -184,7 +187,7 @@ impl WatchManager {
             .latest_offset
             .saturating_sub(crate::continuity::base(&self.home, &session_id));
         let initial_probe = page.probe_sha256.clone();
-        let _ = self.out_tx.send(ServerEvent::History {
+        let _ = reply.send(ServerEvent::History {
             session_id: session_id.clone(),
             messages: page.messages,
             oldest_offset: Some(page.oldest_offset),

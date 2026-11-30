@@ -357,6 +357,7 @@ async fn dissolve_stops_only_the_external_claude_process_that_owns_the_session()
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.archive_session(
+        &mgr.out_tx,
         "s1".into(),
         AgentKind::Claude,
         transcript.to_string_lossy().into(),
@@ -399,6 +400,7 @@ async fn dissolve_leaves_a_recycled_non_claude_pid_running() {
     let (tx, _rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.archive_session(
+        &mgr.out_tx,
         "s1".into(),
         AgentKind::Claude,
         home.join("missing.jsonl").to_string_lossy().into(),
@@ -455,6 +457,7 @@ async fn rename_session_mirrors_the_title_and_keeps_metadata_authoritative() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.rename_session(
+        &mgr.out_tx,
         "s1".into(),
         AgentKind::Claude,
         transcript.to_string_lossy().into(),
@@ -479,6 +482,7 @@ async fn rename_session_still_succeeds_when_the_native_write_cannot_land() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.rename_session(
+        &mgr.out_tx,
         "p9".into(),
         AgentKind::Pi,
         transcript.to_string_lossy().into(),

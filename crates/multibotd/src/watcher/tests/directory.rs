@@ -27,6 +27,7 @@ async fn codex_directory_watch_ignores_unheld_and_dissolved_rollouts() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pm = ProcessManager::new(home.clone(), tx.clone());
     pm.archive_session(
+        &tx,
         ids[1].into(),
         AgentKind::Codex,
         paths[1].to_string_lossy().into(),

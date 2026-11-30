@@ -3,6 +3,7 @@ use super::*;
 impl ProcessManager {
     pub(crate) async fn switch_harness(
         self: &Arc<Self>,
+        reply: &mpsc::UnboundedSender<ServerEvent>,
         previous: SessionSummary,
         target: multibot_proto::HarnessChoice,
         context: multibot_proto::HandoverContext,
@@ -122,14 +123,13 @@ impl ProcessManager {
             return Err(err);
         }
         self.stop_session(&previous.id).await;
-        let _ = self
-            .out_tx
-            .send(ServerEvent::HarnessSwitched { previous, session });
+        let _ = reply.send(ServerEvent::HarnessSwitched { previous, session });
         Ok(())
     }
 
     pub async fn spawn_session(
         self: &Arc<Self>,
+        reply: &mpsc::UnboundedSender<ServerEvent>,
         agent: AgentKind,
         cwd: String,
         title: Option<String>,
@@ -137,14 +137,14 @@ impl ProcessManager {
         options: Option<SessionOptions>,
     ) {
         if let Err(err) = validate_options(agent, options.as_ref()) {
-            let _ = self.out_tx.send(ServerEvent::Error {
+            let _ = reply.send(ServerEvent::Error {
                 code: "invalid_options".into(),
                 message: err.to_string(),
             });
             return;
         }
         if let Err(msg) = validate_cwd(&cwd) {
-            let _ = self.out_tx.send(ServerEvent::Error {
+            let _ = reply.send(ServerEvent::Error {
                 code: "invalid_cwd".to_string(),
                 message: msg,
             });
@@ -189,7 +189,7 @@ impl ProcessManager {
                 .status()
                 .await;
             if !result.is_ok_and(|status| status.success()) {
-                let _ = self.out_tx.send(ServerEvent::Error {
+                let _ = reply.send(ServerEvent::Error {
                     code: "spawn_failed".into(),
                     message: "Could not create server shell with tmux".into(),
                 });
@@ -233,7 +233,7 @@ impl ProcessManager {
                 if !existed_before {
                     let _ = std::fs::remove_file(&source_path);
                 }
-                let _ = self.out_tx.send(ServerEvent::Error {
+                let _ = reply.send(ServerEvent::Error {
                     code: "spawn_failed".to_string(),
                     message: format!("Failed to initialize {} history: {err}", agent.label()),
                 });
@@ -268,7 +268,7 @@ impl ProcessManager {
                     .status()
                     .await;
             }
-            let _ = self.out_tx.send(ServerEvent::Error {
+            let _ = reply.send(ServerEvent::Error {
                 code: "spawn_failed".to_string(),
                 message: format!("Failed to save session metadata: {err}"),
             });
@@ -299,7 +299,7 @@ impl ProcessManager {
                     let _ = MetadataStore::update(&self.home, |meta_rb| {
                         meta_rb.sessions.remove(&session_id);
                     });
-                    let _ = self.out_tx.send(ServerEvent::Error {
+                    let _ = reply.send(ServerEvent::Error {
                         code: "spawn_failed".to_string(),
                         message: format!("Failed to spawn {}: {err}", agent.label()),
                     });
@@ -322,20 +322,19 @@ impl ProcessManager {
             ..Default::default()
         };
         crate::providers::repo_favicon::populate(&self.home, std::slice::from_mut(&mut summary));
-        let _ = self
-            .out_tx
-            .send(ServerEvent::SessionSpawned { session: summary });
+        let _ = reply.send(ServerEvent::SessionSpawned { session: summary });
     }
 
     pub fn rename_session(
         &self,
+        reply: &mpsc::UnboundedSender<ServerEvent>,
         session_id: String,
         agent: AgentKind,
         source_path: String,
         title: String,
     ) {
         let Some(clean_title) = sanitize_title(&title) else {
-            let _ = self.out_tx.send(ServerEvent::Error {
+            let _ = reply.send(ServerEvent::Error {
                 code: "invalid_title".to_string(),
                 message: "Session title cannot be blank".to_string(),
             });
@@ -351,7 +350,7 @@ impl ProcessManager {
             }
             entry.updated_at_ms = now_ms();
         }) {
-            let _ = self.out_tx.send(ServerEvent::Error {
+            let _ = reply.send(ServerEvent::Error {
                 code: "rename_failed".to_string(),
                 message: format!("Failed to save session metadata: {err}"),
             });
@@ -418,11 +417,12 @@ impl ProcessManager {
         };
 
         crate::providers::repo_favicon::populate(&self.home, std::slice::from_mut(&mut session));
-        let _ = self.out_tx.send(ServerEvent::SessionUpdated { session });
+        let _ = reply.send(ServerEvent::SessionUpdated { session });
     }
 
     pub async fn archive_session(
         &self,
+        reply: &mpsc::UnboundedSender<ServerEvent>,
         session_id: String,
         agent: AgentKind,
         source_path: String,
@@ -450,7 +450,7 @@ impl ProcessManager {
                         && !error.contains("no server running")
                         && !error.contains("No such file or directory")
                     {
-                        let _ = self.out_tx.send(ServerEvent::Error {
+                        let _ = reply.send(ServerEvent::Error {
                             code: "archive_failed".into(),
                             message: format!("Could not kill server shell {session_id}: {error}"),
                         });
@@ -458,7 +458,7 @@ impl ProcessManager {
                     }
                 }
                 Err(err) => {
-                    let _ = self.out_tx.send(ServerEvent::Error {
+                    let _ = reply.send(ServerEvent::Error {
                         code: "archive_failed".into(),
                         message: format!("Could not kill server shell {session_id}: {err}"),
                     });
@@ -468,7 +468,7 @@ impl ProcessManager {
             if let Err(err) = MetadataStore::update(&self.home, |metadata| {
                 metadata.sessions.remove(&session_id);
             }) {
-                let _ = self.out_tx.send(ServerEvent::Error {
+                let _ = reply.send(ServerEvent::Error {
                     code: "archive_failed".into(),
                     message: format!("Failed to remove shell metadata: {err}"),
                 });
@@ -498,13 +498,13 @@ impl ProcessManager {
                 },
             );
         }) {
-            let _ = self.out_tx.send(ServerEvent::Error {
+            let _ = reply.send(ServerEvent::Error {
                 code: "archive_failed".to_string(),
                 message: format!("Failed to persist archive state: {err}"),
             });
             return;
         }
-        let _ = self.out_tx.send(ServerEvent::SessionArchived {
+        let _ = reply.send(ServerEvent::SessionArchived {
             session_id,
             archived: true,
         });
@@ -567,17 +567,21 @@ impl ProcessManager {
         }
     }
 
-    pub fn unarchive_session(&self, session_id: String) {
+    pub fn unarchive_session(
+        &self,
+        reply: &mpsc::UnboundedSender<ServerEvent>,
+        session_id: String,
+    ) {
         if let Err(err) = ArchiveStore::update(&self.home, |archive| {
             archive.archived.remove(&session_id);
         }) {
-            let _ = self.out_tx.send(ServerEvent::Error {
+            let _ = reply.send(ServerEvent::Error {
                 code: "unarchive_failed".to_string(),
                 message: format!("Failed to persist unarchive state: {err}"),
             });
             return;
         }
-        let _ = self.out_tx.send(ServerEvent::SessionArchived {
+        let _ = reply.send(ServerEvent::SessionArchived {
             session_id,
             archived: false,
         });

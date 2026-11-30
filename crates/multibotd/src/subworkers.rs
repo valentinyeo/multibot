@@ -532,7 +532,20 @@ pub(crate) fn populate(
     if sessions.is_empty() {
         return;
     }
-    let snapshot = read_proc_snapshot();
+    // Sidebar enrichment shares the disk worker with live history. Do not rescan
+    // every host process for each transcript append or each connected device.
+    static SNAPSHOT: std::sync::Mutex<Option<(std::time::Instant, Vec<ProcInfo>)>> =
+        std::sync::Mutex::new(None);
+    let mut cached = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    if cached
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_millis(250))
+    {
+        *cached = None;
+        let snapshot = read_proc_snapshot();
+        *cached = Some((std::time::Instant::now(), snapshot));
+    }
+    let snapshot = &cached.as_ref().unwrap().1;
     let mut panes: HashMap<String, Vec<u32>> = HashMap::new();
     if sessions.iter().any(|s| s.agent == AgentKind::Shell)
         && let Ok(output) = std::process::Command::new("tmux")
@@ -550,7 +563,7 @@ pub(crate) fn populate(
             }
         }
     }
-    populate_from_snapshot(sessions, metadata, active, &panes, &snapshot);
+    populate_from_snapshot(sessions, metadata, active, &panes, snapshot);
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ async fn switch_harness_delivers_handover_to_target_only_on_first_prompt() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mgr = ProcessManager::new(home.clone(), tx);
         mgr.switch_harness(
+            &mgr.out_tx,
             previous,
             target.clone(),
             HandoverContext {
@@ -168,14 +169,19 @@ async fn switch_harness_preserves_metadata_history_and_rejects_busy_sessions() {
         let mut busy = previous.clone();
         busy.working = true;
         assert!(
-            mgr.switch_harness(busy, target.clone(), context.clone())
+            mgr.switch_harness(&mgr.out_tx, busy, target.clone(), context.clone())
                 .await
                 .is_err()
         );
         assert!(!ArchiveStore::load(&home).is_archived(&previous.id));
-        mgr.switch_harness(previous.clone(), target.clone(), context.clone())
-            .await
-            .unwrap();
+        mgr.switch_harness(
+            &mgr.out_tx,
+            previous.clone(),
+            target.clone(),
+            context.clone(),
+        )
+        .await
+        .unwrap();
         let ServerEvent::HarnessSwitched {
             previous: old,
             session,
@@ -351,6 +357,7 @@ async fn owned_codex_recovers_failed_handover_then_resumes_native_thread() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.switch_harness(
+        &mgr.out_tx,
         SessionSummary {
             id: "original".into(),
             agent: AgentKind::Claude,
@@ -621,6 +628,7 @@ async fn switch_harness_rolls_back_handover_on_storage_failure() {
         let mgr = ProcessManager::new(home.clone(), tx);
         assert!(
             mgr.switch_harness(
+                &mgr.out_tx,
                 previous,
                 HarnessChoice::defaults()[0].clone(),
                 HandoverContext { turns: Vec::new() }
@@ -687,6 +695,7 @@ async fn switch_harness_stops_idle_antigravity_host() {
                 .is_some()
         );
         mgr.switch_harness(
+            &mgr.out_tx,
             SessionSummary {
                 id: "old".into(),
                 agent: AgentKind::Antigravity,
@@ -728,8 +737,14 @@ async fn archived_sessions_reject_send_and_steer_for_every_harness() {
         let home = temp_home("archived-prompt");
         let (tx, _rx) = mpsc::unbounded_channel();
         let mgr = ProcessManager::new(home.clone(), tx);
-        mgr.archive_session("archived".into(), agent, "unused".into(), false)
-            .await;
+        mgr.archive_session(
+            &mgr.out_tx,
+            "archived".into(),
+            agent,
+            "unused".into(),
+            false,
+        )
+        .await;
         let err = mgr
             .send_prompt("archived", agent, Some(home.to_str().unwrap()), "no", None)
             .await
@@ -763,8 +778,15 @@ async fn blank_chats_start_then_resume_existing_transcripts() {
         let home = temp_home("blank-first-turn");
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mgr = ProcessManager::new(home.clone(), tx);
-        mgr.spawn_session(agent, home.to_string_lossy().into(), None, None, None)
-            .await;
+        mgr.spawn_session(
+            &mgr.out_tx,
+            agent,
+            home.to_string_lossy().into(),
+            None,
+            None,
+            None,
+        )
+        .await;
         let ServerEvent::SessionSpawned { session } = rx.try_recv().unwrap() else {
             panic!("missing session")
         };
@@ -882,6 +904,7 @@ async fn all_harness_failures_preserve_real_bounded_errors() {
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
             mgr.set_test_bin_override(Some(script));
             mgr.spawn_session(
+                &mgr.out_tx,
                 agent,
                 home.to_string_lossy().into(),
                 None,
@@ -995,6 +1018,7 @@ async fn codex_spawn_failure_rolls_back_managed_history_and_metadata() {
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.set_test_bin_override(Some(home.join("missing-binary")));
     mgr.spawn_session(
+        &mgr.out_tx,
         AgentKind::Codex,
         home.to_string_lossy().into(),
         None,
@@ -1044,9 +1068,14 @@ async fn switch_harness_to_the_same_agent_restarts_with_a_fresh_id_and_handover(
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
-    mgr.switch_harness(previous.clone(), target.clone(), context.clone())
-        .await
-        .unwrap();
+    mgr.switch_harness(
+        &mgr.out_tx,
+        previous.clone(),
+        target.clone(),
+        context.clone(),
+    )
+    .await
+    .unwrap();
     let ServerEvent::HarnessSwitched {
         previous: old,
         session,

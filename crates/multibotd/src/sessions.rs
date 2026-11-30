@@ -285,7 +285,7 @@ pub(crate) fn cross_session_envelope(sender: &str, text: &str, depth: u8, from: 
 #[cfg(unix)]
 mod socket;
 #[cfg(unix)]
-pub(crate) use socket::{Reply as OwnerReply, Request as UserOperation, cli};
+pub(crate) use socket::{Reply as OwnerReply, Request as UserOperation, SocketGuard, cli};
 
 #[cfg(test)]
 mod tests {

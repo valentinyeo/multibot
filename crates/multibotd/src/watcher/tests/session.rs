@@ -15,9 +15,14 @@ async fn antigravity_watch_follows_first_native_transcript_without_polling() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pm = ProcessManager::new(home.clone(), tx.clone());
     let mut wm = WatchManager::new(home.clone(), tx, pm);
-    wm.watch_session("new-chat".into(), mirror.clone(), AgentKind::Antigravity)
-        .await
-        .unwrap();
+    wm.watch_session(
+        wm.out_tx.clone(),
+        "new-chat".into(),
+        mirror.clone(),
+        AgentKind::Antigravity,
+    )
+    .await
+    .unwrap();
     assert!(matches!(rx.recv().await, Some(ServerEvent::History { .. })));
     append_history_record(
         &mirror,
@@ -103,9 +108,14 @@ async fn antigravity_mirror_recovers_native_replies_and_watches_native_appends()
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pm = ProcessManager::new(home.clone(), tx.clone());
     let mut wm = WatchManager::new(home.clone(), tx, pm);
-    wm.watch_session("hosted".into(), mirror, AgentKind::Antigravity)
-        .await
-        .unwrap();
+    wm.watch_session(
+        wm.out_tx.clone(),
+        "hosted".into(),
+        mirror,
+        AgentKind::Antigravity,
+    )
+    .await
+    .unwrap();
     assert!(
         matches!(rx.recv().await, Some(ServerEvent::History { messages, .. }) if messages.len() == 2)
     );
@@ -152,9 +162,14 @@ async fn switched_chat_watcher_preserves_history_and_translates_live_offsets() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pm = ProcessManager::new(home.clone(), tx.clone());
     let mut wm = WatchManager::new(home.clone(), tx, pm);
-    wm.watch_session("new".into(), current.clone(), AgentKind::Cursor)
-        .await
-        .unwrap();
+    wm.watch_session(
+        wm.out_tx.clone(),
+        "new".into(),
+        current.clone(),
+        AgentKind::Cursor,
+    )
+    .await
+    .unwrap();
     let initial = recv_matching(&mut rx, Duration::from_secs(2), |e| {
         matches!(e, ServerEvent::History { .. })
     })
@@ -219,12 +234,22 @@ async fn multi_session_concurrent_watch_and_selective_unwatch() {
     let pm = ProcessManager::new(home.clone(), tx.clone());
     let mut wm = WatchManager::new(home.clone(), tx, pm);
 
-    wm.watch_session("sessA".into(), path_a.clone(), AgentKind::Claude)
-        .await
-        .unwrap();
-    wm.watch_session("sessB".into(), path_b.clone(), AgentKind::Claude)
-        .await
-        .unwrap();
+    wm.watch_session(
+        wm.out_tx.clone(),
+        "sessA".into(),
+        path_a.clone(),
+        AgentKind::Claude,
+    )
+    .await
+    .unwrap();
+    wm.watch_session(
+        wm.out_tx.clone(),
+        "sessB".into(),
+        path_b.clone(),
+        AgentKind::Claude,
+    )
+    .await
+    .unwrap();
 
     // Drain initial History events
     let _ = recv_matching(
@@ -320,9 +345,14 @@ async fn watcher_handles_partial_line_and_atomic_rename_rotation() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pm = ProcessManager::new(home.clone(), tx.clone());
     let mut wm = WatchManager::new(home.clone(), tx, pm);
-    wm.watch_session("stream".into(), path.clone(), AgentKind::Claude)
-        .await
-        .unwrap();
+    wm.watch_session(
+        wm.out_tx.clone(),
+        "stream".into(),
+        path.clone(),
+        AgentKind::Claude,
+    )
+    .await
+    .unwrap();
     let _ = recv_matching(&mut rx, Duration::from_secs(2), |e| {
         matches!(e, ServerEvent::History { .. })
     })
@@ -398,9 +428,14 @@ async fn new_chat_watches_missing_transcript_and_parent_until_first_message() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pm = ProcessManager::new(home.clone(), tx.clone());
     let mut wm = WatchManager::new(home.clone(), tx, pm);
-    wm.watch_session("chat".into(), path.clone(), AgentKind::Claude)
-        .await
-        .unwrap();
+    wm.watch_session(
+        wm.out_tx.clone(),
+        "chat".into(),
+        path.clone(),
+        AgentKind::Claude,
+    )
+    .await
+    .unwrap();
     assert!(
         matches!(rx.try_recv(), Ok(ServerEvent::History { messages, has_more: false, .. }) if messages.is_empty())
     );
