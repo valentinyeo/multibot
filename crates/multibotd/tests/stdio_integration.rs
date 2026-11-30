@@ -2282,6 +2282,7 @@ async fn repo_favicon_discovery_streams_bytes_only_on_demand_and_reports_missing
     let missing = home.join("missing").to_string_lossy().into_owned();
     let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
         .arg("--stdio")
+        .env("MULTIBOT_HUB_IDLE_MS", "500")
         .env("HOME", &home)
         .env("TMUX_TMPDIR", &home)
         .env_remove("TMUX")

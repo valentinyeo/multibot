@@ -658,7 +658,7 @@ async fn switch_harness_stops_idle_antigravity_host() {
     for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Pi] {
         let home = temp_home("switch-idle-agy");
         let (bin, _) = fake_agy(&home);
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::unbounded_channel();
         let mgr = ProcessManager::new(home.clone(), tx);
         mgr.set_test_bin_override(Some(bin));
         mgr.send_prompt(
@@ -670,21 +670,7 @@ async fn switch_harness_stops_idle_antigravity_host() {
         )
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if matches!(
-                    rx.recv().await.unwrap(),
-                    ServerEvent::HistoryAppend {
-                        working: Some(false),
-                        ..
-                    }
-                ) {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_running_flag(&mgr, "old", false).await;
         assert!(!mgr.is_session_busy("old"));
         let pid = mgr.active_session_pids()["old"];
         assert!(
