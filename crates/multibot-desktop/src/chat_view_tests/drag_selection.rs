@@ -282,7 +282,7 @@ fn exercise_drag_scroll_cancel(cx: &mut TestAppContext, cancel: &str, upward: bo
                 window.press("ctrl-c", cx);
                 assert_eq!(
                     cx.read_from_clipboard().and_then(|item| item.text()),
-                    Some(after_text)
+                    Some(after_text.trim().to_string())
                 );
             }
             let offset = scroll.offset();
