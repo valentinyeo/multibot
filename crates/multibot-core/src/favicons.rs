@@ -5,7 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_IMPORT: AtomicU64 = AtomicU64::new(0);
-const MAX_BYTES: u64 = 512 * 1024;
+
+/// Largest favicon source we are willing to read from disk (photos and screenshots fit).
+const MAX_SOURCE_BYTES: u64 = 20 * 1024 * 1024;
+/// Stored favicons are square PNGs at most this wide, which stays crisp at sidebar sizes.
+const MAX_FAVICON_PX: u32 = 128;
+/// Already-small square PNGs keep their exact bytes so existing icons never change.
+const PASSTHROUGH_PNG_MAX_BYTES: usize = 64 * 1024;
+/// Decoder guard rails: reject decompression bombs without breaking real photos.
+const MAX_DECODE_EDGE: u32 = 16_384;
+const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 
 pub(crate) fn valid_favicon_basename(filename: &str) -> bool {
     !filename.is_empty()
@@ -32,35 +41,9 @@ pub fn resolve_cached_favicon_path(dir: &Path, filename: &str) -> Option<PathBuf
 }
 
 pub fn import_favicon_to_dir(source: &Path, dir: &Path) -> Result<String> {
-    ensure!(
-        std::fs::metadata(source)?.is_file(),
-        "favicon must be a regular file"
-    );
-    let file = std::fs::File::open(source).context("open favicon")?;
-    let metadata = file.metadata()?;
-    ensure!(metadata.is_file(), "favicon must be a regular file");
-    ensure!(metadata.len() <= MAX_BYTES, "favicon exceeds 512 KiB");
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_BYTES, "favicon exceeds 512 KiB");
-    let format = image::guess_format(&bytes).context("unrecognized favicon image")?;
-    let ext = match format {
-        image::ImageFormat::Png => "png",
-        image::ImageFormat::Jpeg => "jpg",
-        image::ImageFormat::WebP => "webp",
-        image::ImageFormat::Gif => "gif",
-        image::ImageFormat::Ico => "ico",
-        image::ImageFormat::Bmp => "bmp",
-        _ => anyhow::bail!("unsupported favicon format"),
-    };
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
-    reader.decode().context("invalid favicon image")?;
-    let filename = format!("{}.{ext}", &format!("{:x}", Sha256::digest(&bytes))[..16]);
+    let bytes = read_source_bytes(source)?;
+    let png = normalized_favicon_png(&bytes)?;
+    let filename = format!("{}.png", &format!("{:x}", Sha256::digest(&png))[..16]);
     std::fs::create_dir_all(dir)?;
     let target = dir.join(&filename);
     if target.is_file() {
@@ -76,7 +59,7 @@ pub fn import_favicon_to_dir(source: &Path, dir: &Path) -> Result<String> {
             .write(true)
             .create_new(true)
             .open(&temporary)?;
-        file.write_all(&bytes)?;
+        file.write_all(&png)?;
         file.sync_all()?;
         std::fs::rename(&temporary, &target)?;
         Ok(())
@@ -86,4 +69,127 @@ pub fn import_favicon_to_dir(source: &Path, dir: &Path) -> Result<String> {
     }
     result?;
     Ok(filename)
+}
+
+fn read_source_bytes(source: &Path) -> Result<Vec<u8>> {
+    ensure!(
+        std::fs::metadata(source)?.is_file(),
+        "favicon must be a regular file"
+    );
+    let file = std::fs::File::open(source).context("open favicon")?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "favicon must be a regular file");
+    ensure!(metadata.len() <= MAX_SOURCE_BYTES, "favicon exceeds 20 MiB");
+    let mut bytes = Vec::new();
+    file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_SOURCE_BYTES,
+        "favicon exceeds 20 MiB"
+    );
+    Ok(bytes)
+}
+
+fn normalized_favicon_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    if let Some(format) = image::guess_format(bytes)
+        .ok()
+        .filter(|format| is_supported_raster(*format))
+    {
+        return raster_png(bytes, format);
+    }
+    if looks_like_svg(bytes) {
+        return svg_png(bytes);
+    }
+    anyhow::bail!("unsupported or invalid favicon image")
+}
+
+fn is_supported_raster(format: image::ImageFormat) -> bool {
+    matches!(
+        format,
+        image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Gif
+            | image::ImageFormat::Ico
+            | image::ImageFormat::Bmp
+            | image::ImageFormat::Tiff
+    )
+}
+
+fn raster_png(bytes: &[u8], format: image::ImageFormat) -> Result<Vec<u8>> {
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let image = reader.decode().context("invalid favicon image")?;
+    if format == image::ImageFormat::Png
+        && image.width() == image.height()
+        && image.width() <= MAX_FAVICON_PX
+        && bytes.len() <= PASSTHROUGH_PNG_MAX_BYTES
+    {
+        return Ok(bytes.to_vec());
+    }
+    let image = if image.width() > MAX_FAVICON_PX || image.height() > MAX_FAVICON_PX {
+        image.resize(
+            MAX_FAVICON_PX,
+            MAX_FAVICON_PX,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        image
+    };
+    let square = square_with_transparent_padding(image.to_rgba8());
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(square)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .context("encode favicon png")?;
+    Ok(out)
+}
+
+/// Centre a non-square image on a transparent canvas so it never gets squished or cropped.
+fn square_with_transparent_padding(image: image::RgbaImage) -> image::RgbaImage {
+    let (width, height) = image.dimensions();
+    if width == height {
+        return image;
+    }
+    let side = width.max(height).min(MAX_FAVICON_PX);
+    let mut canvas = image::RgbaImage::new(side, side);
+    let x = ((side - width) / 2) as i64;
+    let y = ((side - height) / 2) as i64;
+    image::imageops::overlay(&mut canvas, &image, x, y);
+    canvas
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let head = text.trim_start();
+    let head = &head[..head.len().min(4096)];
+    head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg"))
+}
+
+fn svg_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default())
+        .map_err(|err| anyhow::anyhow!("invalid SVG favicon: {err:?}"))?;
+    let size = tree.size();
+    ensure!(
+        size.width() > 0.0 && size.height() > 0.0,
+        "SVG favicon has no size"
+    );
+    let canvas = MAX_FAVICON_PX as f32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(MAX_FAVICON_PX, MAX_FAVICON_PX)
+        .context("allocate favicon pixmap")?;
+    let scale = (canvas / size.width()).min(canvas / size.height());
+    let transform = resvg::tiny_skia::Transform::from_row(
+        scale,
+        0.0,
+        0.0,
+        scale,
+        (canvas - size.width() * scale) / 2.0,
+        (canvas - size.height() * scale) / 2.0,
+    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    pixmap.encode_png().context("encode SVG favicon")
 }

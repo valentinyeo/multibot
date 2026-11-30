@@ -3341,10 +3341,111 @@ fn workspace_favicon_import_is_bounded_content_addressed_and_basename_only() {
     assert!(import_favicon_to_dir(&source, &cache).is_err());
     std::fs::write(&source, b"\x89PNG\r\n\x1a\ntruncated").unwrap();
     assert!(import_favicon_to_dir(&source, &cache).is_err());
-    std::fs::write(&source, vec![0; 512 * 1024 + 1]).unwrap();
+    std::fs::write(&source, vec![0; 20 * 1024 * 1024 + 1]).unwrap();
     assert!(import_favicon_to_dir(&source, &cache).is_err());
     assert!(import_favicon_to_dir(&dir, &cache).is_err());
     assert!(import_favicon_to_dir(&dir.join("missing"), &cache).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_favicon_import_downsizes_large_photos_into_square_pngs() {
+    use crate::favicons::import_favicon_to_dir;
+    use image::GenericImageView as _;
+    let dir = unique_temp_dir("favicons-large-photo");
+    let cache = dir.join("cache");
+    let source = dir.join("photo.bmp");
+    let photo = image::RgbImage::from_fn(1024, 512, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+    });
+    image::DynamicImage::ImageRgb8(photo)
+        .save_with_format(&source, image::ImageFormat::Bmp)
+        .unwrap();
+    assert!(std::fs::metadata(&source).unwrap().len() > 512 * 1024);
+    let filename = import_favicon_to_dir(&source, &cache).unwrap();
+    assert_eq!(filename.len(), 20);
+    assert!(filename.ends_with(".png"));
+    let stored = std::fs::read(cache.join(&filename)).unwrap();
+    assert!(stored.len() < 64 * 1024);
+    let png = image::load_from_memory_with_format(&stored, image::ImageFormat::Png).unwrap();
+    assert_eq!(png.dimensions(), (128, 128));
+    let rgba = png.to_rgba8();
+    assert_eq!(rgba.get_pixel(64, 0)[3], 0);
+    assert_eq!(rgba.get_pixel(0, 0)[3], 0);
+    assert_eq!(rgba.get_pixel(127, 127)[3], 0);
+    assert_eq!(rgba.get_pixel(64, 64)[3], 255);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_favicon_import_never_upscales_small_wide_pngs() {
+    use crate::favicons::import_favicon_to_dir;
+    use image::GenericImageView as _;
+    let dir = unique_temp_dir("favicons-small-wide");
+    let cache = dir.join("cache");
+    let source = dir.join("wide.png");
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([0, 128, 255, 255]))
+        .save_with_format(&source, image::ImageFormat::Png)
+        .unwrap();
+    let filename = import_favicon_to_dir(&source, &cache).unwrap();
+    let stored = std::fs::read(cache.join(&filename)).unwrap();
+    let png = image::load_from_memory_with_format(&stored, image::ImageFormat::Png).unwrap();
+    assert_eq!(png.dimensions(), (64, 64));
+    let rgba = png.to_rgba8();
+    assert_eq!(rgba.get_pixel(32, 0)[3], 0);
+    assert_eq!(rgba.get_pixel(32, 63)[3], 0);
+    let center = rgba.get_pixel(32, 32);
+    assert_eq!(center[3], 255);
+    assert_eq!(&center.0[..3], &[0, 128, 255]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_favicon_import_accepts_tiff_sources() {
+    use crate::favicons::import_favicon_to_dir;
+    use image::GenericImageView as _;
+    let dir = unique_temp_dir("favicons-tiff");
+    let cache = dir.join("cache");
+    let source = dir.join("scan.tiff");
+    image::RgbaImage::from_pixel(32, 24, image::Rgba([10, 200, 30, 255]))
+        .save_with_format(&source, image::ImageFormat::Tiff)
+        .unwrap();
+    let filename = import_favicon_to_dir(&source, &cache).unwrap();
+    assert!(filename.ends_with(".png"));
+    let stored = std::fs::read(cache.join(&filename)).unwrap();
+    let png = image::load_from_memory_with_format(&stored, image::ImageFormat::Png).unwrap();
+    assert_eq!(png.dimensions(), (32, 32));
+    let rgba = png.to_rgba8();
+    assert_eq!(rgba.get_pixel(16, 0)[3], 0);
+    let center = rgba.get_pixel(16, 16);
+    assert_eq!(center[3], 255);
+    assert_eq!(&center.0[..3], &[10, 200, 30]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_favicon_import_rasterizes_svg_sources() {
+    use crate::favicons::import_favicon_to_dir;
+    use image::GenericImageView as _;
+    let dir = unique_temp_dir("favicons-svg");
+    let cache = dir.join("cache");
+    let source = dir.join("logo.svg");
+    std::fs::write(
+        &source,
+        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><rect width="200" height="100" fill="#ff0000"/></svg>"##,
+    )
+    .unwrap();
+    let filename = import_favicon_to_dir(&source, &cache).unwrap();
+    assert!(filename.ends_with(".png"));
+    let stored = std::fs::read(cache.join(&filename)).unwrap();
+    let png = image::load_from_memory_with_format(&stored, image::ImageFormat::Png).unwrap();
+    assert_eq!(png.dimensions(), (128, 128));
+    let rgba = png.to_rgba8();
+    assert_eq!(rgba.get_pixel(64, 0)[3], 0);
+    assert_eq!(rgba.get_pixel(64, 127)[3], 0);
+    let center = rgba.get_pixel(64, 64);
+    assert_eq!(center[3], 255);
+    assert_eq!(&center.0[..3], &[255, 0, 0]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -3383,13 +3484,16 @@ fn workspace_favicon_defaults_overrides_and_harness_switch_survive_reload() {
 fn workspace_favicon_import_supports_all_approved_image_formats() {
     use crate::favicons::import_favicon_to_dir;
     let dir = unique_temp_dir("favicon-formats");
-    for (format, ext) in [
-        (image::ImageFormat::Png, "png"),
-        (image::ImageFormat::Jpeg, "jpg"),
-        (image::ImageFormat::WebP, "webp"),
-        (image::ImageFormat::Gif, "gif"),
-        (image::ImageFormat::Ico, "ico"),
-        (image::ImageFormat::Bmp, "bmp"),
+    use image::GenericImageView as _;
+    let cache = dir.join("cache");
+    for format in [
+        image::ImageFormat::Png,
+        image::ImageFormat::Jpeg,
+        image::ImageFormat::WebP,
+        image::ImageFormat::Gif,
+        image::ImageFormat::Ico,
+        image::ImageFormat::Bmp,
+        image::ImageFormat::Tiff,
     ] {
         let source = dir.join("source");
         let image = if format == image::ImageFormat::Jpeg {
@@ -3398,8 +3502,11 @@ fn workspace_favicon_import_supports_all_approved_image_formats() {
             image::DynamicImage::new_rgba8(16, 16)
         };
         image.save_with_format(&source, format).unwrap();
-        let filename = import_favicon_to_dir(&source, &dir.join("cache")).unwrap();
-        assert!(filename.ends_with(&format!(".{ext}")), "{filename}");
+        let filename = import_favicon_to_dir(&source, &cache).unwrap();
+        assert!(filename.ends_with(".png"), "{filename}");
+        let stored = std::fs::read(cache.join(&filename)).unwrap();
+        let png = image::load_from_memory_with_format(&stored, image::ImageFormat::Png).unwrap();
+        assert_eq!(png.dimensions(), (16, 16), "{format:?}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

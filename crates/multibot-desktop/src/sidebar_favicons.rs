@@ -1,6 +1,6 @@
 use super::*;
 use multibot_core::favicons::{import_favicon_to_dir, resolve_cached_favicon_path};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 impl MultibotView {
     fn favicon_directory(&self, cx: &Context<Self>) -> anyhow::Result<PathBuf> {
@@ -49,37 +49,54 @@ impl MultibotView {
         cx.notify();
     }
 
+    /// Synchronous import used by tests; the picker imports off the UI thread instead.
+    #[cfg(test)]
     pub(crate) fn apply_session_favicon_file(
         &mut self,
         session_key: &str,
-        source: &Path,
+        source: &std::path::Path,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        let filename = import_favicon_to_dir(source, &self.favicon_directory(cx)?)?;
-        self.sidebar_state
-            .workspace_store
-            .set_session_favicon(session_key, Some(filename));
-        self.favicon_changed(cx);
-        Ok(())
+        let dir = self.favicon_directory(cx)?;
+        let filename = import_favicon_to_dir(source, &dir)?;
+        self.apply_imported_favicon(session_key, false, filename, cx)
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_workspace_favicon_file(
         &mut self,
         workspace_id: &str,
-        source: &Path,
+        source: &std::path::Path,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
+        let dir = self.favicon_directory(cx)?;
+        let filename = import_favicon_to_dir(source, &dir)?;
+        self.apply_imported_favicon(workspace_id, true, filename, cx)
+    }
+
+    fn apply_imported_favicon(
+        &mut self,
+        target: &str,
+        workspace: bool,
+        filename: String,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        if workspace {
+            anyhow::ensure!(
+                self.sidebar_state
+                    .workspace_store
+                    .workspace_by_id(target)
+                    .is_some(),
+                "workspace no longer exists"
+            );
             self.sidebar_state
                 .workspace_store
-                .workspace_by_id(workspace_id)
-                .is_some(),
-            "workspace no longer exists"
-        );
-        let filename = import_favicon_to_dir(source, &self.favicon_directory(cx)?)?;
-        self.sidebar_state
-            .workspace_store
-            .set_workspace_favicon(workspace_id, Some(filename));
+                .set_workspace_favicon(target, Some(filename));
+        } else {
+            self.sidebar_state
+                .workspace_store
+                .set_session_favicon(target, Some(filename));
+        }
         self.favicon_changed(cx);
         Ok(())
     }
@@ -135,20 +152,26 @@ impl MultibotView {
         });
         cx.spawn(async move |this, cx| {
             let result = match paths.await {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.first() {
-                        this.update(cx, |this, cx| {
-                            if workspace {
-                                this.apply_workspace_favicon_file(&target, path, cx)
-                            } else {
-                                this.apply_session_favicon_file(&target, path, cx)
-                            }
-                        })
-                        .unwrap_or_else(|err| Err(err.into()))
-                    } else {
-                        Ok(())
-                    }
-                }
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => match this.update(cx, |this, cx| this.favicon_directory(cx)) {
+                        Ok(Ok(dir)) => {
+                            // Decoding and downscaling a photo must never block the UI thread.
+                            let imported = cx
+                                .background_executor()
+                                .spawn(async move { import_favicon_to_dir(&path, &dir) })
+                                .await;
+                            imported.and_then(|filename| {
+                                this.update(cx, |this, cx| {
+                                    this.apply_imported_favicon(&target, workspace, filename, cx)
+                                })
+                                .unwrap_or_else(Err)
+                            })
+                        }
+                        Ok(Err(err)) => Err(err),
+                        Err(err) => Err(err),
+                    },
+                    None => Ok(()),
+                },
                 Ok(Ok(None)) => Ok(()),
                 Ok(Err(err)) => Err(err),
                 Err(err) => Err(err.into()),

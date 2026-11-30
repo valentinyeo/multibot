@@ -4572,6 +4572,7 @@ dependencies = [
  "image",
  "multibot-gpu",
  "multibot-proto",
+ "resvg 0.46.0",
  "semver",
  "serde",
  "serde_json",
