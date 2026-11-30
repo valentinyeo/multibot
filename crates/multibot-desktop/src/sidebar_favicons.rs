@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::SharedAppStore;
 use multibot_core::favicons::{
     import_favicon_to_dir, repo_favicon_filename, resolve_cached_favicon_path,
 };
