@@ -12,13 +12,20 @@ use std::{
 
 const MAX_DEPTH: u8 = 4;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
+const DEPTH_TTL: Duration = Duration::from_secs(600);
+const MAX_TRACKED: usize = 512;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+const RATE_LIMIT: u32 = 20;
 
 #[derive(Clone)]
 pub(crate) struct Sessions {
     home: PathBuf,
     manager: Arc<ProcessManager>,
     disk: std::sync::mpsc::Sender<DiskJob>,
+    /// Depth of the last cross-session message each session received; its next send is one deeper.
     depths: Arc<Mutex<HashMap<String, (u8, Instant)>>>,
+    /// Fixed-window message count per (sender, target) pair, so a runaway loop cannot flood a chat.
+    rates: Arc<Mutex<HashMap<(String, String), (Instant, u32)>>>,
 }
 
 pub(crate) fn resolve<'a>(
@@ -71,6 +78,7 @@ impl Sessions {
             manager,
             disk,
             depths: Default::default(),
+            rates: Default::default(),
         }
     }
 
@@ -105,7 +113,7 @@ impl Sessions {
 
     fn next_depth(&self, from: &str) -> Result<u8> {
         let mut depths = self.depths.lock().unwrap();
-        depths.retain(|_, (_, time)| time.elapsed() < Duration::from_secs(600));
+        depths.retain(|_, (_, time)| time.elapsed() < DEPTH_TTL);
         let depth = depths
             .get(from)
             .map_or(1, |(depth, _)| depth.saturating_add(1));
@@ -113,6 +121,42 @@ impl Sessions {
             depth <= MAX_DEPTH,
             "Cross-session message depth limit ({MAX_DEPTH}) reached; ask the user to start a new turn"
         );
+        Ok(depth)
+    }
+
+    /// Records that `target` received a message at `depth` from `from`.
+    ///
+    /// The target's depth is overwritten, not accumulated: unrelated fresh pings from
+    /// different chats to one hub chat must not add up against each other. A bot-to-bot
+    /// loop still climbs one hop per reply through `next_depth` and stops at `MAX_DEPTH`.
+    fn admit(&self, from: &str, target: &str, depth: u8) -> Result<u8> {
+        ensure!(
+            (1..=MAX_DEPTH).contains(&depth),
+            "Cross-session message depth limit reached; send a new user prompt to reset it"
+        );
+        {
+            let mut rates = self.rates.lock().unwrap();
+            rates.retain(|_, (start, _)| start.elapsed() < RATE_WINDOW);
+            let key = (from.to_owned(), target.to_owned());
+            ensure!(
+                rates.len() < MAX_TRACKED || rates.contains_key(&key),
+                "Too many cross-session conversations"
+            );
+            let (_, count) = rates.entry(key).or_insert_with(|| (Instant::now(), 0));
+            ensure!(
+                *count < RATE_LIMIT,
+                "Too many cross-session messages from {from} to {target}; wait a minute"
+            );
+            *count += 1;
+        }
+        let mut depths = self.depths.lock().unwrap();
+        depths.retain(|_, (_, time)| time.elapsed() < DEPTH_TTL);
+        // Never evict a live chain to make room: that would reset its loop guard.
+        ensure!(
+            depths.len() < MAX_TRACKED || depths.contains_key(target),
+            "Too many cross-session conversations"
+        );
+        depths.insert(target.to_owned(), (depth, Instant::now()));
         Ok(depth)
     }
 
@@ -177,26 +221,7 @@ impl Sessions {
                 || self.manager.connected_session_ids().contains(&target.id),
             "Antigravity session is busy outside this daemon; reconnect its owning Multibot session before sending"
         );
-        // Never evict a live chain to make room: that would reset its loop guard.
-        let depth = {
-            let mut depths = self.depths.lock().unwrap();
-            depths.retain(|_, (_, time)| time.elapsed() < Duration::from_secs(600));
-            ensure!(
-                depths.len() < 512 || depths.contains_key(&target.id),
-                "Too many cross-session conversations"
-            );
-            let depth = depth.max(
-                depths
-                    .get(&target.id)
-                    .map_or(1, |(previous, _)| previous.saturating_add(1)),
-            );
-            ensure!(
-                depth <= MAX_DEPTH,
-                "Cross-session message depth limit reached; send a new user prompt to reset it"
-            );
-            depths.insert(target.id.clone(), (depth, Instant::now()));
-            depth
-        };
+        let depth = self.admit(from, &target.id, depth)?;
         let sessions = self.list().await?;
         let sender = sessions
             .iter()
@@ -407,29 +432,71 @@ mod tests {
         assert!(sessions.depths.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn depth_guard_stops_fresh_text_ping_pong_and_user_turn_resets_it() {
+    fn router() -> Sessions {
         let (out, _) = tokio::sync::mpsc::unbounded_channel();
         let (disk, _) = std::sync::mpsc::channel();
-        let sessions = Sessions::new(
+        Sessions::new(
             PathBuf::new(),
             ProcessManager::new(PathBuf::new(), out),
             disk,
-        );
-        let mut from = "a";
-        let mut target = "b";
+        )
+    }
+
+    /// One cross-session send as `send` performs it: depth from the sender, then delivery bookkeeping.
+    fn hop(sessions: &Sessions, from: &str, target: &str) -> Result<u8> {
+        let depth = sessions.next_depth(from)?;
+        sessions.admit(from, target, depth)
+    }
+
+    #[test]
+    fn fresh_pings_from_many_chats_to_one_hub_chat_all_succeed() {
+        let sessions = router();
+        for from in ["poteto", "postbox", "hypertask", "multibot", "inne", "vcc"] {
+            let depth = hop(&sessions, from, "Vstack Maintainer").unwrap();
+            assert_eq!(depth, 1, "{from}");
+        }
+        // The same sender keeps briefing the hub after each new user prompt.
+        for _ in 0..6 {
+            sessions.user_turn("poteto");
+            assert_eq!(hop(&sessions, "poteto", "Vstack Maintainer").unwrap(), 1);
+        }
+        // The hub's reply is one hop deeper than the brief it answers.
+        assert_eq!(hop(&sessions, "Vstack Maintainer", "poteto").unwrap(), 2);
+    }
+
+    #[test]
+    fn bot_ping_pong_stops_at_max_depth_and_user_turn_resets_it() {
+        let sessions = router();
+        let (mut from, mut target) = ("a", "b");
         for expected in 1..=MAX_DEPTH {
-            let depth = sessions.next_depth(from).unwrap();
-            assert_eq!(depth, expected);
-            sessions
-                .depths
-                .lock()
-                .unwrap()
-                .insert(target.into(), (depth, Instant::now()));
+            assert_eq!(hop(&sessions, from, target).unwrap(), expected);
             std::mem::swap(&mut from, &mut target);
         }
-        assert!(sessions.next_depth(from).is_err());
-        sessions.user_turn(from);
-        assert_eq!(sessions.next_depth(from).unwrap(), 1);
+        assert_eq!(from, "a");
+        let error = hop(&sessions, "a", "b").unwrap_err();
+        assert!(error.to_string().contains("depth limit"), "{error}");
+        sessions.user_turn("a");
+        assert_eq!(hop(&sessions, "a", "b").unwrap(), 1);
+        assert_eq!(hop(&sessions, "b", "a").unwrap(), 2);
+    }
+
+    #[test]
+    fn pair_rate_limit_stops_a_flood_without_blocking_other_senders() {
+        let sessions = router();
+        for _ in 0..RATE_LIMIT {
+            assert_eq!(hop(&sessions, "a", "hub").unwrap(), 1);
+        }
+        let error = hop(&sessions, "a", "hub").unwrap_err();
+        assert!(error.to_string().contains("Too many"), "{error}");
+        assert_eq!(hop(&sessions, "c", "hub").unwrap(), 1);
+        assert_eq!(hop(&sessions, "a", "other").unwrap(), 1);
+    }
+
+    #[test]
+    fn admit_rejects_depths_outside_the_guard() {
+        let sessions = router();
+        assert!(sessions.admit("a", "b", 0).is_err());
+        assert!(sessions.admit("a", "b", MAX_DEPTH + 1).is_err());
+        assert!(sessions.depths.lock().unwrap().is_empty());
     }
 }
