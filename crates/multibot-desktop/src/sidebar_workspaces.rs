@@ -470,15 +470,25 @@ impl MultibotView {
                 meta.group_id.as_deref()
             }
         });
-        if current_group == group_id {
+        let in_starred = ws_id == STARRED_WORKSPACE_ID;
+        if current_group == group_id && !store.is_pinned(session_key, in_starred) {
             return;
         }
-        // The existing command toggles membership, so moving first removes the old group.
-        if current_group.is_some() {
-            store.toggle_group_for_session(session_key, &ws_id, None, "");
-        }
-        if let Some(gid) = group_id {
-            store.toggle_group_for_session(session_key, &ws_id, Some(gid), "");
+        if in_starred {
+            // Starred membership has a separate toggle command and must not alter normal groups.
+            if current_group != group_id {
+                if current_group.is_some() {
+                    store.toggle_group_for_session(session_key, &ws_id, None, "");
+                }
+                if let Some(gid) = group_id {
+                    store.toggle_group_for_session(session_key, &ws_id, Some(gid), "");
+                }
+            }
+            if store.is_pinned(session_key, true) {
+                store.toggle_pin(session_key, true);
+            }
+        } else if !store.assign_session_group(session_key, group_id) {
+            return;
         }
         self.sidebar_state.rename = None;
         self.cleanup_unmounted_surface_state();

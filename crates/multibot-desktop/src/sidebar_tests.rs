@@ -216,6 +216,25 @@ fn sidebar_drag_adds_moves_and_ungroups_via_headers_and_member_rows(cx: &mut Tes
             assert!(window.find("session-0").visible());
             assert_eq!(view.read(cx).selection.selected_session, None);
 
+            view.update(cx, |v, cx| {
+                v.sidebar_state
+                    .workspace_store
+                    .toggle_pin(&keys[0], scope == STARRED_WORKSPACE_ID);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.drag_to("sidebar-pin-0", "sidebar-group-0", cx);
+            assert_eq!(membership(cx), Some(first.clone()));
+            assert!(
+                !view
+                    .read(cx)
+                    .sidebar_state
+                    .workspace_store
+                    .is_pinned(&keys[0], scope == STARRED_WORKSPACE_ID)
+            );
+            window.drag_to("sidebar-group-0-item-0", "sidebar-recents-header", cx);
+            assert_eq!(membership(cx), None);
+
             // Moving a group's last member prunes only the emptied group.
             window.drag_to("sidebar-group-0-item-0", "sidebar-group-1", cx);
             let store = &view.read(cx).sidebar_state.workspace_store;
