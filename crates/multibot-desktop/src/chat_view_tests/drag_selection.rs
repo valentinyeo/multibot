@@ -168,7 +168,7 @@ fn exercise_drag_scroll_cancel(cx: &mut TestAppContext, cancel: &str, upward: bo
             .unwrap();
         cx.run_until_parked();
     }
-    let (scroll, stopped_offset) = cx
+    let (scroll, stopped_offset, stopped_pointer) = cx
         .update_window(handle, |_, window, cx| {
             let offset = view.read(cx).chat_state.scroll_handle.offset();
             assert!(
@@ -187,6 +187,15 @@ fn exercise_drag_scroll_cancel(cx: &mut TestAppContext, cancel: &str, upward: bo
             let scroll = view.read(cx).chat_state.scroll_handle.clone();
             match cancel {
                 "release" | "overshoot" => {
+                    // Queue an endpoint update, then release before deferred work runs.
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: window.mouse_position(),
+                            pressed_button: Some(MouseButton::Left),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
                     window.dispatch_event(
                         PlatformInput::MouseUp(MouseUpEvent {
                             button: MouseButton::Left,
@@ -277,7 +286,7 @@ fn exercise_drag_scroll_cancel(cx: &mut TestAppContext, cancel: &str, upward: bo
                 );
             }
             let offset = scroll.offset();
-            (scroll, offset)
+            (scroll, offset, window.mouse_position())
         })
         .unwrap();
     cx.executor().advance_clock(Duration::from_secs(1));
@@ -289,6 +298,15 @@ fn exercise_drag_scroll_cancel(cx: &mut TestAppContext, cancel: &str, upward: bo
             stopped_offset,
             "no idle drag scrolling after {cancel}"
         );
+        if matches!(cancel, "release" | "overshoot") {
+            assert!(!view.read(cx).chat_state.drag_selecting);
+            assert!(view.read(cx).chat_state.drag_scroll_task.is_none());
+            assert_eq!(
+                window.mouse_position(),
+                stopped_pointer,
+                "queued projection ran after release"
+            );
+        }
     })
     .unwrap();
 }
