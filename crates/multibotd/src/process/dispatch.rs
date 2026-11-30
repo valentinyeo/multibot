@@ -64,6 +64,7 @@ impl ProcessManager {
                         busy: true,
                         awaiting_result: false,
                         interrupted: false,
+                        acp: false,
                     },
                     child,
                 )?;
@@ -155,6 +156,7 @@ impl ProcessManager {
                             busy: true,
                             awaiting_result: false,
                             interrupted: false,
+                            acp: false,
                         },
                         child,
                     )?;
@@ -298,6 +300,7 @@ impl ProcessManager {
                             busy: true,
                             awaiting_result: false,
                             interrupted: false,
+                            acp: false,
                         },
                         child,
                     )?;
@@ -331,6 +334,18 @@ impl ProcessManager {
             AgentKind::Antigravity => {
                 let conversation = self.resolve_agy_conversation(session_id, is_new_session);
                 let history_path = self.agy_history_sink(session_id, conversation.as_deref());
+                if self.agy_acp_enabled(&bin_path, session_id, options) {
+                    return self.launch_agy_acp(
+                        session_id,
+                        &bin_path,
+                        cwd,
+                        text,
+                        options,
+                        conversation,
+                        history_path,
+                        token,
+                    );
+                }
 
                 let args = build_antigravity_args(conversation.as_deref(), options);
 
@@ -406,6 +421,7 @@ impl ProcessManager {
                         busy: true,
                         awaiting_result: true,
                         interrupted: false,
+                        acp: false,
                     },
                     child,
                 )?;
@@ -488,6 +504,7 @@ impl ProcessManager {
                                 continue;
                             }
                             let mut matched = false;
+                            let mut background = false;
                             {
                                 let mut guard =
                                     mgr_stdout.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -501,6 +518,7 @@ impl ProcessManager {
                                     // The reply landed, but `agy` may still be waiting on
                                     // background work and not reading stdin. Only `result`
                                     // ends the turn and frees the live stdin for the queue.
+                                    background = p.busy && !signal.result_emitted;
                                     p.busy = false;
                                     if signal.result_emitted {
                                         p.awaiting_result = false;
@@ -512,6 +530,8 @@ impl ProcessManager {
                                 mgr_stdout.notify_session_working(&sid_stdout, false);
                                 if signal.result_emitted {
                                     mgr_stdout.drain_next_queued(&sid_stdout);
+                                } else if background {
+                                    mgr_stdout.announce_background_wait(&sid_stdout);
                                 }
                             }
                         }

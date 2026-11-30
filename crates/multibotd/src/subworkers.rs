@@ -455,7 +455,8 @@ pub(crate) fn populate_from_snapshot(
             if session.agent == AgentKind::Antigravity
                 && exe == "agy"
                 && (flag(&argv, "--input-format") == Some("stream-json")
-                    || argv.iter().any(|arg| arg.starts_with("--print=")))
+                    || argv.iter().any(|arg| arg.starts_with("--print="))
+                    || argv.get(1).copied() == Some("acp"))
             {
                 pids.push(p.pid);
                 continue;

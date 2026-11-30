@@ -303,8 +303,10 @@ pub fn brain_conversation_id(path: &Path) -> Option<String> {
     None
 }
 
+mod acp;
 mod parser;
 mod stream;
+pub use acp::AgyAcpAccumulator;
 pub use stream::{AgyStreamAccumulator, AgyStreamOutput};
 
 fn extract_agy_tool_diff(tool_name: &str, params: &Value) -> Option<DiffBlock> {

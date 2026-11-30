@@ -126,6 +126,8 @@ async fn wait_for_running_flag(mgr: &Arc<ProcessManager>, session_id: &str, want
     panic!("{session_id} never reached awaiting_result == {want_awaiting}");
 }
 
+#[path = "process/tests/acp.rs"]
+mod acp;
 #[path = "process/tests/antigravity.rs"]
 mod antigravity;
 #[path = "process/tests/harness.rs"]

@@ -663,6 +663,7 @@ fn new_antigravity_chat_does_not_count_itself_as_a_worker() {
         "agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions --print=",
         "agy --input-format=stream-json",
         "agy --print=",
+        "agy acp --stdio --dangerously-skip-permissions",
     ] {
         let snapshot = vec![systemd_detached(10, command, "/repo", DETACHED_CHAT)];
         for active_pid in [None, Some(10)] {

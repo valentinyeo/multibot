@@ -76,6 +76,7 @@ async fn done_keeps_process_alive_and_dissolve_stops_it_without_touching_history
                 busy: true,
                 awaiting_result: false,
                 interrupted: false,
+                acp: false,
             }),
         );
         mgr.archive_session(
@@ -423,6 +424,7 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
                 busy: true,
                 awaiting_result: false,
                 interrupted: false,
+                acp: false,
             }),
         );
         assert!(mgr.session_accepts_live_stdin("force-resume"));
@@ -575,6 +577,7 @@ async fn session_shutdown_terminates_only_owned_idle_hosts() {
                 busy: is_busy,
                 awaiting_result: false,
                 interrupted: false,
+                acp: false,
             }),
         );
     }

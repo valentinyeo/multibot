@@ -1,0 +1,492 @@
+use super::*;
+
+#[cfg(unix)]
+const ACP_CONV: &str = "aaaabbbb-0000-1111-2222-333344445555";
+
+/// A fake `agy acp` JSON-RPC server. Every line it reads is logged as `IN <line>`.
+///
+/// Recorded behaviour of `agy acp` 1.5.20 with a background command:
+/// - A prompt mentioning `background` starts a tool call and answers `started`, but its turn
+///   stays open until the work finishes, which happens once `release` exists.
+/// - Another prompt while that turn is open ends it with `end_turn` at once and is answered
+///   `live reply`; the new turn then stays open for the background work instead.
+/// - A prompt mentioning `hold` stays open until `session/cancel` answers it `cancelled`.
+/// - Any other prompt is answered `live reply` and ends its turn.
+#[cfg(unix)]
+struct FakeAcp {
+    bin: PathBuf,
+    log: PathBuf,
+    release: PathBuf,
+}
+
+#[cfg(unix)]
+fn fake_acp_agy(home: &Path) -> FakeAcp {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = home.join("fake-agy-acp");
+    let log = home.join("fake-agy-acp.log");
+    let release = home.join("fake-acp-release");
+    let script = r#"#!/bin/sh
+log='@LOG@'
+release='@RELEASE@'
+conv='@CONV@'
+bgheld="$log.bgheld"
+printf 'ARGV %s\n' "$*" >> "$log"
+update() {
+  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":%s}}\n' "$conv" "$1"
+}
+say() {
+  update "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$1\"}}"
+  update '{"sessionUpdate":"usage_update","used":1,"size":2}'
+}
+end_turn() {
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$1"
+}
+held=
+while IFS= read -r line; do
+  printf 'IN %s\n' "$line" >> "$log"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      update '{"sessionUpdate":"available_commands_update","availableCommands":[]}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$conv" ;;
+    *'"method":"session/resume"'*|*'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/cancel"'*)
+      if [ -n "$held" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$held"
+        held=
+      fi ;;
+    *'"method":"session/prompt"'*hold*)
+      held=$id ;;
+    *'"method":"session/prompt"'*background*)
+      update '{"sessionUpdate":"tool_call","toolCallId":"call_bg","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"sleep 25"}}'
+      say started
+      printf '%s' "$id" > "$bgheld"
+      (
+        while [ ! -f "$release" ]; do sleep 0.02; done
+        update '{"sessionUpdate":"tool_call_update","toolCallId":"call_bg","status":"completed","rawOutput":{"output":"bgdone"}}'
+        say 'background finished'
+        end_turn "$(cat "$bgheld")"
+        rm -f "$bgheld"
+      ) & ;;
+    *'"method":"session/prompt"'*)
+      if [ -f "$bgheld" ]; then
+        end_turn "$(cat "$bgheld")"
+        printf '%s' "$id" > "$bgheld"
+        say 'live reply'
+      else
+        update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"live "}}'
+        say reply
+        end_turn "$id"
+      fi ;;
+  esac
+done
+"#
+    .replace("@LOG@", &log.to_string_lossy())
+    .replace("@RELEASE@", &release.to_string_lossy())
+    .replace("@CONV@", ACP_CONV);
+    fs::write(&bin, script).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    FakeAcp { bin, log, release }
+}
+
+#[cfg(unix)]
+fn acp_manager(home: &Path, bin: &Path) -> (Arc<ProcessManager>, mpsc::UnboundedReceiver<ServerEvent>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.to_path_buf(), tx);
+    mgr.set_test_bin_override(Some(bin.to_path_buf()));
+    mgr.set_test_agy_acp(Some(true));
+    (mgr, rx)
+}
+
+#[cfg(unix)]
+async fn wait_for_history(path: &Path, needle: &str) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if fs::read_to_string(path).unwrap_or_default().contains(needle) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{needle:?} never reached {}: {:?}",
+            path.display(),
+            fs::read_to_string(path).unwrap_or_default()
+        )
+    });
+}
+
+#[cfg(unix)]
+async fn wait_until_idle(mgr: &Arc<ProcessManager>, session_id: &str) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while mgr.is_session_busy(session_id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{session_id} never went idle"));
+}
+
+#[cfg(unix)]
+fn acp_pid(mgr: &Arc<ProcessManager>, session_id: &str) -> u32 {
+    let state = mgr.state.lock().unwrap();
+    let process = state.active[session_id].running().unwrap();
+    assert!(process.acp, "{session_id} is not hosted over ACP");
+    process.pid
+}
+
+#[cfg(unix)]
+fn spawn_count(log: &Path) -> usize {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with("ARGV "))
+        .count()
+}
+
+/// `initialize` -> `session/new` -> `session/prompt` streams the reply into the chat, records
+/// the conversation, and a settings change resumes that conversation with its model.
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_handshake_creates_a_session_and_streams_the_reply() {
+    let home = temp_home("acp-handshake");
+    let fake = fake_acp_agy(&home);
+    let (mgr, _rx) = acp_manager(&home, &fake.bin);
+    let sid = "acp-new";
+    let hosted = hosted_history_path(&home, sid);
+
+    let (detail, queued) = mgr
+        .send_prompt(sid, AgentKind::Antigravity, home.to_str(), "first message", None)
+        .await
+        .unwrap();
+    assert!(queued.is_none());
+    assert!(detail.contains("agy acp"), "{detail}");
+    let argv = wait_for_log_line(&fake.log, "ARGV ").await;
+    assert_eq!(argv, "ARGV acp --stdio --dangerously-skip-permissions");
+    wait_for_history(&hosted, "live reply").await;
+    wait_until_idle(&mgr, sid).await;
+
+    let log = fs::read_to_string(&fake.log).unwrap();
+    let methods: Vec<_> = log
+        .lines()
+        .filter_map(|l| l.split("\"method\":\"").nth(1))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert_eq!(methods, ["initialize", "session/new", "session/prompt"]);
+    assert!(log.contains(&format!("\"cwd\":\"{}\"", home.display())), "{log}");
+    let page = read_history_page(AgentKind::Antigravity, &hosted, None, None, None, None).unwrap();
+    let texts: Vec<_> = page.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(
+        texts.iter().filter(|t| **t == "first message").count(),
+        1,
+        "{texts:?}"
+    );
+    assert!(texts.contains(&"live reply"), "{texts:?}");
+    assert_eq!(
+        MetadataStore::load(&home)
+            .get(sid)
+            .unwrap()
+            .native_session_id
+            .as_deref(),
+        Some(ACP_CONV)
+    );
+
+    // A new model relaunches the host, which resumes the same conversation and sets the model.
+    let first_pid = acp_pid(&mgr, sid);
+    let options = SessionOptions {
+        model: Some("gemini-4-neon".into()),
+        ..Default::default()
+    };
+    mgr.send_prompt(
+        sid,
+        AgentKind::Antigravity,
+        home.to_str(),
+        "with a new model",
+        Some(options),
+    )
+    .await
+    .unwrap();
+    let resume = wait_for_log_line(&fake.log, "session/resume").await;
+    assert!(resume.contains(ACP_CONV), "{resume}");
+    let model = wait_for_log_line(&fake.log, "session/set_model").await;
+    assert!(model.contains("\"modelId\":\"gemini-4-neon-high\""), "{model}");
+    wait_for_log_line(&fake.log, "with a new model").await;
+    assert_ne!(acp_pid(&mgr, sid), first_pid);
+    assert_eq!(spawn_count(&fake.log), 2);
+    mgr.stop_session(sid).await;
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// The reason for ACP: once the reply landed and only a background task keeps the turn open,
+/// the next messages go out live and are answered while that task is still going.
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_follow_up_is_answered_live_while_a_background_task_runs() {
+    let home = temp_home("acp-background");
+    let fake = fake_acp_agy(&home);
+    let (mgr, _rx) = acp_manager(&home, &fake.bin);
+    let sid = "acp-bg";
+    let hosted = hosted_history_path(&home, sid);
+
+    mgr.send_prompt(
+        sid,
+        AgentKind::Antigravity,
+        home.to_str(),
+        "start a background job",
+        None,
+    )
+    .await
+    .unwrap();
+    wait_for_history(&hosted, "started").await;
+    wait_until_idle(&mgr, sid).await;
+    let pid = acp_pid(&mgr, sid);
+    {
+        let state = mgr.state.lock().unwrap();
+        let process = state.active[sid].running().unwrap();
+        assert!(!process.awaiting_result, "ACP never holds stdin for background work");
+    }
+
+    let (detail, queued) = mgr
+        .send_prompt(
+            sid,
+            AgentKind::Antigravity,
+            home.to_str(),
+            "second while the job runs",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(queued.is_none(), "follow-up was queued: {detail}");
+    wait_for_log_line(&fake.log, "second while the job runs").await;
+    wait_for_history(&hosted, "live reply").await;
+    wait_until_idle(&mgr, sid).await;
+
+    // The follow-up's turn is now the one held open by the job, and a third message still
+    // goes out live.
+    let (detail, queued) = mgr
+        .send_prompt(
+            sid,
+            AgentKind::Antigravity,
+            home.to_str(),
+            "third while the job runs",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(queued.is_none(), "third message was queued: {detail}");
+    wait_for_log_line(&fake.log, "third while the job runs").await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while fs::read_to_string(&hosted)
+            .unwrap_or_default()
+            .matches("live reply")
+            .count()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the third message was not answered live");
+    assert!(
+        !fs::read_to_string(&hosted).unwrap().contains("bgdone"),
+        "the background task finished before the follow-ups were answered"
+    );
+    assert!(!fake.release.exists());
+    assert_eq!(acp_pid(&mgr, sid), pid, "the follow-ups must reuse the live host");
+
+    fs::write(&fake.release, "").unwrap();
+    wait_for_history(&hosted, "background finished").await;
+    wait_until_idle(&mgr, sid).await;
+    let body = fs::read_to_string(&hosted).unwrap();
+    assert!(body.contains("\"role\":\"tool_result\""), "{body}");
+    assert!(body.contains("bgdone"), "{body}");
+    assert_eq!(spawn_count(&fake.log), 1);
+    mgr.stop_session(sid).await;
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// Stop sends `session/cancel` instead of killing `agy`. A prompt sent meanwhile goes out over
+/// the same process once the cancelled turn answers.
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_interrupt_cancels_the_turn_and_keeps_the_host() {
+    let home = temp_home("acp-cancel");
+    let fake = fake_acp_agy(&home);
+    let (mgr, _rx) = acp_manager(&home, &fake.bin);
+    let sid = "acp-cancel";
+
+    mgr.send_prompt(sid, AgentKind::Antigravity, home.to_str(), "please hold", None)
+        .await
+        .unwrap();
+    wait_for_log_line(&fake.log, "please hold").await;
+    assert!(mgr.is_session_busy(sid));
+    let pid = acp_pid(&mgr, sid);
+
+    let ServerEvent::SessionInterrupted { ok, detail, .. } = mgr
+        .interrupt_session(sid.into(), AgentKind::Antigravity)
+        .await
+    else {
+        panic!("expected SessionInterrupted");
+    };
+    assert!(ok, "{detail}");
+    assert!(detail.contains("session/cancel"), "{detail}");
+    mgr.send_prompt(sid, AgentKind::Antigravity, home.to_str(), "after cancel", None)
+        .await
+        .unwrap();
+    wait_for_log_line(&fake.log, "session/cancel").await;
+    wait_for_log_line(&fake.log, "after cancel").await;
+    wait_until_idle(&mgr, sid).await;
+    assert_eq!(acp_pid(&mgr, sid), pid);
+    assert!(Path::new(&format!("/proc/{pid}")).exists());
+    assert_eq!(spawn_count(&fake.log), 1);
+    mgr.stop_session(sid).await;
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// An `agy` without a working `acp` subcommand falls back to stream-json for the same prompt,
+/// and records the prompt once.
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_acp_handshake_falls_back_to_stream_json() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("acp-fallback");
+    let bin = home.join("fake-agy-old");
+    let log = home.join("fake-agy-old.log");
+    let script = r#"#!/bin/sh
+printf 'ARGV %s\n' "$*" >> '@LOG@'
+if [ "$1" = acp ]; then
+  echo 'unknown command "acp"' >&2
+  exit 2
+fi
+printf '{"event":"init","conversation_id":"fake-conv"}\n'
+while IFS= read -r line; do
+  printf 'STDIN %s\n' "$line" >> '@LOG@'
+  printf '{"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"DONE","text_delta":"reply"}}\n'
+  printf '{"event":"result","result":{"status":"SUCCESS"}}\n'
+done
+"#
+    .replace("@LOG@", &log.to_string_lossy());
+    fs::write(&bin, script).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let (mgr, _rx) = acp_manager(&home, &bin);
+    let sid = "acp-fallback";
+    let hosted = hosted_history_path(&home, sid);
+
+    mgr.send_prompt(sid, AgentKind::Antigravity, home.to_str(), "first message", None)
+        .await
+        .unwrap();
+    let stdin = wait_for_log_line(&log, "STDIN ").await;
+    assert!(stdin.contains("first message"), "{stdin}");
+    wait_for_history(&hosted, "reply").await;
+    let body = fs::read_to_string(&log).unwrap();
+    let spawns: Vec<_> = body.lines().filter(|l| l.starts_with("ARGV ")).collect();
+    assert_eq!(spawns.len(), 2, "{body}");
+    assert!(spawns[0].starts_with("ARGV acp"), "{body}");
+    assert!(spawns[1].contains("--input-format stream-json"), "{body}");
+    let page = read_history_page(AgentKind::Antigravity, &hosted, None, None, None, None).unwrap();
+    assert_eq!(
+        page.messages
+            .iter()
+            .filter(|m| m.text == "first message")
+            .count(),
+        1
+    );
+
+    // The binary is now known not to speak ACP; later chats skip the attempt.
+    assert!(!mgr.agy_acp_enabled(&bin, "another-chat", None));
+    mgr.stop_session(sid).await;
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// Ask and Auto have no ACP equivalent in `agy acp`, so those chats stay on stream-json.
+#[test]
+fn acp_is_only_used_for_full_access() {
+    let home = temp_home("acp-permissions");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_agy_acp(Some(true));
+    let bin = home.join("agy");
+    for (permission, want) in [
+        (None, true),
+        (Some(PermissionLevel::FullAccess), true),
+        (Some(PermissionLevel::Auto), false),
+        (Some(PermissionLevel::Ask), false),
+    ] {
+        let options = SessionOptions {
+            permission,
+            ..Default::default()
+        };
+        assert_eq!(mgr.agy_acp_enabled(&bin, "s", Some(&options)), want);
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+/// A stream-json `agy` whose reply landed but whose background work keeps the turn open says
+/// so, instead of the generic queue text.
+#[tokio::test]
+async fn stream_json_background_wait_explains_why_prompts_queue() {
+    let home = temp_home("agy-background-detail");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel();
+    mgr.state.lock().unwrap().active.insert(
+        "agy-bg".into(),
+        ActiveSlot::Running(ActiveProcess {
+            options: SessionOptions::default(),
+            pid: 999_998,
+            cwd: None,
+            source_path: hosted_history_path(&home, "agy-bg"),
+            stdin_tx: Some(stdin_tx),
+            busy: false,
+            awaiting_result: true,
+            interrupted: false,
+            acp: false,
+        }),
+    );
+    let (detail, queued) = mgr
+        .send_prompt("agy-bg", AgentKind::Antigravity, None, "follow-up", None)
+        .await
+        .unwrap();
+    assert_eq!(detail, AGY_BACKGROUND_WAIT);
+    let queued = queued.expect("stdin is closed until `result`");
+    assert!(stdin_rx.try_recv().is_err());
+
+    mgr.replay_queued_prompts("agy-bg");
+    mgr.announce_background_wait("agy-bg");
+    for _ in 0..2 {
+        match rx.try_recv().unwrap() {
+            ServerEvent::PromptStatus {
+                message_id,
+                status,
+                detail,
+                ..
+            } => {
+                assert_eq!(message_id, queued);
+                assert_eq!(status, "queued");
+                assert_eq!(detail, AGY_BACKGROUND_WAIT);
+            }
+            other => panic!("expected a queued status, got {other:?}"),
+        }
+    }
+
+    mgr.state
+        .lock()
+        .unwrap()
+        .active
+        .get_mut("agy-bg")
+        .unwrap()
+        .running_mut()
+        .unwrap()
+        .busy = true;
+    mgr.replay_queued_prompts("agy-bg");
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ServerEvent::PromptStatus { detail, .. } if detail == "queued behind active turn"
+    ));
+    fs::remove_dir_all(home).unwrap();
+}

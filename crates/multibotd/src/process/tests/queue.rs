@@ -92,6 +92,7 @@ async fn agy_stale_stdin_fallback_does_not_duplicate_user_history_row() {
                 busy: false,
                 awaiting_result: false,
                 interrupted: false,
+                acp: false,
             }),
         );
     }
@@ -218,6 +219,7 @@ async fn send_prompt_queues_behind_busy_chat_and_enforces_queue_limit() {
             busy: true,
             awaiting_result: false,
             interrupted: false,
+            acp: false,
         }),
     );
     for _ in 0..MAX_QUEUED_PROMPTS_PER_SESSION {
@@ -395,6 +397,7 @@ async fn queued_prompts_survive_daemon_restart() {
             busy: true,
             awaiting_result: true,
             interrupted: false,
+            acp: false,
         }),
     );
     let (_, queued_id) = mgr
@@ -467,6 +470,7 @@ async fn steer_session_on_busy_claude_still_queues() {
                 busy: true,
                 awaiting_result: false,
                 interrupted: false,
+                acp: false,
             }),
         );
     }
@@ -613,6 +617,7 @@ async fn cross_session_send_queues_on_busy_antigravity_host_and_keeps_options() 
             busy: true,
             awaiting_result: false,
             interrupted: false,
+            acp: false,
         }),
     );
     let (detail, queued) = mgr

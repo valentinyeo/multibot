@@ -26,7 +26,11 @@ use tokio::sync::mpsc;
 
 pub const MAX_QUEUED_PROMPTS_PER_SESSION: usize = 20;
 pub const MAX_SESSION_TITLE_CHARS: usize = 63;
+/// Why a prompt waits on a stream-json `agy` whose reply landed but whose turn is still open.
+const AGY_BACKGROUND_WAIT: &str =
+    "waiting for Antigravity background work to finish; it reads new messages once that ends";
 
+mod agy_acp;
 mod antigravity;
 mod args;
 mod dispatch;
@@ -61,6 +65,9 @@ struct ActiveProcess {
     /// emits `result`; writing earlier lands in an unread pipe buffer and is lost.
     awaiting_result: bool,
     interrupted: bool,
+    /// An `agy acp` host. Its `stdin_tx` takes the same user frames, which the ACP driver sends
+    /// as `session/prompt`; an interrupt becomes `session/cancel` and the process stays up.
+    acp: bool,
 }
 
 enum ActiveSlot {
@@ -132,6 +139,9 @@ pub struct ProcessManager {
     test_bin_override: Mutex<Option<PathBuf>>,
     #[cfg(test)]
     test_launch_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// `Some` forces the `agy acp` capability answer; `None` probes the binary as in production.
+    #[cfg(test)]
+    test_agy_acp: Mutex<Option<bool>>,
 }
 
 impl ProcessManager {
@@ -153,7 +163,14 @@ impl ProcessManager {
             test_bin_override: Mutex::new(None),
             #[cfg(test)]
             test_launch_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_agy_acp: Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    fn set_test_agy_acp(&self, force: Option<bool>) {
+        *self.test_agy_acp.lock().unwrap_or_else(|e| e.into_inner()) = force;
     }
 
     #[cfg(test)]
@@ -289,15 +306,37 @@ impl ProcessManager {
 
     pub fn replay_queued_prompts(&self, session_id: &str) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let detail = queued_detail(&state, session_id);
         if let Some(queue) = state.queues.get(session_id) {
             for prompt in queue {
                 let _ = self.out_tx.send(ServerEvent::PromptStatus {
                     session_id: session_id.into(),
                     message_id: prompt.message_id.clone(),
                     status: "queued".into(),
-                    detail: "queued behind active turn".into(),
+                    detail: detail.into(),
                 });
             }
+        }
+    }
+
+    /// Tells the desktop once per turn why queued prompts wait: the stream-json `agy` answered,
+    /// but background work keeps its turn open and its stdin unread.
+    fn announce_background_wait(&self, session_id: &str) {
+        let waiting: Vec<String> = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .queues
+                .get(session_id)
+                .map(|queue| queue.iter().map(|p| p.message_id.clone()).collect())
+                .unwrap_or_default()
+        };
+        for message_id in waiting {
+            let _ = self.out_tx.send(ServerEvent::PromptStatus {
+                session_id: session_id.into(),
+                message_id,
+                status: "queued".into(),
+                detail: AGY_BACKGROUND_WAIT.into(),
+            });
         }
     }
 
@@ -364,7 +403,8 @@ impl ProcessManager {
                         return None;
                     }
                     p.busy = true;
-                    p.awaiting_result = true;
+                    // An ACP turn ends with its `session/prompt` answer; nothing holds stdin.
+                    p.awaiting_result = !p.acp;
                     return Some(PreparedDispatch::Live {
                         tx,
                         path: p.source_path.clone(),
@@ -448,11 +488,12 @@ impl ProcessManager {
                     self.persist_queue(&state, session_id);
                     let drain_backlog =
                         backlog && !state.active.get(session_id).is_some_and(ActiveSlot::busy);
+                    let detail = queued_detail(&state, session_id);
                     drop(state);
                     if drain_backlog {
                         self.drain_next_queued(session_id);
                     }
-                    return Ok(("queued behind active turn".into(), Some(message_id)));
+                    return Ok((detail.into(), Some(message_id)));
                 }
             }
         };
@@ -661,6 +702,7 @@ impl ProcessManager {
                 busy: true,
                 awaiting_result: false,
                 interrupted: false,
+                acp: false,
             },
             child,
         )?;
@@ -835,6 +877,22 @@ impl ProcessManager {
                 Some(ActiveSlot::Starting { .. }) => {
                     state.active.remove(&session_id);
                     (None, true)
+                }
+                // `session/cancel` ends the turn and keeps the host, so prompts queued meanwhile
+                // go out live once the cancelled turn answers.
+                Some(ActiveSlot::Running(p))
+                    if p.acp
+                        && p.stdin_tx
+                            .as_ref()
+                            .is_some_and(|tx| tx.send(agy_acp::INTERRUPT_FRAME.into()).is_ok()) =>
+                {
+                    p.interrupted = true;
+                    let pid = p.pid;
+                    return self.emit_prompt_event(ServerEvent::SessionInterrupted {
+                        session_id,
+                        ok: true,
+                        detail: format!("sent session/cancel to agy acp (pid {pid})"),
+                    });
                 }
                 Some(ActiveSlot::Running(p)) => {
                     p.interrupted = true;
@@ -1029,6 +1087,19 @@ impl ProcessManager {
                         .join(format!("rollout-{session_id}.jsonl"))
                 }),
         }
+    }
+}
+
+fn queued_detail(state: &ProcessState, session_id: &str) -> &'static str {
+    let background = state
+        .active
+        .get(session_id)
+        .and_then(ActiveSlot::running)
+        .is_some_and(|p| p.awaiting_result && !p.busy && !p.interrupted);
+    if background {
+        AGY_BACKGROUND_WAIT
+    } else {
+        "queued behind active turn"
     }
 }
 

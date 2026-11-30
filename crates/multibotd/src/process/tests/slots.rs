@@ -112,6 +112,7 @@ async fn failed_interrupt_drains_queued_prompts_for_zero_and_dead_pids() {
                 busy: true,
                 awaiting_result: false,
                 interrupted: false,
+                acp: false,
             }),
         );
         let (_, queued) = mgr
@@ -229,6 +230,7 @@ async fn cancelled_promotion_reaps_child_without_removing_replacement_slot() {
             busy: true,
             awaiting_result: false,
             interrupted: false,
+            acp: false,
         },
         child,
     );
