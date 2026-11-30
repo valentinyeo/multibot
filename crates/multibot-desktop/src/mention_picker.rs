@@ -62,33 +62,103 @@ impl MentionPickerState {
             self.close();
             return;
         };
+        let query = &prefix[start + 1..];
+        // Inner spaces are allowed so `@multi bot` works; a trailing space,
+        // a newline or a leading space still means the user moved on.
         if (start > 0
             && !prefix[..start]
                 .chars()
                 .last()
                 .is_some_and(char::is_whitespace))
-            || prefix[start + 1..].contains(['{', '}'])
-            || prefix[start + 1..].chars().any(char::is_whitespace)
-            || prefix.chars().last().is_some_and(char::is_whitespace)
+            || query.contains(['{', '}', '\n', '\r'])
+            || query.starts_with(char::is_whitespace)
+            || query.ends_with(char::is_whitespace)
+            || query.chars().count() > MAX_QUERY_CHARS
         {
             self.close();
             return;
         }
-        let query = prefix[start + 1..].to_lowercase();
-        let filtered: Vec<_> = targets
-            .into_iter()
-            .filter(|t| {
-                [&t.name, &t.workspace, &t.session_id]
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&query))
-            })
-            .collect();
+        let filtered = rank_targets(targets, query);
+        if filtered.is_empty() && query.contains(char::is_whitespace) {
+            self.close();
+            return;
+        }
         if self.filtered != filtered {
             self.selected = 0;
         }
         self.filtered = filtered;
         self.trigger = Some(start..caret);
     }
+}
+
+const MAX_QUERY_CHARS: usize = 64;
+
+/// Lowercase alphanumerics only, so "Multi Bot-Desktop_2" becomes "multibotdesktop2".
+fn squash(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut rest = haystack.chars();
+    needle.chars().all(|n| rest.any(|h| h == n))
+}
+
+/// Lower is better; `None` means no match. `query` must already be lowercase.
+fn field_rank(field: &str, query: &str, squashed: &str, fuzzy: bool) -> Option<u8> {
+    let field = field.to_lowercase();
+    let flat = squash(&field);
+    let starts_word = |i: usize| field[..i].chars().last().is_none_or(|c| !c.is_alphanumeric());
+    let has_squashed = !squashed.is_empty();
+    if field == query || (has_squashed && flat == squashed) {
+        Some(0)
+    } else if field.starts_with(query) {
+        Some(1)
+    } else if has_squashed && flat.starts_with(squashed) {
+        Some(2)
+    } else if field.match_indices(query).any(|(i, _)| starts_word(i)) {
+        Some(3)
+    } else if field.contains(query) {
+        Some(4)
+    } else if has_squashed && flat.contains(squashed) {
+        Some(5)
+    } else if fuzzy && has_squashed && is_subsequence(squashed, &flat) {
+        Some(6)
+    } else {
+        None
+    }
+}
+
+/// Fuzzy subsequence matching only applies to names, and only for single-word
+/// queries, so prose after a mention closes the picker instead of matching.
+fn match_rank(target: &MentionTarget, query: &str) -> Option<u8> {
+    let squashed = squash(query);
+    let fuzzy = !query.contains(char::is_whitespace);
+    [
+        (&target.name, fuzzy),
+        (&target.workspace, false),
+        (&target.session_id, false),
+    ]
+    .into_iter()
+    .filter(|(field, _)| !field.is_empty())
+    .filter_map(|(field, fuzzy)| field_rank(field, query, &squashed, fuzzy))
+    .min()
+}
+
+/// Best matches first; ties keep the original order. An empty query keeps everything.
+fn rank_targets(targets: Vec<MentionTarget>, query: &str) -> Vec<MentionTarget> {
+    let query = query.to_lowercase();
+    if query.is_empty() {
+        return targets;
+    }
+    let mut ranked: Vec<_> = targets
+        .into_iter()
+        .filter_map(|t| Some((match_rank(&t, &query)?, t)))
+        .collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, t)| t).collect()
 }
 
 fn boundary(text: &str, end: usize) -> bool {
@@ -376,8 +446,22 @@ impl MultibotView {
             self.mention_picker_state.close();
             return;
         }
+        let tokens: Vec<Range<usize>> = input
+            .tokens()
+            .iter()
+            .map(|s| s.range().start..s.range().end)
+            .collect();
         let targets = self.mention_targets();
         self.mention_picker_state.sync(&text, caret, targets);
+        // Queries may contain spaces, so never let one start inside a finished mention.
+        if self
+            .mention_picker_state
+            .trigger
+            .as_ref()
+            .is_some_and(|t| tokens.iter().any(|r| r.start < t.end && t.start < r.end))
+        {
+            self.mention_picker_state.close();
+        }
         if self.mention_picker_state.is_open() {
             self.slash_picker_state.close();
         }
@@ -606,6 +690,101 @@ mod tests {
         assert!(!state.is_open());
         state.sync("a@b", 3, vec![target("a")]);
         assert!(!state.is_open());
+    }
+    fn named(names: &[&str]) -> Vec<MentionTarget> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| MentionTarget {
+                name: (*name).into(),
+                session_id: format!("id-{i}"),
+                session_key: format!("host:claude:id-{i}"),
+                detail: String::new(),
+                workspace: String::new(),
+            })
+            .collect()
+    }
+    fn picked(text: &str, targets: Vec<MentionTarget>) -> Option<Vec<String>> {
+        let mut state = MentionPickerState::default();
+        state.sync(text, text.len(), targets);
+        state
+            .is_open()
+            .then(|| state.filtered.iter().map(|t| t.name.clone()).collect())
+    }
+    #[test]
+    fn mention_search_ignores_spaces_and_matches_fuzzy_prefixes() {
+        let bots = || {
+            named(&[
+                "Alpha Desk",
+                "Multi Bot Android",
+                "Multi Bot Design",
+                "Multi Bot Desktop",
+            ])
+        };
+        for query in [
+            "@multibo",
+            "@multibot",
+            "@multibotdesk",
+            "@desk",
+            "@mbd",
+            "@MultiBotDesk",
+            "@multi bot desk",
+            "@multi-bot_desk",
+        ] {
+            let names = picked(&format!("ask {query}"), bots())
+                .unwrap_or_else(|| panic!("{query} closed the picker"));
+            assert!(
+                names.iter().any(|n| n == "Multi Bot Desktop"),
+                "{query} missed Multi Bot Desktop: {names:?}"
+            );
+        }
+        assert_eq!(
+            picked("@multibotdesk", bots()).unwrap(),
+            ["Multi Bot Desktop"]
+        );
+        assert_eq!(
+            picked("@multibo", bots()).unwrap(),
+            ["Multi Bot Android", "Multi Bot Design", "Multi Bot Desktop"]
+        );
+        assert_eq!(
+            picked("@desk", bots()).unwrap(),
+            ["Alpha Desk", "Multi Bot Desktop"]
+        );
+        // A trailing space, or prose after a mention, closes the picker.
+        assert_eq!(picked("@multi ", bots()), None);
+        assert_eq!(picked("@desk please check", bots()), None);
+        assert_eq!(picked("@ desk", bots()), None);
+    }
+    #[test]
+    fn exact_and_prefix_matches_outrank_fuzzy_matches() {
+        let targets = named(&[
+            "Multi Bot Desktop",
+            "Mobile Build Daemon",
+            "Team MBD",
+            "MBD Tools",
+            "MBD",
+        ]);
+        assert_eq!(
+            picked("@mbd", targets).unwrap(),
+            [
+                "MBD",
+                "MBD Tools",
+                "Team MBD",
+                "Multi Bot Desktop",
+                "Mobile Build Daemon"
+            ]
+        );
+        let targets = named(&["Old Multibot Notes", "Multi Bot Desktop", "Multibot Core"]);
+        assert_eq!(
+            picked("@multibot", targets).unwrap(),
+            ["Multibot Core", "Multi Bot Desktop", "Old Multibot Notes"]
+        );
+    }
+    #[test]
+    fn empty_query_keeps_every_target_in_original_order() {
+        let order = ["Zeta", "Alpha", "Multi Bot Desktop", "Beta"];
+        assert_eq!(picked("@", named(&order)).unwrap(), order);
+        assert_eq!(picked("hi @", named(&order)).unwrap(), order);
     }
     #[test]
     fn explicit_id_renders_clean_and_plain_duplicate_is_not_guessed() {
