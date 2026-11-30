@@ -12,8 +12,8 @@ use crate::theme::{self, RADIUS_CHIP, RADIUS_ROW};
 use gpui_kit::base::TestTextExt;
 use gpui_kit::{
     Context, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Point, Role, SharedString,
-    StatefulInteractiveElement, Styled, TestSupportExt, Window,
+    Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Point, Render, Role,
+    SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
     component::{Sizable, button::Button, h_flex, label::Label, v_flex},
     div,
     prelude::FluentBuilder,
@@ -74,6 +74,29 @@ fn session_subtitle(agent: AgentKind, cwd: Option<&str>, shell_preview: Option<&
     match directory {
         Some(directory) => format!("{cli} · {directory}"),
         None => cli.to_string(),
+    }
+}
+
+#[derive(Clone)]
+struct SidebarSessionDrag {
+    session_key: String,
+    title: String,
+}
+
+impl Render for SidebarSessionDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .max_w(px(240.0))
+            .rounded(RADIUS_ROW)
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .text_sm()
+            .text_color(theme::text_primary())
+            .truncate()
+            .child(self.title.clone())
     }
 }
 
@@ -790,6 +813,7 @@ impl MultibotView {
         for (g_idx, gv) in layout.groups.iter().enumerate() {
             let collapsed = gv.group.collapsed;
             let dot_color = gv.group.color.as_deref().and_then(parse_hex_color);
+            let drop_group = gv.group.id.clone();
             sessions_content = sessions_content.child(
                 div()
                     .id(SharedString::from(format!("sidebar-group-{g_idx}")))
@@ -797,6 +821,11 @@ impl MultibotView {
                     .test_support()
                     .px_2()
                     .py_1()
+                    .rounded(RADIUS_ROW)
+                    .drag_over::<SidebarSessionDrag>(|style, _, _, _| style.bg(theme::bg_hover()))
+                    .on_drop(cx.listener(move |this, drag: &SidebarSessionDrag, _, cx| {
+                        this.drop_sidebar_session(&drag.session_key, Some(&drop_group), cx);
+                    }))
                     .child(
                         h_flex()
                             .items_center()
@@ -871,6 +900,11 @@ impl MultibotView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_muted())
+                    .rounded(RADIUS_ROW)
+                    .drag_over::<SidebarSessionDrag>(|style, _, _, _| style.bg(theme::bg_hover()))
+                    .on_drop(cx.listener(|this, drag: &SidebarSessionDrag, _, cx| {
+                        this.drop_sidebar_session(&drag.session_key, None, cx);
+                    }))
                     .child(Label::new("Recents")),
             );
             child_idx += 1;

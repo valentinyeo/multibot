@@ -438,6 +438,55 @@ impl MultibotView {
         moved
     }
 
+    pub(super) fn drop_sidebar_session(
+        &mut self,
+        session_key: &str,
+        group_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.find_session_by_key(session_key).is_none() {
+            return;
+        }
+        let ws_id = if self.sidebar_state.active_workspace_id == ALL_WORKSPACES_ID {
+            self.sidebar_state
+                .workspace_store
+                .effective_workspace_id(session_key)
+        } else {
+            self.sidebar_state.active_workspace_id.clone()
+        };
+        let store = &mut self.sidebar_state.workspace_store;
+        if let Some(gid) = group_id
+            && !store
+                .groups
+                .iter()
+                .any(|g| g.id == gid && g.workspace_id == ws_id)
+        {
+            return;
+        }
+        let current_group = store.session_meta.get(session_key).and_then(|meta| {
+            if ws_id == STARRED_WORKSPACE_ID {
+                meta.starred_group_id.as_deref()
+            } else {
+                meta.group_id.as_deref()
+            }
+        });
+        if current_group == group_id {
+            return;
+        }
+        // The existing command toggles membership, so moving first removes the old group.
+        if current_group.is_some() {
+            store.toggle_group_for_session(session_key, &ws_id, None, "");
+        }
+        if let Some(gid) = group_id {
+            store.toggle_group_for_session(session_key, &ws_id, Some(gid), "");
+        }
+        self.sidebar_state.rename = None;
+        self.cleanup_unmounted_surface_state();
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+        cx.notify();
+    }
+
     /// `Ctrl+G`: collapses or expands the active session's group (no-op if ungrouped).
     pub(crate) fn toggle_active_group(&mut self, cx: &mut Context<Self>) {
         let Some(sel) = self.selection.selected_session.clone() else {

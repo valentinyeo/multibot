@@ -70,6 +70,186 @@ fn open_view(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<Mult
 }
 
 #[gpui_kit::test]
+fn sidebar_drag_threshold_keeps_clicks_and_does_not_select_during_drag(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point};
+
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.sidebar_state.workspace_store = WorkspaceStore::new();
+            v.connection.sessions = sample_sessions();
+            v.set_sidebar_mode_synced(SidebarMode::Open, cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        for (row, distance, should_drag) in [("session-0", 2.0, false), ("session-1", 3.0, true)] {
+            let start = window.find(row).bounds().center();
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: start,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            let before = view.read(cx).selection.selected_session.clone();
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: start,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            let end = start + point(px(distance), px(0.0));
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: end,
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(cx.has_active_drag(), should_drag);
+            assert_eq!(view.read(cx).selection.selected_session, before);
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: end,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(!cx.has_active_drag());
+            assert_eq!(
+                view.read(cx)
+                    .selection
+                    .selected_session
+                    .as_ref()
+                    .unwrap()
+                    .id,
+                "s1"
+            );
+            assert!(
+                view.read(cx)
+                    .sidebar_state
+                    .workspace_store
+                    .groups
+                    .is_empty()
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_drag_adds_moves_and_ungroups_via_headers_and_member_rows(cx: &mut TestAppContext) {
+    for scope in [DEFAULT_WORKSPACE_ID, STARRED_WORKSPACE_ID] {
+        let (handle, view) = open_view(cx);
+        cx.update_window(handle, |_, window, cx| {
+            let (keys, first, second) = view.update(cx, |v, cx| {
+                v.sidebar_state.workspace_store = WorkspaceStore::new();
+                v.connection.sessions = sample_sessions();
+                v.connection.sessions.push(SessionSummary {
+                    id: "s4".into(),
+                    agent: AgentKind::Claude,
+                    title: "Other recent".into(),
+                    updated_at_ms: 2_000,
+                    ..Default::default()
+                });
+                let keys = v
+                    .session_inputs()
+                    .iter()
+                    .map(|s| s.key.clone())
+                    .collect::<Vec<_>>();
+                let store = &mut v.sidebar_state.workspace_store;
+                if scope == STARRED_WORKSPACE_ID {
+                    for key in &keys {
+                        store.favorites.insert(key.clone());
+                    }
+                    store.toggle_group_for_session(&keys[0], DEFAULT_WORKSPACE_ID, None, "Normal");
+                }
+                let first = store.create_group(scope, "First", None).id;
+                let second = store.create_group(scope, "Second", None).id;
+                store.toggle_group_for_session(&keys[1], scope, Some(&first), "");
+                store.toggle_group_for_session(&keys[2], scope, Some(&second), "");
+                v.sidebar_state.active_workspace_id = scope.into();
+                v.set_sidebar_mode_synced(SidebarMode::Open, cx);
+                cx.notify();
+                (keys, first, second)
+            });
+            window.render_frame(cx);
+            let membership = |cx: &gpui_kit::App| {
+                let meta = &view.read(cx).sidebar_state.workspace_store.session_meta[&keys[0]];
+                if scope == STARRED_WORKSPACE_ID {
+                    meta.starred_group_id.clone()
+                } else {
+                    meta.group_id.clone()
+                }
+            };
+
+            window.drag_to("session-0", "sidebar-group-0", cx);
+            assert_eq!(membership(cx), Some(first.clone()));
+            assert!(window.find("sidebar-group-0-item-0").visible());
+            assert_eq!(view.read(cx).selection.selected_session, None);
+
+            // Dropping onto the same group must not toggle membership off.
+            window.drag_to("sidebar-group-0-item-0", "sidebar-group-0-item-1", cx);
+            assert_eq!(membership(cx), Some(first.clone()));
+
+            window.drag_to("sidebar-group-0-item-0", "sidebar-group-1-item-0", cx);
+            assert_eq!(membership(cx), Some(second.clone()));
+            assert!(window.find("sidebar-group-1-item-0").visible());
+
+            window.drag_to("sidebar-group-1-item-0", "sidebar-recents-header", cx);
+            assert_eq!(membership(cx), None);
+            assert!(window.find("session-0").visible());
+
+            window.drag_to("session-0", "sidebar-group-0-item-0", cx);
+            assert_eq!(membership(cx), Some(first.clone()));
+            window.drag_to("sidebar-group-0-item-0", "session-0", cx);
+            assert_eq!(membership(cx), None);
+            assert!(window.find("session-0").visible());
+            assert_eq!(view.read(cx).selection.selected_session, None);
+
+            // Moving a group's last member prunes only the emptied group.
+            window.drag_to("sidebar-group-0-item-0", "sidebar-group-1", cx);
+            let store = &view.read(cx).sidebar_state.workspace_store;
+            assert!(!store.groups.iter().any(|g| g.id == first));
+            assert!(store.groups.iter().any(|g| g.id == second));
+            let meta = &store.session_meta[&keys[1]];
+            assert_eq!(
+                if scope == STARRED_WORKSPACE_ID {
+                    &meta.starred_group_id
+                } else {
+                    &meta.group_id
+                },
+                &Some(second)
+            );
+            if scope == STARRED_WORKSPACE_ID {
+                assert!(
+                    view.read(cx).sidebar_state.workspace_store.session_meta[&keys[0]]
+                        .group_id
+                        .is_some()
+                );
+                assert!(
+                    view.read(cx)
+                        .sidebar_state
+                        .workspace_store
+                        .favorites
+                        .contains(&keys[0])
+                );
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn sidebar_sessions_are_single_line_with_bare_icons(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {

@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::Pixels;
+use gpui_kit::{AppContext, Pixels};
 
 pub(super) fn jump_badge_text_color() -> Hsla {
     theme::text_primary()
@@ -229,6 +229,11 @@ impl MultibotView {
         let session = self.find_session_by_key(&row.session_key);
         let subtitle = session_subtitle(row.agent, row.cwd.as_deref(), None);
         let key_hover = row.session_key.clone();
+        let drop_group = if self.sidebar_state.active_workspace_view == WorkspaceView::Frequent {
+            None
+        } else {
+            row.group_id.clone()
+        };
 
         div()
             .id(id.clone())
@@ -258,14 +263,25 @@ impl MultibotView {
                     cx.notify();
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if let Some((host, sess)) = this.host_for_session_key(&key_left) {
-                        this.open_session_on_host(host, sess, false, cx);
-                    }
-                }),
-            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some((host, sess)) = this.host_for_session_key(&key_left) {
+                    this.open_session_on_host(host, sess, false, cx);
+                }
+            }))
+            .when(!is_renaming, |el| {
+                // GPUI starts a drag only after moving more than 2px and suppresses the click.
+                el.on_drag(
+                    SidebarSessionDrag {
+                        session_key: row.session_key.clone(),
+                        title: row.title.clone(),
+                    },
+                    |drag, _, _, cx| cx.new(|_| drag.clone()),
+                )
+            })
+            .drag_over::<SidebarSessionDrag>(|style, _, _, _| style.bg(theme::bg_hover()))
+            .on_drop(cx.listener(move |this, drag: &SidebarSessionDrag, _, cx| {
+                this.drop_sidebar_session(&drag.session_key, drop_group.as_deref(), cx);
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
