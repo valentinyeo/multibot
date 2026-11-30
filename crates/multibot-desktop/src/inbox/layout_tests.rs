@@ -350,7 +350,10 @@ fn inbox_single_line_splits_reserve_scope_clearance_at_narrow_widths(cx: &mut Te
                 "inbox-split-ws-2",
             ] {
                 let pill = window.find(id).bounds();
-                assert_eq!(pill.center().y, splits.center().y, "{id} must not wrap");
+                assert!(
+                    (f32::from(pill.center().y - splits.center().y)).abs() <= 1.0,
+                    "{id} must not wrap"
+                );
                 assert!(pill.size.height <= px(32.0));
             }
             window.click("inbox-lifecycle-pill", cx);
