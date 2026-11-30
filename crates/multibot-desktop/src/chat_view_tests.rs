@@ -80,6 +80,8 @@ mod composer;
 mod composer_options;
 #[path = "chat_view_tests/delivery.rs"]
 mod delivery;
+#[path = "chat_view_tests/favicons.rs"]
+mod favicons;
 #[path = "chat_view_tests/drag_selection.rs"]
 mod drag_selection;
 #[path = "chat_view_tests/navigation.rs"]

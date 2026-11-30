@@ -550,6 +550,7 @@ impl MultibotView {
                 )
             })
             .unwrap_or_default();
+        let weak_mention = cx.entity().downgrade();
         let options = self.active_composer_options();
         let options_summary = [
             options.model.as_deref().map(|model| {
@@ -915,7 +916,7 @@ impl MultibotView {
                             div().id("prompt-input").test_support().flex_1().min_w_0().child(
                                 Textarea::new(&self.inputs.prompt_input)
                                     .appearance(false)
-                                    .token(|ctx, _, _| {
+                                    .token(move |ctx, _, cx| {
                                         let token = ctx.token();
                                         let element = if token.id().starts_with(QUOTE_TOKEN_PREFIX) {
                                             div().h(ctx.line_height()).line_height(ctx.line_height())
@@ -924,7 +925,10 @@ impl MultibotView {
                                                 .bg(if ctx.is_selected() { rgba(0x3B82F644) } else { rgba(0x3B82F622) })
                                                 .child(div().child(token.label().clone()).test_text(token.label().clone()))
                                         } else if !token.id().starts_with("skill:") && multibot_core::workspaces::parse_session_key(token.id()).is_some() {
-                                            crate::mention_picker::bare_mention(token.label().clone(), token.id(), ctx.line_height())
+                                            let favicon = weak_mention.upgrade().and_then(|view| {
+                                                view.read(cx).render_session_favicon_image(token.id(), "composer-mention", 14.0)
+                                            });
+                                            crate::mention_picker::bare_mention(token.label().clone(), token.id(), ctx.line_height(), favicon)
                                         } else {
                                             div().h(ctx.line_height()).line_height(ctx.line_height())
                                                 .when(token.id().starts_with("skill:"), |el| el

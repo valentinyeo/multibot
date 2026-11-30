@@ -5,6 +5,35 @@ use multibot_core::favicons::{
 use std::path::PathBuf;
 
 impl MultibotView {
+    pub(crate) fn render_session_favicon_image(
+        &self,
+        session_key: &str,
+        prefix: &str,
+        size: f32,
+    ) -> Option<gpui_kit::AnyElement> {
+        let path = if let Some(name) = self
+            .sidebar_state
+            .workspace_store
+            .resolve_session_favicon(session_key)
+        {
+            // An explicit override wins even while its local file is unavailable.
+            self.sidebar_state.favicon_paths.get(name)?
+        } else {
+            let session = self.find_session_by_key(session_key)?;
+            let name = repo_favicon_filename(session.repo_favicon_hash.as_deref()?)?;
+            self.sidebar_state.favicon_paths.get(&name)?
+        };
+        Some(
+            gpui_kit::img(path.clone())
+                .id(format!("{prefix}-favicon-{session_key}"))
+                .test_support()
+                .size(px(size))
+                .flex_shrink_0()
+                .rounded(px(3.0))
+                .into_any_element(),
+        )
+    }
+
     fn favicon_directory(&self, cx: &Context<Self>) -> anyhow::Result<PathBuf> {
         if self.is_disk_persistence_enabled(cx) {
             Ok(multibot_core::MultibotSettings::favicons_dir())

@@ -3581,6 +3581,29 @@ fn workspace_favicon_defaults_overrides_and_harness_switch_survive_reload() {
 }
 
 #[test]
+fn session_favicons_keep_hosts_and_harnesses_distinct_and_inherit_workspace_defaults() {
+    let mut store = WorkspaceStore::new();
+    let workspace = store.create_workspace("Icons", None).unwrap();
+    let first = canonical_session_key("host-a", AgentKind::Codex, "same-id");
+    let second = canonical_session_key("host-b", AgentKind::Codex, "same-id");
+    let other_agent = canonical_session_key("host-a", AgentKind::Claude, "same-id");
+    store.assign_session_workspace(&first, &workspace.id);
+    store.assign_session_workspace(&second, &workspace.id);
+    assert_eq!(store.resolve_session_favicon(&first), None);
+    store.set_workspace_favicon(&workspace.id, Some("workspace.png".into()));
+    store.set_session_favicon(&first, Some("session.png".into()));
+    assert_eq!(store.resolve_session_favicon(&first), Some("session.png"));
+    assert_eq!(store.resolve_session_favicon(&second), Some("workspace.png"));
+    assert_eq!(store.resolve_session_favicon(&other_agent), None);
+    assert_eq!(store.resolve_session_favicon("unknown"), None);
+    store.set_session_favicon(&first, None);
+    assert_eq!(store.resolve_session_favicon(&first), Some("workspace.png"));
+    store.set_workspace_favicon(&workspace.id, None);
+    assert_eq!(store.resolve_session_favicon(&first), None);
+    assert_eq!(store.resolve_session_favicon(&second), None);
+}
+
+#[test]
 fn workspace_favicon_import_supports_all_approved_image_formats() {
     use crate::favicons::import_favicon_to_dir;
     let dir = unique_temp_dir("favicon-formats");

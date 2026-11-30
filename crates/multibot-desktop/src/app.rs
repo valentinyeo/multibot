@@ -639,6 +639,16 @@ impl MultibotView {
                             .border_1()
                             .border_color(theme::border_subtle())
                             .max_w_full()
+                            .when_some(
+                                self.selection.selected_session.as_ref().and_then(|session| {
+                                    self.render_session_favicon_image(
+                                        &self.session_key_for(session),
+                                        "header",
+                                        16.0,
+                                    )
+                                }),
+                                |el, favicon| el.gap_2().child(favicon),
+                            )
                             .child(
                                 div()
                                     .id("header-title-text")

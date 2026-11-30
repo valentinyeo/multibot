@@ -70,7 +70,7 @@ impl MarkdownPlugin for ChatTokenPlugin {
         node: &MarkdownNode,
         context: &InlineRenderContext,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Option<InlineElement> {
         let url = node.data::<String>()?;
         let label = SharedString::from(node.as_text().to_string());
@@ -93,7 +93,10 @@ impl MarkdownPlugin for ChatTokenPlugin {
             let key = crate::mention_picker::key_from_url(url)?;
             let weak = self.view.clone();
             let url = url.clone();
-            crate::mention_picker::bare_mention(label, &key, context.line_height())
+            let favicon = self.view.upgrade().and_then(|view| {
+                view.read(cx).render_session_favicon_image(&key, "chat-mention", 14.0)
+            });
+            crate::mention_picker::bare_mention(label, &key, context.line_height(), favicon)
                 .id(SharedString::from(url.clone()))
                 .role(Role::Link)
                 .aria_label(node.as_text().to_string())

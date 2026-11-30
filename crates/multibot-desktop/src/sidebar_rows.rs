@@ -33,53 +33,27 @@ pub(super) fn render_jump_badge(
 
 impl MultibotView {
     fn render_session_favicon(&self, row: &SidebarRow, prefix: &str) -> impl IntoElement {
-        let path = self
-            .sidebar_state
-            .workspace_store
-            .resolve_session_favicon(&row.session_key)
-            .and_then(|name| self.sidebar_state.favicon_paths.get(name))
-            .or_else(|| {
-                // An explicit override wins even while its local file is unavailable.
-                if self
-                    .sidebar_state
-                    .workspace_store
-                    .resolve_session_favicon(&row.session_key)
-                    .is_some()
-                {
-                    return None;
-                }
-                let session = self.find_session_by_key(&row.session_key)?;
-                let name = multibot_core::favicons::repo_favicon_filename(
-                    session.repo_favicon_hash.as_deref()?,
-                )?;
-                self.sidebar_state.favicon_paths.get(&name)
-            });
         div()
             .id(format!("{prefix}-icon-{}", row.session_key))
             .test_support()
             .flex_shrink_0()
             .w(px(16.0))
             .h(px(16.0))
-            .child(if let Some(path) = path {
-                gpui_kit::img(path.clone())
-                    .id(format!("{prefix}-favicon-{}", row.session_key))
-                    .test_support()
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .rounded(px(3.0))
-                    .into_any_element()
-            } else {
-                lucide_icon(
-                    if row.agent == AgentKind::Shell {
-                        icons::TERMINAL
-                    } else {
-                        icons::FOLDER
-                    },
-                    16.0,
-                )
-                .text_color(theme::text_muted())
-                .into_any_element()
-            })
+            .child(
+                self.render_session_favicon_image(&row.session_key, prefix, 16.0)
+                    .unwrap_or_else(|| {
+                        lucide_icon(
+                            if row.agent == AgentKind::Shell {
+                                icons::TERMINAL
+                            } else {
+                                icons::FOLDER
+                            },
+                            16.0,
+                        )
+                        .text_color(theme::text_muted())
+                        .into_any_element()
+                    }),
+            )
     }
 
     pub(super) fn render_dev_stats_indicator(

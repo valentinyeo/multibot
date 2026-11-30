@@ -260,6 +260,7 @@ pub(crate) fn bare_mention(
     label: SharedString,
     key: &str,
     line_height: gpui_kit::Pixels,
+    favicon: Option<AnyElement>,
 ) -> gpui_kit::Div {
     let agent = parse_session_key(key).map(|(_, agent, _)| agent);
     let kind = match agent {
@@ -284,7 +285,7 @@ pub(crate) fn bare_mention(
         .h(line_height)
         .line_height(line_height)
         .text_color(tint)
-        .child(
+        .child(favicon.unwrap_or_else(|| {
             div()
                 .size(px(14.0))
                 .flex_shrink_0()
@@ -296,8 +297,10 @@ pub(crate) fn bare_mention(
                 .text_size(px(9.0))
                 .line_height(px(14.0))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .child(initial),
-        )
+                .child(initial.clone())
+                .test_text(initial)
+                .into_any_element()
+        }))
         .child(div().child(label.clone()).test_text(label))
 }
 
@@ -505,6 +508,14 @@ impl MultibotView {
                         h_flex()
                             .gap_3()
                             .items_center()
+                            .when_some(
+                                self.render_session_favicon_image(
+                                    &target.session_key,
+                                    "mention-picker",
+                                    16.0,
+                                ),
+                                |el, favicon| el.child(favicon),
+                            )
                             .child(
                                 div()
                                     .text_sm()
