@@ -1,4 +1,5 @@
 /target
+brief.txt
 **/*.rs.bk
 *.pdb
 .DS_Store

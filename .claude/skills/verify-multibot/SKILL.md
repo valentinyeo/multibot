@@ -1,15 +1,42 @@
 ---
 name: verify-multibot
-description: Verify Multibot desktop journeys and the real multibotd stdio daemon after coding changes, before push, or when diagnosing crashes and Windows GPU behavior.
+description: Verify Multibot through GitHub-hosted CI after pushing small commits. Never run local builds or tests on the VPS; use CI artifacts for crash and Windows GPU diagnosis.
 ---
 
 # Verify Multibot
 
-Run from the repo root. Desktop is native GPUI Kit; Linux headless tests are not
-proof of Windows rendering, browser embedding, Google authentication or physical GPU usage.
+## VPS workflow — GitHub CI only
+
+Never run local builds or tests on this VPS. This includes `cargo build`,
+`cargo test`, `cargo nextest`, Rust compiler commands, `./scripts/verify.sh`,
+`./e2e/run_e2e.sh`, and the verification helpers below. Never set `CI=true` or
+`GITHUB_ACTIONS=true` locally to bypass the gate. Never add a self-hosted runner.
+
+Keep commits small (one ticket per push), push straight to `origin/main`, and
+watch GitHub-hosted CI for the exact pushed commit:
+
+```bash
+git push origin HEAD:main
+gh run list --workflow ci.yml --commit "$(git rev-parse HEAD)" --limit 5
+# Set RUN_ID to the matching run's numeric ID from the list.
+gh run watch "$RUN_ID" --exit-status
+gh run view "$RUN_ID" --json headSha,status,conclusion,jobs
+gh release list --limit 5
+```
+
+Require matching `headSha` and green Linux, Windows and packaging jobs. If CI
+turns red, fix forward or revert immediately; never rerun the suite on this VPS.
+A release list alone does not prove this commit passed.
+
+## GitHub-hosted CI recipes — never on this VPS
+
+All build, test, E2E and helper commands below are for GitHub-hosted runners only,
+from the repo root. Windows interaction recipes require an isolated Windows
+machine. Desktop is native GPUI Kit; Linux headless tests are not proof of Windows
+rendering, browser embedding, Google authentication or physical GPU usage.
 Use the compiled daemon, never a Python replacement for it.
 
-## Launch
+### Launch (GitHub-hosted runner only)
 
 ```bash
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"
@@ -17,14 +44,12 @@ export CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
 export NEXTEST_TEST_THREADS=2
 export PROOF_DIR="$(mktemp -d /tmp/multibot-proof.XXXXXX)"
 set -o pipefail
-# Coordinate across worktrees: max 2-3 concurrent Rust workers, two jobs each.
 timeout 900 cargo build --release -p multibotd 2>&1 | tee "$PROOF_DIR/build.log"
 ```
 
-Prerequisites: stable Rust, cargo-nextest, Python 3, Linux GPUI development libraries
-(the exact apt packages are in `.github/workflows/ci.yml`), and tmux for E2E.
-On a shared VPS run only authorized local checks; full tests otherwise belong on
-GitHub-hosted runners. Never add a self-hosted runner.
+CI runner prerequisites: stable Rust, cargo-nextest, Python 3, Linux GPUI development
+libraries (the exact apt packages are in `.github/workflows/ci.yml`), and tmux for E2E.
+Do not install or invoke these tools for local verification on this VPS.
 
 The daemon is usable when `hello` returns `hello_ack`, then discovery responds.
 The helper below launches `target/release/multibotd --stdio` itself (honors
@@ -64,12 +89,12 @@ Checks the **Windows** cargo dependency graph for local
 The workspace GPU tests prove NVIDIA exclusion and WARP fallback logic; only a
 Windows run can prove actual selected adapter and 0% NVIDIA usage.
 
-### What changed → Exact fast targeted proof → Full gate before push
+### What changed → Exact fast targeted proof → Full CI gate
 
 Commands below assume the Launch environment; prefix tests with `timeout 900`.
 Use `--test-threads 2` even when other nextest thread settings exist.
 
-| What changed | Exact fast targeted proof | Full gate before push |
+| What changed | Exact fast targeted proof | Full CI gate |
 | --- | --- | --- |
 | Protocol, pure core, keys, GPU, updater | `cargo nextest run -p multibot-proto -p multibot-core -p multibot-keys -p multibot-gpu -p multibot-updater --test-threads 2` | Full gate below |
 | Desktop state, widgets, chat or focus | `cargo nextest run -p multibot-desktop --test-threads 2 -E 'test(daily_driver_)'` plus affected Feature Map tests | Full gate + Windows for native changes |

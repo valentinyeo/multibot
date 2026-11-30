@@ -1,9 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${GITHUB_ACTIONS:-}" != "true" && "${CI:-}" != "true" ]]; then
+    echo "ERROR: Local builds and tests on this VPS are forbidden." >&2
+    echo "Fix: Commit small changes, push to GitHub (git push origin HEAD:main), and watch GitHub Actions (gh run watch)." >&2
+    exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
+
+echo "==> Checking repository hygiene and single-source agent rules..."
+if git ls-files --error-unmatch brief.txt >/dev/null 2>&1; then
+    echo "FAIL: brief.txt must not be tracked. Add brief.txt to .gitignore, run git rm --cached brief.txt, and rm -f brief.txt." >&2
+    exit 1
+fi
+if git ls-files --error-unmatch target >/dev/null 2>&1 || [[ -L target ]]; then
+    echo "FAIL: target must be untracked and not a symlink. Remove it from the index with git rm -r --cached target; remove any symlink and use a real ./target directory. Symlinking target breaks current_exe == CARGO_BIN_EXE_multibotd." >&2
+    exit 1
+fi
+if [[ ! -L CLAUDE.md || "$(readlink CLAUDE.md)" != "AGENTS.md" ]]; then
+    echo "FAIL: CLAUDE.md must be a relative symlink to AGENTS.md. Run rm -f CLAUDE.md && ln -s AGENTS.md CLAUDE.md." >&2
+    exit 1
+fi
+if [[ -e skills/verify-multibot || -L skills/verify-multibot ]]; then
+    echo "FAIL: Remove duplicate skills/verify-multibot; use .claude/skills/verify-multibot/SKILL.md as the single source of truth." >&2
+    exit 1
+fi
 
 echo "==> Checking Hard Invariant #1 (Windows DXGI patch graph, no gpui-fast, no dGPU exports)..."
 win_tree="$(cargo tree -p multibot-desktop --target x86_64-pc-windows-msvc -f "{p}")"
