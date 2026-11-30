@@ -658,6 +658,159 @@ fn systemd_detached(pid: u32, cmdline: &str, cwd: &str, session_id: &str) -> Pro
 const DETACHED_CHAT: &str = "61d2820a-0000-0000-0000-0000000000aa";
 
 #[test]
+fn new_antigravity_chat_does_not_count_itself_as_a_worker() {
+    for command in [
+        "agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions --print=",
+        "agy --input-format=stream-json",
+        "agy --print=",
+    ] {
+        let snapshot = vec![systemd_detached(10, command, "/repo", DETACHED_CHAT)];
+        for active_pid in [None, Some(10)] {
+            let session = discover(
+                &snapshot,
+                DETACHED_CHAT,
+                AgentKind::Antigravity,
+                active_pid
+                    .map(|pid| HashMap::from([(DETACHED_CHAT.into(), pid)]))
+                    .unwrap_or_default(),
+                HashMap::new(),
+            );
+            assert!(!session.working);
+            assert!(
+                session.subworkers.is_empty(),
+                "{command}: {:?}",
+                session.subworkers
+            );
+        }
+    }
+}
+
+#[test]
+fn new_antigravity_chat_counts_only_its_detached_worker() {
+    let mut snapshot = vec![
+        systemd_detached(
+            10,
+            "agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions --print=",
+            "/repo",
+            DETACHED_CHAT,
+        ),
+        systemd_detached(30, "plan-pick --run", "/repo/worker", DETACHED_CHAT),
+        systemd_detached(31, "pi -p work", "/repo/worker", DETACHED_CHAT),
+    ];
+    snapshot[2].ppid = 30;
+    for active_pid in [None, Some(10)] {
+        for reverse in [false, true] {
+            if reverse {
+                snapshot.reverse();
+            }
+            let session = discover(
+                &snapshot,
+                DETACHED_CHAT,
+                AgentKind::Antigravity,
+                active_pid
+                    .map(|pid| HashMap::from([(DETACHED_CHAT.into(), pid)]))
+                    .unwrap_or_default(),
+                HashMap::new(),
+            );
+            assert!(!session.working);
+            assert_eq!(session.subworkers.len(), 1, "{:?}", session.subworkers);
+            assert_eq!(session.subworkers[0].pid, 30);
+            assert_eq!(session.subworkers[0].runtime.as_deref(), Some("pi"));
+        }
+    }
+}
+
+#[test]
+fn hosted_antigravity_environ_process_owns_workers_with_an_active_sibling() {
+    let snapshot = vec![
+        process(10, 1, "agy --conversation native-id", "/repo"),
+        systemd_detached(20, "agy --print=", "/repo", DETACHED_CHAT),
+        process(21, 20, "plan-pick --run", "/repo/worker"),
+    ];
+    let session = discover(
+        &snapshot,
+        DETACHED_CHAT,
+        AgentKind::Antigravity,
+        HashMap::from([(DETACHED_CHAT.into(), 10)]),
+        HashMap::new(),
+    );
+    assert_eq!(session.subworkers.len(), 1, "{:?}", session.subworkers);
+    assert_eq!(session.subworkers[0].pid, 21);
+}
+
+#[test]
+fn active_owner_environ_is_not_a_detached_worker() {
+    for (command, agent) in [
+        ("codex exec", AgentKind::Codex),
+        ("claude -p chat", AgentKind::Claude),
+        ("pi -p chat", AgentKind::Pi),
+    ] {
+        let mut snapshot = vec![
+            systemd_detached(10, command, "/repo", DETACHED_CHAT),
+            systemd_detached(20, "plan-pick --run", "/repo/worker", DETACHED_CHAT),
+            systemd_detached(21, "pi -p work", "/repo/worker", DETACHED_CHAT),
+        ];
+        snapshot[2].ppid = 20;
+        let session = discover(
+            &snapshot,
+            DETACHED_CHAT,
+            agent,
+            HashMap::from([(DETACHED_CHAT.into(), 10)]),
+            HashMap::new(),
+        );
+        assert_eq!(
+            session.subworkers.len(),
+            1,
+            "{command}: {:?}",
+            session.subworkers
+        );
+        assert_eq!(session.subworkers[0].pid, 20);
+    }
+}
+
+#[test]
+fn active_primary_wrapper_and_descendants_are_not_detached_workers() {
+    let mut snapshot = vec![
+        systemd_detached(
+            10,
+            "node /opt/@openai/codex/bin/codex.js exec",
+            "/repo",
+            DETACHED_CHAT,
+        ),
+        systemd_detached(11, "/opt/codex exec", "/repo", DETACHED_CHAT),
+    ];
+    snapshot[1].ppid = 10;
+    let active = HashMap::from([(DETACHED_CHAT.into(), 10)]);
+    assert!(
+        discover(
+            &snapshot,
+            DETACHED_CHAT,
+            AgentKind::Codex,
+            active.clone(),
+            HashMap::new(),
+        )
+        .subworkers
+        .is_empty()
+    );
+    let mut launcher = systemd_detached(20, "plan-pick --run", "/repo/worker", DETACHED_CHAT);
+    launcher.ppid = 11;
+    snapshot.push(launcher);
+    let mut pi = systemd_detached(21, "pi -p work", "/repo/worker", DETACHED_CHAT);
+    pi.ppid = 20;
+    snapshot.push(pi);
+    let session = discover(
+        &snapshot,
+        DETACHED_CHAT,
+        AgentKind::Codex,
+        active,
+        HashMap::new(),
+    );
+    assert_eq!(session.subworkers.len(), 1, "{:?}", session.subworkers);
+    assert_eq!(session.subworkers[0].pid, 20);
+    assert_eq!(session.subworkers[0].runtime.as_deref(), Some("pi"));
+}
+
+#[test]
 fn detached_systemd_run_plan_pick_chain_shows_as_one_worker() {
     let mut snapshot = vec![
         process(10, 1, "agy --conversation native-id", "/repo"),
@@ -742,6 +895,10 @@ fn standalone_detached_agent_processes_show_as_workers() {
         "claude -p do the work",
         "pi -p do the work",
         "codex exec do the work",
+        "hax -p do the work",
+        "agy -p do the work",
+        "plan-pick --run",
+        "token-ladder",
     ] {
         let mut snapshot = vec![
             process(10, 1, "agy --conversation native-id", "/repo"),

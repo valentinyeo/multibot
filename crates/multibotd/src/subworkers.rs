@@ -442,8 +442,8 @@ pub(crate) fn populate_from_snapshot(
         pids.sort_unstable();
         pids.dedup();
 
-        // A process that only inherited the session id is a worker of this chat. It is the
-        // chat's own CLI only when nothing else owns the chat and the runtimes agree.
+        // New hosted Antigravity chats have no conversation id in argv yet.
+        // Other inherited runtimes are owners only when nothing explicitly owns the chat.
         let has_explicit_owner = !pids.is_empty();
         let mut detached = Vec::new();
         for p in env_procs
@@ -452,6 +452,14 @@ pub(crate) fn populate_from_snapshot(
         {
             let argv = args(&p.cmdline);
             let exe = executable(&argv);
+            if session.agent == AgentKind::Antigravity
+                && exe == "agy"
+                && (flag(&argv, "--input-format") == Some("stream-json")
+                    || argv.iter().any(|arg| arg.starts_with("--print=")))
+            {
+                pids.push(p.pid);
+                continue;
+            }
             if launcher(exe, &argv) {
                 detached.push(p.pid);
                 continue;
@@ -470,7 +478,17 @@ pub(crate) fn populate_from_snapshot(
         detached.sort_unstable();
         detached.dedup();
 
-        let owner_pids: HashSet<u32> = pids.iter().copied().collect();
+        // Include owners and all descendants, including primary CLI wrappers.
+        let mut owner_descendants: HashSet<u32> = pids.iter().copied().collect();
+        let mut stack = pids.clone();
+        while let Some(pid) = stack.pop() {
+            for child in tree.children.get(&pid).into_iter().flatten() {
+                if owner_descendants.insert(*child) {
+                    stack.push(*child);
+                }
+            }
+        }
+        detached.retain(|pid| !owner_descendants.contains(pid));
         let candidates: HashSet<u32> = detached.iter().copied().collect();
         let mut workers = HashMap::new();
         for pid in &pids {
@@ -480,7 +498,7 @@ pub(crate) fn populate_from_snapshot(
         }
         for pid in detached {
             // Counting a nested root again would double-count the chain it belongs to.
-            if tree.has_ancestor_in(pid, &owner_pids) || tree.has_ancestor_in(pid, &candidates) {
+            if tree.has_ancestor_in(pid, &candidates) {
                 continue;
             }
             for info in tree.workers_from_detached_root(pid) {
