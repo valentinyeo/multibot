@@ -37,6 +37,14 @@ fn inbox_clamped_rows_clamped_hl_and_wrapped_tab() {
     st.handle_key("j", None, none, 1000, &splits, &keys);
     st.handle_key("j", None, none, 1000, &splits, &keys);
     assert_eq!(st.selected_row, 2);
+    let alt = Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    st.handle_key("k", None, alt, 1000, &splits, &keys);
+    assert_eq!(st.selected_row, 1);
+    st.handle_key("j", None, alt, 1000, &splits, &keys);
+    assert_eq!(st.selected_row, 2);
 
     // h/l clamp splits
     st.active_split = InboxSplit::Frequent;

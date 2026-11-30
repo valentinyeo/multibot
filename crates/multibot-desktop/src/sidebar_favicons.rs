@@ -34,6 +34,35 @@ impl MultibotView {
         )
     }
 
+    pub(crate) fn render_session_favicon(
+        &self,
+        session_key: &str,
+        agent: AgentKind,
+        prefix: &str,
+    ) -> impl IntoElement {
+        div()
+            .id(format!("{prefix}-icon-{session_key}"))
+            .test_support()
+            .flex_shrink_0()
+            .w(px(16.0))
+            .h(px(16.0))
+            .child(
+                self.render_session_favicon_image(session_key, prefix, 16.0)
+                    .unwrap_or_else(|| {
+                        lucide_icon(
+                            if agent == AgentKind::Shell {
+                                icons::TERMINAL
+                            } else {
+                                icons::FOLDER
+                            },
+                            16.0,
+                        )
+                        .text_color(theme::text_muted())
+                        .into_any_element()
+                    }),
+            )
+    }
+
     fn favicon_directory(&self, cx: &Context<Self>) -> anyhow::Result<PathBuf> {
         if self.is_disk_persistence_enabled(cx) {
             Ok(multibot_core::MultibotSettings::favicons_dir())

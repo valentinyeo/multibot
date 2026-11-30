@@ -32,30 +32,6 @@ pub(super) fn render_jump_badge(
 }
 
 impl MultibotView {
-    fn render_session_favicon(&self, row: &SidebarRow, prefix: &str) -> impl IntoElement {
-        div()
-            .id(format!("{prefix}-icon-{}", row.session_key))
-            .test_support()
-            .flex_shrink_0()
-            .w(px(16.0))
-            .h(px(16.0))
-            .child(
-                self.render_session_favicon_image(&row.session_key, prefix, 16.0)
-                    .unwrap_or_else(|| {
-                        lucide_icon(
-                            if row.agent == AgentKind::Shell {
-                                icons::TERMINAL
-                            } else {
-                                icons::FOLDER
-                            },
-                            16.0,
-                        )
-                        .text_color(theme::text_muted())
-                        .into_any_element()
-                    }),
-            )
-    }
-
     pub(super) fn render_dev_stats_indicator(
         &self,
         rail: bool,
@@ -268,7 +244,7 @@ impl MultibotView {
                     .h_full()
                     .items_center()
                     .gap_2p5()
-                    .child(self.render_session_favicon(row, "sidebar"))
+                    .child(self.render_session_favicon(&row.session_key, row.agent, "sidebar"))
                     .child(v_flex().flex_1().min_w_0().child(
                         if let Some(draft_text) = rename_draft {
                             div()
@@ -719,7 +695,7 @@ impl MultibotView {
                                 .build(window, cx)
                         }
                     })
-                    .child(self.render_session_favicon(row, "rail"))
+                    .child(self.render_session_favicon(&row.session_key, row.agent, "rail"))
                     .when_some(badge, |el, digit| {
                         el.child(div().absolute().top_0().right_0().child(render_jump_badge(
                             SharedString::from(format!("rail-session-{idx}-jump-badge")),

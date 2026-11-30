@@ -4,7 +4,7 @@ use super::*;
 /// triple, so leading-edge and timestamp-column assertions run against the real
 /// rendered layout instead of a hand-built approximation of it. `prepare` marks
 /// favorites and unread state before the first frame.
-fn render_inbox_rows(
+pub(super) fn render_inbox_rows(
     cx: &mut TestAppContext,
     sessions: &[(&str, &str, i64)],
     prepare: impl FnOnce(&mut MultibotView),
@@ -84,12 +84,12 @@ fn inbox_split_chip_and_card_show_one_leading_edge(cx: &mut TestAppContext) {
     });
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let icon_lead = inbox_element_left(window, "inbox-row-agent-0");
+        let status_lead = inbox_element_left(window, "inbox-row-unread-0");
         // `Frequent` opens the split row and carries no leading star icon.
         assert_eq!(
             inbox_text_lead(window, "Frequent  1"),
-            icon_lead,
-            "the Frequent chip label must start on the session card leading line"
+            status_lead,
+            "the Frequent chip label must start on the session row leading line"
         );
     })
     .unwrap();
@@ -244,4 +244,199 @@ fn inbox_renders_clean_preview_and_falls_back_when_empty(cx: &mut TestAppContext
         }
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn inbox_rows_are_38px_with_inline_previews_and_16px_favicons(cx: &mut TestAppContext) {
+    let (handle, view) = render_inbox_rows(
+        cx,
+        &[
+            (
+                "compact",
+                "A long session title that must never wrap onto another line",
+                0,
+            ),
+            ("second", "Second session", 1_000),
+        ],
+        |v| {
+            v.sidebar_state.mode = multibot_core::SidebarMode::Hidden;
+            for session in &mut v.connection.sessions {
+                session.last_assistant_preview =
+                    Some("A long preview\nwith more text than fits on a narrow window".into());
+            }
+            let session = v.connection.sessions[0].clone();
+            let key = v.session_key_for(&session);
+            v.sidebar_state
+                .workspace_store
+                .toggle_session_unread(&key, &session);
+        },
+    );
+    for width in [420.0, 720.0, 1280.0] {
+        cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(700.0)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let keys: Vec<_> = view
+                .read(cx)
+                .compute_inbox_rows(now_unix_ms())
+                .into_iter()
+                .map(|row| row.session_key)
+                .collect();
+            for (idx, key) in keys.iter().enumerate() {
+                let row = window.find(format!("inbox-row-{idx}")).bounds();
+                let icon = window.find(format!("inbox-icon-{key}")).bounds();
+                let title = window.find(format!("inbox-row-title-{idx}")).bounds();
+                let preview = window.find(format!("inbox-row-preview-{idx}")).bounds();
+                let age = window.find(format!("inbox-row-age-{idx}")).bounds();
+                assert_eq!(row.size.height, px(38.0));
+                assert_eq!(icon.size, gpui_kit::size(px(16.0), px(16.0)));
+                assert_eq!(icon.center().y, row.center().y);
+                assert_eq!(title.center().y, row.center().y);
+                assert_eq!(preview.center().y, row.center().y);
+                assert!(preview.size.width > px(0.0));
+                assert!(icon.right() <= title.left());
+                assert!(title.right() <= preview.left());
+                assert!(preview.right() <= age.left());
+                assert!(age.right() <= row.right());
+                assert!(window.try_find(format!("inbox-row-agent-{idx}")).is_none());
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn inbox_single_line_splits_reserve_scope_clearance_at_narrow_widths(cx: &mut TestAppContext) {
+    let (handle, _view) = render_inbox_rows(
+        cx,
+        &[
+            ("scope-a", "A", 0),
+            ("scope-b", "B", 0),
+            ("scope-c", "C", 0),
+        ],
+        |v| {
+            v.sidebar_state.mode = multibot_core::SidebarMode::Hidden;
+            for (idx, session) in v.connection.sessions.iter().enumerate() {
+                let key = v.session_key_for(session);
+                let store = &mut v.sidebar_state.workspace_store;
+                let workspace = store
+                    .create_workspace(&format!("Long workspace name {idx}"), None)
+                    .unwrap();
+                store.assign_session_workspace(&key, &workspace.id);
+                store.toggle_favorite(&key);
+                store.record_session_input(&key, now_unix_ms());
+            }
+        },
+    );
+    for width in [360.0, 520.0, 720.0] {
+        cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(700.0)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let toolbar = window.find("inbox-toolbar").bounds();
+            let viewport = window.find("inbox-splits-scroll").bounds();
+            let splits = window.find("inbox-splits").bounds();
+            let scope = window.find("inbox-lifecycle-pill").bounds();
+            assert_eq!(toolbar.size.height, px(32.0));
+            assert_eq!(splits.size.height, px(32.0));
+            assert!(viewport.size.width > px(0.0));
+            assert!(viewport.right() + px(12.0) <= scope.left());
+            assert_eq!(scope.right(), toolbar.right());
+            assert_eq!(scope.top(), toolbar.top());
+            for id in [
+                "inbox-split-frequent",
+                "inbox-tab-all",
+                "inbox-split-favorites",
+                "inbox-split-ws-0",
+                "inbox-split-ws-1",
+                "inbox-split-ws-2",
+            ] {
+                let pill = window.find(id).bounds();
+                assert_eq!(pill.center().y, splits.center().y, "{id} must not wrap");
+                assert!(pill.size.height <= px(32.0));
+            }
+            window.click("inbox-lifecycle-pill", cx);
+            window.render_frame(cx);
+            let menu = window.find("inbox-lifecycle-menu");
+            assert!(menu.visible());
+            assert!(menu.bounds().top() >= scope.bottom());
+            assert_eq!(menu.bounds().right(), scope.right());
+            window.click("inbox-lifecycle-pill", cx);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn inbox_uses_shared_favicon_overrides_repo_icon_and_missing_file_fallback(
+    cx: &mut TestAppContext,
+) {
+    let dir = std::env::temp_dir().join(format!("multibot-inbox-favicons-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("red.png");
+    std::fs::write(&source, include_bytes!("../test_fixtures/favicon-red.png")).unwrap();
+    let (handle, view) = render_inbox_rows(cx, &[("favicon", "Favicon session", 0)], |_| {});
+    cx.update_window(handle, |_, window, cx| {
+        let (key, workspace) = view.update(cx, |v, _| {
+            let key = v.session_key_for(&v.connection.sessions[0]);
+            let workspace = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Icons", None)
+                .unwrap()
+                .id;
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace(&key, &workspace);
+            v.sidebar_state.favicon_dir_override = Some(dir.join("cache"));
+            (key, workspace)
+        });
+        let image_id = format!("inbox-favicon-{key}");
+        let icon_id = format!("inbox-icon-{key}");
+        window.render_frame(cx);
+        assert!(window.try_find(image_id.clone()).is_none());
+        assert_eq!(
+            window.find(icon_id.clone()).bounds().size,
+            gpui_kit::size(px(16.0), px(16.0))
+        );
+        view.update(cx, |v, cx| {
+            v.apply_workspace_favicon_file(&workspace, &source, cx)
+                .unwrap()
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(image_id.clone()).bounds().size,
+            gpui_kit::size(px(16.0), px(16.0))
+        );
+        view.update(cx, |v, cx| {
+            v.apply_session_favicon_file(&key, &source, cx).unwrap();
+            v.clear_workspace_favicon(&workspace, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.find(image_id.clone()).visible());
+        view.update(cx, |v, cx| v.clear_session_favicon(&key, cx));
+        window.render_frame(cx);
+        assert!(window.try_find(image_id.clone()).is_none());
+        view.update(cx, |v, cx| {
+            let hash = "a".repeat(64);
+            let name = multibot_core::favicons::repo_favicon_filename(&hash).unwrap();
+            v.connection.sessions[0].repo_favicon_hash = Some(hash);
+            v.sidebar_state.favicon_paths.insert(name, source.clone());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find(image_id.clone()).visible());
+        view.update(cx, |v, cx| {
+            v.sidebar_state
+                .workspace_store
+                .set_session_favicon(&key, Some("missing.png".into()));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find(image_id).is_none(),
+            "a missing explicit override must not use the repo icon"
+        );
+        assert!(window.find(icon_id).visible());
+    })
+    .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

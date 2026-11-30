@@ -19,15 +19,13 @@ use multibot_core::workspaces::{
 
 const DOUBLE_G_WINDOW_MS: i64 = 600;
 
-/// Padding that puts a bordered Inbox surface (a split chip or a session card) on
-/// the shared leading line. Each draws a `1px` hairline inside its own box, so the
-/// padding is one pixel short of the line and the border closes the gap.
 const INBOX_LEAD_PADDING: f32 = 20.0;
-
-/// Fixed width of the row timestamp column. Every Inbox card right-aligns its
-/// age (`now`, `2m`, `3m`, `9m`) inside this column and places its favorite star
-/// and status dots to its left, so timestamps never shift when a dot appears.
+const INBOX_ROW_HEIGHT: f32 = 38.0;
 const INBOX_TIMESTAMP_COLUMN: f32 = 40.0;
+
+// Keep the floating scope control outside the horizontally scrolling splits.
+const INBOX_SCOPE_WIDTH: f32 = 160.0;
+const INBOX_SCOPE_CLEARANCE: f32 = INBOX_SCOPE_WIDTH + 12.0;
 
 pub(crate) use multibot_core::inbox::{clean_inbox_preview, format_relative_age};
 

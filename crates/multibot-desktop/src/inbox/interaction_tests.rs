@@ -819,3 +819,134 @@ fn inbox_split_bar_hides_zero_count_splits_and_tab_skips_them(cx: &mut TestAppCo
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn compact_inbox_workspace_pill_reveals_on_row_hover_without_layout_shift(cx: &mut TestAppContext) {
+    let (handle, view) =
+        super::layout::render_inbox_rows(cx, &[("hover", "Hover session", 0)], |_| {});
+    cx.update_window(handle, |_, window, cx| {
+        window.hover("inbox-lifecycle-pill", cx);
+        window.render_frame(cx);
+        let badge = window.find("inbox-row-workspace-0");
+        assert!(!badge.visible());
+        let preview = window.find("inbox-row-preview-0").bounds();
+        let age = window.find("inbox-row-age-0").bounds();
+        window.hover("inbox-row-0", cx);
+        window.render_frame(cx);
+        assert!(window.find("inbox-row-workspace-0").visible());
+        assert_eq!(window.find("inbox-row-preview-0").bounds(), preview);
+        assert_eq!(window.find("inbox-row-age-0").bounds(), age);
+        assert_eq!(view.read(cx).main_surface, MainSurface::Inbox);
+        window.hover("inbox-lifecycle-pill", cx);
+        window.render_frame(cx);
+        assert!(!window.find("inbox-row-workspace-0").visible());
+        window.hover("inbox-row-0", cx);
+        window.click("inbox-row-workspace-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).main_surface, MainSurface::Chat);
+        assert_eq!(
+            view.read(cx)
+                .selection
+                .selected_session
+                .as_ref()
+                .unwrap()
+                .id,
+            "hover"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn compact_inbox_keeps_triage_keys_and_top_right_scope_interactions(cx: &mut TestAppContext) {
+    let (handle, view) =
+        super::layout::render_inbox_rows(cx, &[("triage", "Triage session", 0)], |_| {});
+    cx.simulate_window_resize(handle, gpui_kit::size(px(720.0), px(700.0)));
+    cx.update_window(handle, |_, window, cx| {
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        let key = view.read(cx).compute_inbox_rows(now_unix_ms())[0]
+            .session_key
+            .clone();
+        window.press("u", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).compute_inbox_rows(now_unix_ms())[0].unread);
+        assert_eq!(window.find("inbox-row-0").bounds().size.height, px(38.0));
+        window.press("e", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("inbox-row-0").is_none());
+        assert!(
+            view.read(cx)
+                .sidebar_state
+                .workspace_store
+                .waiting_sessions
+                .contains_key(&key)
+        );
+        window.click("inbox-lifecycle-pill", cx);
+        window.render_frame(cx);
+        window.click("inbox-view-done", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).inbox_state.lifecycle, SessionLifecycle::Done);
+        assert!(!view.read(cx).inbox_state.lifecycle_menu_open);
+        assert_eq!(window.find("inbox-row-0").bounds().size.height, px(38.0));
+        window.press("e", cx);
+        window.render_frame(cx);
+        assert!(
+            !view
+                .read(cx)
+                .sidebar_state
+                .workspace_store
+                .waiting_sessions
+                .contains_key(&key)
+        );
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        window.press("e", cx);
+        window.press("z", cx);
+        window.render_frame(cx);
+        assert!(window.find("inbox-row-0").visible());
+        assert_eq!(view.read(cx).main_surface, MainSurface::Inbox);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .selection
+                .selected_session
+                .as_ref()
+                .unwrap()
+                .id,
+            "triage"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn compact_inbox_dismiss_reminder_does_not_open_the_row(cx: &mut TestAppContext) {
+    let (handle, view) =
+        super::layout::render_inbox_rows(cx, &[("dismiss", "Due session", 0)], |v| {
+            let key = v.session_key_for(&v.connection.sessions[0]);
+            v.sidebar_state.workspace_store.set_reminder(
+                &key,
+                Some(now_unix_ms() - 1_000),
+                Some("Check\nthe **build**"),
+            );
+        });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("dismiss-reminder-0").visible());
+        assert_eq!(window.find("inbox-row-0").bounds().size.height, px(38.0));
+        let preview_id = gpui_kit::ElementId::from("inbox-row-preview-0");
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Check the build" && text.path().contains(&preview_id))
+        );
+        window.click("dismiss-reminder-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("dismiss-reminder-0").is_none());
+        assert_eq!(view.read(cx).main_surface, MainSurface::Inbox);
+        assert!(view.read(cx).selection.selected_session.is_none());
+    })
+    .unwrap();
+}
