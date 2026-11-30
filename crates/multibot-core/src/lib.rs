@@ -8,6 +8,7 @@ pub mod daemon_deploy;
 pub mod footprint;
 pub mod outbox;
 pub mod settings;
+pub mod sync_store;
 pub mod voice;
 pub mod workspaces;
 pub mod zigshel_import;

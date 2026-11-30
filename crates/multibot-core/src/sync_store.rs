@@ -1,0 +1,387 @@
+//! Per-entity sidebar snapshots, separate from local settings and workspace persistence.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::favicons::{list_favicon_hashes, valid_favicon_basename};
+use crate::settings::SshHostConfig;
+use crate::workspaces::{InboxSplitSettings, SessionGroup, SessionMeta, Workspace, WorkspaceStore};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncEntity<T> {
+    pub id: String,
+    pub updated_at_ms: i64,
+    pub deleted_at_ms: Option<i64>,
+    pub value: Option<T>,
+}
+
+impl<T> SyncEntity<T> {
+    pub fn effective_timestamp_ms(&self) -> i64 {
+        self.updated_at_ms.max(self.deleted_at_ms.unwrap_or(0))
+    }
+}
+
+/// Connection metadata only. Authentication remains on each device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncedHost {
+    pub label: String,
+    pub hostname: String,
+    pub user: String,
+    pub port: u16,
+    pub auto_deploy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncedSidebarState {
+    pub schema_version: u32,
+    pub hosts: BTreeMap<String, SyncEntity<SyncedHost>>,
+    pub workspaces: BTreeMap<String, SyncEntity<Workspace>>,
+    pub groups: BTreeMap<String, SyncEntity<SessionGroup>>,
+    pub session_meta: BTreeMap<String, SyncEntity<SessionMeta>>,
+    pub favorites: BTreeMap<String, SyncEntity<bool>>,
+    pub inbox_splits: Option<SyncEntity<InboxSplitSettings>>,
+    pub favicon_hashes: BTreeMap<String, String>,
+}
+
+impl Default for SyncedSidebarState {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            hosts: BTreeMap::new(),
+            workspaces: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            session_meta: BTreeMap::new(),
+            favorites: BTreeMap::new(),
+            inbox_splits: None,
+            favicon_hashes: BTreeMap::new(),
+        }
+    }
+}
+
+fn merge_entity<T: Clone + Serialize>(
+    local: &SyncEntity<T>,
+    remote: &SyncEntity<T>,
+) -> SyncEntity<T> {
+    let local_order = (
+        local.effective_timestamp_ms(),
+        local.deleted_at_ms.is_some(),
+    );
+    let remote_order = (
+        remote.effective_timestamp_ms(),
+        remote.deleted_at_ms.is_some(),
+    );
+    let remote_wins = match remote_order.cmp(&local_order) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        // These payloads contain only JSON-safe scalars, vectors, and structs.
+        // A canonical value tie-break makes equal-clock merges converge in either direction.
+        std::cmp::Ordering::Equal => {
+            serde_json::to_vec(remote).expect("serializable sidebar entity")
+                > serde_json::to_vec(local).expect("serializable sidebar entity")
+        }
+    };
+    if remote_wins { remote } else { local }.clone()
+}
+
+fn merge_entities<T: Clone + Serialize>(
+    local: &BTreeMap<String, SyncEntity<T>>,
+    remote: &BTreeMap<String, SyncEntity<T>>,
+) -> BTreeMap<String, SyncEntity<T>> {
+    let mut merged = local.clone();
+    for (id, remote_entity) in remote {
+        let entity = match local.get(id) {
+            Some(local_entity) => merge_entity(local_entity, remote_entity),
+            None => remote_entity.clone(),
+        };
+        merged.insert(id.clone(), entity);
+    }
+    merged
+}
+
+/// Merge each item independently. Equal-clock deletes win; other ties use canonical JSON order.
+/// Favicon names are immutable content addresses; conflicting manifests use lexical hash order.
+pub fn merge_sidebar_state(
+    local: &SyncedSidebarState,
+    remote: &SyncedSidebarState,
+) -> SyncedSidebarState {
+    let mut favicon_hashes = local.favicon_hashes.clone();
+    for (name, hash) in &remote.favicon_hashes {
+        let winner = favicon_hashes.entry(name.clone()).or_insert(hash.clone());
+        if hash.as_str() > winner.as_str() {
+            *winner = hash.clone();
+        }
+    }
+    SyncedSidebarState {
+        schema_version: local.schema_version.max(remote.schema_version),
+        hosts: merge_entities(&local.hosts, &remote.hosts),
+        workspaces: merge_entities(&local.workspaces, &remote.workspaces),
+        groups: merge_entities(&local.groups, &remote.groups),
+        session_meta: merge_entities(&local.session_meta, &remote.session_meta),
+        favorites: merge_entities(&local.favorites, &remote.favorites),
+        inbox_splits: match (&local.inbox_splits, &remote.inbox_splits) {
+            (Some(local), Some(remote)) => Some(merge_entity(local, remote)),
+            (local, remote) => local.as_ref().or(remote.as_ref()).cloned(),
+        },
+        favicon_hashes,
+    }
+}
+
+fn export_entities<T: Clone + PartialEq>(
+    values: BTreeMap<String, T>,
+    previous: &BTreeMap<String, SyncEntity<T>>,
+    now_ms: i64,
+) -> BTreeMap<String, SyncEntity<T>> {
+    let mut entities = previous.clone();
+    for (id, old) in &mut entities {
+        if !values.contains_key(id) && old.deleted_at_ms.is_none() {
+            old.deleted_at_ms = Some(now_ms.max(old.effective_timestamp_ms().saturating_add(1)));
+            old.value = None;
+        }
+    }
+    for (id, value) in values {
+        let old = previous.get(&id);
+        if old.is_some_and(|old| old.deleted_at_ms.is_none() && old.value.as_ref() == Some(&value))
+        {
+            continue;
+        }
+        let updated_at_ms = old.map_or(now_ms, |old| {
+            now_ms.max(old.effective_timestamp_ms().saturating_add(1))
+        });
+        entities.insert(
+            id.clone(),
+            SyncEntity {
+                id,
+                updated_at_ms,
+                deleted_at_ms: None,
+                value: Some(value),
+            },
+        );
+    }
+    entities
+}
+
+/// Export changes against the last snapshot applied on THIS device (empty for first export).
+/// Keep that baseline, including tombstones, separately from workspaces.json/settings.json.
+/// Unchanged items keep their clocks; missing previously-live items become tombstones.
+/// Icon bytes are transferred separately, verified against the returned SHA-256 manifest.
+pub fn export_sidebar_state(
+    store: &WorkspaceStore,
+    hosts: &[SshHostConfig],
+    favicons_dir: &Path,
+    previous: &SyncedSidebarState,
+    now_ms: i64,
+) -> SyncedSidebarState {
+    let hosts = hosts
+        .iter()
+        .map(|host| {
+            // SshHostConfig has no deploy preference yet; preserve the synced preference.
+            let auto_deploy = previous
+                .hosts
+                .get(&host.name)
+                .and_then(|entity| entity.value.as_ref())
+                .is_none_or(|host| host.auto_deploy);
+            (
+                host.name.clone(),
+                SyncedHost {
+                    label: host.name.clone(),
+                    hostname: host.hostname.clone(),
+                    user: host.user.clone(),
+                    port: host.port,
+                    auto_deploy,
+                },
+            )
+        })
+        .collect();
+    let inbox = export_entities(
+        BTreeMap::from([("inbox_splits".to_string(), store.inbox_settings.clone())]),
+        &previous
+            .inbox_splits
+            .iter()
+            .map(|entity| (entity.id.clone(), entity.clone()))
+            .collect(),
+        now_ms,
+    );
+    SyncedSidebarState {
+        schema_version: 1,
+        hosts: export_entities(hosts, &previous.hosts, now_ms),
+        workspaces: export_entities(
+            store
+                .workspaces
+                .iter()
+                .map(|w| (w.id.clone(), w.clone()))
+                .collect(),
+            &previous.workspaces,
+            now_ms,
+        ),
+        groups: export_entities(
+            store
+                .groups
+                .iter()
+                .map(|g| (g.id.clone(), g.clone()))
+                .collect(),
+            &previous.groups,
+            now_ms,
+        ),
+        session_meta: export_entities(
+            store
+                .session_meta
+                .iter()
+                .map(|(id, m)| (id.clone(), m.clone()))
+                .collect(),
+            &previous.session_meta,
+            now_ms,
+        ),
+        favorites: export_entities(
+            store
+                .favorites
+                .iter()
+                .map(|id| (id.clone(), true))
+                .collect(),
+            &previous.favorites,
+            now_ms,
+        ),
+        inbox_splits: inbox.get("inbox_splits").cloned(),
+        favicon_hashes: list_favicon_hashes(favicons_dir),
+    }
+}
+
+fn validate_entities<T>(entities: &BTreeMap<String, SyncEntity<T>>) -> Result<()> {
+    for (id, entity) in entities {
+        ensure!(id == &entity.id, "sync entity ID does not match map key");
+        ensure!(
+            entity.deleted_at_ms.is_some() || entity.value.is_some(),
+            "live sync entity has no value"
+        );
+    }
+    Ok(())
+}
+
+/// Apply only synced fields in memory. Call the existing persistence APIs to save.
+/// Local-only history, titles, reactions, and SSH authentication are not synchronized.
+/// An absent key is not a deletion; only an explicit tombstone removes an item.
+pub fn apply_sidebar_state(
+    state: &SyncedSidebarState,
+    store: &mut WorkspaceStore,
+    hosts: &mut Vec<SshHostConfig>,
+) -> Result<()> {
+    ensure!(state.schema_version == 1, "unsupported sidebar sync schema");
+    validate_entities(&state.hosts)?;
+    validate_entities(&state.workspaces)?;
+    validate_entities(&state.groups)?;
+    validate_entities(&state.session_meta)?;
+    validate_entities(&state.favorites)?;
+    for (id, entity) in &state.hosts {
+        if let Some(value) = &entity.value {
+            ensure!(id == &value.label, "host label does not match sync ID");
+        }
+    }
+    for (id, entity) in &state.workspaces {
+        if let Some(value) = &entity.value {
+            ensure!(id == &value.id, "workspace ID does not match sync ID");
+        }
+    }
+    for (id, entity) in &state.groups {
+        if let Some(value) = &entity.value {
+            ensure!(id == &value.id, "group ID does not match sync ID");
+        }
+    }
+    if let Some(entity) = &state.inbox_splits {
+        ensure!(entity.id == "inbox_splits", "invalid inbox settings ID");
+        ensure!(
+            entity.deleted_at_ms.is_some() || entity.value.is_some(),
+            "live inbox settings have no value"
+        );
+    }
+    for (name, hash) in &state.favicon_hashes {
+        ensure!(
+            valid_favicon_basename(name)
+                && hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid favicon hash manifest"
+        );
+    }
+
+    for (id, entity) in &state.workspaces {
+        store.workspaces.retain(|workspace| &workspace.id != id);
+        if entity.deleted_at_ms.is_none() {
+            store.workspaces.extend(entity.value.clone());
+        }
+    }
+    store
+        .workspaces
+        .sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
+    for (id, entity) in &state.groups {
+        store.groups.retain(|group| &group.id != id);
+        if entity.deleted_at_ms.is_none() {
+            store.groups.extend(entity.value.clone());
+        }
+    }
+    store
+        .groups
+        .sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
+    for (id, entity) in &state.session_meta {
+        store.session_meta.remove(id);
+        if entity.deleted_at_ms.is_none() {
+            store
+                .session_meta
+                .extend(entity.value.clone().map(|value| (id.clone(), value)));
+        }
+    }
+    for (id, entity) in &state.favorites {
+        if entity.deleted_at_ms.is_none() && entity.value == Some(true) {
+            store.favorites.insert(id.clone());
+        } else {
+            store.favorites.remove(id);
+        }
+    }
+    if let Some(entity) = &state.inbox_splits {
+        store.inbox_settings = if entity.deleted_at_ms.is_some() {
+            InboxSplitSettings::default()
+        } else {
+            entity.value.clone().unwrap_or_default()
+        };
+    }
+    for (id, entity) in &state.hosts {
+        let old = hosts.iter().find(|host| &host.name == id);
+        let value = entity
+            .value
+            .as_ref()
+            .filter(|_| entity.deleted_at_ms.is_none());
+        let next = value.map(|value| SshHostConfig {
+            name: value.label.clone(),
+            hostname: value.hostname.clone(),
+            user: value.user.clone(),
+            port: value.port,
+            // Never send a device's key to a newly changed endpoint.
+            identity_file: old
+                .filter(|old| {
+                    old.hostname == value.hostname
+                        && old.user == value.user
+                        && old.port == value.port
+                })
+                .and_then(|old| old.identity_file.clone()),
+        });
+        if let Some(index) = hosts.iter().position(|host| &host.name == id) {
+            if let Some(next) = next {
+                hosts[index] = next;
+            } else {
+                hosts.remove(index);
+            }
+        } else if let Some(next) = next {
+            hosts.push(next);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "sync_store_tests.rs"]
+mod tests;

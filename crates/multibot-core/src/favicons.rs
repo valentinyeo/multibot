@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +39,33 @@ pub fn resolve_cached_favicon_path(dir: &Path, filename: &str) -> Option<PathBuf
     }
     let path = dir.join(filename);
     path.is_file().then_some(path)
+}
+
+pub fn favicon_sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Hash readable, bounded regular files only; never follow symlinks out of the icon cache.
+pub fn list_favicon_hashes(dir: &Path) -> BTreeMap<String, String> {
+    let mut hashes = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return hashes;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid_favicon_basename(&name) {
+            continue;
+        }
+        if let Ok(bytes) = read_source_bytes(&entry.path()) {
+            hashes.insert(name, favicon_sha256_hex(&bytes));
+        }
+    }
+    hashes
 }
 
 pub fn import_favicon_to_dir(source: &Path, dir: &Path) -> Result<String> {
