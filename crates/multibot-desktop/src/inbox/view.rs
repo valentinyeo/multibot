@@ -185,6 +185,7 @@ impl MultibotView {
                     .role(Role::Button)
                     .test_support()
                     .flex_shrink_0()
+                    .h(px(32.0))
                     .whitespace_nowrap()
                     .pl(px(INBOX_LEAD_PADDING))
                     .pr_3p5()
