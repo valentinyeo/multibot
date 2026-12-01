@@ -476,6 +476,7 @@ pub(super) fn spawn(
     job: Arc<Job>,
     parent: usize,
     control: Arc<Mutex<SpawnState>>,
+    day: bool,
 ) -> Result<EmbeddedShellHandle> {
     let command = std::iter::once(spec.program.as_str())
         .chain(spec.args.iter().map(String::as_str))
@@ -537,8 +538,14 @@ pub(super) fn spawn(
                     let mut palette = CONSOLE_SCREEN_BUFFER_INFOEX::default();
                     palette.cbSize = size_of_val(&palette) as u32;
                     if GetConsoleScreenBufferInfoEx(output, &mut palette) != 0 {
-                        palette.ColorTable[0] = 0x000D0D0D;
-                        palette.ColorTable[7] = 0x00F0E8E2;
+                        // COLORREF is 0x00BBGGRR: Alabaster Paper on Day, obsidian on Night.
+                        let (paper, ink) = if day {
+                            (0x00F3F6F7, 0x001B1818)
+                        } else {
+                            (0x000D0D0D, 0x00F0E8E2)
+                        };
+                        palette.ColorTable[0] = paper;
+                        palette.ColorTable[7] = ink;
                         palette.srWindow.Right += 1;
                         palette.srWindow.Bottom += 1;
                         SetConsoleScreenBufferInfoEx(output, &palette);

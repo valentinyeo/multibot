@@ -193,6 +193,37 @@ pub fn apply_theme_preference(
     look
 }
 
+/// Keeps the native Windows title bar in step with the live look. gpui sets it from the OS
+/// appearance only, so Day on a dark-mode OS would otherwise keep a dark title bar. On Night
+/// the wanted value equals what gpui already applied, so no DWM call is made.
+#[cfg(target_os = "windows")]
+pub fn sync_native_title_bar(window: &gpui_kit::Window, applied: &mut Option<bool>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    let dark = match active_look() {
+        ThemeLook::Day => false,
+        ThemeLook::Night => ThemeMode::from(window.appearance()).is_dark(),
+    };
+    if *applied == Some(dark) {
+        return;
+    }
+    let Ok(RawWindowHandle::Win32(handle)) =
+        HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
+    else {
+        return;
+    };
+    let value = i32::from(dark);
+    unsafe {
+        DwmSetWindowAttribute(
+            handle.hwnd.get() as _,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &value as *const i32 as *const _,
+            size_of_val(&value) as u32,
+        );
+    }
+    *applied = Some(dark);
+}
+
 #[cfg(test)]
 #[path = "theme_tests.rs"]
 mod tests;
