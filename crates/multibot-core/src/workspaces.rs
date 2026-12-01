@@ -1,6 +1,6 @@
 use crate::settings::MultibotSettings;
 use anyhow::{Context, Result};
-use multibot_proto::{AgentKind, SessionSummary};
+use multibot_proto::{AgentKind, EscalationSignal, SessionSummary, TurnOrigin};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -691,6 +691,15 @@ pub enum InboxSplit {
     Workspace(String),
 }
 
+pub fn session_needs_you(summary: &SessionSummary, unread: bool) -> bool {
+    summary.waiting_for_permission
+        || summary.escalation == Some(EscalationSignal::Notify)
+        || summary.needs_attention
+        || (unread
+            && summary.last_turn_origin == TurnOrigin::Human
+            && summary.escalation != Some(EscalationSignal::Silent))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxRow {
     pub due_reminder: bool,
@@ -705,6 +714,7 @@ pub struct InboxRow {
     pub workspace_id: String,
     pub workspace_name: String,
     pub workspace_position: usize,
+    pub needs_you: bool,
     pub unread: bool,
     pub working: bool,
     /// Live subworkers the agent started; the Inbox shows the bare count.
@@ -2906,6 +2916,9 @@ impl WorkspaceStore {
         if summary.waiting_for_permission {
             return true;
         }
+        if summary.escalation == Some(EscalationSignal::Silent) {
+            return false;
+        }
         if summary.agent == AgentKind::Shell {
             return self
                 .unread_boundaries
@@ -2913,6 +2926,8 @@ impl WorkspaceStore {
                 .and_then(|b| b.manual_unread)
                 .unwrap_or(false);
         }
+        let attention = summary.escalation == Some(EscalationSignal::Notify)
+            || (summary.last_turn_origin == TurnOrigin::Human && summary.needs_attention);
         if let Some(boundary) = self.unread_boundaries.get(session_key) {
             let has_new_id = summary.last_assistant_id.is_some()
                 && summary.last_assistant_id != boundary.last_read_assistant_id;
@@ -2923,7 +2938,7 @@ impl WorkspaceStore {
                     && summary.last_assistant_ms.is_none()
                     && !summary.working
                     && summary.updated_at_ms > boundary.last_read_ms);
-            let has_new = summary.needs_attention && (has_new_id || has_new_ms);
+            let has_new = attention && (has_new_id || has_new_ms);
             if has_new {
                 return true;
             }
@@ -2932,7 +2947,7 @@ impl WorkspaceStore {
             }
             false
         } else {
-            summary.needs_attention
+            attention
         }
     }
 
@@ -3131,13 +3146,14 @@ impl WorkspaceStore {
                     !summary.needs_attention,
                     summary.waiting_for_permission,
                 );
+                if summary.waiting_for_permission {
+                    self.move_to_inbox(session_key);
+                    return true;
+                }
             }
             return false;
         };
-        // A new approval prompt always needs the user, whatever the unread state was at
-        // Done. One already pending at Done time only re-arms once it clears.
-        let needs_approval = summary.waiting_for_permission && !entry.approval_at_archive;
-        let approval_cleared = entry.approval_at_archive && !summary.waiting_for_permission;
+        let needs_approval = summary.waiting_for_permission;
         let newer_assistant = summary.last_assistant_id.is_some()
             && summary.last_assistant_id != entry.last_assistant_id;
         let newer_reply = summary
@@ -3145,21 +3161,14 @@ impl WorkspaceStore {
             .is_some_and(|at| at > entry.last_activity_ms);
         let became_unread = (!entry.was_unread && self.is_session_unread(session_key, summary))
             || (entry.quiet_at_archive && summary.needs_attention);
-        if needs_approval || newer_reply || newer_assistant || became_unread {
+        let reply_can_wake = match summary.escalation {
+            Some(EscalationSignal::Silent) => false,
+            Some(EscalationSignal::Notify) => true,
+            None => summary.last_turn_origin == TurnOrigin::Human,
+        };
+        if needs_approval || (reply_can_wake && (newer_reply || newer_assistant || became_unread)) {
             self.move_to_inbox(session_key);
             return true;
-        }
-        if approval_cleared {
-            let entry = if hibernating {
-                self.session_meta
-                    .get_mut(session_key)
-                    .and_then(|m| m.hibernate_reply_boundary.as_mut())
-            } else {
-                self.waiting_sessions.get_mut(session_key)
-            };
-            if let Some(entry) = entry {
-                entry.approval_at_archive = false;
-            }
         }
         false
     }
@@ -3370,6 +3379,7 @@ impl WorkspaceStore {
                 workspace_id: eff_ws_id,
                 workspace_name: ws_name,
                 workspace_position: ws_pos,
+                needs_you: session_needs_you(input.summary, unread),
                 unread,
                 working: input.summary.working || !input.summary.subworkers.is_empty(),
                 subworker_count: input.summary.subworkers.len(),

@@ -22,16 +22,24 @@ impl AntigravityProvider {
             let byte_range = Some((line.start_offset, line.end_offset));
             let top_type = val.get("type").and_then(Value::as_str).unwrap_or("");
             let generic = top_type.eq_ignore_ascii_case("GENERIC");
-            if generic
-                || top_type.eq_ignore_ascii_case("SYSTEM_MESSAGE")
-                || top_type.eq_ignore_ascii_case("CHECKPOINT")
-                || (top_type.eq_ignore_ascii_case("USER_INPUT")
-                    && val
-                        .get("source")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s.to_ascii_uppercase().starts_with("SYSTEM")))
-            {
+            let content = val.get("content").and_then(Value::as_str).unwrap_or("");
+            let human_request = content.contains("<USER_REQUEST>");
+            let background_wake = !human_request
+                && (top_type.eq_ignore_ascii_case("SYSTEM_MESSAGE")
+                    || (top_type.eq_ignore_ascii_case("USER_INPUT")
+                        && (val
+                            .get("source")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.to_ascii_uppercase().starts_with("SYSTEM"))
+                            || (content.contains("<SYSTEM_MESSAGE>")
+                                && native_user_text(content).is_empty()))));
+            if generic || top_type.eq_ignore_ascii_case("CHECKPOINT") || background_wake {
                 let content = val.get("content").unwrap_or(&Value::Null);
+                if top_type.eq_ignore_ascii_case("SYSTEM_MESSAGE")
+                    || top_type.eq_ignore_ascii_case("USER_INPUT")
+                {
+                    parsed.last_background_trigger = Some(parsed.messages.len());
+                }
                 let detail = native_activity_detail(content);
                 let status = if generic
                     && (val.get("is_error").and_then(Value::as_bool) == Some(true)
@@ -534,8 +542,9 @@ impl AntigravityProvider {
             //    appends to this file itself, so the daemon only has to read it.
             if top_type.eq_ignore_ascii_case("USER_INPUT")
                 || top_type.eq_ignore_ascii_case("PLANNER_RESPONSE")
+                || (top_type.eq_ignore_ascii_case("SYSTEM_MESSAGE") && human_request)
             {
-                let is_user = top_type.eq_ignore_ascii_case("USER_INPUT");
+                let is_user = !top_type.eq_ignore_ascii_case("PLANNER_RESPONSE");
                 let raw_text = val
                     .get("content")
                     .and_then(Value::as_str)
