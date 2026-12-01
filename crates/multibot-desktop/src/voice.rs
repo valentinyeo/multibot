@@ -140,13 +140,13 @@ impl MultibotView {
                                                 .w(px(2.5))
                                                 .h(px(height))
                                                 .rounded(RADIUS_CHIP)
-                                                .bg(rgb(if level >= 0.35 {
-                                                    0xF5F5F5
+                                                .bg(if level >= 0.35 {
+                                                    theme::by_look(0xF5F5F5, 0x18181B)
                                                 } else if level > 0.01 {
-                                                    0xBDBDBD
+                                                    theme::by_look(0xBDBDBD, 0x52525B)
                                                 } else {
-                                                    0x8D8D8D
-                                                }))
+                                                    theme::by_look(0x8D8D8D, 0xA1A1AA)
+                                                })
                                         },
                                     )),
                             ),
