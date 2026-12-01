@@ -131,6 +131,8 @@ enum PreparedDispatch {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct QueuedPrompt {
+    #[serde(default)]
+    forcing: bool,
     message_id: String,
     agent: AgentKind,
     cwd: Option<String>,
@@ -305,6 +307,7 @@ impl ProcessManager {
             .get(session_id)
             .into_iter()
             .flatten()
+            .filter(|prompt| !prompt.forcing)
             .map(|prompt| QueuedPromptSummary {
                 message_id: prompt.message_id.clone(),
                 preview: multibot_proto::queued_prompt_preview(&prompt.text),
@@ -393,8 +396,13 @@ impl ProcessManager {
                 let _ = self.out_tx.send(ServerEvent::PromptStatus {
                     session_id: session_id.into(),
                     message_id: prompt.message_id.clone(),
-                    status: "queued".into(),
-                    detail: detail.into(),
+                    status: if prompt.forcing { "forcing" } else { "queued" }.into(),
+                    detail: if prompt.forcing {
+                        "interrupting active turn"
+                    } else {
+                        detail
+                    }
+                    .into(),
                     preview: Some(multibot_proto::queued_prompt_preview(&prompt.text)),
                 });
             }
@@ -414,6 +422,7 @@ impl ProcessManager {
                 .map(|queue| {
                     queue
                         .iter()
+                        .filter(|p| !p.forcing)
                         .map(|p| {
                             (
                                 p.message_id.clone(),
@@ -615,6 +624,7 @@ impl ProcessManager {
                     }
                     let message_id = format!("q-{}-{}", now_ms(), self.next_seq());
                     let prompt = QueuedPrompt {
+                        forcing: false,
                         message_id: message_id.clone(),
                         agent,
                         cwd: cwd.map(String::from),
@@ -1116,6 +1126,7 @@ impl ProcessManager {
             session_id,
             message_id.clone(),
             Some(QueuedPrompt {
+                forcing: false,
                 message_id,
                 agent,
                 cwd,
@@ -1158,7 +1169,7 @@ impl ProcessManager {
                     None,
                 ));
             }
-            let prompt = if let Some(prompt) = new_prompt {
+            let mut prompt = if let Some(prompt) = new_prompt {
                 if let Err(err) = validate_options(prompt.agent, prompt.options.as_ref()) {
                     return self.emit_prompt_event(status("failed", format!("{err:#}"), None));
                 }
@@ -1191,6 +1202,7 @@ impl ProcessManager {
             let busy = guard.active.get(&session_id).is_some_and(ActiveSlot::busy)
                 || guard.dispatching.contains_key(&session_id);
             if busy {
+                prompt.forcing = true;
                 let preview = multibot_proto::queued_prompt_preview(&prompt.text);
                 let agent = prompt.agent;
                 guard
@@ -1201,7 +1213,7 @@ impl ProcessManager {
                 self.persist_queue(&guard, &session_id);
                 // Publish before interrupting: the reaper can dispatch and emit `sent` immediately.
                 let queued = self.emit_prompt_event(status(
-                    "queued",
+                    "forcing",
                     "interrupting active turn".into(),
                     Some(preview),
                 ));
@@ -1234,7 +1246,7 @@ impl ProcessManager {
         };
         if let Some((agent, queued, interrupt)) = queued {
             if let Some(turn) = interrupt {
-                self.interrupt_turn(session_id.clone(), agent, Some(turn))
+                self.interrupt_turn(session_id.clone(), agent, Some(turn), false)
                     .await;
             }
             // A cancelled launch or an already exited process may have no reaper left.
