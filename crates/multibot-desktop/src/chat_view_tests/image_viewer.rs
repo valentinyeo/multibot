@@ -1,0 +1,390 @@
+use super::*;
+use crate::chat_view::image_viewer::image_viewer_bounds;
+use gpui_kit::{App, Bounds, Entity, ScrollDelta, point};
+
+const BOUNDS: ImageViewBounds = ImageViewBounds {
+    fit: (800.0, 450.0),
+    max_frame: (1000.0, 600.0),
+};
+
+#[test]
+fn image_zoom_steps_clamp_between_fit_and_400_percent() {
+    let mut zoom = ImageZoom::default();
+    assert_eq!(zoom.percent_label(), "100%");
+    zoom.apply(ImageZoomCommand::Out, BOUNDS);
+    assert_eq!(zoom, ImageZoom::default());
+    zoom.apply(ImageZoomCommand::In, BOUNDS);
+    assert_eq!(zoom.scale, 1.25);
+    assert_eq!(zoom.percent_label(), "125%");
+    for _ in 0..20 {
+        zoom.apply(ImageZoomCommand::In, BOUNDS);
+    }
+    assert_eq!(zoom.scale, IMAGE_ZOOM_MAX);
+    assert_eq!(zoom.percent_label(), "400%");
+    assert_eq!(zoom.image_size(BOUNDS), (3200.0, 1800.0));
+    assert_eq!(zoom.frame_size(BOUNDS), (1000.0, 600.0));
+    assert_eq!(zoom.max_pan(BOUNDS), (1100.0, 600.0));
+
+    zoom.pan_to((5000.0, -5000.0), BOUNDS);
+    assert_eq!(zoom.pan, (1100.0, -600.0));
+    assert_eq!(zoom.image_offset(BOUNDS), (0.0, -1200.0));
+    // Zooming out keeps the same image point centered, then clamps to the smaller image.
+    zoom.apply(ImageZoomCommand::Out, BOUNDS);
+    assert_eq!(zoom.scale, 3.75);
+    assert_eq!(zoom.pan, (1000.0, -543.75));
+
+    zoom.apply(ImageZoomCommand::Fit, BOUNDS);
+    assert_eq!(zoom, ImageZoom::default());
+    assert_eq!(zoom.frame_size(BOUNDS), (800.0, 450.0));
+    assert_eq!(zoom.image_offset(BOUNDS), (0.0, 0.0));
+}
+
+#[test]
+fn image_zoom_wheel_is_smooth_and_buttons_snap_to_quarter_steps() {
+    let mut zoom = ImageZoom::default();
+    zoom.zoom_by_wheel(3.0, BOUNDS);
+    assert!((zoom.scale - IMAGE_ZOOM_WHEEL_BASE.powi(3)).abs() < 1e-4);
+    assert!(zoom.scale > 1.0 && zoom.scale < 1.25);
+    zoom.zoom_by_wheel(-3.0, BOUNDS);
+    assert_eq!(zoom, ImageZoom::default());
+    zoom.zoom_by_wheel(-10.0, BOUNDS);
+    assert_eq!(zoom, ImageZoom::default());
+    zoom.zoom_by_wheel(100.0, BOUNDS);
+    assert_eq!(zoom.scale, IMAGE_ZOOM_MAX);
+
+    zoom.set_scale(1.3, BOUNDS);
+    zoom.apply(ImageZoomCommand::In, BOUNDS);
+    assert_eq!(zoom.scale, 1.5);
+    zoom.set_scale(1.3, BOUNDS);
+    zoom.apply(ImageZoomCommand::Out, BOUNDS);
+    assert_eq!(zoom.scale, 1.25);
+    zoom.set_scale(1.2, BOUNDS);
+    zoom.apply(ImageZoomCommand::Out, BOUNDS);
+    assert_eq!(zoom, ImageZoom::default());
+}
+
+#[test]
+fn image_zoom_toggle_pan_and_keys() {
+    let mut zoom = ImageZoom::default();
+    zoom.pan_to((40.0, 40.0), BOUNDS);
+    assert_eq!(zoom.pan, (0.0, 0.0), "no pan at fit");
+    zoom.apply(ImageZoomCommand::Toggle, BOUNDS);
+    assert_eq!(zoom.scale, IMAGE_ZOOM_TOGGLE);
+    assert_eq!(zoom.percent_label(), "200%");
+    zoom.pan_to((-40.0, 20.0), BOUNDS);
+    assert_eq!(zoom.pan, (-40.0, 20.0));
+    zoom.apply(ImageZoomCommand::Toggle, BOUNDS);
+    assert_eq!(zoom, ImageZoom::default());
+    zoom.set_scale(1.5, BOUNDS);
+    zoom.apply(ImageZoomCommand::Toggle, BOUNDS);
+    assert_eq!(zoom, ImageZoom::default(), "any zoom toggles back to fit");
+
+    // A small image that still fits its frame at 400% never pans.
+    let small = ImageViewBounds {
+        fit: (200.0, 100.0),
+        max_frame: (1000.0, 600.0),
+    };
+    zoom.set_scale(IMAGE_ZOOM_MAX, small);
+    assert_eq!(zoom.frame_size(small), (800.0, 400.0));
+    zoom.pan_to((50.0, 50.0), small);
+    assert_eq!(zoom.pan, (0.0, 0.0));
+
+    for (key, command) in [
+        ("+", Some(ImageZoomCommand::In)),
+        ("=", Some(ImageZoomCommand::In)),
+        ("-", Some(ImageZoomCommand::Out)),
+        ("0", Some(ImageZoomCommand::Fit)),
+        ("_", None),
+        ("1", None),
+        ("escape", None),
+    ] {
+        assert_eq!(ImageZoomCommand::from_key(key), command, "{key}");
+    }
+}
+
+fn wide_png(tag: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("multibot-zoom-{tag}-{}.png", now_unix_ms()));
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(1920u32.to_be_bytes());
+    png.extend(1080u32.to_be_bytes());
+    std::fs::write(&path, png).unwrap();
+    path
+}
+
+fn show_image_message(view: &Entity<MultibotView>, path: &Path, cx: &mut App) {
+    view.update(cx, |v, cx| {
+        v.selection.selected_session = Some(SessionSummary {
+            id: "viewer".into(),
+            ..Default::default()
+        });
+        v.history.messages = vec![ChatMessage {
+            id: "image".into(),
+            role: MessageRole::Assistant,
+            blocks: vec![MessageBlock::Image {
+                url: None,
+                local_path: Some(path.to_string_lossy().into()),
+                alt: "Screenshot".into(),
+            }],
+            ..Default::default()
+        }];
+        cx.notify();
+    });
+}
+
+fn viewer_zoom(view: &Entity<MultibotView>, cx: &App) -> Option<ImageZoom> {
+    view.read(cx)
+        .chat_state
+        .image_viewer
+        .as_ref()
+        .map(|viewer| viewer.zoom)
+}
+
+fn open_zoomed_viewer(window: &mut Window, view: &Entity<MultibotView>, cx: &mut App) {
+    window.click("chat-image-0-block-0", cx);
+    window.render_frame(cx);
+    assert_eq!(viewer_zoom(view, cx), Some(ImageZoom::default()));
+    window.click("image-viewer-zoom-in", cx);
+    window.render_frame(cx);
+    assert_eq!(viewer_zoom(view, cx).unwrap().scale, 1.25);
+}
+
+fn assert_close(actual: Pixels, expected: f32, what: &str) {
+    assert!(
+        (f32::from(actual) - expected).abs() < 1.0,
+        "{what}: {actual:?} != {expected}"
+    );
+}
+
+fn assert_bounds_close(actual: Bounds<Pixels>, expected: Bounds<Pixels>) {
+    assert_close(actual.left(), f32::from(expected.left()), "left");
+    assert_close(actual.top(), f32::from(expected.top()), "top");
+    assert_close(actual.size.width, f32::from(expected.size.width), "width");
+    assert_close(actual.size.height, f32::from(expected.size.height), "height");
+}
+
+/// The zoomed image always covers its frame: no gap opens at any edge.
+fn assert_image_covers_frame(image: Bounds<Pixels>, frame: Bounds<Pixels>) {
+    assert!(f32::from(image.left() - frame.left()) <= 1.0);
+    assert!(f32::from(image.top() - frame.top()) <= 1.0);
+    assert!(f32::from(frame.right() - image.right()) <= 1.0);
+    assert!(f32::from(frame.bottom() - image.bottom()) <= 1.0);
+}
+
+#[gpui_kit::test]
+fn image_viewer_zooms_with_wheel_pills_double_click_and_keys(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let path = wide_png("controls");
+    cx.update_window(handle, |_, window, cx| {
+        show_image_message(&view, &path, cx);
+        window.render_frame(cx);
+        window.click("chat-image-0-block-0", cx);
+        window.render_frame(cx);
+        let fit = window.find("image-viewer-content").bounds();
+        assert_bounds_close(window.find("image-viewer-image").bounds(), fit);
+        assert_eq!(window.find("image-viewer-zoom-reset").label(), Some("100%"));
+        assert_eq!(window.find("image-viewer-zoom-out").disabled(), Some(true));
+        assert_ne!(window.find("image-viewer-zoom-in").disabled(), Some(true));
+        let close = window.find("image-viewer-close").bounds();
+        let zoom_in = window.find("image-viewer-zoom-in").bounds();
+        let zoom_out = window.find("image-viewer-zoom-out").bounds();
+        let reset = window.find("image-viewer-zoom-reset").bounds();
+        assert!(zoom_out.right() <= reset.left() && reset.right() <= zoom_in.left());
+        assert!(zoom_in.right() <= close.left());
+        assert_close(zoom_in.center().y, f32::from(close.center().y), "pill row");
+
+        // Wheel up zooms in smoothly, wheel down returns to fit.
+        window.scroll(
+            "image-viewer-content",
+            ScrollDelta::Lines(point(0.0, 3.0)),
+            cx,
+        );
+        let scale = viewer_zoom(&view, cx).unwrap().scale;
+        assert!((scale - IMAGE_ZOOM_WHEEL_BASE.powi(3)).abs() < 1e-4, "{scale}");
+        let image = window.find("image-viewer-image").bounds();
+        assert_close(image.size.width, f32::from(fit.size.width) * scale, "wheel width");
+        assert_close(image.center().x, f32::from(fit.center().x), "zoom stays centered");
+        window.scroll(
+            "image-viewer-content",
+            ScrollDelta::Pixels(point(px(0.0), px(-600.0))),
+            cx,
+        );
+        assert_eq!(viewer_zoom(&view, cx), Some(ImageZoom::default()));
+
+        // Pills: + steps by 25%, the percentage pill returns to fit, - steps back down.
+        window.click("image-viewer-zoom-in", cx);
+        window.click("image-viewer-zoom-in", cx);
+        window.render_frame(cx);
+        assert_eq!(viewer_zoom(&view, cx).unwrap().scale, 1.5);
+        assert_eq!(window.find("image-viewer-zoom-reset").label(), Some("150%"));
+        assert_ne!(window.find("image-viewer-zoom-out").disabled(), Some(true));
+        window.click("image-viewer-zoom-out", cx);
+        window.render_frame(cx);
+        assert_eq!(viewer_zoom(&view, cx).unwrap().scale, 1.25);
+        window.click("image-viewer-zoom-reset", cx);
+        window.render_frame(cx);
+        assert_eq!(viewer_zoom(&view, cx), Some(ImageZoom::default()));
+        assert_eq!(window.find("image-viewer-zoom-reset").label(), Some("100%"));
+        for _ in 0..12 {
+            window.click("image-viewer-zoom-in", cx);
+        }
+        window.render_frame(cx);
+        assert_eq!(viewer_zoom(&view, cx).unwrap().scale, IMAGE_ZOOM_MAX);
+        assert_eq!(window.find("image-viewer-zoom-reset").label(), Some("400%"));
+        assert_eq!(window.find("image-viewer-zoom-in").disabled(), Some(true));
+        window.click("image-viewer-zoom-reset", cx);
+        window.render_frame(cx);
+
+        // Double-click toggles between fit and 200%.
+        window.double_click("image-viewer-content", cx);
+        window.render_frame(cx);
+        assert_eq!(viewer_zoom(&view, cx).unwrap().scale, IMAGE_ZOOM_TOGGLE);
+        let image = window.find("image-viewer-image").bounds();
+        assert_close(image.size.width, f32::from(fit.size.width) * 2.0, "200% width");
+        assert_close(image.center().y, f32::from(fit.center().y), "200% centered");
+        assert!(window.find("image-viewer-modal").visible());
+        window.double_click("image-viewer-content", cx);
+        window.render_frame(cx);
+        assert_eq!(viewer_zoom(&view, cx), Some(ImageZoom::default()));
+        assert_bounds_close(window.find("image-viewer-image").bounds(), fit);
+
+        // Keys reach the viewer and never type into the composer.
+        for (key, scale) in [("+", 1.25), ("=", 1.5), ("shift-=", 1.75), ("-", 1.5)] {
+            window.press(key, cx);
+            assert_eq!(viewer_zoom(&view, cx).unwrap().scale, scale, "{key}");
+        }
+        window.press("0", cx);
+        assert_eq!(viewer_zoom(&view, cx), Some(ImageZoom::default()));
+        assert!(
+            view.read(cx)
+                .inputs
+                .prompt_input
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert!(view.read(cx).chat_state.image_viewer.is_some());
+    })
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui_kit::test]
+fn image_viewer_drag_pans_within_image_bounds_without_closing(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let path = wide_png("pan");
+    cx.update_window(handle, |_, window, cx| {
+        show_image_message(&view, &path, cx);
+        window.render_frame(cx);
+        window.click("chat-image-0-block-0", cx);
+        window.render_frame(cx);
+        let fit = window.find("image-viewer-content").bounds();
+
+        // At fit there is nothing to pan.
+        let center = fit.center();
+        window.drag(center, center + point(px(40.0), px(30.0)), cx);
+        window.render_frame(cx);
+        assert_eq!(viewer_zoom(&view, cx), Some(ImageZoom::default()));
+        assert_bounds_close(window.find("image-viewer-image").bounds(), fit);
+
+        window.double_click("image-viewer-content", cx);
+        window.render_frame(cx);
+        let frame = window.find("image-viewer-content").bounds();
+        let before = window.find("image-viewer-image").bounds();
+        let bounds = image_viewer_bounds(&path, window.viewport_size());
+        let max_pan = viewer_zoom(&view, cx).unwrap().max_pan(bounds);
+        assert!(max_pan.0 > 40.0 && max_pan.1 > 30.0, "{max_pan:?}");
+
+        let start = frame.center();
+        window.drag(start, start + point(px(40.0), px(30.0)), cx);
+        window.render_frame(cx);
+        let zoom = viewer_zoom(&view, cx).unwrap();
+        assert_eq!(zoom.scale, IMAGE_ZOOM_TOGGLE);
+        assert!(
+            (zoom.pan.0 - 40.0).abs() < 0.01 && (zoom.pan.1 - 30.0).abs() < 0.01,
+            "{:?}",
+            zoom.pan
+        );
+        let after = window.find("image-viewer-image").bounds();
+        assert_close(after.left(), f32::from(before.left()) + 40.0, "pan x");
+        assert_close(after.top(), f32::from(before.top()) + 30.0, "pan y");
+        assert_close(after.size.width, f32::from(before.size.width), "pan keeps width");
+        assert_image_covers_frame(after, frame);
+        assert!(view.read(cx).chat_state.image_viewer.as_ref().unwrap().pan_drag.is_none());
+
+        // Dragging far past the edge stops at the image bounds, and releasing over the
+        // backdrop keeps the viewer open.
+        let corner = point(px(2.0), px(2.0));
+        let start = window.find("image-viewer-content").bounds().center();
+        window.drag(start, corner, cx);
+        window.render_frame(cx);
+        let zoom = viewer_zoom(&view, cx).expect("a pan released on the backdrop keeps the viewer");
+        assert_eq!(zoom.pan, (-max_pan.0, -max_pan.1));
+        assert_image_covers_frame(window.find("image-viewer-image").bounds(), frame);
+
+        // Back at fit, the pan offset is gone.
+        window.press("0", cx);
+        assert_eq!(viewer_zoom(&view, cx), Some(ImageZoom::default()));
+        assert_bounds_close(window.find("image-viewer-image").bounds(), fit);
+
+        // A plain backdrop click after a pan still closes the viewer.
+        window.double_click("image-viewer-content", cx);
+        let start = window.find("image-viewer-content").bounds().center();
+        window.drag(start, start + point(px(10.0), px(10.0)), cx);
+        window.click_at("image-viewer-modal", point(px(8.0), px(8.0)), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.image_viewer.is_none());
+    })
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui_kit::test]
+fn image_viewer_dismissals_reset_zoom_and_pan(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let path = wide_png("dismiss");
+    cx.update_window(handle, |_, window, cx| {
+        show_image_message(&view, &path, cx);
+        window.render_frame(cx);
+
+        open_zoomed_viewer(window, &view, cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.image_viewer.is_none());
+        assert!(window.try_find("image-viewer-modal").is_none());
+
+        open_zoomed_viewer(window, &view, cx);
+        window.click("image-viewer-close", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.image_viewer.is_none());
+
+        open_zoomed_viewer(window, &view, cx);
+        window.click_at("image-viewer-modal", point(px(8.0), px(8.0)), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.image_viewer.is_none());
+
+        assert!(window.try_find("image-viewer-modal").is_none());
+
+        open_zoomed_viewer(window, &view, cx);
+        view.update(cx, |v, cx| {
+            v.select_session(
+                SessionSummary {
+                    id: "other".into(),
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.image_viewer.is_none());
+        assert!(window.try_find("image-viewer-modal").is_none());
+
+        show_image_message(&view, &path, cx);
+        window.render_frame(cx);
+        window.click("chat-image-0-block-0", cx);
+        window.render_frame(cx);
+        assert_eq!(viewer_zoom(&view, cx), Some(ImageZoom::default()));
+        assert_eq!(window.find("image-viewer-zoom-reset").label(), Some("100%"));
+    })
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+}

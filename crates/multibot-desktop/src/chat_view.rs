@@ -9,6 +9,8 @@ mod attachments;
 mod blocks;
 #[path = "chat_composer.rs"]
 mod composer;
+#[path = "chat_image_viewer.rs"]
+mod image_viewer;
 #[path = "chat_interaction.rs"]
 mod interaction;
 #[path = "chat_markdown.rs"]
