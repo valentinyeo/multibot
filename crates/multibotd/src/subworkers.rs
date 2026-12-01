@@ -200,6 +200,26 @@ fn owner_id<'a>(args: &[&'a str]) -> Option<&'a str> {
     }
 }
 
+/// The chat process multibotd hosts for a new Antigravity chat, before argv names a
+/// conversation. Its only link to the chat is the inherited `MULTIBOT_SESSION_ID`.
+fn hosted_agy(argv: &[&str]) -> bool {
+    executable(argv) == "agy"
+        && (flag(argv, "--input-format") == Some("stream-json")
+            || argv.iter().any(|arg| arg.starts_with("--print="))
+            || argv.get(1).copied() == Some("acp"))
+}
+
+fn launcher_pids(snapshot: &[ProcInfo]) -> HashSet<u32> {
+    snapshot
+        .iter()
+        .filter(|p| {
+            let argv = args(&p.cmdline);
+            launcher(executable(&argv), &argv)
+        })
+        .map(|p| p.pid)
+        .collect()
+}
+
 fn ticket(text: &str) -> Option<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\b[A-Z][A-Z0-9]+-[0-9]+\b").unwrap())
@@ -415,6 +435,7 @@ pub(crate) fn populate_from_snapshot(
     snapshot: &[ProcInfo],
 ) {
     let tree = ProcessTree::new(snapshot);
+    let launchers = launcher_pids(snapshot);
     // Ownership stated in argv (`agy --conversation <id>`) beats an inherited variable.
     let mut argv_owners: HashMap<&str, Vec<u32>> = HashMap::new();
     let mut env_procs: Vec<&ProcInfo> = Vec::new();
@@ -442,9 +463,11 @@ pub(crate) fn populate_from_snapshot(
         pids.sort_unstable();
         pids.dedup();
 
-        // New hosted Antigravity chats have no conversation id in argv yet.
+        // New hosted Antigravity chats have no conversation id in argv yet. One is an owner
+        // unless it runs below an explicit owner or a launcher, where it is that chain's worker.
         // Other inherited runtimes are owners only when nothing explicitly owns the chat.
         let has_explicit_owner = !pids.is_empty();
+        let hosted_roots: HashSet<u32> = pids.iter().chain(&launchers).copied().collect();
         let mut detached = Vec::new();
         for p in env_procs
             .iter()
@@ -453,10 +476,8 @@ pub(crate) fn populate_from_snapshot(
             let argv = args(&p.cmdline);
             let exe = executable(&argv);
             if session.agent == AgentKind::Antigravity
-                && exe == "agy"
-                && (flag(&argv, "--input-format") == Some("stream-json")
-                    || argv.iter().any(|arg| arg.starts_with("--print="))
-                    || argv.get(1).copied() == Some("acp"))
+                && hosted_agy(&argv)
+                && !tree.has_ancestor_in(p.pid, &hosted_roots)
             {
                 pids.push(p.pid);
                 continue;
@@ -552,11 +573,7 @@ fn session_processes_from_snapshot(
         .filter(|(id, _)| owns(id))
         .map(|(_, pid)| *pid)
         .collect();
-    let launchers: HashSet<_> = snapshot
-        .iter()
-        .filter(|p| launcher(executable(&args(&p.cmdline)), &args(&p.cmdline)))
-        .map(|p| p.pid)
-        .collect();
+    let launchers = launcher_pids(snapshot);
     if agent == AgentKind::Antigravity {
         for p in snapshot {
             let argv = args(&p.cmdline);
@@ -567,12 +584,7 @@ fn session_processes_from_snapshot(
         let candidates: HashSet<_> = snapshot
             .iter()
             .filter(|p| {
-                let argv = args(&p.cmdline);
-                executable(&argv) == "agy"
-                    && p.session_id.as_deref().is_some_and(owns)
-                    && (flag(&argv, "--input-format") == Some("stream-json")
-                        || argv.iter().any(|arg| arg.starts_with("--print="))
-                        || argv.get(1).copied() == Some("acp"))
+                p.session_id.as_deref().is_some_and(owns) && hosted_agy(&args(&p.cmdline))
             })
             .map(|p| p.pid)
             .collect();
