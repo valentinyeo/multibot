@@ -537,7 +537,14 @@ fn mentions(text: &str, members: &[RoomMember]) -> Result<HashSet<String>> {
                 // Explicit IDs disambiguate duplicate display names and never fall back to a name match.
                 let explicit = after.find('{').and_then(|start| {
                     let name = &after[..start];
-                    if name.contains(['@', '\n', '}']) {
+                    if name.is_empty()
+                        || (!members
+                            .iter()
+                            .any(|m| m.display_name.eq_ignore_ascii_case(name))
+                            && !name
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')))
+                    {
                         return None;
                     }
                     let end = after[start + 1..].find('}')? + start + 1;
@@ -574,10 +581,16 @@ fn mentions(text: &str, members: &[RoomMember]) -> Result<HashSet<String>> {
                             })
                     })
                     .collect();
-                matches.sort_by_key(|(_, len)| std::cmp::Reverse(*len));
+                matches.sort_by_key(|(member, len)| {
+                    (
+                        std::cmp::Reverse(*len),
+                        std::cmp::Reverse(after[..*len].eq_ignore_ascii_case(&member.alias)),
+                    )
+                });
                 if let Some((member, len)) = matches.first() {
                     ensure!(
-                        matches.iter().filter(|(_, n)| n == len).count() == 1,
+                        after[..*len].eq_ignore_ascii_case(&member.alias)
+                            || matches.iter().filter(|(_, n)| n == len).count() == 1,
                         "Ambiguous room mention; use @Name{{session_id}}"
                     );
                     found.insert(member.session_id.clone());
@@ -644,20 +657,17 @@ impl Rooms {
         }
     }
 
-    pub(crate) fn handle(
+    pub(crate) async fn handle(
         &self,
         request: multibot_proto::ClientRequest,
         reply: tokio::sync::mpsc::UnboundedSender<multibot_proto::ServerEvent>,
     ) {
-        let rooms = self.clone();
-        tokio::spawn(async move {
-            if let Err(error) = rooms.execute(request, &reply).await {
-                let _ = reply.send(multibot_proto::ServerEvent::Error {
-                    code: "room_request_failed".into(),
-                    message: error.to_string(),
-                });
-            }
-        });
+        if let Err(error) = self.execute(request, &reply).await {
+            let _ = reply.send(multibot_proto::ServerEvent::Error {
+                code: "room_request_failed".into(),
+                message: error.to_string(),
+            });
+        }
     }
 
     async fn execute(

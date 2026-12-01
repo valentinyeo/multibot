@@ -324,3 +324,60 @@ fn files_are_private_and_symlinks_cannot_escape_store() {
     symlink(&outside, store.root.join("index.json")).unwrap();
     assert!(store.list().is_err());
 }
+
+#[test]
+fn unique_alias_wins_over_duplicate_display_name_and_prose_is_not_an_explicit_id() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let mut sessions = sessions();
+    sessions[0].title = "Bot".into();
+    sessions[1].title = "Bot".into();
+    let created = room(&store, &sessions);
+    assert_eq!(
+        store
+            .post(&created.id, "@bot", &sessions)
+            .unwrap()
+            .0
+            .targets,
+        vec!["session-0"]
+    );
+    assert_eq!(
+        store
+            .post(&created.id, "@pi with data {session-0}", &sessions)
+            .unwrap()
+            .0
+            .targets,
+        vec!["session-3"]
+    );
+}
+
+#[test]
+fn queued_prompt_refreshes_context_and_rechecks_membership() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let sessions = sessions();
+    let created = room(&store, &sessions);
+    let (_, pending) = store.post(&created.id, "@pi queued", &sessions).unwrap();
+    let (_, other) = store
+        .post(&created.id, "@code-review now", &sessions)
+        .unwrap();
+    store
+        .complete(&other[0].0, "Arrived while Pi was busy")
+        .unwrap();
+    assert!(!pending[0].1.contains("Arrived while Pi was busy"));
+    assert!(
+        store
+            .prompt(&pending[0].0)
+            .unwrap()
+            .contains("Arrived while Pi was busy")
+    );
+    store
+        .edit(
+            Some(&created.id),
+            None,
+            &[sessions[0].id.clone()],
+            &sessions,
+        )
+        .unwrap();
+    assert!(store.prompt(&pending[0].0).is_err());
+}

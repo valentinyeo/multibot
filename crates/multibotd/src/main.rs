@@ -286,7 +286,7 @@ impl Daemon {
             | ClientRequest::UpdateRoomMembers { .. }
             | ClientRequest::DeleteRoom { .. }
             | ClientRequest::GetRoomHistory { .. }
-            | ClientRequest::SendRoomMessage { .. }) => self.rooms.handle(request, out_tx),
+            | ClientRequest::SendRoomMessage { .. }) => self.rooms.handle(request, out_tx).await,
             ClientRequest::ReportCrash {
                 report_id,
                 payload_json,
