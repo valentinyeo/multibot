@@ -44,7 +44,6 @@ fn plain_composer_edits_do_not_notify_root_but_picker_transitions_do(cx: &mut Te
         ("ordinary again!", false),
     ] {
         count.store(0, Ordering::SeqCst);
-        let renders = view.read_with(cx, |v, _| v.chat_state.render_count);
         cx.update_window(handle, |_, window, cx| {
             window.press("ctrl-a", cx);
             if text.is_empty() {
@@ -56,13 +55,6 @@ fn plain_composer_edits_do_not_notify_root_but_picker_transitions_do(cx: &mut Te
         .unwrap();
         cx.run_until_parked();
         assert_eq!(count.load(Ordering::SeqCst) > 0, redraw, "{text:?}");
-        if !redraw {
-            assert_eq!(
-                view.read_with(cx, |v, _| v.chat_state.render_count),
-                renders,
-                "{text:?}"
-            );
-        }
         assert!(view.read_with(cx, |v, _| v.chat_state.last_composer_keystroke_at.is_some()));
         cx.update(|cx| assert_eq!(view.read(cx).inputs.prompt_input.read(cx).value(), text));
     }
@@ -525,4 +517,30 @@ fn pending_attachments_cleared_on_select_session_and_clear_active_session_view(
     .unwrap();
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[gpui_kit::test]
+fn actual_composer_keystrokes_do_not_render_multibot_view(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.main_surface = MainSurface::Chat;
+            v.selection.selected_session =
+                Some(make_session("typing", AgentKind::Claude, "Typing", false));
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let renders = view.read_with(cx, |v, _| v.chat_state.render_count);
+    assert!(renders > 0);
+    // The fluent window.input helper forces refreshes; dispatch real input instead.
+    cx.simulate_keystrokes(handle, "h e l l o");
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.inputs.prompt_input.read(cx).value(), "hello");
+        assert_eq!(v.chat_state.render_count, renders);
+    });
 }
