@@ -805,7 +805,6 @@ impl MultibotView {
                 )
             })
             .child(ws_rail)
-            .children(self.render_sidebar_refresh_pill(true, cx))
             .child(avatars)
             // Update card intentionally omitted in Collapsed rail mode to prevent overflow.
             .child(self.render_dev_stats_indicator(true, cx))

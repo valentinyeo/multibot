@@ -39,7 +39,7 @@ impl MultibotView {
                 &inputs,
                 self.sidebar_state.unread_only,
                 active_key.as_deref(),
-                self.sidebar_state.frozen_order(),
+                self.sidebar_state.frozen_frequent_order.as_deref(),
                 now,
             );
         if layout
@@ -122,7 +122,7 @@ impl MultibotView {
                 &inputs,
                 self.sidebar_state.unread_only,
                 active_key.as_deref(),
-                self.sidebar_state.frozen_order(),
+                self.sidebar_state.frozen_frequent_order.as_deref(),
                 now_unix_ms(),
             )
             .groups
@@ -170,7 +170,6 @@ impl MultibotView {
     /// Clears transient surface- or sidebar-local inline edit states whose UI subtree or
     /// target row is no longer visibly mounted.
     pub(crate) fn cleanup_unmounted_surface_state(&mut self) {
-        self.reconcile_sidebar_order(false);
         if self.main_surface != MainSurface::Inbox {
             self.inbox_state.lifecycle_menu_open = false;
             self.inbox_state.filter_focused = false;
