@@ -101,6 +101,7 @@ fn sending_prompt_adds_target_session_to_frequent(cx: &mut TestAppContext) {
                 session.clone(),
                 "Hello".into(),
                 None,
+                false,
                 cx,
             );
             let inputs = [SessionInput {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::parse_outbox_session_key;
+use multibot_core::outbox::ChatOutbox;
 
 /// Most server-queued rows the tray keeps per session, matching the daemon's own cap.
 const MAX_QUEUED_TRAY_ROWS: usize = 20;
@@ -113,7 +114,7 @@ impl MultibotView {
             return;
         };
         let host = self.active_session_host().to_string();
-        self.dispatch_text_prompt_for_session(&host, session, text, quoted_message_id, cx);
+        self.dispatch_text_prompt_for_session(&host, session, text, quoted_message_id, false, cx);
     }
 
     pub(super) fn dispatch_text_prompt_for_session(
@@ -122,6 +123,7 @@ impl MultibotView {
         session: SessionSummary,
         text: String,
         quoted_message_id: Option<String>,
+        force: bool,
         cx: &mut Context<Self>,
     ) {
         let key = canonical_session_key(host, session.agent, &session.id);
@@ -135,6 +137,7 @@ impl MultibotView {
         {
             return;
         }
+        self.clear_stopped_notice(&key);
         let msg_id = self.next_local_message_id();
         self.sidebar_state
             .workspace_store
@@ -175,7 +178,57 @@ impl MultibotView {
                 }
             }
         }
-        self.send_or_queue_prompt_on_host(host, &session, msg_id.clone(), text);
+        if force {
+            let options = self
+                .chat_state
+                .composer_options
+                .get(&key)
+                .filter(|options| !options.is_default())
+                .cloned();
+            let outbox_key = ChatOutbox::session_key(host, session.agent, &session.id);
+            let backlog = self
+                .outbox
+                .shared_chat_outbox
+                .lock()
+                .ok()
+                .is_some_and(|shared| {
+                    shared.outbox.count_for_session(&outbox_key) > 0
+                        || shared.outbox.dispatching.contains_key(&outbox_key)
+                })
+                || self
+                    .chat_state
+                    .queued_prompts
+                    .get(&key)
+                    .is_some_and(|rows| !rows.is_empty());
+            let request = if backlog || self.is_session_turn_busy(&key, &session, host) {
+                ClientRequest::SteerSession {
+                    session_id: session.id.clone(),
+                    agent: session.agent,
+                    cwd: session.cwd.clone(),
+                    text: text.clone(),
+                    options,
+                }
+            } else {
+                ClientRequest::SendPrompt {
+                    client_request_id: None,
+                    session_id: session.id.clone(),
+                    agent: session.agent,
+                    cwd: session.cwd.clone(),
+                    text: text.clone(),
+                    options,
+                }
+            };
+            let sent = self
+                .tx_for_host(host)
+                .is_some_and(|tx| tx.send(request).is_ok());
+            self.record_pending_sent_message(host, &session, msg_id.clone(), text.clone());
+            if !sent {
+                self.notice = Some("Could not force send: not connected".into());
+                self.record_send_failure(msg_id.clone(), text, "Not connected".into(), cx);
+            }
+        } else {
+            self.send_or_queue_prompt_on_host(host, &session, msg_id.clone(), text);
+        }
         if let Some(sent) = self
             .history
             .pending_sent_messages
@@ -224,6 +277,13 @@ impl MultibotView {
         };
         let rows: Vec<(String, String)> = items
             .into_iter()
+            .filter(|item| {
+                !self
+                    .chat_state
+                    .forcing_prompts
+                    .get(&key)
+                    .is_some_and(|ids| ids.contains(&item.message_id))
+            })
             .take(MAX_QUEUED_TRAY_ROWS)
             .map(|item| {
                 let preview = item.preview.trim();
@@ -335,6 +395,25 @@ impl MultibotView {
         let Some(key) = self.queued_prompt_session_key(session_id) else {
             return;
         };
+        if status == "forcing" {
+            self.chat_state
+                .forcing_prompts
+                .entry(key.clone())
+                .or_default()
+                .insert(message_id.into());
+            self.remove_queued_prompt_rows(&key, |id, _| id == message_id);
+            self.refresh_queued_message_visibility(&key);
+            return;
+        }
+        if status == "queued"
+            && self
+                .chat_state
+                .forcing_prompts
+                .get(&key)
+                .is_some_and(|ids| ids.contains(message_id))
+        {
+            return;
+        }
         if status == "queued" {
             let preview = preview.map(str::trim).filter(|p| !p.is_empty());
             let echoed = if preview.is_none() {
@@ -376,6 +455,62 @@ impl MultibotView {
             });
             queue.push((message_id.to_string(), preview));
         } else if matches!(status, "sent" | "cancelled" | "failed" | "not_found") {
+            let forced = self
+                .chat_state
+                .forcing_prompts
+                .get_mut(&key)
+                .is_some_and(|ids| ids.remove(message_id));
+            if self
+                .chat_state
+                .forcing_prompts
+                .get(&key)
+                .is_some_and(HashSet::is_empty)
+            {
+                self.chat_state.forcing_prompts.remove(&key);
+            }
+            if forced && matches!(status, "failed" | "not_found" | "cancelled") {
+                let mut failed = None;
+                if let Some(pending) = self.history.pending_sent_messages.get_mut(&key) {
+                    pending.retain(|sent| {
+                        if sent.message.id == message_id {
+                            failed = Some(sent.message.text.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                if self
+                    .history
+                    .pending_sent_messages
+                    .get(&key)
+                    .is_some_and(Vec::is_empty)
+                {
+                    self.history.pending_sent_messages.remove(&key);
+                }
+                if self
+                    .chat_state
+                    .awaiting_reply_sessions
+                    .get(&key)
+                    .is_some_and(|turn| turn.message_id == message_id)
+                {
+                    self.finish_turn_without_reply(
+                        &key,
+                        "Could not force send the queued message.",
+                    );
+                }
+                if let Some(text) = failed {
+                    self.chat_state.failed_sends.insert(
+                        message_id.into(),
+                        FailedSend {
+                            message_id: message_id.into(),
+                            text,
+                            reason: "Could not force send the queued message.".into(),
+                            skipped: None,
+                        },
+                    );
+                }
+            }
             if status == "cancelled" {
                 let preview = self
                     .chat_state
@@ -490,21 +625,76 @@ impl MultibotView {
     }
 
     pub(crate) fn force_send_server_queued_prompt(&mut self, message_id: &str) {
-        let Some(session) = self.selection.selected_session.as_ref() else {
+        let Some(session) = self.selection.selected_session.clone() else {
             return;
         };
-        let sent = self
-            .tx_for_host(self.active_session_host())
-            .is_some_and(|tx| {
-                tx.send(ClientRequest::ForceSendQueuedPrompt {
-                    session_id: session.id.clone(),
-                    message_id: message_id.to_string(),
-                })
-                .is_ok()
+        let host = self.active_session_host().to_string();
+        let key = self.session_key_for(&session);
+        let Some(text) = self
+            .chat_state
+            .queued_prompts
+            .get(&key)
+            .and_then(|rows| rows.iter().find(|(id, _)| id == message_id))
+            .map(|(_, text)| text.clone())
+        else {
+            return;
+        };
+        let pending = self
+            .history
+            .pending_sent_messages
+            .get(&key)
+            .and_then(|pending| {
+                pending
+                    .iter()
+                    .find(|sent| sent.message.id == message_id)
+                    .or_else(|| {
+                        pending.iter().find(|sent| {
+                            !self
+                                .chat_state
+                                .forcing_prompts
+                                .get(&key)
+                                .is_some_and(|ids| ids.contains(&sent.message.id))
+                                && multibot_proto::queued_prompt_preview(&sent.message.text)
+                                    == multibot_proto::queued_prompt_preview(&text)
+                        })
+                    })
+                    .map(|sent| (sent.message.id.clone(), sent.message.text.clone()))
             });
+        let text = self
+            .history
+            .messages
+            .iter()
+            .find(|message| message.id == message_id)
+            .map(|message| message.text.clone())
+            .or_else(|| pending.as_ref().map(|(_, text)| text.clone()))
+            .unwrap_or(text);
+        let sent = self.tx_for_host(&host).is_some_and(|tx| {
+            tx.send(ClientRequest::ForceSendQueuedPrompt {
+                session_id: session.id.clone(),
+                message_id: message_id.to_string(),
+            })
+            .is_ok()
+        });
         if !sent {
             self.notice = Some("Could not force send the queued message: not connected".into());
+            return;
         }
+        self.chat_state
+            .forcing_prompts
+            .entry(key.clone())
+            .or_default()
+            .insert(message_id.into());
+        self.remove_queued_prompt_rows(&key, |id, _| id == message_id);
+        // A locally queued send may already have a hidden pending bubble under a local ID.
+        if let Some((pending_id, _)) = pending {
+            if let Some(pending) = self.history.pending_sent_messages.get_mut(&key) {
+                pending.retain(|sent| sent.message.id != pending_id);
+            }
+            self.history
+                .messages
+                .retain(|message| message.id != pending_id);
+        }
+        self.record_pending_sent_message(&host, &session, message_id.into(), text);
     }
 
     /// Asks the daemon to drop a prompt from its server-side queue. The row leaves the tray when
@@ -716,6 +906,7 @@ impl MultibotView {
             return;
         }
 
+        self.clear_stopped_notice(&key);
         self.chat_state.session_drafts.remove(&key);
         self.chat_state.turn_notices.remove(&key);
         let quote = self.chat_state.reply_quote.take();
@@ -790,21 +981,14 @@ impl MultibotView {
                     Ok(Ok(replacements)) => {
                         let final_payload =
                             substitute_uploaded_attachment_paths(&payload, &replacements);
-                        let outbox_key = multibot_core::outbox::ChatOutbox::session_key(
-                            &session_host,
-                            session.agent,
-                            &session.id,
-                        );
                         this.dispatch_text_prompt_for_session(
                             &session_host,
                             session,
                             final_payload,
                             quoted_id,
+                            force,
                             cx,
                         );
-                        if force {
-                            this.force_send_first_for_key(&outbox_key, cx);
-                        }
                     }
                     Ok(Err(err)) => {
                         this.restore_failed_upload_draft(
@@ -837,11 +1021,6 @@ impl MultibotView {
             return;
         }
 
-        let outbox_key = multibot_core::outbox::ChatOutbox::session_key(
-            &session_host,
-            session.agent,
-            &session.id,
-        );
         let payload = if staged.is_empty() {
             payload
         } else {
@@ -851,10 +1030,14 @@ impl MultibotView {
                 .collect();
             substitute_uploaded_attachment_paths(&payload, &replacements)
         };
-        self.dispatch_text_prompt_for_session(&session_host, session, payload, quoted_id, cx);
-        if force {
-            self.force_send_first_for_key(&outbox_key, cx);
-        }
+        self.dispatch_text_prompt_for_session(
+            &session_host,
+            session,
+            payload,
+            quoted_id,
+            force,
+            cx,
+        );
     }
 
     fn submit_blank_draft(

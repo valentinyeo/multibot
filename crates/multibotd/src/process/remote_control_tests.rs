@@ -279,8 +279,8 @@ async fn claude_creation_rename_archive_and_dissolve_manage_the_bridge() {
             .send_prompt(
                 &session.id,
                 AgentKind::Claude,
-                Some(&stub.home.to_string_lossy()),
-                "Start working",
+                session.cwd.as_deref(),
+                "Hello",
                 None,
                 None,
             )
@@ -327,6 +327,49 @@ async fn claude_creation_rename_archive_and_dissolve_manage_the_bridge() {
         manager.shutdown().await;
         assert_eq!(stub.launches().len(), 2);
     }
+}
+
+#[tokio::test]
+async fn empty_claude_creation_and_archived_send_never_attach() {
+    let stub = Stub::new("exec sleep 60");
+    let manager = stub.process_manager();
+    let (reply, mut events) = mpsc::unbounded_channel();
+    manager
+        .spawn_session(
+            &reply,
+            AgentKind::Claude,
+            stub.home.to_string_lossy().into(),
+            Some("Empty".into()),
+            None,
+            None,
+        )
+        .await;
+    let ServerEvent::SessionSpawned { session } = events.recv().await.unwrap() else {
+        panic!("expected created session");
+    };
+    manager
+        .archive_session(
+            &reply,
+            session.id.clone(),
+            AgentKind::Claude,
+            session.source_path,
+            false,
+        )
+        .await;
+    let error = manager
+        .send_prompt(
+            &session.id,
+            AgentKind::Claude,
+            session.cwd.as_deref(),
+            "Do not revive",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Session is archived"));
+    manager.shutdown().await;
+    assert!(stub.launches().is_empty());
 }
 
 #[tokio::test]

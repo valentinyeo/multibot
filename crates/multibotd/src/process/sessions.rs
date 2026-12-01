@@ -458,7 +458,7 @@ impl ProcessManager {
         };
 
         crate::providers::repo_favicon::populate(&self.home, std::slice::from_mut(&mut session));
-        let _ = reply.send(ServerEvent::SessionUpdated { session });
+        self.send_session_updated(reply, session);
     }
 
     pub async fn archive_session(

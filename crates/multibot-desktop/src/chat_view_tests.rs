@@ -86,6 +86,8 @@ mod delivery;
 mod drag_selection;
 #[path = "chat_view_tests/image_viewer.rs"]
 mod image_viewer;
+#[path = "chat_view_tests/incoming_messages.rs"]
+mod incoming_messages;
 #[path = "chat_view_tests/mermaid.rs"]
 mod mermaid;
 #[path = "chat_view_tests/navigation.rs"]

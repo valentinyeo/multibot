@@ -390,6 +390,8 @@ pub(crate) struct ChatViewState {
     pub expanded_tools: HashSet<String>,
     pub show_all_tools: HashSet<String>,
     pub tool_cluster_overrides: HashMap<(String, String), bool>,
+    /// Automated incoming messages the user opened, keyed by chat and message.
+    pub expanded_incoming_messages: HashSet<String>,
     pub expanded_diffs: HashSet<String>,
     /// Mermaid blocks switched to their source, keyed by chat, view and source hash.
     pub mermaid_source_blocks: HashSet<String>,
@@ -442,6 +444,7 @@ pub(crate) struct ChatViewState {
     pub draft_options: SessionOptions,
     pub pending_spawn_options: Option<SessionOptions>,
     pub queued_prompts: HashMap<String, Vec<(String, String)>>,
+    pub forcing_prompts: HashMap<String, HashSet<String>>,
     /// Hosts whose daemon sends `PromptQueueSnapshot`. Their snapshots are the truth, so the
     /// tray skips the guesses it makes for older daemons.
     pub queue_snapshot_hosts: HashSet<String>,
@@ -472,6 +475,7 @@ impl Default for ChatViewState {
             expanded_tools: HashSet::new(),
             show_all_tools: HashSet::new(),
             tool_cluster_overrides: HashMap::new(),
+            expanded_incoming_messages: HashSet::new(),
             expanded_diffs: HashSet::new(),
             mermaid_source_blocks: HashSet::new(),
             todo_drawer_open: HashMap::new(),
@@ -523,6 +527,7 @@ impl Default for ChatViewState {
             draft_options: SessionOptions::default(),
             pending_spawn_options: None,
             queued_prompts: HashMap::new(),
+            forcing_prompts: HashMap::new(),
             queue_snapshot_hosts: HashSet::new(),
             focus_handle: None,
         }

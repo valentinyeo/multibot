@@ -45,6 +45,7 @@ use permissions::PendingPermission;
 mod sessions;
 mod shell;
 mod stream;
+mod watchdog;
 
 use args::*;
 pub(crate) use args::{agent_binary_name, is_binary_installed};
@@ -130,6 +131,8 @@ enum PreparedDispatch {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct QueuedPrompt {
+    #[serde(default)]
+    forcing: bool,
     message_id: String,
     agent: AgentKind,
     cwd: Option<String>,
@@ -148,6 +151,7 @@ struct ProcessState {
     /// of `queues`, until the dispatch is confirmed or reported failed.
     dispatching: HashMap<String, QueuedPrompt>,
     room_turns: HashMap<String, rooms::RoomCapture>,
+    watchdogs: HashMap<String, watchdog::AuthQuotaWatchdog>,
 }
 
 pub struct ProcessManager {
@@ -181,6 +185,7 @@ impl ProcessManager {
                 queues,
                 dispatching: HashMap::new(),
                 room_turns: HashMap::new(),
+                watchdogs: HashMap::new(),
             })),
             // Tests opt in with a stub; existing session tests must never run real Claude.
             remote_control: remote_control::RemoteControl::new(
@@ -302,6 +307,7 @@ impl ProcessManager {
             .get(session_id)
             .into_iter()
             .flatten()
+            .filter(|prompt| !prompt.forcing)
             .map(|prompt| QueuedPromptSummary {
                 message_id: prompt.message_id.clone(),
                 preview: multibot_proto::queued_prompt_preview(&prompt.text),
@@ -364,6 +370,13 @@ impl ProcessManager {
                     .filter(|(_, q)| !q.is_empty())
                     .map(|(id, _)| id),
             )
+            .chain(
+                guard
+                    .watchdogs
+                    .iter()
+                    .filter(|(_, w)| w.blocked_reason.is_some())
+                    .map(|(id, _)| id),
+            )
             .cloned()
             .collect()
     }
@@ -383,8 +396,13 @@ impl ProcessManager {
                 let _ = self.out_tx.send(ServerEvent::PromptStatus {
                     session_id: session_id.into(),
                     message_id: prompt.message_id.clone(),
-                    status: "queued".into(),
-                    detail: detail.into(),
+                    status: if prompt.forcing { "forcing" } else { "queued" }.into(),
+                    detail: if prompt.forcing {
+                        "interrupting active turn"
+                    } else {
+                        detail
+                    }
+                    .into(),
                     preview: Some(multibot_proto::queued_prompt_preview(&prompt.text)),
                 });
             }
@@ -404,6 +422,7 @@ impl ProcessManager {
                 .map(|queue| {
                     queue
                         .iter()
+                        .filter(|p| !p.forcing)
                         .map(|p| {
                             (
                                 p.message_id.clone(),
@@ -457,6 +476,22 @@ impl ProcessManager {
         options: Option<SessionOptions>,
         room: Option<crate::rooms::RoomTurn>,
     ) -> Result<(String, Option<String>)> {
+        if !text.trim().is_empty() && room.is_none() {
+            self.resume_after_human_prompt(session_id);
+        }
+        self.send_background_prompt(session_id, agent, cwd, text, options, room)
+            .await
+    }
+
+    pub(crate) async fn send_background_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        agent: AgentKind,
+        cwd: Option<&str>,
+        text: &str,
+        options: Option<SessionOptions>,
+        room: Option<crate::rooms::RoomTurn>,
+    ) -> Result<(String, Option<String>)> {
         if text.trim().is_empty() {
             return Err(anyhow!("prompt text is empty"));
         }
@@ -490,6 +525,11 @@ impl ProcessManager {
                         return None;
                     }
                     p.busy = true;
+                    state
+                        .watchdogs
+                        .entry(session_id.into())
+                        .or_default()
+                        .completed_turn = None;
                     // An ACP turn ends with its `session/prompt` answer; nothing holds stdin.
                     p.awaiting_result = !p.acp;
                     return Some(PreparedDispatch::Live {
@@ -509,6 +549,9 @@ impl ProcessManager {
                 return None;
             }
         }
+        let watchdog = state.watchdogs.entry(session_id.into()).or_default();
+        watchdog.completed_turn = None;
+        watchdog.agent = Some(agent);
         let token = self.next_seq();
         let previous = state
             .active
@@ -558,7 +601,11 @@ impl ProcessManager {
             let backlog = !interrupted
                 && (state.dispatching.contains_key(session_id)
                     || state.queues.get(session_id).is_some_and(|q| !q.is_empty()));
-            let prepared = if backlog {
+            let blocked = state
+                .watchdogs
+                .get(session_id)
+                .is_some_and(|w| w.blocked_reason.is_some());
+            let prepared = if backlog || blocked {
                 None
             } else {
                 self.prepare_dispatch(&mut state, session_id, agent, options)
@@ -577,6 +624,7 @@ impl ProcessManager {
                     }
                     let message_id = format!("q-{}-{}", now_ms(), self.next_seq());
                     let prompt = QueuedPrompt {
+                        forcing: false,
                         message_id: message_id.clone(),
                         agent,
                         cwd: cwd.map(String::from),
@@ -906,6 +954,12 @@ impl ProcessManager {
             pid,
             status.as_ref().is_ok_and(|s| s.success()) && !requires_turn_end,
         );
+        self.record_turn_outcome(
+            session_id,
+            pid,
+            status.as_ref().is_ok_and(|s| s.success()),
+            stderr.as_deref().unwrap_or(""),
+        );
         if status.as_ref().is_ok_and(|s| s.success()) {
             return;
         }
@@ -969,7 +1023,11 @@ impl ProcessManager {
                     return;
                 }
                 // A drain already dispatching this chat keeps draining once it finishes.
-                if guard.dispatching.contains_key(session_id)
+                if guard
+                    .watchdogs
+                    .get(session_id)
+                    .is_some_and(|w| w.blocked_reason.is_some())
+                    || guard.dispatching.contains_key(session_id)
                     || guard.active.get(session_id).is_some_and(ActiveSlot::busy)
                 {
                     return;
@@ -1062,11 +1120,13 @@ impl ProcessManager {
             });
         }
 
+        self.resume_after_human_prompt(&session_id);
         let message_id = format!("q-{}-{}", now_ms(), self.next_seq());
         self.force_prompt(
             session_id,
             message_id.clone(),
             Some(QueuedPrompt {
+                forcing: false,
                 message_id,
                 agent,
                 cwd,
@@ -1083,6 +1143,7 @@ impl ProcessManager {
         session_id: String,
         message_id: String,
     ) -> ServerEvent {
+        self.resume_after_human_prompt(&session_id);
         self.force_prompt(session_id, message_id, None).await
     }
 
@@ -1108,7 +1169,7 @@ impl ProcessManager {
                     None,
                 ));
             }
-            let prompt = if let Some(prompt) = new_prompt {
+            let mut prompt = if let Some(prompt) = new_prompt {
                 if let Err(err) = validate_options(prompt.agent, prompt.options.as_ref()) {
                     return self.emit_prompt_event(status("failed", format!("{err:#}"), None));
                 }
@@ -1141,6 +1202,7 @@ impl ProcessManager {
             let busy = guard.active.get(&session_id).is_some_and(ActiveSlot::busy)
                 || guard.dispatching.contains_key(&session_id);
             if busy {
+                prompt.forcing = true;
                 let preview = multibot_proto::queued_prompt_preview(&prompt.text);
                 let agent = prompt.agent;
                 guard
@@ -1151,7 +1213,7 @@ impl ProcessManager {
                 self.persist_queue(&guard, &session_id);
                 // Publish before interrupting: the reaper can dispatch and emit `sent` immediately.
                 let queued = self.emit_prompt_event(status(
-                    "queued",
+                    "forcing",
                     "interrupting active turn".into(),
                     Some(preview),
                 ));
@@ -1184,7 +1246,7 @@ impl ProcessManager {
         };
         if let Some((agent, queued, interrupt)) = queued {
             if let Some(turn) = interrupt {
-                self.interrupt_turn(session_id.clone(), agent, Some(turn))
+                self.interrupt_turn(session_id.clone(), agent, Some(turn), false)
                     .await;
             }
             // A cancelled launch or an already exited process may have no reaper left.

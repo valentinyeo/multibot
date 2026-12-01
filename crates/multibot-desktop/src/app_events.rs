@@ -15,6 +15,7 @@ impl MultibotView {
         if !is_older_page_hint {
             self.observe_turn_event(host_label, &event);
         }
+        let previous_notice = self.notice.clone();
         let should_flush = self.handle_outbox_event(host_label, &event);
         let cross_session = match &event {
             ServerEvent::SendAccepted {
@@ -77,7 +78,7 @@ impl MultibotView {
             }
             return;
         }
-        let mut changed = false;
+        let mut changed = self.notice != previous_notice;
         match event {
             ServerEvent::PermissionRequest { .. } | ServerEvent::PermissionResolved { .. } => {
                 changed = true;
@@ -260,7 +261,7 @@ impl MultibotView {
                         _ => unreachable!(),
                     };
                     let (vis, _) = self.apply_history_append_event(ev);
-                    changed = vis;
+                    changed |= vis;
                     changed |= self.clear_answered_queued_prompts(&session_id, idle);
                 }
             }
@@ -380,7 +381,7 @@ impl MultibotView {
                         "sent" => {
                             self.selection.last_dispatched_prompt = None;
                         }
-                        "queued" => {
+                        "queued" | "forcing" => {
                             self.chat_state.advance_busy_tick();
                             changed = true;
                         }

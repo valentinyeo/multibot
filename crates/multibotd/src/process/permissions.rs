@@ -147,6 +147,7 @@ impl ProcessManager {
             session.waiting_for_permission =
                 state.permissions.keys().any(|(sid, _)| sid == &session.id);
             session.needs_attention |= session.waiting_for_permission;
+            Self::apply_watchdog(&state, session);
         }
         let listed: HashSet<_> = sessions.iter().map(|s| s.id.clone()).collect();
         let _ = reply.send(ServerEvent::Sessions { sessions });
@@ -182,6 +183,18 @@ impl ProcessManager {
                 last_error = Some(error);
             }
             self.room_output(session_id, pid, &value);
+            if value["type"] == "result" {
+                let failed = value["is_error"] == true
+                    || value["subtype"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("error"));
+                let detail = if failed {
+                    value.to_string()
+                } else {
+                    String::new()
+                };
+                self.record_turn_outcome(session_id, pid, !failed, &detail);
+            }
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !state
                 .active
@@ -209,6 +222,9 @@ impl ProcessManager {
                     .insert((session_id.into(), prompt.request_id.clone()), pending);
                 let _ = self.out_tx.send(ServerEvent::PermissionRequest { prompt });
             }
+        }
+        if let Some(error) = &last_error {
+            self.record_turn_outcome(session_id, pid, false, error);
         }
         last_error
     }

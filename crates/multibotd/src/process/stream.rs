@@ -183,6 +183,13 @@ pub(super) async fn read_error_output(
         tail.extend_from_slice(&chunk[..count]);
     }
     let text = String::from_utf8_lossy(&tail);
+    if let Some(line) = text
+        .lines()
+        .rev()
+        .find(|line| super::watchdog::classify_auth_or_quota_failure(line).is_some())
+    {
+        return Some(line.chars().take(2048).collect());
+    }
     for line in text.lines().rev() {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
             && let Some(error) = output_error(&value)

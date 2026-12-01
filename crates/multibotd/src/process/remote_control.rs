@@ -52,10 +52,6 @@ impl RemoteControl {
         }
     }
 
-    pub(super) fn enabled(&self) -> bool {
-        self.enabled
-    }
-
     fn send(&self, request: Request) {
         if !self.enabled {
             return;
@@ -256,7 +252,7 @@ impl ProcessManager {
         cwd: Option<&str>,
         expected_pid: Option<u32>,
     ) {
-        if !self.remote_control.enabled() {
+        if !self.remote_control.enabled {
             return;
         }
         // Order attachment with rename and cancellation, including a stopped launch.

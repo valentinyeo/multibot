@@ -287,7 +287,7 @@ impl Sessions {
             bail!("Shell messaging requires a Unix host");
         }
         self.manager
-            .send_prompt(
+            .send_background_prompt(
                 &target.id,
                 target.agent,
                 target.cwd.as_deref(),

@@ -188,6 +188,7 @@ fn live_work_excludes_idle_hosts_but_includes_turns_dispatches_and_queues() {
     assert!(!mgr.has_live_work());
 
     let prompt = QueuedPrompt {
+        forcing: false,
         message_id: "pending".into(),
         agent: AgentKind::Claude,
         cwd: None,
@@ -250,3 +251,6 @@ mod permissions;
 #[cfg(unix)]
 #[path = "process/tests/interrupt.rs"]
 mod interrupt;
+
+#[path = "process/tests/watchdog.rs"]
+mod watchdog;
