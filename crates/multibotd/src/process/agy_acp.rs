@@ -763,9 +763,8 @@ impl ProcessManager {
                 .get_mut(session_id)
                 .and_then(ActiveSlot::running_mut)
             {
-                Some(p) if p.pid == pid => {
+                Some(p) if p.pid == pid && !p.interrupted => {
                     p.busy = false;
-                    p.interrupted = false;
                     true
                 }
                 _ => false,

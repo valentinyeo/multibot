@@ -1,7 +1,7 @@
 use super::*;
 
 #[gpui_kit::test]
-fn host_interrupt_notices_only_report_real_failures(cx: &mut TestAppContext) {
+fn host_interrupt_notices_report_success_and_real_failures(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     let (_rx, _shutdown) = cx.update(|cx| install_test_host(cx, "interrupt-host"));
     cx.update_window(handle, |_, _, cx| {
@@ -13,7 +13,7 @@ fn host_interrupt_notices_only_report_real_failures(cx: &mut TestAppContext) {
             .unwrap()
             .sessions = vec![session];
         for (ok, detail) in [
-            (true, "sent SIGINT to pid 12345"),
+            (true, "Stopped chat (press Stop again to stop 2 subworkers)"),
             (false, "no active hosted process for session"),
             (false, "process already exited"),
         ] {
@@ -29,7 +29,10 @@ fn host_interrupt_notices_only_report_real_failures(cx: &mut TestAppContext) {
                 cx
             ));
             let store = cx.global::<SharedAppStore>();
-            assert!(store.daemon_notice.is_none());
+            assert_eq!(
+                store.daemon_notice.as_deref(),
+                Some("Stopped chat (press Stop again to stop 2 subworkers)")
+            );
             assert!(!store.host_connections["interrupt-host"].sessions[0].working);
         }
         MultibotView::apply_host_bridge_event_to_app(

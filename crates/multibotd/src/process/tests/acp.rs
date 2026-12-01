@@ -310,40 +310,45 @@ async fn acp_follow_up_is_answered_live_while_a_background_task_runs() {
     let _ = fs::remove_dir_all(&home);
 }
 
-/// Stop sends `session/cancel` instead of killing `agy`. A prompt sent meanwhile goes out over
-/// the same process once the cancelled turn answers.
 #[cfg(unix)]
 #[tokio::test]
-async fn acp_interrupt_cancels_the_turn_and_keeps_the_host() {
+async fn acp_interrupt_stops_the_host_and_relaunches_queued_prompts() {
     let home = temp_home("acp-cancel");
     let fake = fake_acp_agy(&home);
     let (mgr, _rx) = acp_manager(&home, &fake.bin);
     let sid = "acp-cancel";
 
-    mgr.send_prompt(sid, AgentKind::Antigravity, home.to_str(), "please hold", None)
-        .await
-        .unwrap();
+    mgr.send_prompt(
+        sid,
+        AgentKind::Antigravity,
+        home.to_str(),
+        "please hold",
+        None,
+    )
+    .await
+    .unwrap();
     wait_for_log_line(&fake.log, "please hold").await;
-    assert!(mgr.is_session_busy(sid));
     let pid = acp_pid(&mgr, sid);
-
-    let ServerEvent::SessionInterrupted { ok, detail, .. } = mgr
+    let event = mgr
         .interrupt_session(sid.into(), AgentKind::Antigravity)
-        .await
-    else {
-        panic!("expected SessionInterrupted");
-    };
-    assert!(ok, "{detail}");
-    assert!(detail.contains("session/cancel"), "{detail}");
-    mgr.send_prompt(sid, AgentKind::Antigravity, home.to_str(), "after cancel", None)
-        .await
-        .unwrap();
-    wait_for_log_line(&fake.log, "session/cancel").await;
+        .await;
+    assert!(
+        matches!(event, ServerEvent::SessionInterrupted { ok: true, detail, .. } if detail == "Stopped chat")
+    );
+    mgr.send_prompt(
+        sid,
+        AgentKind::Antigravity,
+        home.to_str(),
+        "after cancel",
+        None,
+    )
+    .await
+    .unwrap();
     wait_for_log_line(&fake.log, "after cancel").await;
     wait_until_idle(&mgr, sid).await;
-    assert_eq!(acp_pid(&mgr, sid), pid);
-    assert!(Path::new(&format!("/proc/{pid}")).exists());
-    assert_eq!(spawn_count(&fake.log), 1);
+    assert_ne!(acp_pid(&mgr, sid), pid);
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    assert_eq!(spawn_count(&fake.log), 2);
     mgr.stop_session(sid).await;
     let _ = fs::remove_dir_all(&home);
 }

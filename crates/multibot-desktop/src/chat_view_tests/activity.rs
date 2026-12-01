@@ -995,3 +995,32 @@ fn activity_failure_after_acceptance_preserves_credit_error(cx: &mut TestAppCont
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn stop_stays_visible_and_sends_interrupt_when_only_subworkers_run(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "worker-only".into(),
+                working: false,
+                subworkers: vec![multibot_proto::SubworkerInfo {
+                    pid: 12345,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            v.connection.daemon_tx = Some(tx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("stop-agent").visible());
+        for _ in 0..2 {
+            window.click("stop-agent", cx);
+            assert!(matches!(rx.try_recv().unwrap(), ClientRequest::InterruptSession { session_id, .. } if session_id == "worker-only"));
+            window.render_frame(cx);
+            assert!(window.find("stop-agent").visible());
+        }
+    }).unwrap();
+}

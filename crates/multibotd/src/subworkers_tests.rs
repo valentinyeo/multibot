@@ -952,3 +952,53 @@ fn detached_worker_that_is_still_a_child_of_the_chat_counts_once() {
         "the nested pi must be folded into the plan-pick chain"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn stop_snapshot_excludes_primary_and_other_sessions_but_includes_worker_descendants() {
+    let mut snapshot = parallel_workers("hax --provider=codex");
+    snapshot.push(process(70, 1, "agy --conversation other-chat", "/other"));
+    snapshot.push(process(71, 70, "hax", "/other"));
+    let owned = session_processes_from_snapshot(
+        "native-owner",
+        AgentKind::Antigravity,
+        &MetadataStore::default(),
+        &HashMap::from([("native-owner".into(), 10), ("other-chat".into(), 70)]),
+        &snapshot,
+    );
+    assert_eq!(owned.primary_pids, vec![10]);
+    assert_eq!(owned.workers.len(), 2);
+    let pids: HashSet<_> = owned.worker_pids.into_iter().collect();
+    assert_eq!(pids, HashSet::from([21, 22, 23, 24, 31, 32, 33, 34]));
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_snapshot_recovers_orphaned_agy_but_not_its_agy_subworker() {
+    let mut worker = process(
+        20,
+        10,
+        "agy --input-format stream-json --print=worker",
+        "/worker",
+    );
+    worker.session_id = Some("orphan".into());
+    let snapshot = vec![
+        process(10, 1, "agy --conversation orphan", "/chat"),
+        worker,
+        process(21, 20, "sleep 60", "/worker"),
+    ];
+    let owned = session_processes_from_snapshot(
+        "orphan",
+        AgentKind::Antigravity,
+        &MetadataStore::default(),
+        &HashMap::new(),
+        &snapshot,
+    );
+    assert_eq!(owned.primary_pids, vec![10]);
+    assert_eq!(owned.workers.len(), 1);
+    assert_eq!(owned.workers[0].pid, 20);
+    assert_eq!(
+        owned.worker_pids.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([20, 21])
+    );
+}

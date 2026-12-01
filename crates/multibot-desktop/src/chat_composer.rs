@@ -590,6 +590,12 @@ impl MultibotView {
         .collect::<Vec<_>>()
         .join(" · ");
         let is_working = self.is_active_chat_working();
+        let can_stop = is_working
+            || self
+                .selection
+                .selected_session
+                .as_ref()
+                .is_some_and(|session| session.working || !session.subworkers.is_empty());
         let mut queued_entries = Vec::new();
         let mut queued_previews = Vec::new();
         if let Some(session) = &self.selection.selected_session {
@@ -941,7 +947,7 @@ impl MultibotView {
                             ),
                         )
                         .child(self.render_dictation_control(cx))
-                        .when(is_working, |el| el.child(
+                        .when(can_stop, |el| el.child(
                             Button::new("stop-agent")
                                 .small()
                                 .custom(ButtonCustomVariant::new(cx).foreground(rgb(0xD4D4D4).into())

@@ -148,3 +148,7 @@ mod stream;
 
 #[path = "process/tests/permissions.rs"]
 mod permissions;
+
+#[cfg(unix)]
+#[path = "process/tests/interrupt.rs"]
+mod interrupt;

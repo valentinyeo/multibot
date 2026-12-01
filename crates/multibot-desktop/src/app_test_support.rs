@@ -364,8 +364,8 @@ impl MultibotView {
                         }
                         self.sync_sessions_to_shared(cx);
                     }
-                    if !ok
-                        && !matches!(
+                    if ok
+                        || !matches!(
                             detail.as_str(),
                             "no active hosted process for session" | "process already exited"
                         )

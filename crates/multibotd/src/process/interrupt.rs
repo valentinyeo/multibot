@@ -1,0 +1,234 @@
+use super::*;
+
+#[cfg(unix)]
+struct KillTarget {
+    pid: libc::pid_t,
+    group: Option<libc::pid_t>,
+    #[cfg(target_os = "linux")]
+    started: String,
+}
+
+#[cfg(unix)]
+impl KillTarget {
+    fn capture(pid: u32, groups: &HashSet<u32>) -> Option<Self> {
+        let pid = libc::pid_t::try_from(pid).ok()?;
+        if pid <= 1 || pid as u32 == std::process::id() {
+            return None;
+        }
+        let pgid = unsafe { libc::getpgid(pid) };
+        Some(Self {
+            pid,
+            group: (pgid > 1 && groups.contains(&(pgid as u32))).then_some(pgid),
+            #[cfg(target_os = "linux")]
+            started: Self::identity(pid)?,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn identity(pid: libc::pid_t) -> Option<String> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+        if matches!(fields.next()?, "Z" | "X") {
+            return None;
+        }
+        fields.nth(18).map(str::to_owned)
+    }
+
+    fn alive(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if Self::identity(self.pid).as_ref() != Some(&self.started) {
+            return false;
+        }
+        unsafe { libc::kill(self.pid, 0) == 0 }
+    }
+
+    fn signal(&self, signal: libc::c_int) -> bool {
+        if !self.alive() {
+            return false;
+        }
+        // Only groups whose leader was an owned worker at capture time are eligible.
+        let target = self
+            .group
+            .filter(|pgid| unsafe { libc::getpgid(self.pid) == *pgid })
+            .map_or(self.pid, |pgid| -pgid);
+        unsafe { libc::kill(target, signal) == 0 }
+    }
+}
+
+impl ProcessManager {
+    pub async fn interrupt_session(
+        self: &Arc<Self>,
+        session_id: String,
+        agent: AgentKind,
+    ) -> ServerEvent {
+        let (pid, cancelled_launch, stop_workers, acp) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.clear_permissions(&mut state, &session_id);
+            match state.active.get_mut(&session_id) {
+                Some(ActiveSlot::Starting { .. }) => {
+                    state.active.remove(&session_id);
+                    (None, true, false, false)
+                }
+                Some(ActiveSlot::Running(p)) => {
+                    let stop_workers = p.interrupted || (!p.busy && !p.awaiting_result);
+                    p.interrupted = true;
+                    if p.acp
+                        && let Some(tx) = &p.stdin_tx
+                    {
+                        let _ = tx.send(agy_acp::INTERRUPT_FRAME.into());
+                    }
+                    p.stdin_tx = None;
+                    (Some(p.pid), false, stop_workers, p.acp)
+                }
+                None => (None, false, true, false),
+            }
+        };
+        let active = self.active_session_pids();
+        let snapshot =
+            crate::subworkers::snapshot_for_session(&self.home, &session_id, agent, &active);
+        #[cfg(unix)]
+        let protected: HashSet<_> = snapshot
+            .primary_pids
+            .iter()
+            .chain(active.values())
+            .copied()
+            .chain([std::process::id()])
+            .collect();
+        // A reaper may already have launched the next queued turn during the snapshot.
+        let mut primary = pid.map_or(snapshot.primary_pids, |pid| vec![pid]);
+        primary.sort_unstable();
+        primary.dedup();
+        let mut chat_stopped = cancelled_launch;
+        #[cfg(unix)]
+        {
+            for primary_pid in primary {
+                let target = KillTarget::capture(primary_pid, &HashSet::new());
+                let Some(target) = target else {
+                    self.on_process_exit(&session_id, primary_pid);
+                    continue;
+                };
+                let signal = if agent == AgentKind::Antigravity && !acp {
+                    libc::SIGTERM
+                } else {
+                    libc::SIGINT
+                };
+                chat_stopped |= target.signal(signal);
+                let mgr = Arc::clone(self);
+                let sid = session_id.clone();
+                tokio::spawn(async move {
+                    let start = tokio::time::Instant::now();
+                    let mut term_sent = false;
+                    let mut kill_sent = false;
+                    while target.alive() {
+                        let elapsed = start.elapsed();
+                        if elapsed >= Duration::from_millis(1500) && !kill_sent {
+                            target.signal(libc::SIGKILL);
+                            kill_sent = true;
+                        } else if elapsed >= Duration::from_millis(500) && !term_sent {
+                            target.signal(libc::SIGTERM);
+                            term_sent = true;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    mgr.on_process_exit(&sid, primary_pid);
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = acp;
+            for primary_pid in primary {
+                let delivered = Command::new("taskkill")
+                    .args(["/F", "/PID", &primary_pid.to_string()])
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success());
+                chat_stopped |= delivered;
+                if delivered || primary_pid == 0 {
+                    self.on_process_exit(&session_id, primary_pid);
+                }
+            }
+        }
+        let mut stopped_workers = 0;
+        if stop_workers {
+            #[cfg(unix)]
+            {
+                let groups: HashSet<_> = snapshot
+                    .worker_pids
+                    .iter()
+                    .copied()
+                    .filter(|pid| {
+                        *pid > 1
+                            && unsafe { libc::getpgid(*pid as libc::pid_t) == *pid as libc::pid_t }
+                            && !protected.iter().any(|owner| unsafe {
+                                libc::getpgid(*owner as libc::pid_t) == *pid as libc::pid_t
+                            })
+                    })
+                    .collect();
+                let targets: Vec<_> = snapshot
+                    .worker_pids
+                    .iter()
+                    .filter_map(|pid| KillTarget::capture(*pid, &groups))
+                    .collect();
+                let live_workers = snapshot
+                    .workers
+                    .iter()
+                    .filter(|worker| targets.iter().any(|target| target.pid as u32 == worker.pid))
+                    .count();
+                let mut delivered = false;
+                for target in &targets {
+                    delivered |= target.signal(libc::SIGTERM);
+                }
+                if delivered {
+                    stopped_workers = live_workers;
+                }
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    for target in targets {
+                        target.signal(libc::SIGKILL);
+                    }
+                });
+            }
+            #[cfg(not(unix))]
+            for worker in &snapshot.workers {
+                if Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &worker.pid.to_string()])
+                    .status()
+                    .await
+                    .is_ok_and(|s| s.success())
+                {
+                    stopped_workers += 1;
+                }
+            }
+        }
+        if cancelled_launch {
+            self.notify_session_working(&session_id, false);
+            self.drain_next_queued(&session_id);
+        }
+        let detail = if stopped_workers > 0 {
+            if chat_stopped {
+                format!("Stopped chat and {stopped_workers} subworkers")
+            } else {
+                format!("Stopped {stopped_workers} subworkers")
+            }
+        } else if chat_stopped {
+            if snapshot.workers.is_empty() {
+                "Stopped chat".into()
+            } else {
+                format!(
+                    "Stopped chat (press Stop again to stop {} subworkers)",
+                    snapshot.workers.len()
+                )
+            }
+        } else if pid.is_some() {
+            "process already exited".into()
+        } else {
+            "no active hosted process for session".into()
+        };
+        self.emit_prompt_event(ServerEvent::SessionInterrupted {
+            session_id,
+            ok: chat_stopped || stopped_workers > 0,
+            detail,
+        })
+    }
+}

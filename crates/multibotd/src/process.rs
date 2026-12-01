@@ -36,6 +36,7 @@ mod args;
 mod dispatch;
 mod external_claude;
 mod harness_rename;
+mod interrupt;
 mod permissions;
 mod queue_store;
 use permissions::PendingPermission;
@@ -66,7 +67,7 @@ struct ActiveProcess {
     awaiting_result: bool,
     interrupted: bool,
     /// An `agy acp` host. Its `stdin_tx` takes the same user frames, which the ACP driver sends
-    /// as `session/prompt`; an interrupt becomes `session/cancel` and the process stays up.
+    /// as `session/prompt`; Stop also sends `session/cancel` before terminating the host.
     acp: bool,
 }
 
@@ -863,82 +864,6 @@ impl ProcessManager {
     fn emit_prompt_event(&self, event: ServerEvent) -> ServerEvent {
         let _ = self.out_tx.send(event.clone());
         event
-    }
-
-    pub async fn interrupt_session(
-        self: &Arc<Self>,
-        session_id: String,
-        _agent: AgentKind,
-    ) -> ServerEvent {
-        let (pid, cancelled_launch) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.clear_permissions(&mut state, &session_id);
-            match state.active.get_mut(&session_id) {
-                Some(ActiveSlot::Starting { .. }) => {
-                    state.active.remove(&session_id);
-                    (None, true)
-                }
-                // `session/cancel` ends the turn and keeps the host, so prompts queued meanwhile
-                // go out live once the cancelled turn answers.
-                Some(ActiveSlot::Running(p))
-                    if p.acp
-                        && p.stdin_tx
-                            .as_ref()
-                            .is_some_and(|tx| tx.send(agy_acp::INTERRUPT_FRAME.into()).is_ok()) =>
-                {
-                    p.interrupted = true;
-                    let pid = p.pid;
-                    return self.emit_prompt_event(ServerEvent::SessionInterrupted {
-                        session_id,
-                        ok: true,
-                        detail: format!("sent session/cancel to agy acp (pid {pid})"),
-                    });
-                }
-                Some(ActiveSlot::Running(p)) => {
-                    p.interrupted = true;
-                    p.stdin_tx = None;
-                    (Some(p.pid), false)
-                }
-                None => (None, false),
-            }
-        };
-        if cancelled_launch {
-            self.notify_session_working(&session_id, false);
-            self.drain_next_queued(&session_id);
-        }
-        let Some(pid) = pid else {
-            return self.emit_prompt_event(ServerEvent::SessionInterrupted {
-                session_id,
-                ok: cancelled_launch,
-                detail: if cancelled_launch {
-                    "cancelled launch"
-                } else {
-                    "no active hosted process for session"
-                }
-                .into(),
-            });
-        };
-        let delivered = pid != 0
-            && Command::new("kill")
-                .args(["-s", "INT", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await
-                .is_ok_and(|s| s.success());
-        if !delivered {
-            self.on_process_exit(&session_id, pid);
-        }
-        self.emit_prompt_event(ServerEvent::SessionInterrupted {
-            session_id,
-            ok: delivered,
-            detail: if delivered {
-                format!("sent SIGINT to pid {pid}")
-            } else {
-                "process already exited".into()
-            },
-        })
     }
 
     pub async fn steer_session(

@@ -454,6 +454,7 @@ pub(crate) fn populate_from_snapshot(
             let exe = executable(&argv);
             if session.agent == AgentKind::Antigravity
                 && exe == "agy"
+                && (!has_explicit_owner || pids.contains(&p.pid))
                 && (flag(&argv, "--input-format") == Some("stream-json")
                     || argv.iter().any(|arg| arg.starts_with("--print="))
                     || argv.get(1).copied() == Some("acp"))
@@ -510,6 +511,132 @@ pub(crate) fn populate_from_snapshot(
         session
             .subworkers
             .sort_by_key(|info| (info.started_at_ms, info.pid));
+    }
+}
+
+pub(crate) struct SessionProcesses {
+    pub primary_pids: Vec<u32>,
+    pub workers: Vec<SubworkerInfo>,
+    #[cfg(unix)]
+    pub worker_pids: Vec<u32>,
+}
+
+pub(crate) fn snapshot_for_session(
+    home: &Path,
+    session_id: &str,
+    agent: AgentKind,
+    active: &HashMap<String, u32>,
+) -> SessionProcesses {
+    session_processes_from_snapshot(
+        session_id,
+        agent,
+        &MetadataStore::load(home),
+        active,
+        &read_proc_snapshot(),
+    )
+}
+
+fn session_processes_from_snapshot(
+    session_id: &str,
+    agent: AgentKind,
+    metadata: &MetadataStore,
+    active: &HashMap<String, u32>,
+    snapshot: &[ProcInfo],
+) -> SessionProcesses {
+    let native = metadata
+        .get(session_id)
+        .and_then(|m| m.native_session_id.as_deref());
+    let owns = |id: &str| id == session_id || Some(id) == native;
+    let tree = ProcessTree::new(snapshot);
+    let mut primary_pids: HashSet<u32> = active
+        .iter()
+        .filter(|(id, _)| owns(id))
+        .map(|(_, pid)| *pid)
+        .collect();
+    let launchers: HashSet<_> = snapshot
+        .iter()
+        .filter(|p| launcher(executable(&args(&p.cmdline)), &args(&p.cmdline)))
+        .map(|p| p.pid)
+        .collect();
+    if agent == AgentKind::Antigravity {
+        for p in snapshot {
+            let argv = args(&p.cmdline);
+            if executable(&argv) == "agy" && owner_id(&argv).is_some_and(owns) {
+                primary_pids.insert(p.pid);
+            }
+        }
+        let candidates: HashSet<_> = snapshot
+            .iter()
+            .filter(|p| {
+                let argv = args(&p.cmdline);
+                executable(&argv) == "agy"
+                    && p.session_id.as_deref().is_some_and(owns)
+                    && (flag(&argv, "--input-format") == Some("stream-json")
+                        || argv.iter().any(|arg| arg.starts_with("--print="))
+                        || argv.get(1).copied() == Some("acp"))
+            })
+            .map(|p| p.pid)
+            .collect();
+        let roots: HashSet<_> = primary_pids
+            .iter()
+            .chain(&candidates)
+            .chain(&launchers)
+            .copied()
+            .collect();
+        primary_pids.extend(
+            candidates
+                .into_iter()
+                .filter(|pid| !tree.has_ancestor_in(*pid, &roots)),
+        );
+    }
+    let mut workers = HashMap::new();
+    for pid in &primary_pids {
+        for worker in tree.workers(*pid) {
+            workers.entry(worker.pid).or_insert(worker);
+        }
+    }
+    let detached: HashSet<_> = snapshot
+        .iter()
+        .filter(|p| {
+            let argv = args(&p.cmdline);
+            p.session_id.as_deref().is_some_and(owns)
+                && !primary_pids.contains(&p.pid)
+                && !tree.has_ancestor_in(p.pid, &primary_pids)
+                && (runtime(executable(&argv)).is_some() || launcher(executable(&argv), &argv))
+        })
+        .map(|p| p.pid)
+        .collect();
+    for pid in &detached {
+        if !tree.has_ancestor_in(*pid, &detached) {
+            for worker in tree.workers_from_detached_root(*pid) {
+                workers.entry(worker.pid).or_insert(worker);
+            }
+        }
+    }
+    let protected: HashSet<_> = primary_pids
+        .iter()
+        .copied()
+        .chain(active.values().copied())
+        .chain([std::process::id()])
+        .collect();
+    workers.retain(|pid, _| !protected.contains(pid));
+    #[cfg(unix)]
+    let worker_pids = {
+        let mut pids = HashSet::new();
+        let mut stack: Vec<_> = workers.keys().copied().collect();
+        while let Some(pid) = stack.pop() {
+            if protected.contains(&pid) || !pids.insert(pid) {
+                continue;
+            }
+            stack.extend(tree.children.get(&pid).into_iter().flatten().copied());
+        }
+        pids.into_iter().collect()
+    };
+    SessionProcesses {
+        primary_pids: primary_pids.into_iter().collect(),
+        workers: workers.into_values().collect(),
+        #[cfg(unix)]
+        worker_pids,
     }
 }
 

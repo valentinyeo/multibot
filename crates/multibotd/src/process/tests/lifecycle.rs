@@ -374,7 +374,7 @@ async fn interrupt_unowned_returns_false_and_real_child_receives_sigint() {
                 } => {
                     assert_eq!(session_id, "live-sleep");
                     assert!(ok);
-                    assert!(detail.contains("SIGINT"));
+                    assert_eq!(detail, "Stopped chat");
                     break;
                 }
                 // The child reaper may publish completion before the interrupt reply.
