@@ -1,8 +1,8 @@
 use crate::process::ProcessManager;
 use crate::providers::{
     ArchiveStore, DEFAULT_HISTORY_MAX_BYTES, DeltaRead, DiscoveryContext, LiveActivity,
-    MetadataStore, compute_semantic_working, now_ms, read_history_delta,
-    summarize_session_by_agent, system_time_ms,
+    MetadataStore, claude::is_subagent_transcript_path, compute_semantic_working, now_ms,
+    read_history_delta, summarize_session_by_agent, system_time_ms,
 };
 use anyhow::{Result, anyhow};
 use multibot_proto::{AgentKind, ServerEvent};
@@ -470,11 +470,12 @@ impl WatchManager {
                         }
 
                         for dir_path in dirty_dirs {
-                            if classify_agent_for_path(&dir_path, &watched_roots).is_some() {
+                            if let Some(agent) = classify_agent_for_path(&dir_path, &watched_roots) {
                                 for entry in WalkDir::new(&dir_path).max_depth(4).into_iter().flatten() {
                                     let ep = entry.path();
                                     if ep.is_file()
                                         && ep.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                                        && (agent != AgentKind::Claude || !is_subagent_transcript_path(ep))
                                     {
                                         dirty_jsonl.insert(ep.to_path_buf());
                                     }
@@ -482,6 +483,10 @@ impl WatchManager {
                             }
                         }
 
+                        let stopped_claude: HashSet<PathBuf> = dirty_live_claude.iter()
+                            .filter(|path| !path.exists())
+                            .filter_map(|path| live_claude_transcripts.get(path).cloned())
+                            .collect();
                         let live_targets = changed_live_claude_transcripts(
                             &home,
                             &dirty_live_claude,
@@ -498,12 +503,15 @@ impl WatchManager {
                                 continue;
                             }
                             if let Some(agent) = classify_agent_for_path(&path, &watched_roots) {
+                                if agent == AgentKind::Claude && is_subagent_transcript_path(&path) {
+                                    continue;
+                                }
                                 targets.push((path, agent));
                             }
                         }
                         let live_set: HashSet<PathBuf> = live_targets.into_iter().collect();
                         for path in &live_set {
-                            if path.is_file() {
+                            if path.is_file() && !targets.iter().any(|(target, _)| target == path) {
                                 targets.push((path.clone(), AgentKind::Claude));
                             }
                         }
@@ -543,16 +551,24 @@ impl WatchManager {
                                     .and_then(|m| m.modified().ok())
                                     .map(system_time_ms)
                                     .unwrap_or_else(now_ms);
-                                if matches!(agent, AgentKind::Codex | AgentKind::Pi | AgentKind::Cursor)
+                                // Live-record changes include one last update after exit, when
+                                // the chat is no longer held open by its process.
+                                let live_claude_update = agent == AgentKind::Claude && live_set.contains(&path);
+                                if matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Pi | AgentKind::Cursor)
+                                    && !live_claude_update
                                     && !ctx.is_held_open_path(&path, &HashSet::new()) {
                                     continue;
                                 }
-                                let summary =
+                                let mut summary =
                                     summarize_session_by_agent(agent, &path, mtime_ms, &ctx);
+                                if stopped_claude.contains(&path) && !active_ids.contains(&summary.id) {
+                                    summary.working = false;
+                                }
                                 if live_set.contains(&path) && summary.archived {
                                     continue;
                                 }
-                                if (agent == AgentKind::Codex && !ctx.is_shown(&summary))
+                                if (matches!(agent, AgentKind::Claude | AgentKind::Antigravity | AgentKind::Codex)
+                                    && !live_claude_update && !ctx.is_shown(&summary))
                                     || (matches!(agent, AgentKind::Pi | AgentKind::Cursor)
                                         && summary.archived && summary.archive_kill_process) {
                                     continue;

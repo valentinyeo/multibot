@@ -3,6 +3,26 @@ use crate::providers::{discover_all_sessions, read_messages_from_file};
 use serde_json::json;
 
 #[test]
+fn subagent_transcript_paths_match_names_and_complete_directory_components() {
+    for path in [
+        "agent-a31059bfa34e80125.jsonl",
+        "repo/agent-a57773fb1ff941ac0.jsonl",
+        "repo/session/subagents/normal.jsonl",
+        "subagents/session/nested.jsonl",
+    ] {
+        assert!(is_subagent_transcript_path(Path::new(path)), "{path}");
+    }
+    for path in [
+        "repo/session.jsonl",
+        "repo/my-agent-session.jsonl",
+        "repo/subagents-project/session.jsonl",
+        "repo/agent-project/session.jsonl",
+    ] {
+        assert!(!is_subagent_transcript_path(Path::new(path)), "{path}");
+    }
+}
+
+#[test]
 fn discovery_skips_subagent_names_and_subagent_directories() {
     let home =
         std::env::temp_dir().join(format!("multibotd-claude-subagents-{}", std::process::id()));

@@ -335,6 +335,16 @@ struct TaskEntry {
     status: TodoStatus,
 }
 
+/// Claude's internal agents are children of a chat, never sidebar sessions.
+pub fn is_subagent_transcript_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("agent-"))
+        || path
+            .components()
+            .any(|part| part.as_os_str() == "subagents")
+}
+
 impl AgentProvider for ClaudeProvider {
     fn kind(&self) -> AgentKind {
         AgentKind::Claude
@@ -351,11 +361,7 @@ impl AgentProvider for ClaudeProvider {
             for entry in WalkDir::new(&root).max_depth(3).into_iter().flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("jsonl")
-                    || path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.starts_with("agent-"))
-                    || path.components().any(|c| c.as_os_str() == "subagents")
+                    || is_subagent_transcript_path(path)
                 {
                     continue;
                 }
