@@ -67,7 +67,7 @@ fn drain(rx: &mut mpsc::UnboundedReceiver<ClientRequest>) -> Vec<ClientRequest> 
     out
 }
 
-fn text_inside(window: &gpui_kit::Window, id: &str, needle: &str) -> bool {
+fn text_inside(window: &gpui_kit::Window, id: &'static str, needle: &str) -> bool {
     let path = window.find(id).path().to_vec();
     gpui_kit::base::test_support::texts(window)
         .iter()

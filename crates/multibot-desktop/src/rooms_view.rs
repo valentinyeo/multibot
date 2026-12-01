@@ -106,7 +106,7 @@ impl MultibotView {
         host: &str,
         member: &multibot_proto::RoomMember,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let key = canonical_session_key(host, member.agent, &member.session_id);
         let alias = member.alias.clone();
         h_flex()
@@ -153,6 +153,7 @@ impl MultibotView {
                     .text_color(theme::text_secondary())
                     .child(member.display_name.clone()),
             )
+            .into_any_element()
     }
 
     fn render_room_header(
@@ -335,7 +336,6 @@ impl MultibotView {
         if message.sender_kind == RoomSenderKind::Human {
             return h_flex()
                 .id(SharedString::from(format!("room-msg-{}", message.id)))
-                .role(Role::User)
                 .test_support()
                 .w_full()
                 .justify_end()
@@ -359,7 +359,6 @@ impl MultibotView {
         let sender = message.sender_name.clone();
         v_flex()
             .id(SharedString::from(format!("room-msg-{}", message.id)))
-            .role(Role::Assistant)
             .test_support()
             .w_full()
             .items_start()
