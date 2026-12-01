@@ -134,7 +134,11 @@ pub(crate) fn connect() -> Result<UnixStream> {
             ensure!(!remaining.is_zero(), "Hub startup deadline elapsed");
             stream.set_read_timeout(Some(remaining))?;
             stream.set_write_timeout(Some(remaining))?;
-            writeln!(stream, "{}", json!({"__hub_op":"handshake"}))?;
+            writeln!(
+                stream,
+                "{}",
+                json!({"__hub_op":"handshake","binary_hash":hash})
+            )?;
             let mut reader = BufReader::new(stream.try_clone()?);
             let mut line = String::new();
             reader.read_line(&mut line)?;
@@ -357,6 +361,9 @@ async fn serve(root: PathBuf, disk: std::sync::mpsc::Sender<DiskJob>) -> Result<
     );
     let idle = tokio::time::sleep(grace);
     tokio::pin!(idle);
+    let mut pending_replace = false;
+    let replacement_check = tokio::time::sleep(Duration::from_secs(1));
+    tokio::pin!(replacement_check);
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -372,6 +379,10 @@ async fn serve(root: PathBuf, disk: std::sync::mpsc::Sender<DiskJob>) -> Result<
             _ = &mut idle => {
                 if clients.lock().unwrap().is_empty() && !daemon.process_mgr.has_live_work() { break; }
                 idle.as_mut().reset(tokio::time::Instant::now() + grace);
+            }
+            _ = &mut replacement_check, if pending_replace => {
+                if !daemon.process_mgr.has_live_work() { break; }
+                replacement_check.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
             }
             Some(message) = inputs.recv() => {
                 match message {
@@ -389,8 +400,14 @@ async fn serve(root: PathBuf, disk: std::sync::mpsc::Sender<DiskJob>) -> Result<
                             && let Some(op) = control["__hub_op"].as_str()
                         {
                             match op {
-                                "handshake" => { let _ = wire.try_send(format!("{}\n", json!({"binary_hash":daemon.binary_hash,"busy":daemon.process_mgr.has_live_work()}))); }
+                                "handshake" => {
+                                    if control["binary_hash"].as_str().is_some_and(|hash| hash != daemon.binary_hash) {
+                                        pending_replace = true;
+                                    }
+                                    let _ = wire.try_send(format!("{}\n", json!({"binary_hash":daemon.binary_hash,"busy":daemon.process_mgr.has_live_work()})));
+                                }
                                 "replace" => {
+                                    pending_replace = true;
                                     let replacing = !daemon.process_mgr.has_live_work();
                                     let _ = wire.try_send(format!("{}\n", json!({"replacing":replacing})));
                                     if replacing { break; }

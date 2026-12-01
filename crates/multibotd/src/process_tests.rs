@@ -126,6 +126,102 @@ async fn wait_for_running_flag(mgr: &Arc<ProcessManager>, session_id: &str, want
     panic!("{session_id} never reached awaiting_result == {want_awaiting}");
 }
 
+#[test]
+fn live_work_excludes_idle_hosts_but_includes_turns_dispatches_and_queues() {
+    let home = temp_home("live-work");
+    let (out, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), out);
+    assert!(!mgr.has_live_work());
+    let (stdin_tx, _stdin_rx) = mpsc::unbounded_channel();
+    mgr.state.lock().unwrap().active.insert(
+        "persistent".into(),
+        ActiveSlot::Running(ActiveProcess {
+            options: SessionOptions::default(),
+            pid: 0,
+            cwd: None,
+            source_path: home.join("persistent.jsonl"),
+            stdin_tx: Some(stdin_tx),
+            busy: false,
+            awaiting_result: false,
+            interrupted: false,
+            acp: false,
+        }),
+    );
+    assert!(
+        !mgr.has_live_work(),
+        "an idle persistent host is not a turn"
+    );
+    for (busy, awaiting_result, interrupted) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        {
+            let mut state = mgr.state.lock().unwrap();
+            let process = state
+                .active
+                .get_mut("persistent")
+                .unwrap()
+                .running_mut()
+                .unwrap();
+            process.busy = busy;
+            process.awaiting_result = awaiting_result;
+            process.interrupted = interrupted;
+        }
+        assert!(mgr.has_live_work());
+    }
+    {
+        let mut state = mgr.state.lock().unwrap();
+        state
+            .active
+            .get_mut("persistent")
+            .unwrap()
+            .running_mut()
+            .unwrap()
+            .interrupted = false;
+        state
+            .active
+            .insert("starting".into(), ActiveSlot::Starting { token: 1 });
+    }
+    assert!(mgr.has_live_work(), "starting a turn prevents replacement");
+    mgr.state.lock().unwrap().active.remove("starting");
+    assert!(!mgr.has_live_work());
+
+    let prompt = QueuedPrompt {
+        message_id: "pending".into(),
+        agent: AgentKind::Claude,
+        cwd: None,
+        text: "next turn".into(),
+        options: None,
+        room: None,
+    };
+    mgr.state
+        .lock()
+        .unwrap()
+        .dispatching
+        .insert("dispatch".into(), prompt.clone());
+    assert!(mgr.has_live_work(), "a popped prompt is still live work");
+    mgr.state.lock().unwrap().dispatching.clear();
+    assert!(!mgr.has_live_work());
+    mgr.state
+        .lock()
+        .unwrap()
+        .queues
+        .insert("queue".into(), VecDeque::new());
+    assert!(!mgr.has_live_work(), "an empty queue is not live work");
+    mgr.state
+        .lock()
+        .unwrap()
+        .queues
+        .get_mut("queue")
+        .unwrap()
+        .push_back(prompt);
+    assert!(mgr.has_live_work(), "queued prompts prevent replacement");
+    mgr.state.lock().unwrap().queues.clear();
+    assert!(!mgr.has_live_work());
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[path = "process/tests/acp.rs"]
 mod acp;
 #[path = "process/tests/antigravity.rs"]
