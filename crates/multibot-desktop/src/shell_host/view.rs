@@ -211,10 +211,12 @@ impl MultibotView {
             let control = self.shell_host.entries[&key].spawn_control.0.clone();
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+            // The look lives on the UI thread; the console colors are set on the worker.
+            let day = crate::theme::is_day();
             let spawn = std::thread::Builder::new()
                 .name("native-shell".into())
                 .spawn(move || {
-                    let result = native::spawn(spec, job, parent, control);
+                    let result = native::spawn(spec, job, parent, control, day);
                     let process = result.as_ref().ok().map(|h| h.process.clone());
                     if ready_tx.send(result).is_err() {
                         return;

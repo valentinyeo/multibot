@@ -16,7 +16,7 @@ pub mod zigshel_import;
 pub use daemon_client::{DaemonConnection, DaemonTarget};
 pub use footprint::{FootprintSnapshot, sample_self_footprint};
 pub use settings::{
-    MultibotSettings, SidebarMode, SshHostConfig, sanitize_identity_file,
+    MultibotSettings, SidebarMode, SshHostConfig, ThemePreference, sanitize_identity_file,
     validate_identity_file_str,
 };
 pub use zigshel_import::{

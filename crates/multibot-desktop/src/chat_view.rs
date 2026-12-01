@@ -39,7 +39,7 @@ use crate::table_modal::{TableSource, extract_tables_from_markdown};
 use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_ROW};
 use gpui_kit::{
     AnyElement, ClipboardEntry, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable,
-    Hsla, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt, Window,
     base::{ElementExt, TextSelection, text::CodeBlock},
@@ -54,7 +54,7 @@ use gpui_kit::{
     },
     div, img,
     prelude::FluentBuilder,
-    px, rgb, rgba,
+    px, rgba,
 };
 use multibot_core::cache::sha256_hex;
 use multibot_core::chat_scroll::{ChatScrollTracker, NewestChord, PendingScrollTarget};
@@ -85,38 +85,6 @@ pub(crate) const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 pub(crate) const MAX_FILE_BYTES: u64 = 200 * 1024 * 1024;
 const REACTION_QUOTE_MAX_UTF16: usize = 80;
 const REMOTE_NAME_MAX_BYTES: usize = 80;
-
-fn accent_red() -> Hsla {
-    rgb(0xEF4444).into()
-}
-
-fn diff_added_bg() -> Hsla {
-    rgb(0x1C4028).into()
-}
-
-fn diff_added_fg() -> Hsla {
-    rgb(0x86EFAC).into()
-}
-
-fn diff_removed_bg() -> Hsla {
-    rgb(0x4A2024).into()
-}
-
-fn diff_removed_fg() -> Hsla {
-    rgb(0xFCA5A5).into()
-}
-
-fn error_strip_bg() -> Hsla {
-    rgb(0x3B181A).into()
-}
-
-fn error_strip_border() -> Hsla {
-    rgb(0x7F1D1D).into()
-}
-
-fn code_bg() -> Hsla {
-    rgb(0x141414).into()
-}
 
 // ============================================================================
 // 7. MultibotView Chat Actions & Rich Rendering
@@ -932,12 +900,12 @@ impl MultibotView {
                                 .px_3()
                                 .py_1()
                                 .rounded(RADIUS_CHIP)
-                                .bg(error_strip_bg())
+                                .bg(theme::error_strip_bg())
                                 .border_1()
-                                .border_color(error_strip_border())
+                                .border_color(theme::error_strip_border())
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(accent_red())
+                                .text_color(theme::accent_red())
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {

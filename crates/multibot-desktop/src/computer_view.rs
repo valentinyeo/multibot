@@ -525,12 +525,14 @@ mod windows_backend {
             let scale_factor = window.scale_factor();
             let rect = rect_from_bounds(bounds, scale_factor);
             let mut context = wry::WebContext::new(Some(data_dir.clone()));
+            // Canvas color behind the page so a slow first paint never flashes a
+            // mismatched color (obsidian on Night, paper on Day).
+            let canvas = gpui_kit::Rgba::from(crate::theme::bg_canvas());
+            let channel = |value: f32| (value * 255.0).round() as u8;
             let webview = wry::WebViewBuilder::new_with_web_context(&mut context)
                 .with_url(url)
                 .with_bounds(rect)
-                // Dark canvas behind the page so a slow first paint does not flash
-                // white in an OLED-dark app.
-                .with_background_color((0x0D, 0x0D, 0x0D, 255))
+                .with_background_color((channel(canvas.r), channel(canvas.g), channel(canvas.b), 255))
                 .with_devtools(false)
                 .with_hotkeys_zoom(false)
                 .with_additional_browser_args(BROWSER_ARGS)

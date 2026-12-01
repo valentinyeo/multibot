@@ -72,6 +72,7 @@ pub(crate) struct ViewSubscriptions {
     pub(crate) _prompt_focus_sub: Subscription,
     pub(crate) _prompt_change_sub: Subscription,
     pub(crate) _window_activation_sub: Subscription,
+    pub(crate) _appearance_sub: Subscription,
     pub(crate) _host_focus_sub: Subscription,
     pub(crate) _daemon_event_task: Task<()>,
     pub(crate) _shortcuts_search_sub: Subscription,

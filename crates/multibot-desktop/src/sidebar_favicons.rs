@@ -1,7 +1,8 @@
 use super::*;
 use crate::state::SharedAppStore;
 use multibot_core::favicons::{
-    import_favicon_to_dir, repo_favicon_filename, resolve_cached_favicon_path,
+    favicon_needs_dark_backing, import_favicon_to_dir, repo_favicon_filename,
+    resolve_cached_favicon_path,
 };
 use std::path::PathBuf;
 
@@ -12,25 +13,48 @@ impl MultibotView {
         prefix: &str,
         size: f32,
     ) -> Option<gpui_kit::AnyElement> {
-        let path = if let Some(name) = self
+        let name = if let Some(name) = self
             .sidebar_state
             .workspace_store
             .resolve_session_favicon(session_key)
         {
             // An explicit override wins even while its local file is unavailable.
-            self.sidebar_state.favicon_paths.get(name)?
+            name.to_string()
         } else {
             let session = self.find_session_by_key(session_key)?;
-            let name = repo_favicon_filename(session.repo_favicon_hash.as_deref()?)?;
-            self.sidebar_state.favicon_paths.get(&name)?
+            repo_favicon_filename(session.repo_favicon_hash.as_deref()?)?
         };
+        let path = self.sidebar_state.favicon_paths.get(&name)?;
+        // Light ink on a transparent canvas vanishes on Alabaster Paper: back it with a dark tile.
+        let backed = theme::is_day()
+            && self
+                .sidebar_state
+                .favicon_needs_backing
+                .get(&name)
+                .copied()
+                .unwrap_or(false);
+        let inset = if backed { (size * 0.15).round().max(1.0) } else { 0.0 };
+        let image = gpui_kit::img(path.clone())
+            .id(format!("{prefix}-favicon-{session_key}"))
+            .test_support()
+            .size(px(size - inset * 2.0))
+            .flex_shrink_0()
+            .rounded(px(3.0));
+        if !backed {
+            return Some(image.into_any_element());
+        }
         Some(
-            gpui_kit::img(path.clone())
-                .id(format!("{prefix}-favicon-{session_key}"))
+            div()
+                .id(format!("{prefix}-favicon-tile-{session_key}"))
                 .test_support()
                 .size(px(size))
                 .flex_shrink_0()
-                .rounded(px(3.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .bg(theme::favicon_backing_tile())
+                .child(image)
                 .into_any_element(),
         )
     }
@@ -140,6 +164,14 @@ impl MultibotView {
                         },
                     );
             }
+        }
+        // Names are content hashes, so each icon is decoded once and the answer never goes stale.
+        let backing = &mut self.sidebar_state.favicon_needs_backing;
+        backing.retain(|name, _| paths.contains_key(name));
+        for (name, path) in &paths {
+            backing
+                .entry(name.clone())
+                .or_insert_with(|| favicon_needs_dark_backing(path));
         }
         let changed = paths != self.sidebar_state.favicon_paths;
         self.sidebar_state.favicon_paths = paths;

@@ -1124,6 +1124,18 @@ impl MultibotView {
                     "pal-cmd-fullwidth" => {
                         self.toggle_shell_fullscreen(cx);
                     }
+                    "pal-cmd-theme-day" | "pal-cmd-theme-night" | "pal-cmd-theme-system" => {
+                        let preference = match id.as_str() {
+                            "pal-cmd-theme-day" => multibot_core::ThemePreference::Day,
+                            "pal-cmd-theme-night" => multibot_core::ThemePreference::Night,
+                            _ => multibot_core::ThemePreference::System,
+                        };
+                        // The window reports the OS look more reliably than the app on Linux.
+                        let system = window
+                            .as_deref()
+                            .map_or_else(|| cx.window_appearance(), |w| w.appearance());
+                        self.set_theme_preference(preference, system, cx);
+                    }
                     "pal-cmd-toggle-terminal" => {
                         self.toggle_terminal_pane(cx);
                         return;
