@@ -22,7 +22,6 @@ impl MultibotView {
         let mut should_flush = false;
         let event_host = self.current_host_label().to_string();
         if let UiBridgeEvent::Server(ref server_event) = event {
-            self.observe_list_event(&event_host, server_event, cx);
             let host = self.current_host_label().to_string();
             if let Ok(mut shared) = self.outbox.shared_chat_outbox.lock() {
                 shared.outbox.observe_server_event(&host, server_event);
@@ -32,6 +31,12 @@ impl MultibotView {
             }
             should_flush = self.handle_outbox_event(&host, server_event);
         }
+        let list_event = match &event {
+            UiBridgeEvent::Server(ev @ (ServerEvent::HelloAck { .. } | ServerEvent::Sessions { .. }
+                | ServerEvent::SessionUpdated { .. } | ServerEvent::SessionArchived { .. }
+                | ServerEvent::SessionSpawned { .. })) => Some(ev.clone()),
+            _ => None,
+        };
         match event {
             UiBridgeEvent::Connected { host_label, req_tx } => {
                 self.connection.daemon_tx = Some(req_tx);
@@ -543,6 +548,9 @@ impl MultibotView {
                     self.notice = Some(format!("[{code}] {message}"));
                 }
             },
+        }
+        if let Some(event) = list_event {
+            self.observe_list_event(&event_host, &event, cx);
         }
         if should_flush {
             self.flush_outbox_for_host(&event_host);

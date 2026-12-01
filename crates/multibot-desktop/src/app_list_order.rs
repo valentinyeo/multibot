@@ -81,6 +81,31 @@ impl MultibotView {
     }
 
     fn defer_list_resort(&mut self, cx: &mut Context<Self>) {
+        let now_ms = now_unix_ms();
+        let sidebar_changed = self
+            .list_order
+            .sidebar_order
+            .borrow()
+            .as_ref()
+            .is_some_and(|order| *order != self.live_sidebar_layout(now_ms).flat_display_order);
+        let inbox_changed = self
+            .inbox_state
+            .order
+            .borrow()
+            .as_ref()
+            .is_some_and(|order| {
+                order.keys
+                    != self
+                        .compute_inbox_rows_for(&self.inbox_state.active_split, now_ms)
+                        .into_iter()
+                        .map(|row| row.session_key)
+                        .collect::<Vec<_>>()
+            });
+        if !sidebar_changed && !inbox_changed {
+            self.list_order.pending_list_resort = false;
+            self.list_order.timer = None;
+            return;
+        }
         let now = cx.background_executor().now();
         let elapsed = self.list_order.last_sort.map(|last| now - last);
         let Some(remaining) =
@@ -113,15 +138,14 @@ impl MultibotView {
         }));
     }
 
-    pub(crate) fn sidebar_layout(&self, now: i64) -> SidebarLayout {
+    fn live_sidebar_layout(&self, now: i64) -> SidebarLayout {
         let inputs = self.session_inputs();
         let active_key = self
             .selection
             .selected_session
             .as_ref()
             .map(|s| self.session_key_for(s));
-        let mut layout = self
-            .sidebar_state
+        self.sidebar_state
             .workspace_store
             .compute_sidebar_layout_in_scope(
                 &self.sidebar_state.active_workspace_id,
@@ -131,9 +155,15 @@ impl MultibotView {
                 active_key.as_deref(),
                 self.sidebar_state.frozen_frequent_order.as_deref(),
                 now,
-            );
+            )
+    }
+
+    pub(crate) fn sidebar_layout(&self, now: i64) -> SidebarLayout {
+        let mut layout = self.live_sidebar_layout(now);
         let mut snapshot = self.list_order.sidebar_order.borrow_mut();
-        if let Some(order) = snapshot.as_ref() {
+        if self.list_order.pending_list_resort
+            && let Some(order) = snapshot.as_ref()
+        {
             let positions: HashMap<&str, usize> = order
                 .iter()
                 .enumerate()

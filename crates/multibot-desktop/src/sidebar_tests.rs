@@ -2587,6 +2587,8 @@ fn both_lists_hold_background_order_then_resort_automatically_at_thirty_seconds(
             window.render_frame(cx);
             assert_eq!(view.read(cx).active_ctrl_digit_order(), keys);
             assert_eq!(view.read(cx).inbox_row_keys(), keys);
+            assert!(view.read(cx).list_order.timer.is_none());
+            assert!(view.read(cx).compute_inbox_rows(now_unix_ms())[1].working);
             view.update(cx, |v, cx| {
                 let mut session = v.connection.sessions[1].clone();
                 session.last_assistant_ms = Some(95_000);
@@ -2614,6 +2616,12 @@ fn both_lists_hold_background_order_then_resort_automatically_at_thirty_seconds(
         window.render_frame(cx);
         assert_eq!(view.read(cx).active_ctrl_digit_order(), keys);
         assert_eq!(view.read(cx).inbox_row_keys(), keys);
+        view.update(cx, |v, cx| {
+            let session = v.connection.sessions[1].clone();
+            v.handle_bridge_event(
+                UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }), cx,
+            );
+        });
     })
     .unwrap();
     cx.executor().advance_clock(Duration::from_secs(1));
