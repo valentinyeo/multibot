@@ -30,9 +30,8 @@ const INBOX_DOT_COLUMN: f32 = 7.0;
 
 // The rows column is centered at `INBOX_CONTENT_MAX_WIDTH` with `INBOX_CONTENT_PADDING`
 // on each side.
-const INBOX_CONTENT_MAX_WIDTH: f32 = 960.0;
+const INBOX_CONTENT_MAX_WIDTH: f32 = 1240.0;
 const INBOX_CONTENT_PADDING: f32 = 20.0;
-const INBOX_ROWS_MAX_WIDTH: f32 = INBOX_CONTENT_MAX_WIDTH - 2.0 * INBOX_CONTENT_PADDING;
 
 // The scope dropdown floats in the panel's top-right corner, outside the split bar.
 const INBOX_SCOPE_WIDTH: f32 = 160.0;

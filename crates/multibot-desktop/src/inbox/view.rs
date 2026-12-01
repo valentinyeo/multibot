@@ -661,7 +661,6 @@ impl MultibotView {
                                     .id("inbox-splits-scroll")
                                     .test_support()
                                     .w_full()
-                                    .max_w(px(INBOX_ROWS_MAX_WIDTH))
                                     .min_w_0()
                                     .overflow_x_scroll()
                                     .child(split_row),

@@ -97,7 +97,7 @@ fn inbox_split_chip_and_card_show_one_leading_edge(cx: &mut TestAppContext) {
             .workspace_store
             .record_session_input(&key, now_unix_ms());
     });
-    for width in [360.0, 720.0, 958.0, 960.0, 962.0, 1280.0, 1600.0] {
+    for width in [360.0, 720.0, 960.0, 1238.0, 1240.0, 1242.0, 1280.0, 1600.0, 1920.0] {
         cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(700.0)));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -180,14 +180,15 @@ fn inbox_row_timestamps_share_one_fixed_right_aligned_column(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn inbox_content_reaches_960px_on_wide_windows(cx: &mut TestAppContext) {
+fn inbox_content_reaches_1240px_on_wide_windows(cx: &mut TestAppContext) {
     let (handle, _view) = render_inbox_rows(cx, &[("wide", "Wide Inbox", 0)], |_| {});
-    for width in [1280.0, 1600.0] {
+    // The default 280px sidebar stays open, so both panels are wider than 1240px.
+    for width in [1600.0, 1920.0] {
         cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(900.0)));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let content = window.find("inbox-content").bounds();
-            assert_eq!(content.size.width, px(960.0));
+            assert_eq!(content.size.width, px(1240.0));
             let scroll = window.find("inbox-scroll").bounds();
             assert_eq!(
                 content.origin.x - scroll.origin.x,
@@ -501,8 +502,8 @@ fn inbox_uses_shared_favicon_overrides_repo_icon_and_missing_file_fallback(
 }
 
 /// The scope dropdown floats in the panel's top-right corner, outside the split bar.
-/// On wide panels the splits span the full rows width; on narrow panels they stop
-/// short of the dropdown instead of running underneath it.
+/// At every width the splits start on the rows' leading edge and run all the way to
+/// the dropdown, never underneath it.
 #[gpui_kit::test]
 fn inbox_scope_floats_top_right_outside_full_width_splits(cx: &mut TestAppContext) {
     let owned = many_sessions(24);
@@ -513,7 +514,7 @@ fn inbox_scope_floats_top_right_outside_full_width_splits(cx: &mut TestAppContex
     let (handle, _view) = render_inbox_rows(cx, &sessions, |v| {
         v.sidebar_state.mode = multibot_core::SidebarMode::Hidden;
     });
-    for width in [360.0, 720.0, 960.0, 1280.0, 1400.0, 1600.0] {
+    for width in [360.0, 720.0, 960.0, 1280.0, 1400.0, 1600.0, 1920.0, 2560.0] {
         cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(700.0)));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -528,12 +529,15 @@ fn inbox_scope_floats_top_right_outside_full_width_splits(cx: &mut TestAppContex
             assert_eq!(viewport.left(), row.left());
             assert_eq!(
                 viewport.right(),
-                row.right().min(scope.left() - px(INBOX_SCOPE_GAP)),
-                "splits run to the rows' right edge or stop at the dropdown at {width}px"
+                scope.left() - px(INBOX_SCOPE_GAP),
+                "splits run all the way to the dropdown at {width}px"
             );
             let gutter = (f32::from(root.size.width) - INBOX_CONTENT_MAX_WIDTH) / 2.0;
             if gutter >= INBOX_SCOPE_SLOT {
-                assert_eq!(viewport.right(), row.right(), "full-width splits at {width}px");
+                assert!(
+                    viewport.right() > row.right(),
+                    "splits are not capped at the rows width at {width}px"
+                );
                 assert!(
                     scope.left() >= content.right(),
                     "the dropdown floats outside the rows column at {width}px"
@@ -542,6 +546,70 @@ fn inbox_scope_floats_top_right_outside_full_width_splits(cx: &mut TestAppContex
         })
         .unwrap();
     }
+}
+
+/// On a 1920px display the rows sit in a centered 1240px column, and the split bar
+/// starts on the rows' leading edge but runs past the rows' right edge all the way to
+/// the scope dropdown, so a long workspace pill like "Multiprompt" is never clipped
+/// while empty space sits beside it.
+#[gpui_kit::test]
+fn inbox_wide_splits_run_to_scope_slot_and_rows_center_at_1240px(cx: &mut TestAppContext) {
+    let names = ["Multiprompt", "Hypertask", "Multibot", "Inne"];
+    let owned = many_sessions(names.len());
+    let sessions: Vec<(&str, &str, i64)> = owned
+        .iter()
+        .map(|(id, title, age)| (id.as_str(), title.as_str(), *age))
+        .collect();
+    let (handle, _view) = render_inbox_rows(cx, &sessions, |v| {
+        v.sidebar_state.mode = multibot_core::SidebarMode::Hidden;
+        for (idx, session) in v.connection.sessions.clone().iter().enumerate() {
+            let key = v.session_key_for(session);
+            let store = &mut v.sidebar_state.workspace_store;
+            let workspace = store.create_workspace(names[idx], None).unwrap();
+            store.assign_session_workspace(&key, &workspace.id);
+            store.record_session_input(&key, now_unix_ms());
+        }
+    });
+    cx.simulate_window_resize(handle, gpui_kit::size(px(1920.0), px(900.0)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let root = window.find("inbox-scroll").bounds();
+        let content = window.find("inbox-content").bounds();
+        let viewport = window.find("inbox-splits-scroll").bounds();
+        let row = window.find("inbox-row-0").bounds();
+        let scope = window.find("inbox-lifecycle-pill").bounds();
+
+        // Rows: one centered 1240px column with 20px padding on each side.
+        assert_eq!(content.size.width, px(INBOX_CONTENT_MAX_WIDTH));
+        assert_eq!(
+            content.left() - root.left(),
+            root.right() - content.right(),
+            "the rows column is centered"
+        );
+        assert_eq!(row.left(), content.left() + px(INBOX_CONTENT_PADDING));
+        assert_eq!(row.right(), content.right() - px(INBOX_CONTENT_PADDING));
+
+        // Splits: rows' leading edge to the scope slot, wider than the rows themselves.
+        assert_eq!(viewport.left(), row.left());
+        assert_eq!(viewport.right(), scope.left() - px(INBOX_SCOPE_GAP));
+        assert_eq!(scope.right(), root.right() - px(INBOX_SCOPE_MARGIN));
+        assert!(
+            viewport.size.width > row.size.width,
+            "splits must not be capped at the rows width: {:?} vs {:?}",
+            viewport.size.width,
+            row.size.width
+        );
+
+        // Every workspace pill, "Multiprompt" included, renders whole inside the bar.
+        for idx in 0..names.len() {
+            let pill = window.find(format!("inbox-split-ws-{idx}")).bounds();
+            assert!(
+                pill.left() >= viewport.left() && pill.right() <= viewport.right(),
+                "workspace pill {idx} must fit inside the split bar: {pill:?} vs {viewport:?}"
+            );
+        }
+    })
+    .unwrap();
 }
 
 /// Every title takes one fixed column so every inline preview starts on one straight
