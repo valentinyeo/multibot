@@ -74,6 +74,126 @@ fn multi_host_sessions_merge_with_real_host_keys_and_workspace_metadata(cx: &mut
 }
 
 #[gpui_kit::test]
+fn visiting_working_done_chat_and_leaving_ignores_tool_updates(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::SessionLifecycle;
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    let (_rx, _shutdown) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let mut session = make_session("working", AgentKind::Claude, "Working", true);
+    session.needs_attention = true;
+    session.last_assistant_id = Some("reply-1".into());
+    session.last_assistant_ms = Some(session.updated_at_ms);
+    let other = make_session("other", AgentKind::Claude, "Other", false);
+    let key = canonical_session_key("host-a", session.agent, &session.id);
+    cx.update(|cx| {
+        assert!(MultibotView::apply_host_bridge_event_to_app(
+            "host-a",
+            1,
+            UiBridgeEvent::Server(ServerEvent::Sessions {
+                sessions: vec![session.clone(), other.clone()],
+            }),
+            &rt,
+            cx,
+        ));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            v.open_session_on_host("host-a".into(), session.clone(), false, cx);
+            assert!(
+                !v.sidebar_state
+                    .workspace_store
+                    .is_session_unread(&key, &session)
+            );
+            v.sidebar_state.workspace_store.archive_to_waiting_session(
+                &key,
+                now_unix_ms(),
+                &session,
+            );
+            v.sync_workspace_to_shared(cx);
+        });
+    })
+    .unwrap();
+
+    for leave_chat in [false, true] {
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |v, cx| {
+                v.open_session_on_host(
+                    "host-a".into(),
+                    if leave_chat {
+                        other.clone()
+                    } else {
+                        session.clone()
+                    },
+                    false,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        session.updated_at_ms += 2000;
+        cx.update(|cx| {
+            assert!(MultibotView::apply_host_bridge_event_to_app(
+                "host-a",
+                1,
+                UiBridgeEvent::Server(ServerEvent::SessionUpdated {
+                    session: session.clone()
+                }),
+                &rt,
+                cx,
+            ));
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, _, cx| {
+            view.update(cx, |v, cx| {
+                v.sync_from_shared_store(cx);
+                for store in [
+                    &v.sidebar_state.workspace_store,
+                    &cx.global::<SharedAppStore>().workspace_store,
+                ] {
+                    assert!(!store.is_session_unread(&key, &session));
+                    assert_eq!(
+                        store.session_lifecycle(&key, &session, now_unix_ms()),
+                        SessionLifecycle::Done
+                    );
+                }
+            });
+        })
+        .unwrap();
+    }
+
+    session.last_assistant_id = Some("reply-2".into());
+    session.last_assistant_ms = Some(session.updated_at_ms + 1);
+    cx.update(|cx| {
+        assert!(MultibotView::apply_host_bridge_event_to_app(
+            "host-a",
+            1,
+            UiBridgeEvent::Server(ServerEvent::SessionUpdated {
+                session: session.clone()
+            }),
+            &rt,
+            cx,
+        ));
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            let store = &v.sidebar_state.workspace_store;
+            assert!(store.is_session_unread(&key, &session));
+            assert_eq!(
+                store.session_lifecycle(&key, &session, now_unix_ms()),
+                SessionLifecycle::Active
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn multi_host_chat_routes_identical_session_ids_and_rejects_other_host_history(
     cx: &mut TestAppContext,
 ) {
