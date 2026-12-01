@@ -517,7 +517,8 @@ fn inbox_scope_floats_top_right_outside_full_width_splits(cx: &mut TestAppContex
         cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(700.0)));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            let root = window.find("inbox-root").bounds();
+            // `inbox-scroll` spans the whole Inbox panel, edge to edge.
+            let root = window.find("inbox-scroll").bounds();
             let content = window.find("inbox-content").bounds();
             let viewport = window.find("inbox-splits-scroll").bounds();
             let row = window.find("inbox-row-0").bounds();
