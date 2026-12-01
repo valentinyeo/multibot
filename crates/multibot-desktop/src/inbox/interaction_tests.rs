@@ -821,27 +821,27 @@ fn inbox_split_bar_hides_zero_count_splits_and_tab_skips_them(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn compact_inbox_workspace_pill_reveals_on_row_hover_without_layout_shift(cx: &mut TestAppContext) {
+fn compact_inbox_agent_repo_pill_reveals_on_row_hover_without_layout_shift(cx: &mut TestAppContext) {
     let (handle, view) =
         super::layout::render_inbox_rows(cx, &[("hover", "Hover session", 0)], |_| {});
     cx.update_window(handle, |_, window, cx| {
         window.hover("inbox-lifecycle-pill", cx);
         window.render_frame(cx);
-        let badge = window.find("inbox-row-workspace-0");
+        let badge = window.find("inbox-row-meta-0");
         assert!(!badge.visible());
         let preview = window.find("inbox-row-preview-0").bounds();
         let age = window.find("inbox-row-age-0").bounds();
         window.hover("inbox-row-0", cx);
         window.render_frame(cx);
-        assert!(window.find("inbox-row-workspace-0").visible());
+        assert!(window.find("inbox-row-meta-0").visible());
         assert_eq!(window.find("inbox-row-preview-0").bounds(), preview);
         assert_eq!(window.find("inbox-row-age-0").bounds(), age);
         assert_eq!(view.read(cx).main_surface, MainSurface::Inbox);
         window.hover("inbox-lifecycle-pill", cx);
         window.render_frame(cx);
-        assert!(!window.find("inbox-row-workspace-0").visible());
+        assert!(!window.find("inbox-row-meta-0").visible());
         window.hover("inbox-row-0", cx);
-        window.click("inbox-row-workspace-0", cx);
+        window.click("inbox-row-meta-0", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).main_surface, MainSurface::Chat);
         assert_eq!(
