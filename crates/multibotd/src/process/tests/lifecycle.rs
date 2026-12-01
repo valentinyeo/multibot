@@ -204,6 +204,10 @@ async fn rename_archive_unarchive_preserves_jsonl_and_validates_title() {
         other => panic!("expected SessionArchived(false), got {other:?}"),
     }
     assert!(!ArchiveStore::load(&home).is_archived("s1"));
+    assert_eq!(
+        MetadataStore::load(&home).get("s1").unwrap().archived,
+        Some(false)
+    );
 
     let _ = fs::remove_dir_all(&home);
 }

@@ -168,6 +168,32 @@ pub fn discover_all_sessions_with_ctx(
         append_archived_sessions(ctx, &mut all);
     }
 
+    let target_ids: HashSet<&str> = all
+        .iter()
+        .map(|s| s.id.as_str())
+        .chain(ctx.metadata.sessions.iter().filter_map(|(id, meta)| {
+            (meta.agent.is_some() && meta.source_path.is_some()).then_some(id.as_str())
+        }))
+        .chain(ctx.archive.archived.iter().filter_map(|(id, entry)| {
+            entry
+                .source_path
+                .as_deref()
+                .filter(|path| Path::new(path).is_file())
+                .map(|_| id.as_str())
+        }))
+        .collect();
+    let mut superseded = crate::continuity::superseded_sources(home, &target_ids);
+    superseded.extend(ctx.live.superseded.iter().filter_map(|(source, target)| {
+        target_ids.contains(target.as_str()).then(|| source.clone())
+    }));
+    for session in &mut all {
+        if superseded.contains(&session.id)
+            && ctx.metadata.get(&session.id).and_then(|m| m.archived) != Some(false)
+        {
+            session.archived = true;
+        }
+    }
+    all.retain(|s| ctx.include_archived || !s.archived);
     deduplicate_sessions(home, &mut all, ctx.metadata);
     all.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
     all.truncate(limit);
@@ -311,7 +337,9 @@ impl DiscoveryContext<'_> {
 
     /// Archived by id alone, for ids whose transcript path is not known yet.
     fn is_archived_id(&self, session_id: &str) -> bool {
-        self.archive.is_archived(session_id) || self.live.legacy_archived_ids.contains(session_id)
+        self.archive.is_archived(session_id)
+            || self.metadata.get(session_id).and_then(|m| m.archived) == Some(true)
+            || self.live.legacy_archived_ids.contains(session_id)
     }
 
     /// Whether an already-summarized session belongs in the default list.

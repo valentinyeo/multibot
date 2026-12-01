@@ -65,6 +65,8 @@ pub(super) fn load_all(home: &Path) -> HashMap<String, VecDeque<QueuedPrompt>> {
     let Ok(entries) = fs::read_dir(queues_dir(home)) else {
         return queues;
     };
+    let archive = ArchiveStore::load(home);
+    let metadata = MetadataStore::load(home);
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -74,6 +76,14 @@ pub(super) fn load_all(home: &Path) -> HashMap<String, VecDeque<QueuedPrompt>> {
             continue;
         };
         if !is_safe_session_id(session_id) {
+            continue;
+        }
+        if archive.is_archived(session_id)
+            || metadata.get(session_id).and_then(|m| m.archived) == Some(true)
+        {
+            if let Err(err) = save(home, session_id, &VecDeque::new()) {
+                eprintln!("failed to clear archived prompt queue for {session_id}: {err:#}");
+            }
             continue;
         }
         let Ok(raw) = fs::read(&path) else {

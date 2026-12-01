@@ -124,6 +124,7 @@ fn archived_multibot_hosted_antigravity_chat_leaves_the_default_list() {
                 ),
                 native_session_id: None,
                 workspace: None,
+                archived: None,
                 updated_at_ms: 1,
             },
         );
@@ -343,6 +344,7 @@ fn archiving_and_new_sessions_update_the_default_list_immediately() {
             ),
             native_session_id: None,
             workspace: None,
+            archived: None,
             updated_at_ms: now_ms(),
         },
     );
@@ -428,6 +430,7 @@ fn metadata_and_archive_stores_persist_atomically() {
             source_path: Some("/tmp/s1.jsonl".into()),
             native_session_id: None,
             workspace: None,
+            archived: None,
             updated_at_ms: 1234,
         },
     );

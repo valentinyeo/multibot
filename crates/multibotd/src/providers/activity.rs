@@ -66,6 +66,8 @@ pub struct LiveActivity {
     /// keyed by transcript id. A session launched with `-n "inne Design Lead"` carries a name
     /// that reads far better than a UUID or a first prompt.
     pub live_names: std::collections::HashMap<String, String>,
+    /// Old roots and their replacement conversation ids, independent of legacy liveness.
+    pub superseded: Vec<(String, String)>,
 }
 
 impl LiveActivity {
@@ -152,6 +154,15 @@ impl LiveActivity {
         let mut named_tmux: HashSet<String> = HashSet::new();
         if let Some(Value::Object(map)) = names {
             for (tmux, entry) in map {
+                if let (Some(sid), Some(conversation)) = (
+                    entry.get("sid").and_then(Value::as_str),
+                    entry.get("conversation").and_then(Value::as_str),
+                ) && !sid.is_empty()
+                    && !conversation.is_empty()
+                    && sid != conversation
+                {
+                    activity.superseded.push((sid.into(), conversation.into()));
+                }
                 let Some(name) = entry.get("name").and_then(Value::as_str) else {
                     continue;
                 };
