@@ -274,8 +274,12 @@ fn double_click_group_header_renames_and_persists_with_sync_clocks(cx: &mut Test
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workspaces.json");
     let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
     let (group_id, before, baseline) = cx
         .update_window(handle, |_, window, cx| {
+            assert!(window.is_window_active());
             let group_id = view.update(cx, |v, cx| {
                 v.connection.sessions = sample_sessions();
                 let key = v.session_key_for(&v.connection.sessions[1]);
@@ -341,8 +345,13 @@ fn inline_group_rename_escape_cancels_and_blur_saves_only_nonblank(cx: &mut Test
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workspaces.json");
     let (handle, view) = open_view(cx);
+    // GPUI emits focus/blur events only for an active platform window.
+    cx.update_window(handle, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
     let before = cx
         .update_window(handle, |_, window, cx| {
+            assert!(window.is_window_active());
             view.update(cx, |v, cx| {
                 v.connection.sessions = sample_sessions();
                 let key = v.session_key_for(&v.connection.sessions[1]);
