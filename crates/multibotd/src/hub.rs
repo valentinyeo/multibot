@@ -545,6 +545,7 @@ mod room_tests {
                     watching_directory: false,
                     watched_sessions: HashSet::new(),
                     browser_bindings: HashSet::new(),
+                    queue_snapshots: false,
                 },
             );
             receivers.push(rx);

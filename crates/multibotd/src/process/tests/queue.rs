@@ -987,6 +987,7 @@ async fn opted_in_clients_get_authoritative_queue_snapshots() {
                 .entry("sess-snap".to_string())
                 .or_default()
                 .push_back(QueuedPrompt {
+                    room: None,
                     message_id: id.into(),
                     agent: AgentKind::Claude,
                     cwd: None,
