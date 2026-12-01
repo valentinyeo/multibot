@@ -141,7 +141,6 @@ impl MultibotView {
             self.chat_state.scroll.sent_message();
             self.chat_state.prepend_scroll_anchor = None;
             self.chat_state.scroll_handle.scroll_to_bottom();
-            self.chat_state.advance_busy_tick();
         }
     }
 
@@ -736,7 +735,6 @@ impl MultibotView {
                 visible_changed = true;
             }
             if is_working {
-                self.chat_state.advance_busy_tick();
             }
         }
 

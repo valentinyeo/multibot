@@ -178,6 +178,7 @@ impl MultibotView {
             return;
         }
         let mut changed = false;
+        let mut sidebar_changed = false;
 
         let (
             rev,
@@ -273,11 +274,11 @@ impl MultibotView {
                     });
                 changed = true;
             }
-            if self.connection.host_sessions != store.host_sessions
-                || self.connection.host_statuses != store.host_status_snapshots()
-            {
-                changed = true;
-            }
+            let (active_changed, background_changed) =
+                self.session_list_changes(&store.host_sessions, &store.sessions);
+            changed |=
+                active_changed || self.connection.host_statuses != store.host_status_snapshots();
+            sidebar_changed |= background_changed;
             self.connection.host_txs = store
                 .host_connections
                 .iter()
@@ -401,7 +402,6 @@ impl MultibotView {
                 {
                     self.selection.selected_session = Some(fresh);
                 }
-                changed = true;
             }
             if workspace_store.session_meta.iter().any(|(key, meta)| {
                 meta.last_input_ms
@@ -488,7 +488,10 @@ impl MultibotView {
         self.sync_busy_dots_timer(cx);
         if changed {
             self.cleanup_unmounted_surface_state();
+            self.chat_state.sidebar_notify_timer = None;
             cx.notify();
+        } else if sidebar_changed {
+            self.notify_sidebar_after_typing(cx);
         }
     }
 }

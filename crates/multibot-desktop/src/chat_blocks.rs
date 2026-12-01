@@ -10,6 +10,74 @@ use gpui_kit::component::{
 };
 use gpui_kit::{App, ClickEvent, FontWeight, HighlightStyle, StyleRefinement, WeakEntity};
 
+const MARKDOWN_CACHE_ENTRIES: usize = 512;
+const MARKDOWN_CACHE_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct CachedMarkdownBlocks {
+    markdown: SharedString,
+    box_tables: Vec<crate::table_modal::ExtractedTable>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MarkdownCache {
+    entries: HashMap<(String, bool), std::sync::Arc<CachedMarkdownBlocks>>,
+    targets: Vec<crate::mention_picker::MentionTarget>,
+    source_bytes: usize,
+    #[cfg(test)]
+    pub(crate) misses: usize,
+}
+
+impl MarkdownCache {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.targets.clear();
+        self.source_bytes = 0;
+    }
+
+    pub(crate) fn get(
+        &mut self,
+        text: String,
+        show_tools: bool,
+        targets: Option<&[crate::mention_picker::MentionTarget]>,
+    ) -> std::sync::Arc<CachedMarkdownBlocks> {
+        if let Some(targets) = targets
+            && self.targets != targets
+        {
+            self.clear();
+            self.targets = targets.to_vec();
+        }
+        let key = (text, show_tools);
+        if let Some(cached) = self.entries.get(&key) {
+            return cached.clone();
+        }
+        let box_tables = extract_tables_from_markdown(&key.0)
+            .into_iter()
+            .filter(|t| t.table.source == TableSource::Box)
+            .collect();
+        let markdown = crate::mention_picker::render_mentions(&key.0, &self.targets);
+        let cached = std::sync::Arc::new(CachedMarkdownBlocks {
+            markdown: crate::slash_picker::render_skills(&markdown).into(),
+            box_tables,
+        });
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        if self.entries.len() >= MARKDOWN_CACHE_ENTRIES
+            || self.source_bytes + key.0.len() > MARKDOWN_CACHE_SOURCE_BYTES
+        {
+            self.entries.clear();
+            self.source_bytes = 0;
+        }
+        if key.0.len() <= MARKDOWN_CACHE_SOURCE_BYTES {
+            self.source_bytes += key.0.len();
+            self.entries.insert(key, cached.clone());
+        }
+        cached
+    }
+}
+
 pub(super) fn chat_markdown_style() -> TextViewStyle {
     TextViewStyle {
         highlight_theme: if theme::is_day() {
@@ -38,6 +106,8 @@ pub(super) fn chat_markdown_style() -> TextViewStyle {
 
 struct ChatTokenPlugin {
     view: WeakEntity<MultibotView>,
+    #[cfg(test)]
+    parse_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MarkdownPlugin for ChatTokenPlugin {
@@ -50,6 +120,9 @@ impl MarkdownPlugin for ChatTokenPlugin {
         node: &markdown_ast::Node,
         context: &MarkdownParseContext<'_>,
     ) -> Option<MarkdownNode> {
+        #[cfg(test)]
+        self.parse_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let markdown_ast::Node::Link(link) = node else {
             return None;
         };
@@ -205,18 +278,17 @@ impl MultibotView {
         let weak_code = cx.entity().downgrade();
         let weak_table = cx.entity().downgrade();
 
-        // Check for Unicode box-drawing tables that CommonMark's pipe parser doesn't recognize.
-        let extracted_box_tables: Vec<_> = extract_tables_from_markdown(&text)
-            .into_iter()
-            .filter(|t| t.table.source == TableSource::Box)
-            .collect();
-
-        let targets = self.mention_targets();
-        let text = crate::mention_picker::render_mentions(&text, &targets);
-        let text = crate::slash_picker::render_skills(&text);
+        let targets = text.contains('@').then(|| self.mention_targets());
+        let cached = self.chat_state.markdown_cache.borrow_mut().get(
+            text,
+            self.show_tool_calls(),
+            targets.as_deref(),
+        );
         let weak_mention = cx.entity().downgrade();
         let style = chat_markdown_style();
-        let md_view = TextView::markdown(id.clone(), text)
+        // TextView retains CommonMark/code/Mermaid nodes under this stable id;
+        // unchanged prepared text reuses that document while styles and actions stay live.
+        let md_view = TextView::markdown(id.clone(), cached.markdown.clone())
             .style(style)
             .inline_code_style(
                 StyleRefinement::default()
@@ -230,6 +302,8 @@ impl MultibotView {
                 MarkdownExtensions::default()
                     .plugin(ChatTokenPlugin {
                         view: cx.entity().downgrade(),
+                        #[cfg(test)]
+                        parse_count: self.chat_state.markdown_parse_count.clone(),
                     })
                     .plugin(MermaidPlugin {
                         view: cx.entity().downgrade(),
@@ -315,11 +389,11 @@ impl MultibotView {
                     })
             });
 
-        if extracted_box_tables.is_empty() {
+        if cached.box_tables.is_empty() {
             md_view.into_any_element()
         } else {
             let mut col = v_flex().w_full().gap_2().child(md_view);
-            for (t_idx, extracted) in extracted_box_tables.iter().enumerate() {
+            for (t_idx, extracted) in cached.box_tables.iter().enumerate() {
                 col = col.child(self.render_inline_table_card(
                     &format!("box-{id}-{t_idx}"),
                     &extracted.table,
@@ -509,8 +583,12 @@ impl MultibotView {
 
                 for line in visible_lines {
                     let (row_bg, row_fg) = match classify_diff_line(line) {
-                        DiffLineKind::Added => (Some(theme::diff_added_bg()), theme::diff_added_fg()),
-                        DiffLineKind::Removed => (Some(theme::diff_removed_bg()), theme::diff_removed_fg()),
+                        DiffLineKind::Added => {
+                            (Some(theme::diff_added_bg()), theme::diff_added_fg())
+                        }
+                        DiffLineKind::Removed => {
+                            (Some(theme::diff_removed_bg()), theme::diff_removed_fg())
+                        }
                         DiffLineKind::Context => (None, theme::text_secondary()),
                     };
                     let mut line_el = div()
@@ -1078,5 +1156,50 @@ impl MultibotView {
         }
 
         Some(wrapper.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn markdown_cache_reuses_tables_and_invalidates_text_tools_and_mentions() {
+        let mut cache = MarkdownCache::default();
+        let text = "┌────┬────┐\n│ A  │ B  │\n├────┼────┤\n│ 1  │ 2  │\n└────┴────┘";
+        let first = cache.get(text.into(), false, None);
+        assert_eq!(first.box_tables.len(), 1);
+        assert!(Arc::ptr_eq(&first, &cache.get(text.into(), false, None)));
+        assert_eq!(cache.misses, 1);
+        let changed = cache.get(text.replace('2', "3"), false, None);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_ne!(first.box_tables, changed.box_tables);
+        assert!(!Arc::ptr_eq(&first, &cache.get(text.into(), true, None)));
+        let unresolved = cache.get("@Friend".into(), false, Some(&[]));
+        let targets = vec![crate::mention_picker::MentionTarget {
+            name: "Friend".into(),
+            session_key: "host:claude:friend".into(),
+            session_id: "friend".into(),
+            detail: String::new(),
+            workspace: String::new(),
+        }];
+        let resolved = cache.get("@Friend".into(), false, Some(&targets));
+        assert_ne!(unresolved.markdown, resolved.markdown);
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.source_bytes, 0);
+        assert!(!Arc::ptr_eq(&first, &cache.get(text.into(), false, None)));
+    }
+
+    #[test]
+    fn markdown_cache_is_bounded() {
+        let mut cache = MarkdownCache::default();
+        for i in 0..=MARKDOWN_CACHE_ENTRIES {
+            cache.get(format!("message {i}"), false, None);
+        }
+        assert_eq!(cache.entries.len(), 1);
+        cache.get("x".repeat(MARKDOWN_CACHE_SOURCE_BYTES + 1), false, None);
+        assert!(cache.entries.is_empty());
     }
 }

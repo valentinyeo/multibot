@@ -44,6 +44,7 @@ fn plain_composer_edits_do_not_notify_root_but_picker_transitions_do(cx: &mut Te
         ("ordinary again!", false),
     ] {
         count.store(0, Ordering::SeqCst);
+        let renders = view.read_with(cx, |v, _| v.chat_state.render_count);
         cx.update_window(handle, |_, window, cx| {
             window.press("ctrl-a", cx);
             if text.is_empty() {
@@ -55,6 +56,14 @@ fn plain_composer_edits_do_not_notify_root_but_picker_transitions_do(cx: &mut Te
         .unwrap();
         cx.run_until_parked();
         assert_eq!(count.load(Ordering::SeqCst) > 0, redraw, "{text:?}");
+        if !redraw {
+            assert_eq!(
+                view.read_with(cx, |v, _| v.chat_state.render_count),
+                renders,
+                "{text:?}"
+            );
+        }
+        assert!(view.read_with(cx, |v, _| v.chat_state.last_composer_keystroke_at.is_some()));
         cx.update(|cx| assert_eq!(view.read(cx).inputs.prompt_input.read(cx).value(), text));
     }
 }

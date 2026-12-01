@@ -10,8 +10,32 @@ impl MultibotView {
         is_older_page_hint: bool,
         cx: &mut Context<Self>,
     ) {
+        let background_noop = if let ServerEvent::SessionUpdated { session } = &event {
+            self.main_surface == MainSurface::Chat
+                && !self
+                    .selection
+                    .selected_session
+                    .as_ref()
+                    .is_some_and(|selected| {
+                        self.active_session_host() == host_label
+                            && selected.id == session.id
+                            && selected.agent == session.agent
+                    })
+                && self
+                    .connection
+                    .host_sessions
+                    .iter()
+                    .find(|(host, old)| {
+                        host == host_label && old.id == session.id && old.agent == session.agent
+                    })
+                    .is_some_and(|(_, old)| super::sessions::session_sidebar_eq(old, session))
+        } else {
+            false
+        };
         self.sync_from_shared_store(cx);
-        self.observe_list_event(host_label, &event, cx);
+        if !background_noop {
+            self.observe_list_event(host_label, &event, cx);
+        }
         if !is_older_page_hint {
             self.observe_turn_event(host_label, &event);
         }
@@ -382,7 +406,6 @@ impl MultibotView {
                             self.selection.last_dispatched_prompt = None;
                         }
                         "queued" | "forcing" => {
-                            self.chat_state.advance_busy_tick();
                             changed = true;
                         }
                         "not_found" => {

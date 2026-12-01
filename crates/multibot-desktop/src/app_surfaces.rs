@@ -179,7 +179,7 @@ impl MultibotView {
                 self.clear_chat_images = true;
                 self.chat_state.image_viewer = None;
             }
-            self.chat_state.busy_timer = None;
+            self.chat_state.busy_dots = None;
             self.chat_state.busy_timer_key = None;
             #[cfg(windows)]
             if next != MainSurface::Chat {

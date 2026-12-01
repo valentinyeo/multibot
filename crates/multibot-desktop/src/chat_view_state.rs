@@ -201,7 +201,10 @@ impl ImageZoom {
 
     fn clamp_pan(&mut self, bounds: ImageViewBounds) {
         let (max_x, max_y) = self.max_pan(bounds);
-        self.pan = (self.pan.0.clamp(-max_x, max_x), self.pan.1.clamp(-max_y, max_y));
+        self.pan = (
+            self.pan.0.clamp(-max_x, max_x),
+            self.pan.1.clamp(-max_y, max_y),
+        );
     }
 }
 
@@ -376,10 +379,16 @@ pub(crate) struct ChatViewState {
     pub scroll_content_height: Pixels,
     pub scroll: ChatScrollTracker,
     pub prepend_scroll_anchor: Option<(Pixels, Point<Pixels>)>,
-    pub busy_tick_phase: u8,
     pub live_activity_expanded: bool,
-    pub busy_timer: Option<gpui_kit::Task<()>>,
+    pub busy_dots: Option<gpui_kit::Entity<BusyDotsView>>,
     pub busy_timer_key: Option<String>,
+    pub last_composer_keystroke_at: Option<Instant>,
+    pub sidebar_notify_timer: Option<gpui_kit::Task<()>>,
+    pub markdown_cache: std::cell::RefCell<blocks::MarkdownCache>,
+    #[cfg(test)]
+    pub render_count: usize,
+    #[cfg(test)]
+    pub markdown_parse_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub awaiting_reply_sessions: HashMap<String, AwaitingReply>,
     pub turn_notices: HashMap<String, String>,
     pub image_fetch_state: HashMap<String, ImageFetchState>,
@@ -461,10 +470,16 @@ impl Default for ChatViewState {
             scroll_content_height: px(0.0),
             scroll: ChatScrollTracker::default(),
             prepend_scroll_anchor: None,
-            busy_tick_phase: 0,
             live_activity_expanded: false,
-            busy_timer: None,
+            busy_dots: None,
             busy_timer_key: None,
+            last_composer_keystroke_at: None,
+            sidebar_notify_timer: None,
+            markdown_cache: Default::default(),
+            #[cfg(test)]
+            render_count: 0,
+            #[cfg(test)]
+            markdown_parse_count: Default::default(),
             awaiting_reply_sessions: HashMap::new(),
             turn_notices: HashMap::new(),
             image_fetch_state: HashMap::new(),
@@ -560,10 +575,6 @@ impl ChatViewState {
                 },
             )
         })
-    }
-
-    pub(crate) fn advance_busy_tick(&mut self) {
-        self.busy_tick_phase = (self.busy_tick_phase + 1) % 3;
     }
 
     pub(crate) fn zoom_font(&mut self, delta: i16) -> u16 {

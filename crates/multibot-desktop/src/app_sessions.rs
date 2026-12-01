@@ -4,7 +4,101 @@ use gpui_kit::base::TextSelection;
 use multibot_proto::SessionOptions;
 use std::path::Path;
 
+pub(crate) fn session_sidebar_eq(a: &SessionSummary, b: &SessionSummary) -> bool {
+    a.title == b.title
+        && a.working == b.working
+        && a.subworkers.len() == b.subworkers.len()
+        && a.archived == b.archived
+        && a.waiting_for_permission == b.waiting_for_permission
+        && a.blocked_reason == b.blocked_reason
+        && a.needs_attention == b.needs_attention
+        && a.escalation == b.escalation
+        && a.last_assistant_id == b.last_assistant_id
+        && a.last_assistant_ms == b.last_assistant_ms
+        && a.repo_favicon_hash == b.repo_favicon_hash
+        && a.workspace == b.workspace
+        && a.shell_attached == b.shell_attached
+}
+
 impl MultibotView {
+    pub(crate) fn session_list_changes(
+        &self,
+        next: &[(String, SessionSummary)],
+        fallback: &[SessionSummary],
+    ) -> (bool, bool) {
+        if self.main_surface != MainSurface::Chat {
+            return (
+                self.connection.host_sessions != next || self.connection.sessions != fallback,
+                false,
+            );
+        }
+        let snapshot = |host_sessions: &[(String, SessionSummary)], sessions: &[SessionSummary]| {
+            if host_sessions.is_empty() {
+                sessions
+                    .iter()
+                    .map(|s| (self.session_key_for(s), s.clone()))
+                    .collect::<HashMap<_, _>>()
+            } else {
+                host_sessions
+                    .iter()
+                    .map(|(h, s)| (canonical_session_key(h, s.agent, &s.id), s.clone()))
+                    .collect()
+            }
+        };
+        let previous = snapshot(&self.connection.host_sessions, &self.connection.sessions);
+        let next = snapshot(next, fallback);
+        let active = self
+            .selection
+            .selected_session
+            .as_ref()
+            .map(|s| self.session_key_for(s));
+        let mut immediate = false;
+        let mut sidebar = false;
+        for key in previous.keys().chain(next.keys()) {
+            let before = previous.get(key);
+            let after = next.get(key);
+            if active.as_ref() == Some(key) {
+                immediate |= before != after;
+            } else {
+                sidebar |= match (before, after) {
+                    (Some(a), Some(b)) => !session_sidebar_eq(a, b),
+                    _ => true,
+                };
+            }
+        }
+        (immediate, sidebar)
+    }
+
+    pub(crate) fn notify_sidebar_after_typing(&mut self, cx: &mut Context<Self>) {
+        if self.chat_state.sidebar_notify_timer.is_some() {
+            return;
+        }
+        let quiet_period = Duration::from_millis(300);
+        let remaining = self
+            .chat_state
+            .last_composer_keystroke_at
+            .and_then(|last| {
+                quiet_period.checked_sub(
+                    cx.background_executor()
+                        .now()
+                        .saturating_duration_since(last),
+                )
+            })
+            .filter(|remaining| !remaining.is_zero());
+        if self.main_surface != MainSurface::Chat || remaining.is_none() {
+            cx.notify();
+            return;
+        }
+        let timer = cx.background_executor().timer(remaining.unwrap());
+        self.chat_state.sidebar_notify_timer = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |view, cx| {
+                view.chat_state.sidebar_notify_timer = None;
+                view.notify_sidebar_after_typing(cx);
+            });
+        }));
+    }
+
     fn switch_session_draft(&mut self, incoming: Option<String>, cx: &mut Context<Self>) {
         let outgoing = self
             .selection
@@ -14,6 +108,7 @@ impl MultibotView {
         if outgoing == incoming && incoming.is_some() {
             return;
         }
+        self.chat_state.markdown_cache.borrow_mut().clear();
         self.clear_chat_images = true;
         self.chat_state.image_fetch_state = HashMap::new();
         if let Some(key) = outgoing {
@@ -71,7 +166,7 @@ impl MultibotView {
     pub(crate) fn clear_active_session_view(&mut self, cx: &mut Context<Self>) {
         self.close_room();
         self.switch_session_draft(None, cx);
-        self.chat_state.busy_timer = None;
+        self.chat_state.busy_dots = None;
         self.chat_state.busy_timer_key = None;
         self.chat_state.pending_harness_switch = None;
         self.voice.cancel();

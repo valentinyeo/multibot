@@ -259,7 +259,6 @@ impl MultibotView {
             }
         }
         self.sync_remote_image_fetches(cx);
-        let busy_phase = self.chat_state.busy_tick_phase % 3;
         let visible_messages = project_visible_messages_with_overrides(
             &self.history.messages,
             &self.chat_state.local_reactions,
@@ -1014,20 +1013,6 @@ impl MultibotView {
                 format!("{parent_label} · {workers}")
             };
             let expanded = self.chat_state.live_activity_expanded;
-            let dot = |idx: u8| {
-                div()
-                    .id(format!("chat-busy-dot-{idx}"))
-                    .test_support()
-                    .size(px(5.0))
-                    .rounded(RADIUS_CHIP)
-                    .when(busy_phase == idx, |el| el.mb(px(3.0)))
-                    .when(busy_phase != idx, |el| el.mt(px(3.0)))
-                    .bg(if busy_phase == idx {
-                        theme::text_primary()
-                    } else {
-                        theme::text_secondary()
-                    })
-            };
             let mut activity = v_flex()
                 .id("chat-live-activity-container")
                 .w_full()
@@ -1056,20 +1041,7 @@ impl MultibotView {
                         !this.chat_state.live_activity_expanded;
                     cx.notify();
                 }))
-                .when(is_working, |el| {
-                    el.child(
-                        h_flex()
-                            .id("chat-busy-dots")
-                            .test_support()
-                            .flex_shrink_0()
-                            .h(px(14.0))
-                            .items_center()
-                            .gap_1p5()
-                            .child(dot(0))
-                            .child(dot(1))
-                            .child(dot(2)),
-                    )
-                })
+                .when_some(self.chat_state.busy_dots.clone(), |el, dots| el.child(dots))
                 .when(!is_working, |el| {
                     el.child(
                         div()

@@ -659,3 +659,134 @@ fn permission_host_events_stay_resolved_when_windows_lag(cx: &mut TestAppContext
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn background_session_updates_skip_noops_and_wait_for_composer_quiet(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = view.read_with(cx, |v, _| v.runtime.clone());
+    let (_rx, _shutdown) = cx.update(|cx| install_test_host(cx, "typing-host"));
+    let active = make_session("active", AgentKind::Claude, "Active", false);
+    let mut background = make_session("background", AgentKind::Claude, "Background", false);
+    cx.update(|cx| {
+        MultibotView::apply_host_bridge_event_to_app(
+            "typing-host",
+            1,
+            UiBridgeEvent::Server(ServerEvent::Sessions {
+                sessions: vec![active.clone(), background.clone()],
+            }),
+            &rt,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.main_surface = MainSurface::Chat;
+            v.selection.selected_session = Some(active.clone());
+            v.selection.selected_session_host = Some("typing-host".into());
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let count = Arc::new(AtomicU64::new(0));
+    let observed = count.clone();
+    let _observer = cx.update(|cx| {
+        cx.observe(&view, move |_, _| {
+            observed.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    let renders = view.read_with(cx, |v, _| v.chat_state.render_count);
+    background.updated_at_ms += 100;
+    background.context_tokens = Some(12345);
+    cx.update(|cx| {
+        MultibotView::apply_host_bridge_event_to_app(
+            "typing-host",
+            1,
+            UiBridgeEvent::Server(ServerEvent::SessionUpdated {
+                session: background.clone(),
+            }),
+            &rt,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.chat_state.render_count, renders);
+        assert_eq!(
+            v.connection
+                .sessions
+                .iter()
+                .find(|s| s.id == background.id)
+                .unwrap()
+                .context_tokens,
+            Some(12345)
+        );
+    });
+    cx.update_window(handle, |_, window, cx| window.input("h", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    for title in ["Busy", "Still busy", "Latest background title"] {
+        background.title = title.into();
+        cx.update(|cx| {
+            MultibotView::apply_host_bridge_event_to_app(
+                "typing-host",
+                1,
+                UiBridgeEvent::Server(ServerEvent::SessionUpdated {
+                    session: background.clone(),
+                }),
+                &rt,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    assert!(view.read_with(cx, |v, _| v.chat_state.sidebar_notify_timer.is_some()));
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update_window(handle, |_, window, cx| window.input("i", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        0,
+        "another keystroke extends the quiet period"
+    );
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "one redraw for the entire burst"
+    );
+    assert!(view.read_with(cx, |v, _| v.chat_state.sidebar_notify_timer.is_none()));
+    count.store(0, Ordering::SeqCst);
+    cx.update_window(handle, |_, window, cx| window.input("!", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let mut updated_active = active;
+    updated_active.title = "Active update".into();
+    cx.update(|cx| {
+        MultibotView::apply_host_bridge_event_to_app(
+            "typing-host",
+            1,
+            UiBridgeEvent::Server(ServerEvent::SessionUpdated {
+                session: updated_active,
+            }),
+            &rt,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        count.load(Ordering::SeqCst) > 0,
+        "active session updates must not wait"
+    );
+}

@@ -63,7 +63,7 @@ fn dispatched_messages_survive_history_until_each_echo(cx: &mut TestAppContext) 
             assert_eq!(v.chat_state.turn_notices.get(&key), None);
             assert!(!v.chat_state.awaiting_reply_sessions.contains_key(&key));
             assert!(!v.selection.selected_session.as_ref().unwrap().working);
-            assert!(v.chat_state.busy_timer.is_none());
+            assert!(v.chat_state.busy_dots.is_none());
             assert!(v.chat_state.busy_timer_key.is_none());
             assert!(
                 v.history.pending_sent_messages[&key]

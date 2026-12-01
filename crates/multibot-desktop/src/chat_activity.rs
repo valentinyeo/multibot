@@ -3,6 +3,66 @@ use multibot_proto::ServerEvent;
 use std::time::Duration;
 
 #[derive(Debug)]
+pub(crate) struct BusyDotsView {
+    pub(crate) phase: u8,
+    _timer: gpui_kit::Task<()>,
+}
+
+impl BusyDotsView {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let timer = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(320))
+                    .await;
+                if this
+                    .update(cx, |dots, cx| {
+                        dots.phase = (dots.phase + 1) % 3;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            phase: 0,
+            _timer: timer,
+        }
+    }
+}
+
+impl gpui_kit::Render for BusyDotsView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let dot = |idx: u8| {
+            div()
+                .id(format!("chat-busy-dot-{idx}"))
+                .test_support()
+                .size(px(5.0))
+                .rounded(RADIUS_CHIP)
+                .when(self.phase == idx, |el| el.mb(px(3.0)))
+                .when(self.phase != idx, |el| el.mt(px(3.0)))
+                .bg(if self.phase == idx {
+                    theme::text_primary()
+                } else {
+                    theme::text_secondary()
+                })
+        };
+        h_flex()
+            .id("chat-busy-dots")
+            .test_support()
+            .flex_shrink_0()
+            .h(px(14.0))
+            .items_center()
+            .gap_1p5()
+            .child(dot(0))
+            .child(dot(1))
+            .child(dot(2))
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct AwaitingReply {
     pub host: String,
     pub session_id: String,
@@ -218,37 +278,9 @@ impl MultibotView {
         if self.chat_state.busy_timer_key == key {
             return;
         }
-        self.chat_state.busy_timer = None;
         self.chat_state.busy_timer_key = key.clone();
-        self.chat_state.busy_tick_phase = 0;
-        let Some(key) = key else {
-            return;
-        };
-        self.chat_state.busy_timer = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(320))
-                    .await;
-                let keep_running = this
-                    .update(cx, |view, cx| {
-                        if view.main_surface != MainSurface::Chat
-                            || !view.is_active_chat_working()
-                            || view.chat_state.busy_timer_key.as_ref() != Some(&key)
-                        {
-                            view.chat_state.busy_timer_key = None;
-                            view.chat_state.busy_timer = None;
-                            return false;
-                        }
-                        view.chat_state.advance_busy_tick();
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_running {
-                    break;
-                }
-            }
-        }));
+        // Dropping the child also cancels its task. No parent reads happen on animation ticks.
+        self.chat_state.busy_dots = key.map(|_| cx.new(BusyDotsView::new));
     }
 
     pub(crate) fn begin_awaiting_reply(
@@ -330,7 +362,7 @@ impl MultibotView {
             && self.session_key_for(session) == key
         {
             self.selection.selected_session.as_mut().unwrap().working = false;
-            self.chat_state.busy_timer = None;
+            self.chat_state.busy_dots = None;
             self.chat_state.busy_timer_key = None;
         }
     }

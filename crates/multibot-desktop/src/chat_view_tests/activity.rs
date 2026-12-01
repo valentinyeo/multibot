@@ -57,7 +57,15 @@ fn busy_indicator_has_three_readable_dots_and_disappears_when_idle(cx: &mut Test
         });
         for phase in 0..3 {
             view.update(cx, |v, cx| {
-                v.chat_state.busy_tick_phase = phase;
+                v.sync_busy_dots_timer(cx);
+                v.chat_state
+                    .busy_dots
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |dots, cx| {
+                        dots.phase = phase;
+                        cx.notify();
+                    });
                 cx.notify();
             });
             window.render_frame(cx);
@@ -372,7 +380,7 @@ fn live_activity_and_busy_timer_follow_active_session_and_surface(cx: &mut TestA
                 .map(|t| t.text())
                 .collect::<Vec<_>>()
         );
-        assert!(view.read(cx).chat_state.busy_timer.is_some());
+        assert!(view.read(cx).chat_state.busy_dots.is_some());
         for id in ["stop-agent", "send-prompt"] {
             let button = window.find(id);
             assert!(
@@ -386,9 +394,24 @@ fn live_activity_and_busy_timer_follow_active_session_and_surface(cx: &mut TestA
     })
     .unwrap();
     cx.run_until_parked();
+    let renders = view.read_with(cx, |v, _| v.chat_state.render_count);
     cx.executor().advance_clock(Duration::from_millis(320));
     cx.run_until_parked();
-    assert_eq!(view.read_with(cx, |v, _| v.chat_state.busy_tick_phase), 1);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.chat_state.render_count),
+        renders,
+        "busy-dot animation must not render MultibotView"
+    );
+    assert_eq!(
+        view.read_with(cx, |v, cx| v
+            .chat_state
+            .busy_dots
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .phase),
+        1
+    );
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
             let host = v.active_session_host().to_string();
@@ -400,9 +423,14 @@ fn live_activity_and_busy_timer_follow_active_session_and_surface(cx: &mut TestA
             let key = canonical_session_key(&host, session.agent, &session.id);
             v.select_session_on_host(host, session, cx);
             assert_eq!(v.chat_state.busy_timer_key.as_ref(), Some(&key));
-            assert_eq!(v.chat_state.busy_tick_phase, 0);
+            assert!(
+                v.chat_state
+                    .busy_dots
+                    .as_ref()
+                    .is_none_or(|dots| dots.read(cx).phase == 0)
+            );
             v.set_main_surface(MainSurface::Inbox);
-            assert!(v.chat_state.busy_timer.is_none());
+            assert!(v.chat_state.busy_dots.is_none());
             cx.notify();
         });
         window.render_frame(cx);
@@ -417,7 +445,7 @@ fn live_activity_and_busy_timer_follow_active_session_and_surface(cx: &mut TestA
             cx.notify();
         });
         window.render_frame(cx);
-        assert!(view.read(cx).chat_state.busy_timer.is_none());
+        assert!(view.read(cx).chat_state.busy_dots.is_none());
         assert!(window.try_find("chat-activity-pill").is_none());
         assert!(window.try_find("chat-busy-dots").is_none());
         assert!(window.try_find("stop-agent").is_none());
@@ -425,10 +453,15 @@ fn live_activity_and_busy_timer_follow_active_session_and_surface(cx: &mut TestA
     .unwrap();
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
-    view.read_with(cx, |v, _| {
-        assert!(v.chat_state.busy_timer.is_none());
+    view.read_with(cx, |v, cx| {
+        assert!(v.chat_state.busy_dots.is_none());
         assert!(v.chat_state.busy_timer_key.is_none());
-        assert_eq!(v.chat_state.busy_tick_phase, 0);
+        assert!(
+            v.chat_state
+                .busy_dots
+                .as_ref()
+                .is_none_or(|dots| dots.read(cx).phase == 0)
+        );
     });
 }
 
@@ -512,7 +545,7 @@ fn awaiting_turn_ends_on_reply_error_stop_or_explicit_end_without_reply(cx: &mut
             assert_eq!(v.chat_state.turn_notices.get(&key), None);
             assert!(!v.chat_state.awaiting_reply_sessions.contains_key(&key));
             assert!(!v.selection.selected_session.as_ref().unwrap().working);
-            assert!(v.chat_state.busy_timer.is_none());
+            assert!(v.chat_state.busy_dots.is_none());
             assert!(v.chat_state.busy_timer_key.is_none());
             assert!(
                 v.history.pending_sent_messages[&key]
@@ -550,7 +583,7 @@ fn awaiting_turn_ends_on_reply_error_stop_or_explicit_end_without_reply(cx: &mut
             assert_eq!(v.chat_state.turn_notices.get(&key), None);
             assert!(!v.chat_state.awaiting_reply_sessions.contains_key(&key));
             assert!(!v.selection.selected_session.as_ref().unwrap().working);
-            assert!(v.chat_state.busy_timer.is_none());
+            assert!(v.chat_state.busy_dots.is_none());
             assert!(v.chat_state.busy_timer_key.is_none());
             assert!(
                 v.history.pending_sent_messages[&key]
@@ -848,7 +881,7 @@ fn parent_reply_remains_visible_alongside_one_worker(cx: &mut TestAppContext) {
         );
         assert!(window.try_find("chat-busy-dots").is_none());
         assert!(window.find("stop-agent").visible());
-        assert!(view.read(cx).chat_state.busy_timer.is_none());
+        assert!(view.read(cx).chat_state.busy_dots.is_none());
         view.update(cx, |v, cx| {
             v.selection.selected_session.as_mut().unwrap().working = true;
             cx.notify();
