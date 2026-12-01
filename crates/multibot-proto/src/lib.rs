@@ -655,6 +655,10 @@ pub enum ClientRequest {
     },
     Hello {
         client_version: String,
+        /// The client understands `ServerEvent::PromptQueueSnapshot`. Daemons send snapshots
+        /// only to clients that opt in, so older desktops never see an event they cannot decode.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        queue_snapshots: bool,
     },
     Ping {
         nonce: u64,
@@ -923,6 +927,13 @@ pub enum ServerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview: Option<String>,
     },
+    /// The daemon's whole server-side prompt queue for one session, oldest first. It replaces
+    /// whatever the client showed, so an empty list clears every stale queued row.
+    PromptQueueSnapshot {
+        session_id: String,
+        #[serde(default)]
+        items: Vec<QueuedPromptSummary>,
+    },
     SearchResults {
         request_id: String,
         session_id: String,
@@ -940,6 +951,18 @@ pub enum ServerEvent {
         code: String,
         message: String,
     },
+    /// An event this build does not know yet, from a newer daemon. Clients ignore it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One prompt waiting in a daemon's server-side queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPromptSummary {
+    pub message_id: String,
+    /// One-line preview from [`queued_prompt_preview`].
+    #[serde(default)]
+    pub preview: String,
 }
 
 /// Longest queued prompt preview, in characters, including the trailing ellipsis.
@@ -1255,6 +1278,7 @@ mod tests {
             hello,
             ClientRequest::Hello {
                 client_version: "0.1.0".into(),
+                queue_snapshots: false,
             }
         );
 
@@ -1917,6 +1941,45 @@ mod correlation_tests {
             decode_line::<ServerEvent>(&encode_line(&event).unwrap()).unwrap(),
             ServerEvent::PromptStatus { preview: Some(p), detail, .. } if p == "Fix the tray" && detail == "queued behind active turn"
         ));
+    }
+
+    #[test]
+    fn prompt_queue_snapshot_is_opt_in_and_unknown_events_decode() {
+        let hello = ClientRequest::Hello {
+            client_version: "0.1.0".into(),
+            queue_snapshots: true,
+        };
+        assert_eq!(decode_line::<ClientRequest>(&encode_line(&hello).unwrap()).unwrap(), hello);
+        let old_hello = ClientRequest::Hello {
+            client_version: "0.1.0".into(),
+            queue_snapshots: false,
+        };
+        assert!(!encode_line(&old_hello).unwrap().contains("queue_snapshots"));
+
+        let snapshot = ServerEvent::PromptQueueSnapshot {
+            session_id: "s1".into(),
+            items: vec![QueuedPromptSummary {
+                message_id: "q1".into(),
+                preview: "Fix the tray".into(),
+            }],
+        };
+        assert_eq!(
+            decode_line::<ServerEvent>(&encode_line(&snapshot).unwrap()).unwrap(),
+            snapshot
+        );
+        assert_eq!(
+            decode_line::<ServerEvent>(r#"{"event":"prompt_queue_snapshot","session_id":"s1"}"#)
+                .unwrap(),
+            ServerEvent::PromptQueueSnapshot {
+                session_id: "s1".into(),
+                items: Vec::new(),
+            }
+        );
+        assert_eq!(
+            decode_line::<ServerEvent>(r#"{"event":"from_the_future","session_id":"s1"}"#)
+                .unwrap(),
+            ServerEvent::Unknown
+        );
     }
 
     #[test]

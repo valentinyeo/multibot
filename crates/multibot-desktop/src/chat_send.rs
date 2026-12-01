@@ -1,6 +1,11 @@
 use super::*;
 use crate::app::parse_outbox_session_key;
 
+/// Most server-queued rows the tray keeps per session, matching the daemon's own cap.
+const MAX_QUEUED_TRAY_ROWS: usize = 20;
+/// Row text for a server-queued prompt whose text the desktop does not know.
+const NEUTRAL_QUEUED_LABEL: &str = "Queued message";
+
 impl MultibotView {
     /// Records an asynchronous daemon send failure (wired in M6).
     pub(crate) fn record_send_failure(
@@ -201,10 +206,81 @@ impl MultibotView {
         Some(self.session_key_for(session))
     }
 
+    /// Replaces the tray's server rows for `session_id` with the daemon's own queue. An empty
+    /// list clears every row, including ones left behind by a missed `sent` or `cancelled`.
+    pub(crate) fn apply_queue_snapshot(
+        &mut self,
+        host: &str,
+        session_id: &str,
+        items: Vec<multibot_proto::QueuedPromptSummary>,
+    ) {
+        self.chat_state.queue_snapshot_hosts.insert(host.to_string());
+        let Some(key) = self.queued_prompt_session_key(session_id) else {
+            return;
+        };
+        let rows: Vec<(String, String)> = items
+            .into_iter()
+            .take(MAX_QUEUED_TRAY_ROWS)
+            .map(|item| {
+                let preview = item.preview.trim();
+                let preview = if preview.is_empty() {
+                    NEUTRAL_QUEUED_LABEL.to_string()
+                } else {
+                    preview.to_string()
+                };
+                (item.message_id, preview)
+            })
+            .collect();
+        if rows.is_empty() {
+            self.chat_state.queued_prompts.remove(&key);
+        } else {
+            self.chat_state.queued_prompts.insert(key, rows);
+        }
+    }
+
+    /// Previews of user messages the server already echoed into the open transcript of `key`.
+    /// Local sends still waiting for their echo are left out. With `answered_only`, a message
+    /// counts only once an assistant reply follows it.
+    fn transcript_user_previews(&self, key: &str, answered_only: bool) -> HashSet<String> {
+        let is_open = self
+            .selection
+            .selected_session
+            .as_ref()
+            .is_some_and(|session| self.session_key_for(session) == key);
+        if !is_open {
+            return HashSet::new();
+        }
+        let local_ids: HashSet<&str> = self
+            .history
+            .pending_sent_messages
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(|sent| sent.message.id.as_str())
+            .collect();
+        let messages = &self.history.messages;
+        let last_reply = messages
+            .iter()
+            .rposition(|m| m.role == MessageRole::Assistant);
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(index, m)| {
+                m.role == MessageRole::User
+                    && !local_ids.contains(m.id.as_str())
+                    && !self.chat_state.failed_sends.contains_key(&m.id)
+                    && (!answered_only || last_reply.is_some_and(|reply| reply > *index))
+            })
+            .map(|(_, m)| multibot_proto::queued_prompt_preview(&m.text))
+            .filter(|preview| !preview.is_empty())
+            .collect()
+    }
+
     /// Mirrors the daemon's server-side prompt queue into the queued messages tray.
     ///
     /// Rows show the daemon's `preview` of the real prompt. Older daemons send none, so the
-    /// newest prompt this window sent to the session stands in, then a neutral label.
+    /// newest prompt this window sent to the session, and the server has not echoed yet, stands
+    /// in, then a neutral label. An already answered prompt is never shown as queued.
     pub(crate) fn track_queued_prompt(
         &mut self,
         session_id: &str,
@@ -217,6 +293,11 @@ impl MultibotView {
         };
         if status == "queued" {
             let preview = preview.map(str::trim).filter(|p| !p.is_empty());
+            let echoed = if preview.is_none() {
+                self.transcript_user_previews(&key, false)
+            } else {
+                HashSet::new()
+            };
             let queue = self.chat_state.queued_prompts.entry(key.clone()).or_default();
             if let Some((_, row)) = queue.iter_mut().find(|(id, _)| id == message_id) {
                 if let Some(preview) = preview {
@@ -224,7 +305,7 @@ impl MultibotView {
                 }
                 return;
             }
-            if queue.len() >= 20 {
+            if queue.len() >= MAX_QUEUED_TRAY_ROWS {
                 return;
             }
             let preview = preview.map(str::to_string).unwrap_or_else(|| {
@@ -237,10 +318,12 @@ impl MultibotView {
                             .rev()
                             .map(|sent| multibot_proto::queued_prompt_preview(&sent.message.text))
                             .find(|text| {
-                                !text.is_empty() && !queue.iter().any(|(_, row)| row == text)
+                                !text.is_empty()
+                                    && !echoed.contains(text)
+                                    && !queue.iter().any(|(_, row)| row == text)
                             })
                     })
-                    .unwrap_or_else(|| "Queued message".to_string())
+                    .unwrap_or_else(|| NEUTRAL_QUEUED_LABEL.to_string())
             });
             queue.push((message_id.to_string(), preview));
         } else if matches!(status, "sent" | "cancelled" | "failed" | "not_found") {
@@ -281,6 +364,33 @@ impl MultibotView {
                 hit
             });
         }
+    }
+
+    /// Drops server rows for prompts the transcript shows were already handled, for older
+    /// daemons that never send `PromptQueueSnapshot` and may miss a `sent` status. Once the
+    /// session is idle any echoed prompt counts; while it works, only one with a reply after it.
+    /// Returns whether any row left the tray.
+    pub(crate) fn clear_answered_queued_prompts(&mut self, session_id: &str, idle: bool) -> bool {
+        if self.chat_state.queued_prompts.is_empty()
+            || self
+                .chat_state
+                .queue_snapshot_hosts
+                .contains(self.active_session_host())
+        {
+            return false;
+        }
+        let Some(key) = self.queued_prompt_session_key(session_id) else {
+            return false;
+        };
+        let handled = self.transcript_user_previews(&key, !idle);
+        if handled.is_empty() {
+            return false;
+        }
+        let before = self.chat_state.queued_prompts.get(&key).map_or(0, Vec::len);
+        self.remove_queued_prompt_rows(&key, |_, row| {
+            handled.contains(&multibot_proto::queued_prompt_preview(row))
+        });
+        before != self.chat_state.queued_prompts.get(&key).map_or(0, Vec::len)
     }
 
     fn remove_queued_prompt_rows(&mut self, key: &str, mut remove: impl FnMut(&str, &str) -> bool) {

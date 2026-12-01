@@ -9,15 +9,15 @@ use crate::providers::{
 };
 use anyhow::{Context, Result, anyhow};
 use multibot_proto::{
-    AgentKind, EffortLevel, PermissionDecision, PermissionLevel, PermissionPrompt, ServerEvent,
-    SessionOptions, SessionSummary, ToolStatus,
+    AgentKind, EffortLevel, PermissionDecision, PermissionLevel, PermissionPrompt,
+    QueuedPromptSummary, ServerEvent, SessionOptions, SessionSummary, ToolStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -141,6 +141,8 @@ pub struct ProcessManager {
     out_tx: mpsc::UnboundedSender<ServerEvent>,
     state: Arc<Mutex<ProcessState>>,
     seq: AtomicU64,
+    /// A connected client asked for `PromptQueueSnapshot` events in its `Hello`.
+    queue_snapshots: AtomicBool,
     #[cfg(test)]
     test_bin_override: Mutex<Option<PathBuf>>,
     #[cfg(test)]
@@ -166,6 +168,7 @@ impl ProcessManager {
                 room_turns: HashMap::new(),
             })),
             seq: AtomicU64::new(1),
+            queue_snapshots: AtomicBool::new(false),
             #[cfg(test)]
             test_bin_override: Mutex::new(None),
             #[cfg(test)]
@@ -253,8 +256,37 @@ impl ProcessManager {
         }
     }
 
-    /// Writes the in-flight prompt, then everything still waiting, for `session_id`.
+    /// Starts sending `PromptQueueSnapshot` events, once a client says it understands them.
+    pub fn enable_queue_snapshots(&self) {
+        self.queue_snapshots.store(true, Ordering::Relaxed);
+    }
+
+    /// Sends the authoritative list of prompts still waiting for `session_id`. The in-flight
+    /// prompt is left out: it already left the queue, and its `sent` or `failed` status follows.
+    fn publish_queue_snapshot(&self, state: &ProcessState, session_id: &str) {
+        if !self.queue_snapshots.load(Ordering::Relaxed) {
+            return;
+        }
+        let items = state
+            .queues
+            .get(session_id)
+            .into_iter()
+            .flatten()
+            .map(|prompt| QueuedPromptSummary {
+                message_id: prompt.message_id.clone(),
+                preview: multibot_proto::queued_prompt_preview(&prompt.text),
+            })
+            .collect();
+        let _ = self.out_tx.send(ServerEvent::PromptQueueSnapshot {
+            session_id: session_id.into(),
+            items,
+        });
+    }
+
+    /// Writes the in-flight prompt, then everything still waiting, for `session_id`, and tells
+    /// clients what is still waiting. Every queue change goes through here.
     fn persist_queue(&self, state: &ProcessState, session_id: &str) {
+        self.publish_queue_snapshot(state, session_id);
         let prompts: VecDeque<QueuedPrompt> = state
             .dispatching
             .get(session_id)
@@ -325,6 +357,8 @@ impl ProcessManager {
                 });
             }
         }
+        // Even an empty snapshot matters: it clears rows a client kept from a missed event.
+        self.publish_queue_snapshot(&state, session_id);
     }
 
     /// Tells the desktop once per turn why queued prompts wait: the stream-json `agy` answered,

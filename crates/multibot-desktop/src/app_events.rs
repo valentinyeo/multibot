@@ -65,6 +65,7 @@ impl MultibotView {
                     | ServerEvent::HistoryAppend { .. }
                     | ServerEvent::SearchResults { .. }
                     | ServerEvent::PromptStatus { .. }
+                    | ServerEvent::PromptQueueSnapshot { .. }
                     | ServerEvent::SendAccepted { .. }
                     | ServerEvent::Commands { .. }
                     | ServerEvent::Error { .. }
@@ -87,7 +88,8 @@ impl MultibotView {
             | ServerEvent::RoomUpdated { .. }
             | ServerEvent::RoomDeleted { .. }
             | ServerEvent::RoomHistory { .. }
-            | ServerEvent::RoomMessageAppend { .. } => {}
+            | ServerEvent::RoomMessageAppend { .. }
+            | ServerEvent::Unknown => {}
             ServerEvent::BrowserCommand {
                 request_id,
                 session_id,
@@ -104,6 +106,8 @@ impl MultibotView {
                 return;
             }
             ServerEvent::HelloAck { .. } => {
+                // A reconnect may reach another daemon build; its first snapshot re-earns trust.
+                self.chat_state.queue_snapshot_hosts.remove(host_label);
                 self.request_project_dirs();
                 self.rebind_browsers(host_label);
                 self.flush_outbox_for_host(host_label);
@@ -144,6 +148,9 @@ impl MultibotView {
                 self.flush_outbox_for_host(host_label);
             }
             ServerEvent::SessionUpdated { session } => {
+                if matches_active_host && !session.working {
+                    changed |= self.clear_answered_queued_prompts(&session.id, true);
+                }
                 if matches_active_host
                     && self
                         .selection
@@ -227,15 +234,29 @@ impl MultibotView {
                 if self.selection.selected_session.is_none() {
                     return;
                 }
+                let session_id = match &ev {
+                    ServerEvent::History { session_id, .. } => session_id.clone(),
+                    _ => unreachable!(),
+                };
                 changed = self.apply_history_event(ev, is_older_page_hint);
                 if changed {
                     self.auto_backfill_history(cx);
                 }
+                changed |= self.clear_answered_queued_prompts(&session_id, false);
             }
             ev @ ServerEvent::HistoryAppend { .. } => {
                 if self.selection.selected_session.is_some() {
+                    let (session_id, idle) = match &ev {
+                        ServerEvent::HistoryAppend {
+                            session_id,
+                            working,
+                            ..
+                        } => (session_id.clone(), *working == Some(false)),
+                        _ => unreachable!(),
+                    };
                     let (vis, _) = self.apply_history_append_event(ev);
                     changed = vis;
+                    changed |= self.clear_answered_queued_prompts(&session_id, idle);
                 }
             }
             ServerEvent::Commands {
@@ -285,6 +306,10 @@ impl MultibotView {
                     self.selection.last_dispatched_prompt = None;
                     changed = true;
                 }
+            }
+            ServerEvent::PromptQueueSnapshot { session_id, items } => {
+                self.apply_queue_snapshot(host_label, &session_id, items);
+                changed = true;
             }
             ServerEvent::PromptStatus {
                 session_id,

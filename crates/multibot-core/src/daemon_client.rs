@@ -155,6 +155,7 @@ impl DaemonConnection {
         };
         conn.send(ClientRequest::Hello {
             client_version: build_version().to_string(),
+            queue_snapshots: true,
         })?;
         Ok(conn)
     }

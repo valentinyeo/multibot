@@ -948,3 +948,70 @@ fn in_flight_prompt_stays_persisted_until_dispatch_finishes() {
     assert_eq!(ids(&home), ["behind"]);
     let _ = fs::remove_dir_all(&home);
 }
+
+/// Once a client opts in, every queue change and every replay sends the whole queue, so a
+/// client that missed a `sent` or `cancelled` still lands on the truth. An empty queue says so.
+#[tokio::test]
+async fn opted_in_clients_get_authoritative_queue_snapshots() {
+    let home = temp_home("queue-snapshots");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    let snapshots = |rx: &mut mpsc::UnboundedReceiver<ServerEvent>| {
+        let mut out = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let ServerEvent::PromptQueueSnapshot { session_id, items } = event {
+                assert_eq!(session_id, "sess-snap");
+                out.push(
+                    items
+                        .into_iter()
+                        .map(|item| (item.message_id, item.preview))
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        out
+    };
+
+    mgr.replay_queued_prompts("sess-snap");
+    assert!(snapshots(&mut rx).is_empty(), "no snapshots before a client opts in");
+
+    mgr.enable_queue_snapshots();
+    mgr.replay_queued_prompts("sess-snap");
+    assert_eq!(snapshots(&mut rx), vec![Vec::new()]);
+
+    {
+        let mut guard = mgr.state.lock().unwrap();
+        for (id, text) in [("q-1", "First\n  task"), ("q-2", "Second task")] {
+            guard
+                .queues
+                .entry("sess-snap".to_string())
+                .or_default()
+                .push_back(QueuedPrompt {
+                    room: None,
+                    message_id: id.into(),
+                    agent: AgentKind::Claude,
+                    cwd: None,
+                    text: text.into(),
+                    options: None,
+                });
+        }
+    }
+    mgr.replay_queued_prompts("sess-snap");
+    assert_eq!(
+        snapshots(&mut rx),
+        vec![vec![
+            ("q-1".to_string(), "First task".to_string()),
+            ("q-2".to_string(), "Second task".to_string()),
+        ]]
+    );
+
+    mgr.cancel_queued_prompt("sess-snap".into(), "q-1".into());
+    assert_eq!(
+        snapshots(&mut rx),
+        vec![vec![("q-2".to_string(), "Second task".to_string())]]
+    );
+    mgr.cancel_queued_prompt("sess-snap".into(), "q-2".into());
+    assert_eq!(snapshots(&mut rx), vec![Vec::new()]);
+
+    let _ = fs::remove_dir_all(&home);
+}

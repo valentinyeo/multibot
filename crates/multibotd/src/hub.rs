@@ -35,6 +35,8 @@ struct ClientConn {
     watching_directory: bool,
     watched_sessions: HashSet<String>,
     browser_bindings: HashSet<(String, String)>,
+    /// Said in its `Hello` that it decodes `PromptQueueSnapshot`; older desktops would not.
+    queue_snapshots: bool,
 }
 
 enum Input {
@@ -241,6 +243,7 @@ fn session_ids(event: &ServerEvent) -> Option<Vec<&str>> {
     match event {
         ServerEvent::HistoryAppend { session_id, .. }
         | ServerEvent::PromptStatus { session_id, .. }
+        | ServerEvent::PromptQueueSnapshot { session_id, .. }
         | ServerEvent::SessionInterrupted { session_id, .. }
         | ServerEvent::SessionArchived { session_id, .. }
         | ServerEvent::PermissionResolved { session_id, .. } => Some(vec![session_id]),
@@ -260,6 +263,9 @@ fn deliver(clients: &Clients, origin: Option<ClientId>, event: ServerEvent) {
     };
     let ids = session_ids(&event);
     for (id, client) in clients.lock().unwrap().iter() {
+        if matches!(event, ServerEvent::PromptQueueSnapshot { .. }) && !client.queue_snapshots {
+            continue;
+        }
         let subscribed = match &event {
             ServerEvent::RoomCreated { .. }
             | ServerEvent::RoomUpdated { .. }
@@ -304,6 +310,7 @@ async fn connection(
         watching_directory: false,
         watched_sessions: HashSet::new(),
         browser_bindings: HashSet::new(),
+        queue_snapshots: false,
     };
     if input.send(Input::Connected(id, client)).is_err() {
         return;
@@ -441,6 +448,7 @@ async fn serve(root: PathBuf, disk: std::sync::mpsc::Sender<DiskJob>) -> Result<
                                 for session in removed { release_session(&clients, &mut daemon, &session); }
                                 continue;
                             }
+                            ClientRequest::Hello { queue_snapshots, .. } => { clients.lock().unwrap().get_mut(&id).unwrap().queue_snapshots = *queue_snapshots; }
                             ClientRequest::WatchDirectory => { clients.lock().unwrap().get_mut(&id).unwrap().watching_directory = true; }
                             ClientRequest::UnwatchDirectory => {
                                 clients.lock().unwrap().get_mut(&id).unwrap().watching_directory = false;
@@ -537,6 +545,7 @@ mod room_tests {
                     watching_directory: false,
                     watched_sessions: HashSet::new(),
                     browser_bindings: HashSet::new(),
+                    queue_snapshots: false,
                 },
             );
             receivers.push(rx);

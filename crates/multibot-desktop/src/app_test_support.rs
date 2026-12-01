@@ -61,7 +61,11 @@ impl MultibotView {
                 | ServerEvent::RoomUpdated { .. }
                 | ServerEvent::RoomDeleted { .. }
                 | ServerEvent::RoomHistory { .. }
-                | ServerEvent::RoomMessageAppend { .. } => {}
+                | ServerEvent::RoomMessageAppend { .. }
+                | ServerEvent::Unknown => {}
+                ServerEvent::PromptQueueSnapshot { session_id, items } => {
+                    self.apply_queue_snapshot(&event_host, &session_id, items);
+                }
                 ServerEvent::BrowserCommand {
                     request_id,
                     session_id,

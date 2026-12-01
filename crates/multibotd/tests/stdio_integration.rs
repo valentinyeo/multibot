@@ -145,6 +145,7 @@ async fn multibotd_stdio_full_wire_roundtrip() {
         &mut stdin,
         &ClientRequest::Hello {
             client_version: "0.1.0".into(),
+            queue_snapshots: false,
         },
     )
     .await;
@@ -1237,6 +1238,7 @@ async fn pi_cursor_active_discovery_history_live_updates_stay_under_10mb() {
         &mut stdin,
         ClientRequest::Hello {
             client_version: "test".into(),
+            queue_snapshots: false,
         },
     )
     .await;
