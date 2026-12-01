@@ -181,7 +181,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run fast non-GPUI tests on Windows
-        run: cargo test -p multibot-proto -p multibot-gpu -p multibot-keys -p multibot-updater -p multibot-core
+        run: cargo test --no-fail-fast -p multibot-proto -p multibot-gpu -p multibot-keys -p multibot-updater -p multibot-core
 
       - name: Build release multibot.exe (single GPUI compile, iGPU-locked DXGI patch)
         env:

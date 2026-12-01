@@ -50,10 +50,10 @@ if command -v cargo-nextest >/dev/null 2>&1; then
     if [[ -z "${NEXTEST_TEST_THREADS:-}" && -n "${RUST_TEST_THREADS:-}" ]]; then
         nextest_args+=(--test-threads "${RUST_TEST_THREADS}")
     fi
-    cargo nextest run --workspace --status-level fail --final-status-level slow "${nextest_args[@]}"
+    cargo nextest run --workspace --no-fail-fast --status-level fail --final-status-level slow "${nextest_args[@]}"
     # Workspace crates have no runnable doctests; skip the separate doctest pass.
 else
-    cargo test --workspace
+    cargo test --workspace --no-fail-fast
 fi
 
 echo "==> Building release multibotd & verifying --version and --stdio protocol..."

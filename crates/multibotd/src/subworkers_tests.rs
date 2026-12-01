@@ -740,6 +740,41 @@ fn hosted_antigravity_environ_process_owns_workers_with_an_active_sibling() {
 }
 
 #[test]
+fn hosted_looking_agy_below_the_owner_or_a_launcher_is_a_worker() {
+    let mut below_owner = systemd_detached(
+        20,
+        "agy --input-format stream-json --print=worker",
+        "/worker",
+        DETACHED_CHAT,
+    );
+    below_owner.ppid = 10;
+    let mut below_launcher = systemd_detached(31, "agy --print=job", "/job", DETACHED_CHAT);
+    below_launcher.ppid = 30;
+    let snapshot = vec![
+        process(10, 1, "agy --conversation native-id", "/repo"),
+        below_owner,
+        process(21, 20, "sleep 60", "/worker"),
+        systemd_detached(30, "plan-pick --run", "/job", DETACHED_CHAT),
+        below_launcher,
+    ];
+    let session = discover(
+        &snapshot,
+        DETACHED_CHAT,
+        AgentKind::Antigravity,
+        HashMap::from([(DETACHED_CHAT.into(), 10)]),
+        HashMap::new(),
+    );
+    assert_eq!(
+        session
+            .subworkers
+            .iter()
+            .map(|w| (w.pid, w.runtime.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![(20, Some("agy")), (30, Some("agy"))]
+    );
+}
+
+#[test]
 fn active_owner_environ_is_not_a_detached_worker() {
     for (command, agent) in [
         ("codex exec", AgentKind::Codex),
