@@ -451,7 +451,9 @@ impl MultibotView {
             .iter()
             .map(|s| s.range().start..s.range().end)
             .collect();
-        let targets = self.mention_targets();
+        let targets = self
+            .room_mention_targets(cx)
+            .unwrap_or_else(|| self.mention_targets());
         self.mention_picker_state.sync(&text, caret, targets);
         // Queries may contain spaces, so never let one start inside a finished mention.
         if self

@@ -69,6 +69,7 @@ impl MultibotView {
     }
 
     pub(crate) fn clear_active_session_view(&mut self, cx: &mut Context<Self>) {
+        self.close_room();
         self.switch_session_draft(None, cx);
         self.chat_state.busy_timer = None;
         self.chat_state.busy_timer_key = None;
@@ -109,6 +110,7 @@ impl MultibotView {
             "session:switch:{}",
             session.agent.label()
         ));
+        self.close_room();
         self.chat_state.draft_session = None;
         self.chat_state.draft_upload_task = None;
         self.chat_state.draft_options = SessionOptions::default();

@@ -783,6 +783,12 @@ impl MultibotView {
             child_idx += 1;
         }
 
+        // 0. Rooms (MBRU-10) — mounted only while at least one room exists.
+        if let Some(rooms) = self.render_sidebar_rooms(cx) {
+            sessions_content = sessions_content.child(rooms);
+            child_idx += 1;
+        }
+
         // 1. Pinned sessions
         if !layout.pinned_tiles.is_empty() {
             let mut pin_grid = v_flex().gap_0p5();

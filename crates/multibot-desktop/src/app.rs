@@ -149,6 +149,8 @@ pub struct MultibotView {
     pub(crate) outbox: ViewOutboxState,
     pub(crate) voice: crate::voice::VoiceState,
     pub(crate) inputs: ViewInputs,
+    /// Open room, its thread and the room editor modal (MBRU-10).
+    pub(crate) rooms: crate::rooms::RoomsViewState,
     pub(crate) notice: Option<String>,
 }
 
@@ -581,6 +583,7 @@ impl MultibotView {
                 host_input,
                 palette_input,
             },
+            rooms: Default::default(),
             notice: None,
         };
         view.refresh_favicon_paths(cx);
@@ -777,6 +780,7 @@ impl Render for MultibotView {
                 .update(cx, |cache, cx| cache.clear(Some(window), cx));
         }
         self.apply_pending_draft(window, cx);
+        self.sync_room_placeholder(window, cx);
         self.sync_busy_dots_timer(cx);
         if self.active_modal == ActiveModal::None
             && (self.sidebar_state.rename.is_some()
@@ -870,6 +874,9 @@ impl Render for MultibotView {
                     })
                     .child({
                         let surface = match self.main_surface {
+                            MainSurface::Chat if self.rooms.open.is_some() => {
+                                self.render_room_panel(cx).into_any_element()
+                            }
                             MainSurface::Chat
                                 if self.selection.selected_session.as_ref().is_some_and(|s| {
                                     s.agent == AgentKind::Shell && !s.archived
@@ -914,6 +921,9 @@ impl Render for MultibotView {
             })
             .when(self.active_modal == ActiveModal::ChatInfo, |el| {
                 el.child(self.render_chat_info(cx))
+            })
+            .when(self.active_modal == ActiveModal::RoomEditor, |el| {
+                el.child(self.render_room_editor(cx))
             })
             .when_some(self.render_table_modal(cx), |el, modal| el.child(modal))
             .when_some(self.render_image_viewer(window, cx), |el, modal| {

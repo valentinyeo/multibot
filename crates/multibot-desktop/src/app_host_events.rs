@@ -66,6 +66,7 @@ impl MultibotView {
                     shared.outbox.clear_dispatch_for_host(host_label);
                 }
                 store.clear_host_permissions(host_label);
+                store.clear_host_rooms(host_label);
                 store
                     .repo_favicon_requests
                     .retain(|_, request| request.host != host_label);
@@ -117,6 +118,7 @@ impl MultibotView {
                 }
                 cx.global_mut::<SharedAppStore>()
                     .apply_permission_event(host_label, &server_ev);
+                cx.global_mut::<SharedAppStore>().apply_room_event(host_label, &server_ev);
                 match &server_ev {
                     ServerEvent::RepoFavicon {
                         cwd,

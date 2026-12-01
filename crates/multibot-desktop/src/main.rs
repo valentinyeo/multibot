@@ -19,6 +19,7 @@ mod mention_picker;
 mod mermaid;
 mod palette;
 mod provider_switch;
+mod rooms;
 mod settings;
 mod shell_host;
 mod sidebar;
