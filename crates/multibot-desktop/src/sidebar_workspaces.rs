@@ -163,22 +163,7 @@ impl MultibotView {
         }
         self.follow_session_workspace(&next_key);
 
-        let was_unread = self
-            .sidebar_state
-            .workspace_store
-            .is_session_unread(&next_key, &session);
-        let unread_visit = if was_unread {
-            UnreadVisit::Unread {
-                previous_boundary: self
-                    .sidebar_state
-                    .workspace_store
-                    .unread_boundaries
-                    .get(&next_key)
-                    .cloned(),
-            }
-        } else {
-            UnreadVisit::Read
-        };
+        let unread_visit = self.unread_visit_for(&next_key, &session);
         let now = now_unix_ms();
         self.sidebar_state
             .workspace_store
@@ -199,6 +184,19 @@ impl MultibotView {
             self.chat_state
                 .scroll
                 .history_loaded(&self.history.messages, true);
+        }
+    }
+
+    /// Snapshots the read boundary of an unread chat before anything marks it read, so the
+    /// `New` divider can sit on the first message after it once history arrives.
+    pub(crate) fn unread_visit_for(&self, key: &str, session: &SessionSummary) -> UnreadVisit {
+        let store = &self.sidebar_state.workspace_store;
+        if store.is_session_unread(key, session) {
+            UnreadVisit::Unread {
+                previous_boundary: store.unread_boundaries.get(key).cloned(),
+            }
+        } else {
+            UnreadVisit::Read
         }
     }
 

@@ -1344,11 +1344,9 @@ impl MultibotView {
                                 } else if self.main_surface == MainSurface::Inbox
                                     && self.is_session_rendered_in_inbox(&key)
                                 {
-                                    let rows = self.compute_inbox_rows(now_ms);
-                                    if let Some(idx) =
-                                        rows.iter().position(|r| r.session_key == key)
-                                    {
-                                        self.inbox_state.selected_row = idx;
+                                    let keys = self.inbox_row_keys();
+                                    if let Some(idx) = keys.iter().position(|k| *k == key) {
+                                        self.inbox_state.select_row(idx, &keys);
                                     }
                                     let current = self
                                         .sidebar_state

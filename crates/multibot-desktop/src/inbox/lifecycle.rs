@@ -1,6 +1,29 @@
 use super::*;
 
+const DONE_NOTICE: &str = "Moved to Done · returns on reply or approval · Alt+Z undo";
+const TRANSIENT_NOTICE_MS: u64 = 5_000;
+
 impl MultibotView {
+    /// Shows `note` under the composer and in the Inbox, then clears it after a few
+    /// seconds unless something else replaced it.
+    pub(crate) fn show_transient_notice(&mut self, note: &str, cx: &mut Context<Self>) {
+        self.notice = Some(note.to_string());
+        let note = note.to_string();
+        let timer = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(TRANSIENT_NOTICE_MS));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.notice.as_deref() == Some(note.as_str()) {
+                    view.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn open_lifecycle_view(
         &mut self,
         lifecycle: SessionLifecycle,
@@ -62,6 +85,7 @@ impl MultibotView {
                     self.clear_active_session_view(cx);
                 }
             }
+            self.show_transient_notice(DONE_NOTICE, cx);
             self.cleanup_unmounted_surface_state();
             self.persist_workspace_store_if_enabled();
             self.sync_workspace_to_shared(cx);

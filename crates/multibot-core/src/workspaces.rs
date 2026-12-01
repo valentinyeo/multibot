@@ -465,12 +465,22 @@ pub struct WaitingEntry {
     pub last_assistant_id: Option<String>,
     #[serde(default)]
     pub was_unread: bool,
+    /// The chat did not need attention when it was marked Done, so a later
+    /// `needs_attention` flip wakes it even without a new assistant message.
+    #[serde(default)]
+    pub quiet_at_archive: bool,
+    /// An approval prompt was already pending at Done time; only a new one wakes the chat.
+    #[serde(default)]
+    pub approval_at_archive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitingUndoItem {
     pub session_key: String,
     pub entry: WaitingEntry,
+    /// Read boundary before Done stamped a new one, restored by undo.
+    #[serde(default)]
+    pub previous_boundary: Option<UnreadBoundary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1111,6 +1121,8 @@ impl WorkspaceStore {
             last_activity_ms: summary.last_assistant_ms.unwrap_or(summary.updated_at_ms),
             last_assistant_id: summary.last_assistant_id.clone(),
             was_unread: summary.needs_attention,
+            quiet_at_archive: false,
+            approval_at_archive: summary.waiting_for_permission,
         });
     }
 
@@ -2979,11 +2991,14 @@ impl WorkspaceStore {
             last_activity_ms,
             last_assistant_id,
             !was_known_read,
+            false,
+            false,
         );
     }
 
-    /// Archives `session_key` to Waiting using the exact unread state and activity timestamp
-    /// from `summary`.
+    /// Archives `session_key` to Waiting (Done) using the exact unread state and activity
+    /// timestamp from `summary`, and stamps a read boundary at that moment so the `New`
+    /// divider points at whatever arrives after Done once the chat wakes up.
     pub fn archive_to_waiting_session(
         &mut self,
         session_key: &str,
@@ -2995,13 +3010,24 @@ impl WorkspaceStore {
             .unwrap_or(summary.updated_at_ms)
             .max(summary.updated_at_ms);
         let was_unread = self.is_session_unread(session_key, summary);
+        let previous_boundary = self
+            .unread_boundaries
+            .get(session_key)
+            .cloned()
+            .unwrap_or_default();
         self.archive_to_waiting_inner(
             session_key,
             now_ms,
             last_activity_ms,
             summary.last_assistant_id.clone(),
             was_unread,
+            !summary.needs_attention,
+            summary.waiting_for_permission,
         );
+        self.mark_session_read(session_key, summary);
+        if let Some(item) = self.waiting_undo_stack.last_mut() {
+            item.previous_boundary = Some(previous_boundary);
+        }
     }
 
     fn archive_to_waiting_inner(
@@ -3011,6 +3037,8 @@ impl WorkspaceStore {
         last_activity_ms: i64,
         last_assistant_id: Option<String>,
         was_unread: bool,
+        quiet_at_archive: bool,
+        approval_at_archive: bool,
     ) {
         self.move_to_inbox(session_key);
         let entry = WaitingEntry {
@@ -3018,12 +3046,15 @@ impl WorkspaceStore {
             last_activity_ms,
             last_assistant_id,
             was_unread,
+            quiet_at_archive,
+            approval_at_archive,
         };
         self.waiting_sessions
             .insert(session_key.to_string(), entry.clone());
         self.waiting_undo_stack.push(WaitingUndoItem {
             session_key: session_key.to_string(),
             entry,
+            previous_boundary: None,
         });
         if self.waiting_undo_stack.len() > MAX_WAITING_UNDO {
             let excess = self.waiting_undo_stack.len() - MAX_WAITING_UNDO;
@@ -3034,6 +3065,10 @@ impl WorkspaceStore {
     pub fn undo_last_waiting(&mut self) -> Option<String> {
         while let Some(item) = self.waiting_undo_stack.pop() {
             if self.waiting_sessions.remove(&item.session_key).is_some() {
+                if let Some(boundary) = item.previous_boundary {
+                    self.unread_boundaries
+                        .insert(item.session_key.clone(), boundary);
+                }
                 return Some(item.session_key);
             }
         }
@@ -3076,22 +3111,55 @@ impl WorkspaceStore {
                             .unwrap_or(summary.updated_at_ms),
                         last_assistant_id: summary.last_assistant_id.clone(),
                         was_unread: summary.needs_attention,
+                        quiet_at_archive: false,
+                        approval_at_archive: summary.waiting_for_permission,
                     });
                 }
             } else if summary.archived {
-                self.archive_to_waiting_session(session_key, now_unix_ms(), summary);
+                // Server-side archive: record the Done snapshot without touching read state.
+                let last_activity_ms = summary
+                    .last_assistant_ms
+                    .unwrap_or(summary.updated_at_ms)
+                    .max(summary.updated_at_ms);
+                let was_unread = self.is_session_unread(session_key, summary);
+                self.archive_to_waiting_inner(
+                    session_key,
+                    now_unix_ms(),
+                    last_activity_ms,
+                    summary.last_assistant_id.clone(),
+                    was_unread,
+                    !summary.needs_attention,
+                    summary.waiting_for_permission,
+                );
             }
             return false;
         };
+        // A new approval prompt always needs the user, whatever the unread state was at
+        // Done. One already pending at Done time only re-arms once it clears.
+        let needs_approval = summary.waiting_for_permission && !entry.approval_at_archive;
+        let approval_cleared = entry.approval_at_archive && !summary.waiting_for_permission;
         let newer_assistant = summary.last_assistant_id.is_some()
             && summary.last_assistant_id != entry.last_assistant_id;
         let newer_reply = summary
             .last_assistant_ms
             .is_some_and(|at| at > entry.last_activity_ms);
-        let became_unread = !entry.was_unread && self.is_session_unread(session_key, summary);
-        if newer_reply || newer_assistant || became_unread {
+        let became_unread = (!entry.was_unread && self.is_session_unread(session_key, summary))
+            || (entry.quiet_at_archive && summary.needs_attention);
+        if needs_approval || newer_reply || newer_assistant || became_unread {
             self.move_to_inbox(session_key);
             return true;
+        }
+        if approval_cleared {
+            let entry = if hibernating {
+                self.session_meta
+                    .get_mut(session_key)
+                    .and_then(|m| m.hibernate_reply_boundary.as_mut())
+            } else {
+                self.waiting_sessions.get_mut(session_key)
+            };
+            if let Some(entry) = entry {
+                entry.approval_at_archive = false;
+            }
         }
         false
     }
