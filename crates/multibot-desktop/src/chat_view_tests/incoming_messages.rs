@@ -153,7 +153,8 @@ fn incoming_cli_message_starts_collapsed_and_expands_on_click(cx: &mut TestAppCo
                     id: "cli".into(),
                     role: MessageRole::User,
                     text: format!(
-                        "[Message from CLI]: [worker-done] VSTA-396 finished (exit=0)\n\nFull worker report here\n{FOOTER}"
+                        "[Message from CLI]: [worker-done] VSTA-396 finished (exit=0)\n\n{}\n\nFull worker report here\n{FOOTER}",
+                        "Long build log line. ".repeat(6)
                     ),
                     ..Default::default()
                 },
