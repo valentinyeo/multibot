@@ -274,34 +274,44 @@ fn double_click_group_header_renames_and_persists_with_sync_clocks(cx: &mut Test
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workspaces.json");
     let (handle, view) = open_view(cx);
+    let (group_id, before, baseline) = cx
+        .update_window(handle, |_, window, cx| {
+            let group_id = view.update(cx, |v, cx| {
+                v.connection.sessions = sample_sessions();
+                let key = v.session_key_for(&v.connection.sessions[1]);
+                let group_id = v
+                    .sidebar_state
+                    .workspace_store
+                    .toggle_group_for_session(&key, DEFAULT_WORKSPACE_ID, None, "Backend")
+                    .unwrap();
+                v.sidebar_state
+                    .workspace_store
+                    .toggle_group_collapsed(&group_id);
+                v.sidebar_state.persist_to_disk = true;
+                v.sidebar_state.workspace_path_override = Some(path.clone());
+                cx.notify();
+                group_id
+            });
+            let before = view.read(cx).sidebar_state.workspace_store.clone();
+            let baseline = export_sidebar_state(&before, &[], dir.path(), &Default::default(), 100);
+            window.render_frame(cx);
+            window.double_click("sidebar-group-0", cx);
+            window.render_frame(cx);
+            let rename = view.read(cx).sidebar_state.group_rename.as_ref().unwrap();
+            assert_eq!(rename.input.read(cx).value().as_ref(), "Backend");
+            assert!(rename.input.read(cx).focus_handle(cx).is_focused(window));
+            assert!(window.find("sidebar-group-rename-input").visible());
+            (group_id, before, baseline)
+        })
+        .unwrap();
     cx.update_window(handle, |_, window, cx| {
-        let group_id = view.update(cx, |v, cx| {
-            v.connection.sessions = sample_sessions();
-            let key = v.session_key_for(&v.connection.sessions[1]);
-            let group_id = v
-                .sidebar_state
-                .workspace_store
-                .toggle_group_for_session(&key, DEFAULT_WORKSPACE_ID, None, "Backend")
-                .unwrap();
-            v.sidebar_state
-                .workspace_store
-                .toggle_group_collapsed(&group_id);
-            v.sidebar_state.persist_to_disk = true;
-            v.sidebar_state.workspace_path_override = Some(path.clone());
-            cx.notify();
-            group_id
-        });
-        let before = view.read(cx).sidebar_state.workspace_store.clone();
-        let baseline = export_sidebar_state(&before, &[], dir.path(), &Default::default(), 100);
-        window.render_frame(cx);
-        window.double_click("sidebar-group-0", cx);
-        window.render_frame(cx);
-        let rename = view.read(cx).sidebar_state.group_rename.as_ref().unwrap();
-        assert_eq!(rename.input.read(cx).value().as_ref(), "Backend");
-        assert!(rename.input.read(cx).focus_handle(cx).is_focused(window));
-        assert!(window.find("sidebar-group-rename-input").visible());
         window.input("  Infrastructure  ", cx);
         window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).sidebar_state.group_rename.is_none());
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(view.read(cx).sidebar_state.group_rename.is_none());
         let saved = WorkspaceStore::load_from(&path).expect("Enter must persist immediately");
@@ -331,38 +341,54 @@ fn inline_group_rename_escape_cancels_and_blur_saves_only_nonblank(cx: &mut Test
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workspaces.json");
     let (handle, view) = open_view(cx);
+    let before = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.connection.sessions = sample_sessions();
+                let key = v.session_key_for(&v.connection.sessions[1]);
+                v.sidebar_state.workspace_store.toggle_group_for_session(
+                    &key,
+                    DEFAULT_WORKSPACE_ID,
+                    None,
+                    "Backend",
+                );
+                v.sidebar_state.persist_to_disk = true;
+                v.sidebar_state.workspace_path_override = Some(path.clone());
+                v.persist_workspace_store_if_enabled();
+                cx.notify();
+            });
+            let before = WorkspaceStore::load_from(&path).unwrap();
+            window.render_frame(cx);
+            window.double_click("sidebar-group-0", cx);
+            window.render_frame(cx);
+            before
+        })
+        .unwrap();
     cx.update_window(handle, |_, window, cx| {
-        view.update(cx, |v, cx| {
-            v.connection.sessions = sample_sessions();
-            let key = v.session_key_for(&v.connection.sessions[1]);
-            v.sidebar_state.workspace_store.toggle_group_for_session(
-                &key,
-                DEFAULT_WORKSPACE_ID,
-                None,
-                "Backend",
-            );
-            v.sidebar_state.persist_to_disk = true;
-            v.sidebar_state.workspace_path_override = Some(path.clone());
-            v.persist_workspace_store_if_enabled();
-            cx.notify();
-        });
-        let before = WorkspaceStore::load_from(&path).unwrap();
-        window.render_frame(cx);
-        window.double_click("sidebar-group-0", cx);
-        window.render_frame(cx);
         window.input("Cancelled", cx);
         window.press("escape", cx);
         window.render_frame(cx);
         assert!(view.read(cx).sidebar_state.group_rename.is_none());
         assert_eq!(view.read(cx).sidebar_state.workspace_store, before);
         assert_eq!(WorkspaceStore::load_from(&path).unwrap(), before);
+    })
+    .unwrap();
 
-        for draft in ["   ", "  Platform  "] {
+    for draft in ["   ", "  Platform  "] {
+        cx.update_window(handle, |_, window, cx| {
             window.double_click("sidebar-group-0", cx);
             window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
             window.input(draft, cx);
             let root_focus = view.read(cx).focus.root_focus_handle.clone();
             window.focus(&root_focus, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // InputEvent::Blur is delivered when the outer GPUI update finishes.
+        cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(view.read(cx).sidebar_state.group_rename.is_none());
             let saved = WorkspaceStore::load_from(&path).unwrap();
@@ -375,12 +401,23 @@ fn inline_group_rename_escape_cancels_and_blur_saves_only_nonblank(cx: &mut Test
                 }
             );
             assert_eq!(saved.session_meta, before.session_meta);
-        }
+        })
+        .unwrap();
+    }
+    cx.update_window(handle, |_, window, cx| {
         window.double_click("sidebar-group-0", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
         window.input("   ", cx);
         window.press("enter", cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).sidebar_state.group_rename.is_none());
         assert_eq!(
             view.read(cx).sidebar_state.workspace_store.groups[0].name,
             "Platform"

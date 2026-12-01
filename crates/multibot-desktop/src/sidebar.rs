@@ -886,19 +886,33 @@ impl MultibotView {
                                             .test_support()
                                             .capture_key_down(cx.listener(
                                                 |this, ev: &KeyDownEvent, window, cx| {
-                                                    if ev
-                                                        .keystroke
-                                                        .key
-                                                        .eq_ignore_ascii_case("escape")
+                                                    // Consume submit before Input's Enter action propagates.
+                                                    let key = ev.keystroke.key.as_str();
+                                                    if !key.eq_ignore_ascii_case("enter")
+                                                        && !key.eq_ignore_ascii_case("escape")
                                                     {
-                                                        this.sidebar_state.group_rename = None;
-                                                        this.focus_active_surface_default(
-                                                            window, cx,
-                                                        );
-                                                        cx.stop_propagation();
-                                                        window.prevent_default();
-                                                        cx.notify();
+                                                        return;
                                                     }
+                                                    if let Some(rename) =
+                                                        this.sidebar_state.group_rename.take()
+                                                    {
+                                                        if key.eq_ignore_ascii_case("enter") {
+                                                            let draft = rename
+                                                                .input
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string();
+                                                            this.commit_group_rename(
+                                                                &rename.group_id,
+                                                                &draft,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }
+                                                    this.focus_active_surface_default(window, cx);
+                                                    cx.stop_propagation();
+                                                    window.prevent_default();
+                                                    cx.notify();
                                                 },
                                             ))
                                             .flex_1()

@@ -76,26 +76,22 @@ impl MultibotView {
             input.set_value(name, window, cx);
             input
         });
-        cx.subscribe_in(&input, window, |this, input, event, window, cx| {
-            if !this
-                .sidebar_state
-                .group_rename
-                .as_ref()
-                .is_some_and(|rename| &rename.input == input)
+        cx.subscribe_in(&input, window, |this, input, event, _, cx| {
+            if !matches!(event, InputEvent::Blur)
+                || !this
+                    .sidebar_state
+                    .group_rename
+                    .as_ref()
+                    .is_some_and(|rename| &rename.input == input)
             {
                 return;
             }
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                let rename = this.sidebar_state.group_rename.take().unwrap();
-                let draft = input.read(cx).value().to_string();
-                if !draft.trim().is_empty() || matches!(event, InputEvent::PressEnter { .. }) {
-                    this.commit_group_rename(&rename.group_id, &draft, cx);
-                }
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.focus_active_surface_default(window, cx);
-                }
-                cx.notify();
+            let rename = this.sidebar_state.group_rename.take().unwrap();
+            let draft = input.read(cx).value().to_string();
+            if !draft.trim().is_empty() {
+                this.commit_group_rename(&rename.group_id, &draft, cx);
             }
+            cx.notify();
         })
         .detach();
         self.sidebar_state.rename = None;
