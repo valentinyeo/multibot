@@ -800,6 +800,7 @@ impl MultibotView {
                     }
                 });
             }, |_, _, _, _| {}).absolute().inset_0().size_full())
+            .when_some(self.render_blocked_banner(), |el, banner| el.child(banner))
             .when_some(permission_card, |el, card| el.child(card))
             .when_some(self.notice.clone(), |el, note| {
                 el.child(

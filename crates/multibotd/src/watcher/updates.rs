@@ -335,7 +335,7 @@ pub(super) fn emit_session_updated(
         return;
     }
     crate::providers::repo_favicon::populate(home, std::slice::from_mut(&mut summary));
-    let _ = out_tx.send(ServerEvent::SessionUpdated { session: summary });
+    process_mgr.send_session_updated(out_tx, summary);
 }
 
 pub(super) fn sync_dir_watches(

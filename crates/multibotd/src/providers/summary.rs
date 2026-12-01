@@ -146,6 +146,7 @@ pub fn summarize_session(
 
     SessionSummary {
         waiting_for_permission: false,
+        blocked_reason: None,
         id: id.clone(),
         agent: provider.kind(),
         title,

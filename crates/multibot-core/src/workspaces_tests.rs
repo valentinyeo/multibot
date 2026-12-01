@@ -4290,6 +4290,34 @@ fn general_bucket_never_owns_a_favicon_or_folder_rule_and_drops_stray_legacy_ico
 }
 
 #[test]
+fn blocked_session_always_wakes_done_and_stays_in_needs_you_until_resumed() {
+    use multibot_proto::{EscalationSignal, TurnOrigin};
+    for server_done in [false, true] {
+        let mut store = WorkspaceStore::new();
+        let mut session =
+            make_session("blocked", AgentKind::Claude, "Blocked", 1_000, false, false);
+        let key = canonical_session_key("h", session.agent, &session.id);
+        if server_done {
+            session.archived = true;
+        } else {
+            store.archive_to_waiting_session(&key, 2_000, &session);
+        }
+        session.blocked_reason = Some("Paused after 2 auth/quota failures".into());
+        session.last_turn_origin = TurnOrigin::Background;
+        session.escalation = Some(EscalationSignal::Silent);
+        session.needs_attention = false;
+        store.mark_session_read(&key, &session);
+        assert!(store.is_session_unread(&key, &session));
+        assert!(session_needs_you(&session, false));
+        assert!(store.auto_unarchive_waiting_if_active(&key, &session));
+        assert!(!store.waiting_sessions.contains_key(&key));
+        session.blocked_reason = None;
+        assert!(!session_needs_you(&session, false));
+        assert!(!store.is_session_unread(&key, &session));
+    }
+}
+
+#[test]
 fn pending_permission_keeps_read_sessions_in_attention() {
     let mut store = WorkspaceStore::new();
     let mut session = SessionSummary {

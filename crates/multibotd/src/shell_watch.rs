@@ -138,9 +138,7 @@ pub fn start(
                             };
                             let sessions = discover_lifecycle_sessions_with_ctx(&home, 500, &ctx);
                             if sessions != old {
-                                let _ = out.send(ServerEvent::Sessions {
-                                    sessions: sessions.clone(),
-                                });
+                                process.send_sessions_with_permissions(&out, sessions.clone());
                             }
                             let _ = tx.send(sessions);
                         }))

@@ -775,6 +775,12 @@ impl ProcessManager {
         if !matched {
             return;
         }
+        self.record_turn_outcome(
+            session_id,
+            pid,
+            failure.is_none(),
+            failure.as_deref().unwrap_or(""),
+        );
         if let Some(detail) = failure {
             let _ = self.out_tx.send(ServerEvent::PromptStatus {
                 session_id: session_id.into(),
