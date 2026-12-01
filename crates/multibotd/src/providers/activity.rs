@@ -195,10 +195,8 @@ impl LiveActivity {
     /// Adds every running Claude Code process under `~/.claude/sessions`, whatever user or
     /// terminal started it.
     ///
-    /// A record is `{"pid":…,"sessionId":…,"cwd":…,"kind":"interactive","name":…}`. Both the
-    /// interactive CLI and the hosted `sdk-cli` stream-json runs write `"kind": "interactive"`,
-    /// while ephemeral subagent processes do not; those are skipped so they cannot flood the
-    /// inbox.
+    /// A record is `{"pid":…,"sessionId":…,"cwd":…,"kind":"interactive","name":…}`.
+    /// One-shot workers also claim to be interactive, so inspect the process as well.
     fn collect_claude_sessions(&mut self, home: &Path, disabled_ids: &HashSet<String>) {
         let dir = home.join(".claude").join("sessions");
         for path in json_files(&dir, ".json")
@@ -212,7 +210,7 @@ impl LiveActivity {
             if !record
                 .get("pid")
                 .and_then(Value::as_i64)
-                .is_some_and(pid_alive)
+                .is_some_and(|pid| pid_alive(pid) && !is_oneshot_or_worker_claude_process(pid))
             {
                 continue;
             }
@@ -347,6 +345,51 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
+/// Print mode is persistent only when it accepts a stream of user messages.
+#[cfg(any(target_os = "linux", test))]
+fn is_oneshot_claude_args(args: &[&str]) -> bool {
+    let args = &args[..args
+        .iter()
+        .position(|arg| *arg == "--")
+        .unwrap_or(args.len())];
+    let print = args
+        .iter()
+        .any(|arg| matches!(*arg, "-p" | "--print") || arg.starts_with("--print="));
+    let stream = args
+        .windows(2)
+        .any(|pair| pair == ["--input-format", "stream-json"])
+        || args.contains(&"--input-format=stream-json");
+    args.contains(&"--no-session-persistence") || (print && !stream)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_worker_claude_environ(env_bytes: &[u8]) -> bool {
+    env_bytes.split(|byte| *byte == 0).any(|entry| {
+        entry.starts_with(b"PLAN_PICK_AUTHOR_MODEL=") || entry.starts_with(b"MULTIBOT_SESSION_ID=")
+    })
+}
+
+/// Missing proc data is not evidence of a worker (other users and non-Linux hosts).
+pub(crate) fn is_oneshot_or_worker_claude_process(pid: i64) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = Path::new("/proc").join(pid.to_string());
+        if fs::read(proc_dir.join("environ")).is_ok_and(|bytes| is_worker_claude_environ(&bytes)) {
+            return true;
+        }
+        fs::read(proc_dir.join("cmdline")).is_ok_and(|bytes| {
+            let cmdline = String::from_utf8_lossy(&bytes);
+            let args: Vec<_> = cmdline.split('\0').filter(|arg| !arg.is_empty()).collect();
+            is_oneshot_claude_args(&args)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 fn pid_alive(pid: i64) -> bool {
     if pid <= 0 {
         return false;
@@ -478,6 +521,112 @@ mod tests {
             .into_iter()
             .map(|summary| (summary.id, summary.title))
             .collect()
+    }
+
+    #[test]
+    fn claude_process_args_distinguish_persistent_chats_from_one_shots() {
+        for args in [
+            vec!["claude"],
+            vec!["claude", "-n", "inne Design Lead"],
+            vec!["claude", "--input-format", "stream-json"],
+            vec!["claude", "--print", "--input-format", "stream-json"],
+            vec!["claude", "-p", "--input-format=stream-json"],
+            vec!["claude", "--input-format=stream-json", "--print"],
+            vec!["claude", "--", "--print"],
+            vec!["claude", "--system-prompt", "mention --print here"],
+        ] {
+            assert!(!is_oneshot_claude_args(&args), "real chat: {args:?}");
+        }
+        for args in [
+            vec!["claude", "-p", "research"],
+            vec!["claude", "--print", "research"],
+            vec!["claude", "--print=research"],
+            vec!["claude", "--print", "--output-format", "stream-json"],
+            vec!["claude", "-p", "--input-format", "text"],
+            vec!["claude", "-p", "--input-format=text"],
+            vec!["claude", "--no-session-persistence"],
+            vec![
+                "claude",
+                "--print",
+                "--input-format=stream-json",
+                "--no-session-persistence",
+            ],
+            vec!["claude", "--print", "--", "--input-format=stream-json"],
+        ] {
+            assert!(is_oneshot_claude_args(&args), "worker: {args:?}");
+        }
+    }
+
+    #[test]
+    fn claude_worker_environment_matches_only_complete_keys() {
+        for env in [
+            &b"PLAN_PICK_AUTHOR_MODEL=openai/test\0"[..],
+            &b"PATH=/bin\0MULTIBOT_SESSION_ID=parent\0HOME=/home/inne\0"[..],
+            &b"MULTIBOT_SESSION_ID=\0"[..],
+            &b"PLAN_PICK_AUTHOR_MODEL=\0"[..],
+        ] {
+            assert!(is_worker_claude_environ(env));
+        }
+        for env in [
+            &b""[..],
+            &b"PATH=/bin\0HOME=/home/valentin\0"[..],
+            &b"OTHER_MULTIBOT_SESSION_ID=parent\0"[..],
+            &b"PROMPT=PLAN_PICK_AUTHOR_MODEL=test\0"[..],
+            &b"PLAN_PICK_AUTHOR_MODEL_EXTRA=test\0"[..],
+        ] {
+            assert!(!is_worker_claude_environ(env));
+        }
+    }
+
+    #[test]
+    fn unreadable_claude_process_data_does_not_hide_a_chat() {
+        assert!(!is_oneshot_or_worker_claude_process(i64::MAX));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_claude_records_exclude_print_and_detached_workers() {
+        let home = temp_home("worker-processes");
+        for (args, env, hidden) in [
+            (vec![], None, false),
+            (
+                vec!["--print", "--input-format", "stream-json"],
+                None,
+                false,
+            ),
+            (vec!["-p", "--input-format=stream-json"], None, false),
+            (vec!["-p", "research"], None, true),
+            (vec!["--print", "--output-format", "json"], None, true),
+            (vec!["--no-session-persistence"], None, true),
+            (
+                vec!["--print", "--input-format=stream-json"],
+                Some("PLAN_PICK_AUTHOR_MODEL"),
+                true,
+            ),
+            (vec![], Some("MULTIBOT_SESSION_ID"), true),
+        ] {
+            // The shell blocks on its pipe, exposing fixture argv/environ without running Claude.
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "read ignored", "claude"])
+                .args(&args)
+                .env_remove("PLAN_PICK_AUTHOR_MODEL")
+                .env_remove("MULTIBOT_SESSION_ID")
+                .stdin(Stdio::piped());
+            if let Some(key) = env {
+                command.env(key, "worker");
+            }
+            let mut child = command.spawn().unwrap();
+            write_claude_session(&home, child.id() as i64, "interactive", Some("fixture"));
+            let mut live = LiveActivity::default();
+            live.collect_claude_sessions(&home, &HashSet::new());
+            child.kill().unwrap();
+            child.wait().unwrap();
+            fs::remove_file(home.join(format!(".claude/sessions/{}.json", child.id()))).unwrap();
+            assert_eq!(live.is_live(CLAUDE_SID), !hidden, "{args:?}, {env:?}");
+            assert_eq!(live.live_names.contains_key(CLAUDE_SID), !hidden);
+        }
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
