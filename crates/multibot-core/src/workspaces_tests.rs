@@ -3943,3 +3943,99 @@ fn pending_permission_keeps_read_sessions_in_attention() {
     session.waiting_for_permission = false;
     assert!(!store.is_session_unread(&key, &session));
 }
+
+#[test]
+fn done_on_unread_chat_still_wakes_when_approval_arrives() {
+    let mut store = WorkspaceStore::new();
+    let mut session = make_session("perm", AgentKind::Claude, "Perm", 1_000, true, false);
+    let key = canonical_session_key("h", session.agent, &session.id);
+    assert!(store.is_session_unread(&key, &session));
+
+    store.archive_to_waiting_session(&key, 2_000, &session);
+    assert!(store.waiting_sessions[&key].was_unread);
+    assert!(!store.auto_unarchive_waiting_if_active(&key, &session));
+    assert!(store.waiting_sessions.contains_key(&key));
+
+    // Same assistant message, no new text: only an approval prompt appears.
+    session.waiting_for_permission = true;
+    assert!(store.auto_unarchive_waiting_if_active(&key, &session));
+    assert!(!store.waiting_sessions.contains_key(&key));
+    assert_eq!(
+        store.session_lifecycle(&key, &session, 2_000),
+        SessionLifecycle::Active
+    );
+}
+
+#[test]
+fn wake_on_reply_hibernate_wakes_when_approval_arrives() {
+    let mut store = WorkspaceStore::new();
+    let mut session = make_session("hperm", AgentKind::Claude, "Perm", 1_000, true, false);
+    let key = canonical_session_key("h", session.agent, &session.id);
+    let now = now_unix_ms();
+    store.hibernate_session(&key, &session, Some(now + 60_000), None, true);
+    assert!(!store.auto_unarchive_waiting_if_active(&key, &session));
+    session.waiting_for_permission = true;
+    assert!(store.auto_unarchive_waiting_if_active(&key, &session));
+    assert_eq!(
+        store.session_lifecycle(&key, &session, now),
+        SessionLifecycle::Active
+    );
+}
+
+#[test]
+fn done_stamps_read_boundary_at_done_time_and_wake_keeps_it() {
+    let mut store = WorkspaceStore::new();
+    let mut session = make_session("bound", AgentKind::Claude, "Bound", 1_000, true, false);
+    let key = canonical_session_key("h", session.agent, &session.id);
+    let done_assistant = session.last_assistant_id.clone();
+    assert!(!store.unread_boundaries.contains_key(&key));
+
+    store.archive_to_waiting_session(&key, 2_000, &session);
+    let boundary = store.unread_boundaries[&key].clone();
+    assert_eq!(boundary.last_read_assistant_id, done_assistant);
+    assert_eq!(boundary.last_read_ms, 1_000);
+    assert_eq!(boundary.manual_unread, Some(false));
+
+    // A new reply wakes it, and the boundary still points at the Done moment.
+    session.updated_at_ms = 3_000;
+    session.last_assistant_ms = Some(3_000);
+    session.last_assistant_id = Some("asst-after-done".into());
+    assert!(store.auto_unarchive_waiting_if_active(&key, &session));
+    assert_eq!(store.unread_boundaries[&key], boundary);
+    assert!(store.is_session_unread(&key, &session));
+}
+
+#[test]
+fn undo_done_restores_the_previous_unread_state() {
+    let mut store = WorkspaceStore::new();
+    let session = make_session("undo", AgentKind::Claude, "Undo", 1_000, true, false);
+    let key = canonical_session_key("h", session.agent, &session.id);
+    assert!(store.is_session_unread(&key, &session));
+    store.archive_to_waiting_session(&key, 2_000, &session);
+    assert!(!store.is_session_unread(&key, &session));
+    assert_eq!(store.undo_last_waiting(), Some(key.clone()));
+    assert!(store.is_session_unread(&key, &session));
+}
+
+#[test]
+fn approval_pending_at_done_does_not_bounce_but_a_new_one_wakes() {
+    let mut store = WorkspaceStore::new();
+    let mut session = make_session("bounce", AgentKind::Claude, "Bounce", 1_000, true, false);
+    session.waiting_for_permission = true;
+    let key = canonical_session_key("h", session.agent, &session.id);
+    store.archive_to_waiting_session(&key, 2_000, &session);
+    assert!(!store.auto_unarchive_waiting_if_active(&key, &session));
+    session.waiting_for_permission = false;
+    assert!(!store.auto_unarchive_waiting_if_active(&key, &session));
+    session.waiting_for_permission = true;
+    assert!(store.auto_unarchive_waiting_if_active(&key, &session));
+
+    // A server-archived chat with a pending approval settles in Done instead of looping.
+    let mut legacy = make_session("legacy-perm", AgentKind::Claude, "Legacy", 1_000, true, false);
+    legacy.archived = true;
+    legacy.waiting_for_permission = true;
+    let legacy_key = canonical_session_key("h", legacy.agent, &legacy.id);
+    assert!(!store.auto_unarchive_waiting_if_active(&legacy_key, &legacy));
+    assert!(!store.auto_unarchive_waiting_if_active(&legacy_key, &legacy));
+    assert!(store.waiting_sessions.contains_key(&legacy_key));
+}
