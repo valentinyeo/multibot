@@ -278,6 +278,7 @@ impl MultibotView {
     }
 
     pub(crate) fn open_blank_draft_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_sidebar_order(cx);
         let top = gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0));
         self.sidebar_state.scroll_handle.set_offset(top);
         self.sidebar_state.rail_scroll_handle.set_offset(top);
@@ -441,6 +442,7 @@ impl MultibotView {
             })
             .is_ok();
         if ok {
+            self.sidebar_state.reset_order();
             self.selection.pending_spawn_open = true;
             self.chat_state.pending_spawn_options = options;
             self.selection.pending_spawn_host = Some(self.active_session_host().to_string());
@@ -509,7 +511,7 @@ impl MultibotView {
                 &inputs,
                 self.sidebar_state.unread_only,
                 active_key.as_deref(),
-                self.sidebar_state.frozen_frequent_order.as_deref(),
+                self.sidebar_state.frozen_order(),
                 now_unix_ms(),
             );
         layout.ctrl_digit_order
@@ -521,6 +523,7 @@ impl MultibotView {
             self.open_session_key_with_tracking(key, false, cx);
             self.sync_workspace_to_shared(cx);
         } else if order.is_empty()
+            && self.sidebar_state.frozen_order().is_none()
             && let Some(session) = self.connection.sessions.get(index).cloned()
         {
             self.open_session_with_tracking(session, false, cx);

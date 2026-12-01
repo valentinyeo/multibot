@@ -2357,9 +2357,8 @@ impl WorkspaceStore {
     }
 
     /// Same as [`Self::compute_sidebar_layout_with_options`], but `frozen_order` pins
-    /// the ranked order of `Frequent` rows so a click near the bottom of the list
-    /// cannot re-sort the row out from under the cursor. Keys that no longer
-    /// qualify drop out, and newly qualifying keys append at the end.
+    /// rows within each section in every view. Keys that no longer qualify drop out,
+    /// and newly qualifying keys append without moving existing rows.
     pub fn compute_sidebar_layout_in_scope(
         &self,
         workspace_id: &str,
@@ -2491,8 +2490,12 @@ impl WorkspaceStore {
             let used_ms = meta
                 .and_then(|m| m.last_input_ms)
                 .unwrap_or(0)
-                .max(input.summary.updated_at_ms)
-                .max(input.summary.last_assistant_ms.unwrap_or(0))
+                .max(
+                    input
+                        .summary
+                        .last_assistant_ms
+                        .unwrap_or(input.summary.updated_at_ms),
+                )
                 .max(last_frequent_visit_ms);
 
             let ws_name = ws_name_map
@@ -2575,7 +2578,8 @@ impl WorkspaceStore {
 
         // Pinned tiles preserve their manual order.
         pinned_candidates.sort_by_key(|c| (c.manual_order.unwrap_or(usize::MAX), c.orig_pos));
-        let pinned_tiles: Vec<SidebarRow> = pinned_candidates.into_iter().map(|c| c.row).collect();
+        let mut pinned_tiles: Vec<SidebarRow> =
+            pinned_candidates.into_iter().map(|c| c.row).collect();
 
         // Frequent is ranked independently of workspace pins, groups and manual order.
         if workspace_view == WorkspaceView::Frequent {
@@ -2603,15 +2607,23 @@ impl WorkspaceStore {
             ungrouped_recents.sort_by_key(|c| (c.manual_order.unwrap_or(usize::MAX), c.orig_pos));
         }
         let mut recents: Vec<SidebarRow> = ungrouped_recents.into_iter().map(|c| c.row).collect();
-        if workspace_view == WorkspaceView::Frequent
-            && let Some(frozen) = frozen_order
-        {
-            recents.sort_by_key(|row| {
-                frozen
-                    .iter()
-                    .position(|key| key == &row.session_key)
+        if let Some(frozen) = frozen_order {
+            let ranks: HashMap<&str, usize> = frozen
+                .iter()
+                .enumerate()
+                .map(|(index, key)| (key.as_str(), index))
+                .collect();
+            let rank = |row: &SidebarRow| {
+                ranks
+                    .get(row.session_key.as_str())
+                    .copied()
                     .unwrap_or(usize::MAX)
-            });
+            };
+            pinned_tiles.sort_by_key(&rank);
+            for group in &mut groups {
+                group.items.sort_by_key(&rank);
+            }
+            recents.sort_by_key(rank);
         }
 
         // Match the rendered order: Pinned -> named groups -> Recents.
