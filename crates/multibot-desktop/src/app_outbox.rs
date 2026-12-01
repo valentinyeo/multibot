@@ -91,6 +91,7 @@ impl MultibotView {
         text: String,
     ) {
         let key = canonical_session_key(host, session.agent, &session.id);
+        self.clear_stopped_notice(&key);
         let options = self
             .chat_state
             .composer_options
@@ -352,6 +353,10 @@ impl MultibotView {
                 && session.agent == agent
             {
                 session.working = working;
+                if working {
+                    let key = canonical_session_key(host, agent, &id);
+                    self.clear_stopped_notice(&key);
+                }
             }
         }
         true
@@ -393,6 +398,7 @@ impl MultibotView {
         {
             return;
         }
+        self.apply_pending_draft(window, cx);
         let Some(session) = self.selection.selected_session.as_ref() else {
             return;
         };
@@ -401,6 +407,12 @@ impl MultibotView {
         }
         if self.voice.phase != multibot_core::voice::DictationPhase::Off {
             self.send_current_prompt(window, cx);
+            return;
+        }
+        if !self.inputs.prompt_input.read(cx).value().trim().is_empty()
+            || !self.chat_state.pending_attachments.is_empty()
+        {
+            self.send_current_prompt_with_force(true, window, cx);
             return;
         }
         let key = ChatOutbox::session_key(self.active_session_host(), session.agent, &session.id);
@@ -420,12 +432,6 @@ impl MultibotView {
             return;
         }
         self.send_current_prompt_with_force(true, window, cx);
-    }
-
-    pub(crate) fn force_send_first_for_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        if let Some(id) = self.first_queued_entry_id(key) {
-            self.force_send_queued_entry(&id, cx);
-        }
     }
 
     fn first_queued_entry_id(&self, key: &str) -> Option<String> {

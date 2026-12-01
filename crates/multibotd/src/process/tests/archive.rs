@@ -9,6 +9,7 @@ async fn archive_clears_waiting_and_dispatching_prompts_from_memory_and_disk() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mgr = ProcessManager::new(home.clone(), tx);
         let prompt = QueuedPrompt {
+            forcing: false,
             message_id: "waiting".into(),
             agent: AgentKind::Claude,
             cwd: None,
@@ -24,6 +25,7 @@ async fn archive_clears_waiting_and_dispatching_prompts_from_memory_and_disk() {
             state.dispatching.insert(
                 "old".into(),
                 QueuedPrompt {
+                    forcing: false,
                     message_id: "dispatching".into(),
                     ..prompt.clone()
                 },
@@ -91,6 +93,7 @@ async fn handover_archives_source_and_clears_stale_queue_only_after_target_is_cr
             &home,
             "old",
             &VecDeque::from([QueuedPrompt {
+                forcing: false,
                 message_id: "stale".into(),
                 agent: AgentKind::Claude,
                 cwd: None,

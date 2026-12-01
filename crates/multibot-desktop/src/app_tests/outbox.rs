@@ -658,7 +658,7 @@ fn multi_window_hello_ack_flushes_shared_chat_outbox_exactly_once(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn force_send_shortcut_targets_first_active_queued_message_in_both_focus_contexts(
+fn force_send_shortcut_prefers_composer_then_first_active_queue_in_both_focus_contexts(
     cx: &mut TestAppContext,
 ) {
     let spec = multibot_keys::by_id("chat.force_send").unwrap();
@@ -679,23 +679,26 @@ fn force_send_shortcut_targets_first_active_queued_message_in_both_focus_context
             v.send_or_queue_prompt(&active, "second".into(), "second queued".into());
             v.apply_pending_draft(window, cx);
             v.inputs.prompt_input.update(cx, |input, cx| {
-                input.set_value("keep draft", window, cx);
+                input.set_value("new urgent msg", window, cx);
                 input.focus(window, cx);
             });
         });
         while rx.try_recv().is_ok() {}
         window.render_frame(cx);
         window.press("ctrl-enter", cx);
-        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SteerSession { text, .. }) if text == "first queued"));
-        assert_eq!(view.read(cx).inputs.prompt_input.read(cx).value().as_ref(), "keep draft");
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SteerSession { text, .. }) if text == "new urgent msg"));
+        assert!(view.read(cx).inputs.prompt_input.read(cx).value().is_empty());
+        assert_eq!(view.read(cx).outbox.chat_outbox.entries.len(), 3);
+        assert_eq!(view.read(cx).history.messages.last().unwrap().text, "new urgent msg");
         view.update(cx, |v, cx| v.focus_chat_panel(window, cx));
         window.render_frame(cx);
+        window.press("ctrl-enter", cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SteerSession { text, .. }) if text == "first queued"));
+        assert_eq!(view.read(cx).outbox.chat_outbox.entries.len(), 2);
         window.press("ctrl-enter", cx);
         assert!(matches!(rx.try_recv(), Ok(ClientRequest::SteerSession { text, .. }) if text == "second queued"));
         assert_eq!(view.read(cx).outbox.chat_outbox.entries.len(), 1);
         assert_eq!(view.read(cx).outbox.chat_outbox.entries[0].text, "leave queued");
-        window.press("ctrl-enter", cx);
-        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SteerSession { text, .. }) if text == "keep draft"));
         assert!(view.read(cx).inputs.prompt_input.read(cx).value().is_empty());
         view.update(cx, |v, cx| {
             v.inputs.prompt_input.update(cx, |input, cx| {
@@ -1125,20 +1128,21 @@ fn server_queued_rows_show_real_prompt_previews_and_clear_cleanly(cx: &mut TestA
         window.click("queue-preview-send-1", cx);
         assert!(matches!(rx.try_recv(), Ok(ClientRequest::ForceSendQueuedPrompt { session_id, message_id })
             if session_id == "queued" && message_id == "q-2"));
-        assert!(view.read(cx).history.messages.is_empty(), "a request is not a sent bubble");
+        assert_eq!(view.read(cx).history.messages[0].text, "From Postbox: ping back");
         window.render_frame(cx);
-        assert!(window.try_find("queue-preview-row-1").is_some(), "keep queued until dispatch is confirmed");
+        assert!(window.try_find("queue-preview-row-2").is_none(), "force-send removes the row immediately");
         window.press("ctrl-enter", cx);
         assert!(matches!(rx.try_recv(), Ok(ClientRequest::ForceSendQueuedPrompt { message_id, .. })
             if message_id == "q-1"));
-        window.click("queue-preview-cancel-1", cx);
+        window.render_frame(cx);
+        window.click("queue-preview-cancel-0", cx);
         assert!(matches!(
             rx.try_recv(),
             Ok(ClientRequest::CancelQueuedPrompt { session_id, message_id })
-                if session_id == "queued" && message_id == "q-2"
+                if session_id == "queued" && message_id == "q-3"
         ));
         view.update(cx, |v, cx| {
-            v.handle_daemon_server_event(status("q-2", "cancelled"), cx);
+            v.handle_daemon_server_event(status("q-2", "sent"), cx);
             v.handle_daemon_server_event(status("q-1", "sent"), cx);
             v.handle_daemon_server_event(queued("q-4", Some("Ship it now")), cx);
             v.clear_echoed_queued_prompts(
@@ -1596,6 +1600,197 @@ fn full_history_echo_removes_queued_row_before_showing_sent_bubble(cx: &mut Test
             assert_eq!(v.history.messages.len(), 1);
             assert_eq!(v.history.messages[0].id, "server-echo");
             assert!(!v.chat_state.queued_prompts.contains_key(&v.session_key_for(&session)));
+        });
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn empty_composer_force_send_promotes_server_row_instantly_and_ignores_late_queue_events(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("instant-force", AgentKind::Claude, "Force", true);
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            v.apply_pending_draft(window, cx);
+            v.handle_daemon_server_event(queued_status(&session.id, "urgent", Some("urgent queued text")), cx);
+            v.inputs.prompt_input.update(cx, |input, cx| input.focus(window, cx));
+            v.notice = Some("Stopped chat (press Stop again to stop 2 subworkers)".into());
+        });
+        while rx.try_recv().is_ok() {}
+        window.render_frame(cx);
+        window.press("ctrl-enter", cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::ForceSendQueuedPrompt { message_id, .. }) if message_id == "urgent"));
+        view.update(cx, |v, cx| {
+            let session = v.selection.selected_session.clone().unwrap();
+            let key = v.session_key_for(&session);
+            assert!(!v.chat_state.queued_prompts.contains_key(&key));
+            assert_eq!(v.history.messages.len(), 1);
+            assert_eq!(v.history.messages[0].text, "urgent queued text");
+            assert!(v.notice.is_none());
+            for status in ["queued", "forcing", "queued"] {
+                v.handle_daemon_server_event(ServerEvent::PromptStatus {
+                    session_id: session.id.clone(), message_id: "urgent".into(),
+                    status: status.into(), detail: "interrupting active turn".into(),
+                    preview: Some("urgent queued text".into()),
+                }, cx);
+            }
+            v.handle_daemon_server_event(ServerEvent::PromptQueueSnapshot {
+                session_id: session.id.clone(), items: vec![multibot_proto::QueuedPromptSummary {
+                    message_id: "urgent".into(), preview: "urgent queued text".into(),
+                }],
+            }, cx);
+            assert!(!v.chat_state.queued_prompts.contains_key(&key));
+            assert_eq!(v.history.messages.len(), 1);
+            v.apply_history_append_event(ServerEvent::HistoryAppend {
+                session_id: session.id.clone(), messages: vec![ChatMessage {
+                    id: "echo-urgent".into(), role: MessageRole::User, text: "urgent queued text".into(), ..Default::default()
+                }], latest_offset: None, working: Some(true), todos: vec![], probe_sha256: None,
+            });
+            v.handle_daemon_server_event(ServerEvent::PromptStatus {
+                session_id: session.id, message_id: "urgent".into(), status: "sent".into(),
+                detail: String::new(), preview: None,
+            }, cx);
+            assert_eq!(v.history.messages.len(), 1, "transcript echo must not duplicate the bubble");
+            assert!(v.chat_state.forcing_prompts.is_empty());
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("queued-messages-bar").is_none());
+        assert!(window.find("msg-bubble-0").visible());
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn server_force_send_failure_is_retryable_and_disconnected_send_keeps_row(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("force-errors", AgentKind::Claude, "Force", true);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            let key = v.session_key_for(&session);
+            v.track_queued_prompt(&session.id, "offline", "queued", Some("keep this"));
+            v.force_send_server_queued_prompt("offline");
+            assert_eq!(v.chat_state.queued_prompts[&key].len(), 1);
+            assert!(v.history.messages.is_empty());
+            assert!(v.notice.as_ref().unwrap().contains("not connected"));
+            v.connection.daemon_tx = Some(tx);
+            while rx.try_recv().is_ok() {}
+            for status in ["failed", "not_found"] {
+                v.track_queued_prompt(&session.id, status, "queued", Some(status));
+                v.force_send_server_queued_prompt(status);
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(ClientRequest::ForceSendQueuedPrompt { .. })
+                ));
+                v.handle_daemon_server_event(
+                    ServerEvent::PromptStatus {
+                        session_id: session.id.clone(),
+                        message_id: status.into(),
+                        status: status.into(),
+                        detail: "Could not deliver".into(),
+                        preview: None,
+                    },
+                    cx,
+                );
+                assert!(v.chat_state.failed_sends.contains_key(status));
+                assert!(!v.chat_state.forcing_prompts.contains_key(&key));
+                assert!(!v.chat_state.awaiting_reply_sessions.contains_key(&key));
+                assert!(
+                    !v.history
+                        .pending_sent_messages
+                        .get(&key)
+                        .is_some_and(|pending| pending
+                            .iter()
+                            .any(|sent| sent.message.id == status))
+                );
+            }
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn stopped_notice_clears_on_active_working_events_but_preserves_other_notices(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let mut session = make_session("resume-stopped", AgentKind::Claude, "Resume", false);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            let key = v.session_key_for(&session);
+            session.working = true;
+            let events = [
+                ServerEvent::SessionUpdated {
+                    session: session.clone(),
+                },
+                ServerEvent::Sessions {
+                    sessions: vec![session.clone()],
+                },
+                ServerEvent::HistoryAppend {
+                    session_id: session.id,
+                    messages: vec![],
+                    latest_offset: None,
+                    working: Some(true),
+                    todos: vec![],
+                    probe_sha256: None,
+                },
+            ];
+            for event in events {
+                v.notice = Some("Stopped chat (press Stop again to stop 2 subworkers)".into());
+                v.chat_state
+                    .turn_notices
+                    .insert(key.clone(), "Stopped".into());
+                v.handle_daemon_server_event(event.clone(), cx);
+                assert!(v.notice.is_none());
+                assert!(!v.chat_state.turn_notices.contains_key(&key));
+                v.notice = Some("Connection error".into());
+                v.handle_daemon_server_event(event, cx);
+                assert_eq!(v.notice.as_deref(), Some("Connection error"));
+            }
+            v.notice = Some("Stopped chat".into());
+            v.handle_daemon_server_event(
+                ServerEvent::SessionUpdated {
+                    session: make_session("another-session", AgentKind::Claude, "Other", true),
+                },
+                cx,
+            );
+            assert_eq!(v.notice.as_deref(), Some("Stopped chat"));
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn force_send_server_row_preserves_full_pending_text_without_duplicating_bubble(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("force-full", AgentKind::Claude, "Force", true);
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            let host = v.active_session_host().to_string();
+            let key = v.session_key_for(&session);
+            let text = "Long urgent prompt with all its original text. ".repeat(30);
+            let preview = multibot_proto::queued_prompt_preview(&text);
+            v.record_pending_sent_message(&host, &session, "local-full".into(), text.clone());
+            v.track_queued_prompt(&session.id, "server-full", "queued", Some(&preview));
+            assert!(v.history.messages.is_empty());
+            while rx.try_recv().is_ok() {}
+            v.force_send_server_queued_prompt("server-full");
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::ForceSendQueuedPrompt { .. })));
+            assert_eq!(v.history.messages.len(), 1);
+            assert_eq!(v.history.messages[0].text, text);
+            assert_eq!(v.history.pending_sent_messages[&key].len(), 1);
         });
     }).unwrap();
 }

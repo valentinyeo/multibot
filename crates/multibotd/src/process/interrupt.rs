@@ -61,7 +61,7 @@ impl ProcessManager {
         session_id: String,
         agent: AgentKind,
     ) -> ServerEvent {
-        self.interrupt_turn(session_id, agent, None).await
+        self.interrupt_turn(session_id, agent, None, true).await
     }
 
     pub(super) async fn interrupt_turn(
@@ -69,6 +69,7 @@ impl ProcessManager {
         session_id: String,
         agent: AgentKind,
         expected: Option<ActiveTurn>,
+        emit_interrupted_event: bool,
     ) -> ServerEvent {
         let (pid, cancelled_launch, stop_workers, acp) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -76,11 +77,16 @@ impl ProcessManager {
             if expected.is_some_and(|turn| {
                 state.active.get(&session_id).map(ActiveSlot::turn) != Some(turn)
             }) {
-                return self.emit_prompt_event(ServerEvent::SessionInterrupted {
+                let event = ServerEvent::SessionInterrupted {
                     session_id,
                     ok: false,
                     detail: "active turn already ended".into(),
-                });
+                };
+                return if emit_interrupted_event {
+                    self.emit_prompt_event(event)
+                } else {
+                    event
+                };
             }
             self.clear_permissions(&mut state, &session_id);
             match state.active.get_mut(&session_id) {
@@ -89,7 +95,8 @@ impl ProcessManager {
                     (None, true, false, false)
                 }
                 Some(ActiveSlot::Running(p)) => {
-                    let stop_workers = p.interrupted || (!p.busy && !p.awaiting_result);
+                    let stop_workers = emit_interrupted_event
+                        && (p.interrupted || (!p.busy && !p.awaiting_result));
                     p.interrupted = true;
                     if p.acp
                         && let Some(tx) = &p.stdin_tx
@@ -99,7 +106,7 @@ impl ProcessManager {
                     p.stdin_tx = None;
                     (Some(p.pid), false, stop_workers, p.acp)
                 }
-                None => (None, false, true, false),
+                None => (None, false, emit_interrupted_event, false),
             }
         };
         let active = self.active_session_pids();
@@ -244,10 +251,15 @@ impl ProcessManager {
         } else {
             "no active hosted process for session".into()
         };
-        self.emit_prompt_event(ServerEvent::SessionInterrupted {
+        let event = ServerEvent::SessionInterrupted {
             session_id,
             ok: chat_stopped || stopped_workers > 0,
             detail,
-        })
+        };
+        if emit_interrupted_event {
+            self.emit_prompt_event(event)
+        } else {
+            event
+        }
     }
 }
