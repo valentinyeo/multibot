@@ -439,6 +439,15 @@ pub struct PermissionPrompt {
     pub created_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOrigin {
+    #[default]
+    Human,
+    CrossSession,
+    System,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -468,6 +477,8 @@ pub struct SessionSummary {
     pub todos_total: u32,
     #[serde(default)]
     pub needs_attention: bool,
+    #[serde(default)]
+    pub last_turn_origin: TurnOrigin,
     #[serde(default)]
     pub waiting_for_permission: bool,
     #[serde(default)]
@@ -510,6 +521,7 @@ impl Default for SessionSummary {
             todos_done: 0,
             todos_total: 0,
             needs_attention: false,
+            last_turn_origin: TurnOrigin::Human,
             waiting_for_permission: false,
             archived: false,
             archive_kill_process: false,
@@ -1418,6 +1430,7 @@ mod tests {
                 assert_eq!(s.todos_done, 0);
                 assert_eq!(s.todos_total, 0);
                 assert!(!s.needs_attention);
+                assert_eq!(s.last_turn_origin, TurnOrigin::Human);
                 assert!(!s.archived);
                 assert_eq!(s.last_assistant_id, None);
                 assert_eq!(s.last_assistant_preview, None);
@@ -1623,6 +1636,7 @@ mod tests {
             todos_done: 1,
             todos_total: 2,
             needs_attention: true,
+            last_turn_origin: TurnOrigin::CrossSession,
             waiting_for_permission: false,
             archived: false,
             archive_kill_process: false,

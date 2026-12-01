@@ -304,6 +304,15 @@ impl CodexProvider {
                                     timestamp_ms,
                                 )
                             {
+                                if payload
+                                    .get("phase")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|phase| phase != "final_answer")
+                                {
+                                    parsed
+                                        .non_final_assistant_ids
+                                        .insert(format!("codex-{}", line.start_offset));
+                                }
                                 let mut blocks = vec![MessageBlock::Text { text: text.clone() }];
                                 blocks.extend(extract_image_blocks(&text));
                                 parsed.messages.push(ChatMessage {
@@ -315,7 +324,14 @@ impl CodexProvider {
                                     source_byte_range: Some((line.start_offset, line.end_offset)),
                                     ..Default::default()
                                 });
-                                parsed.tail_activity = TailActivity::Idle;
+                                parsed.tail_activity = if parsed
+                                    .non_final_assistant_ids
+                                    .contains(&format!("codex-{}", line.start_offset))
+                                {
+                                    TailActivity::Working
+                                } else {
+                                    TailActivity::Idle
+                                };
                             }
                         }
                         "turn_aborted" | "interrupted" => {
@@ -371,6 +387,16 @@ impl CodexProvider {
                                 blocks.push(MessageBlock::Text { text: text.clone() });
                             }
                             blocks.extend(images);
+                            if role == MessageRole::Assistant
+                                && payload
+                                    .get("phase")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|phase| phase != "final_answer")
+                            {
+                                parsed
+                                    .non_final_assistant_ids
+                                    .insert(format!("codex-{}", line.start_offset));
+                            }
                             parsed.messages.push(ChatMessage {
                                 id: format!("codex-{}", line.start_offset),
                                 role,
@@ -383,6 +409,12 @@ impl CodexProvider {
                             });
                             parsed.tail_activity = match role {
                                 MessageRole::User => TailActivity::Working,
+                                _ if parsed
+                                    .non_final_assistant_ids
+                                    .contains(&format!("codex-{}", line.start_offset)) =>
+                                {
+                                    TailActivity::Working
+                                }
                                 _ => TailActivity::Idle,
                             };
                         }
@@ -464,12 +496,12 @@ impl CodexProvider {
                                 output: None,
                             };
 
-                            // Attach to immediately preceding assistant message if present, else create one
-                            let (msg_idx, block_idx) = if parsed
-                                .messages
-                                .last()
-                                .is_some_and(|m| m.role == MessageRole::Assistant)
-                            {
+                            // Group tool continuations without mutating a completed verdict.
+                            let (msg_idx, block_idx) = if parsed.messages.last().is_some_and(|m| {
+                                m.role == MessageRole::Assistant
+                                    && (m.text.is_empty()
+                                        || parsed.non_final_assistant_ids.contains(&m.id))
+                            }) {
                                 let idx = parsed.messages.len() - 1;
                                 let msg = &mut parsed.messages[idx];
                                 let b_idx = msg.blocks.len();
