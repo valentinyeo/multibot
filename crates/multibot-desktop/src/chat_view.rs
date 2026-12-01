@@ -15,6 +15,8 @@ mod image_viewer;
 mod interaction;
 #[path = "chat_markdown.rs"]
 mod markdown;
+#[path = "chat_mermaid.rs"]
+mod mermaid_block;
 #[path = "permission_card.rs"]
 mod permission_card;
 #[path = "chat_reactions.rs"]
