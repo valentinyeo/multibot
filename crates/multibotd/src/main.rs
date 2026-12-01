@@ -508,7 +508,7 @@ impl Daemon {
                     Err(err) => {
                         let _ = out_tx.send(ServerEvent::Error {
                             code: "send_failed".into(),
-                            message: format!("Failed to send prompt: {err}"),
+                            message: format!("Failed to send prompt: {err:#}"),
                         });
                     }
                 }
@@ -541,7 +541,7 @@ impl Daemon {
                     Err(err) => {
                         let _ = out_tx.send(ServerEvent::Error {
                             code: "cross_session_failed".into(),
-                            message: format!("{target_session_id}: {err}"),
+                            message: format!("{target_session_id}: {err:#}"),
                         });
                     }
                 }

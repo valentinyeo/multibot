@@ -47,6 +47,14 @@ impl ProcessManager {
                 ..Default::default()
             }),
         )?;
+        let bin_name = agent_binary_name(target.agent)
+            .ok_or_else(|| anyhow!("Shell sessions cannot switch harness"))?;
+        if !self.resolve_agent_binary(bin_name).is_file() {
+            return Err(anyhow!(
+                "{} ({bin_name}) is not installed on this server",
+                target.agent.label()
+            ));
+        }
         let previous_page = crate::continuity::read_page(
             &self.home,
             &previous.id,
@@ -301,7 +309,7 @@ impl ProcessManager {
                     });
                     let _ = reply.send(ServerEvent::Error {
                         code: "spawn_failed".to_string(),
-                        message: format!("Failed to spawn {}: {err}", agent.label()),
+                        message: format!("Failed to spawn {}: {err:#}", agent.label()),
                     });
                     return;
                 }
