@@ -878,6 +878,33 @@ fn chat_code_theme_uses_slate_blue_and_preserves_syntax_theme() {
 }
 
 #[gpui_kit::test]
+fn day_theme_paints_code_on_alabaster_paper_with_light_syntax(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::apply_theme_preference(
+            multibot_core::ThemePreference::Day,
+            gpui_kit::WindowAppearance::Dark,
+            cx,
+        );
+    });
+    let style = super::super::blocks::chat_markdown_style();
+    assert!(!style.is_dark);
+    assert_eq!(
+        style.highlight_theme,
+        gpui_kit::component::highlighter::HighlightTheme::default_light()
+    );
+    assert_eq!(theme::code_inline_text(), rgb(0x1E40AF).into());
+    assert_eq!(style.inline_code.color, Some(theme::code_inline_text()));
+    assert_eq!(style.code_block.text.color, Some(theme::code_block_text()));
+    assert_eq!(theme::code_block_text(), rgb(0x27272A).into());
+    assert_eq!(theme::bg_canvas(), rgb(0xF7F6F3).into());
+    cx.update(crate::theme::apply_multibot_dark_theme);
+    let night = super::super::blocks::chat_markdown_style();
+    assert!(night.is_dark);
+    assert_eq!(theme::bg_canvas(), rgb(0x0D0D0D).into());
+}
+
+#[gpui_kit::test]
 fn slate_blue_inline_plain_and_rust_code_paint_together(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);
     cx.update_window(handle, |_, window, cx| {

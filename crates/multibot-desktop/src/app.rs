@@ -303,6 +303,16 @@ impl MultibotView {
                 cx.notify();
             }
         });
+        // `System` follows the OS live; the observer only fires on an OS light/dark switch.
+        let _appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.settings.theme == multibot_core::ThemePreference::System {
+                crate::theme::apply_theme_preference(
+                    multibot_core::ThemePreference::System,
+                    window.appearance(),
+                    cx,
+                );
+            }
+        });
         let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.chat_state.stop_drag_selection();
@@ -528,6 +538,7 @@ impl MultibotView {
                 _prompt_focus_sub,
                 _prompt_change_sub,
                 _window_activation_sub,
+                _appearance_sub,
                 _host_focus_sub,
                 _daemon_event_task,
                 _shortcuts_search_sub: shortcuts_search_sub,

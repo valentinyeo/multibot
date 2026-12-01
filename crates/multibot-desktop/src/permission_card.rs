@@ -97,9 +97,9 @@ impl MultibotView {
                         .gap_2()
                         .p_3()
                         .rounded(crate::theme::RADIUS_MODAL)
-                        .bg(rgb(0x1A1A1A))
+                        .bg(theme::bg_surface())
                         .border_1()
-                        .border_color(rgb(0x2A2A2A))
+                        .border_color(theme::border_subtle())
                         .child(
                             h_flex()
                                 .items_center()
@@ -196,7 +196,7 @@ impl MultibotView {
                                         .ghost()
                                         .small()
                                         .rounded(RADIUS_CHIP)
-                                        .text_color(rgb(0xFCA5A5))
+                                        .text_color(theme::danger_text())
                                         .tooltip("Deny (Esc)")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.deny_active_permission(cx);

@@ -4,6 +4,15 @@ fn rgb_to_hsla(rgb: Rgb) -> gpui_kit::Hsla {
     gpui_kit::rgb(((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32).into()
 }
 
+/// Default terminal ink is white; it follows the themed ink so Day never paints white on paper.
+fn terminal_text_color(fg: Rgb) -> gpui_kit::Hsla {
+    if fg == TERMINAL_FG {
+        crate::theme::text_primary()
+    } else {
+        rgb_to_hsla(fg)
+    }
+}
+
 impl crate::app::MultibotView {
     /// `Alt+C` / `Ctrl+K → Toggle Terminal`: opens the pane (spawning the PTY) or closes it
     /// (dropping the PTY, its child and its reader thread).
@@ -488,7 +497,7 @@ pub(super) fn render_screen(
             }
             let text: String = chars[start..end].iter().collect();
             let mut run = div()
-                .text_color(rgb_to_hsla(fg))
+                .text_color(terminal_text_color(fg))
                 .child(gpui_kit::SharedString::from(text));
             if bg != TERMINAL_BG {
                 run = run.bg(rgb_to_hsla(bg));

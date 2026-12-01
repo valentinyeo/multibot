@@ -7,7 +7,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, StyledImage, TestSupportExt,
     base::TestTextExt,
     component::{h_flex, v_flex},
-    div, img, px, rgb,
+    div, img, px,
 };
 
 impl MultibotView {
@@ -44,8 +44,8 @@ impl MultibotView {
                         .rounded(px(10.0))
                         .bg(theme::bg_canvas())
                         .border_1()
-                        .border_color(rgb(0x303030))
-                        .hover(|s| s.border_color(rgb(0x525252)))
+                        .border_color(theme::attachment_border())
+                        .hover(|s| s.border_color(theme::attachment_border_hover()))
                         .overflow_hidden()
                         .cursor_pointer()
                         .on_mouse_down(
@@ -91,14 +91,14 @@ impl MultibotView {
                         .rounded(px(10.0))
                         .bg(theme::bg_canvas())
                         .border_1()
-                        .border_color(rgb(0x303030))
+                        .border_color(theme::attachment_border())
                         .child(
                             div()
                                 .size(px(26.0))
                                 .flex_shrink_0()
                                 .rounded(px(7.0))
-                                .bg(rgb(0x1F2430))
-                                .text_color(rgb(0x93C5FD))
+                                .bg(theme::file_badge_bg())
+                                .text_color(theme::file_badge_fg())
                                 .text_xs()
                                 .flex()
                                 .items_center()
@@ -142,15 +142,18 @@ impl MultibotView {
                         .right(px(-5.0))
                         .size(px(16.0))
                         .rounded(RADIUS_CHIP)
-                        .bg(rgb(0x181818))
+                        .bg(theme::remove_chip_bg())
                         .border_1()
-                        .border_color(rgb(0x3A3A3A))
-                        .hover(|s| s.bg(rgb(0x2D2D2D)).text_color(rgb(0xFFFFFF)))
+                        .border_color(theme::remove_chip_border())
+                        .hover(|s| {
+                            s.bg(theme::remove_chip_hover_bg())
+                                .text_color(theme::remove_chip_hover_fg())
+                        })
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(rgb(0xA3A3A3))
+                        .text_color(theme::control_fg_muted())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {

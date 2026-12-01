@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::{AppContext, TestAppContext, WindowOptions, test::TestWindowExt};
+use gpui_kit::{AppContext, TestAppContext, WindowOptions, rgb, test::TestWindowExt};
 use multibot_proto::{AgentKind, PromptOption};
 use std::sync::Arc;
 
