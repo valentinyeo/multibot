@@ -1732,7 +1732,6 @@ fn every_sidebar_agent_reveals_cli_and_directory_only_on_hover(cx: &mut TestAppC
             ] {
                 let key = view.update(cx, |v, cx| {
                     v.sidebar_state.workspace_store = WorkspaceStore::new();
-                    v.sidebar_state.reset_order();
                     v.connection.sessions = vec![SessionSummary {
                         id: "subtitle".into(),
                         agent,
@@ -2648,8 +2647,14 @@ fn sidebar_background_updates_keep_rows_and_digits_stable_until_refresh(cx: &mut
             );
         });
         window.render_frame(cx);
+        let appended = [
+            keys[0].clone(),
+            keys[1].clone(),
+            keys[2].clone(),
+            arrival_key.clone(),
+        ];
         view.read_with(cx, |v, _| {
-            assert_eq!(v.active_ctrl_digit_order(), keys);
+            assert_eq!(v.active_ctrl_digit_order(), appended);
             assert_eq!(v.sidebar_state.sidebar_pending_updates, 2);
         });
         assert!(window.find("sidebar-refresh-pill").visible());
@@ -2664,7 +2669,7 @@ fn sidebar_background_updates_keep_rows_and_digits_stable_until_refresh(cx: &mut
                 .id,
             "s2"
         );
-        assert_eq!(view.read(cx).active_ctrl_digit_order(), keys);
+        assert_eq!(view.read(cx).active_ctrl_digit_order(), appended);
         window.click("sidebar-refresh-pill", cx);
         window.render_frame(cx);
         view.read_with(cx, |v, _| {
@@ -2680,6 +2685,61 @@ fn sidebar_background_updates_keep_rows_and_digits_stable_until_refresh(cx: &mut
             assert_eq!(v.sidebar_state.sidebar_pending_updates, 0);
         });
         assert!(window.try_find("sidebar-refresh-pill").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sidebar_new_rows_freeze_as_soon_as_they_are_shown(cx: &mut TestAppContext) {
+    use crate::state::UiBridgeEvent;
+    use multibot_proto::ServerEvent;
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.sessions = sample_sessions();
+            v.select_session(v.connection.sessions[0].clone(), cx);
+        });
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            let mut sessions = v.connection.sessions.clone();
+            for (id, updated_at_ms) in [("arrival-a", 10_000), ("arrival-b", 9_000)] {
+                sessions.push(SessionSummary {
+                    id: id.into(),
+                    agent: AgentKind::Claude,
+                    updated_at_ms,
+                    ..Default::default()
+                });
+            }
+            v.handle_bridge_event(
+                UiBridgeEvent::Server(ServerEvent::Sessions { sessions }),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let appended = view.read(cx).active_ctrl_digit_order();
+        assert_eq!(appended.len(), 5);
+        view.update(cx, |v, cx| {
+            let mut session = v
+                .connection
+                .sessions
+                .iter()
+                .find(|s| s.id == "arrival-b")
+                .unwrap()
+                .clone();
+            session.updated_at_ms = 20_000;
+            v.handle_bridge_event(
+                UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_ctrl_digit_order(), appended);
+        assert_eq!(view.read(cx).sidebar_state.sidebar_pending_updates, 2);
+        window.click("sidebar-refresh-pill", cx);
+        window.render_frame(cx);
+        let refreshed = view.read(cx).active_ctrl_digit_order();
+        assert_eq!(&refreshed[..2], &[appended[4].clone(), appended[3].clone()]);
+        assert_eq!(view.read(cx).sidebar_state.sidebar_pending_updates, 0);
     })
     .unwrap();
 }
@@ -2753,7 +2813,7 @@ fn sidebar_scope_switches_and_user_edits_refresh_but_done_preserves_survivors(
 }
 
 #[gpui_kit::test]
-fn sidebar_woken_chats_wait_for_refresh_in_the_collapsed_rail(cx: &mut TestAppContext) {
+fn sidebar_woken_chats_append_until_refresh_in_the_collapsed_rail(cx: &mut TestAppContext) {
     use crate::state::UiBridgeEvent;
     use multibot_proto::ServerEvent;
     let (handle, view) = open_view(cx);
@@ -2782,7 +2842,7 @@ fn sidebar_woken_chats_wait_for_refresh_in_the_collapsed_rail(cx: &mut TestAppCo
         view.read_with(cx, |v, _| {
             assert_eq!(
                 v.active_ctrl_digit_order(),
-                [keys[1].clone(), keys[2].clone()]
+                [keys[1].clone(), keys[2].clone(), keys[0].clone()]
             );
             assert_eq!(v.sidebar_state.sidebar_pending_updates, 1);
         });

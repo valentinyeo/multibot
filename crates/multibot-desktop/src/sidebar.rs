@@ -263,6 +263,7 @@ pub(crate) struct SidebarState {
     /// Row keys only: indicators always come from the latest session summaries.
     pub frozen_sidebar_order: Option<Vec<String>>,
     pub sidebar_pending_updates: usize,
+    sidebar_pending_arrivals: std::collections::HashSet<String>,
     frozen_sidebar_scope: Option<(String, WorkspaceView, bool)>,
     frozen_sidebar_intent: Option<SidebarOrderIntent>,
 }
@@ -298,6 +299,7 @@ impl Default for SidebarState {
             last_selected_session_by_workspace: Default::default(),
             frozen_sidebar_order: None,
             sidebar_pending_updates: 0,
+            sidebar_pending_arrivals: Default::default(),
             frozen_sidebar_scope: None,
             frozen_sidebar_intent: None,
         }
@@ -355,6 +357,7 @@ impl SidebarState {
     pub(crate) fn reset_order(&mut self) {
         self.frozen_sidebar_order = None;
         self.sidebar_pending_updates = 0;
+        self.sidebar_pending_arrivals.clear();
     }
 
     pub(crate) fn confirm_shell_dissolve(&mut self, key: &str, now: std::time::Instant) -> bool {
@@ -724,6 +727,7 @@ impl MultibotView {
             .flat_display_order;
         if self.sidebar_state.frozen_order().is_none() {
             self.sidebar_state.sidebar_pending_updates = 0;
+            self.sidebar_state.sidebar_pending_arrivals.clear();
             self.sidebar_state.frozen_sidebar_scope = Some(self.sidebar_state.order_scope());
             self.sidebar_state.frozen_sidebar_intent = Some(self.sidebar_state.order_intent());
             self.sidebar_state.frozen_sidebar_order = (!live.is_empty()).then_some(live);
@@ -732,8 +736,23 @@ impl MultibotView {
         let live_keys: std::collections::HashSet<_> = live.iter().collect();
         let frozen = self.sidebar_state.frozen_sidebar_order.as_mut().unwrap();
         frozen.retain(|key| live_keys.contains(key));
+        let frozen_keys: std::collections::HashSet<_> = frozen.iter().collect();
+        let arrivals: Vec<_> = live
+            .iter()
+            .filter(|key| !frozen_keys.contains(key))
+            .cloned()
+            .collect();
+        self.sidebar_state
+            .sidebar_pending_arrivals
+            .retain(|key| live_keys.contains(key));
+        self.sidebar_state
+            .sidebar_pending_arrivals
+            .extend(arrivals.iter().cloned());
+        frozen.extend(arrivals);
+        let pending = &self.sidebar_state.sidebar_pending_arrivals;
         let ranks: std::collections::HashMap<_, _> = frozen
             .iter()
+            .filter(|key| !pending.contains(*key))
             .enumerate()
             .map(|(index, key)| (key, index))
             .collect();
@@ -741,12 +760,12 @@ impl MultibotView {
         self.sidebar_state.sidebar_pending_updates = live
             .iter()
             .filter(|key| {
-                if let Some(&rank) = ranks.get(key) {
-                    let moved_up = existing_index < rank;
+                if pending.contains(*key) {
+                    true
+                } else {
+                    let moved_up = existing_index < ranks[key];
                     existing_index += 1;
                     moved_up
-                } else {
-                    true
                 }
             })
             .count();

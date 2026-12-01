@@ -63,8 +63,13 @@ fn sidebar_all_and_workspace_recents_freeze_rows_and_digit_targets() {
             Some(&frozen),
             1_000,
         );
-        assert_eq!(layout.flat_display_order, frozen);
-        assert_eq!(layout.ctrl_digit_order, frozen);
+        let expected = [
+            frozen[0].clone(),
+            frozen[1].clone(),
+            canonical_session_key("host", arrival.agent, &arrival.id),
+        ];
+        assert_eq!(layout.flat_display_order, expected);
+        assert_eq!(layout.ctrl_digit_order, expected);
         assert_eq!(layout.resolve_ctrl_digit(2), Some(frozen[1].as_str()));
         assert!(layout.recents[1].working);
         assert!(layout.recents[1].unread);
@@ -78,7 +83,13 @@ fn sidebar_all_and_workspace_recents_freeze_rows_and_digit_targets() {
             Some(&frozen),
             1_000,
         );
-        assert_eq!(layout.ctrl_digit_order, [frozen[1].clone()]);
+        assert_eq!(
+            layout.ctrl_digit_order,
+            [
+                frozen[1].clone(),
+                canonical_session_key("host", arrival.agent, &arrival.id)
+            ]
+        );
         let refreshed = store.compute_sidebar_layout_in_scope(
             scope,
             WorkspaceView::All,

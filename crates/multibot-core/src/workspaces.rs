@@ -2347,8 +2347,8 @@ impl WorkspaceStore {
     }
 
     /// Same as [`Self::compute_sidebar_layout_with_options`], but `frozen_order` pins
-    /// rows within each section in every view. Keys that no longer qualify drop out;
-    /// newly qualifying keys wait for the next snapshot.
+    /// rows within each section in every view. Keys that no longer qualify drop out,
+    /// and newly qualifying keys append without moving existing rows.
     pub fn compute_sidebar_layout_in_scope(
         &self,
         workspace_id: &str,
@@ -2609,16 +2609,10 @@ impl WorkspaceStore {
                     .copied()
                     .unwrap_or(usize::MAX)
             };
-            pinned_tiles.retain(|row| ranks.contains_key(row.session_key.as_str()));
             pinned_tiles.sort_by_key(&rank);
             for group in &mut groups {
-                group
-                    .items
-                    .retain(|row| ranks.contains_key(row.session_key.as_str()));
                 group.items.sort_by_key(&rank);
             }
-            groups.retain(|group| !group.items.is_empty());
-            recents.retain(|row| ranks.contains_key(row.session_key.as_str()));
             recents.sort_by_key(rank);
         }
 
