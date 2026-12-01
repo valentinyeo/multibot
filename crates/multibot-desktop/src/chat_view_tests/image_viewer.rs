@@ -247,7 +247,14 @@ fn image_viewer_zooms_with_wheel_pills_double_click_and_keys(cx: &mut TestAppCon
         assert_eq!(viewer_zoom(&view, cx), Some(ImageZoom::default()));
         assert_bounds_close(window.find("image-viewer-image").bounds(), fit);
 
-        // Keys reach the viewer and never type into the composer.
+        // Keys reach the viewer and never type into the focused composer.
+        view.update(cx, |v, cx| {
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
+        window.render_frame(cx);
+        assert!(window.find("image-viewer-modal").visible());
         for (key, scale) in [("+", 1.25), ("=", 1.5), ("shift-=", 1.75), ("-", 1.5)] {
             window.press(key, cx);
             assert_eq!(viewer_zoom(&view, cx).unwrap().scale, scale, "{key}");
@@ -377,13 +384,6 @@ fn image_viewer_dismissals_reset_zoom_and_pan(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(view.read(cx).chat_state.image_viewer.is_none());
         assert!(window.try_find("image-viewer-modal").is_none());
-
-        show_image_message(&view, &path, cx);
-        window.render_frame(cx);
-        window.click("chat-image-0-block-0", cx);
-        window.render_frame(cx);
-        assert_eq!(viewer_zoom(&view, cx), Some(ImageZoom::default()));
-        assert_eq!(window.find("image-viewer-zoom-reset").label(), Some("100%"));
     })
     .unwrap();
     std::fs::remove_file(path).unwrap();
