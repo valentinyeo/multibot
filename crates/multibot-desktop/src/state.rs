@@ -2,7 +2,9 @@ use gpui_kit::{App, Global, Task};
 use multibot_core::outbox::ChatOutbox;
 use multibot_core::workspaces::{PaletteStats, WorkspaceStore, canonical_session_key, now_unix_ms};
 use multibot_core::{DaemonTarget, FootprintSnapshot, MultibotSettings};
-use multibot_proto::{AgentKind, ClientRequest, PermissionPrompt, ServerEvent, SessionSummary};
+use multibot_proto::{
+    AgentKind, ClientRequest, PermissionPrompt, RoomSummary, ServerEvent, SessionSummary,
+};
 use multibot_updater::{CheckOutcome, ReleaseInfo, StagedUpdate, UpdateState};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -23,6 +25,7 @@ pub(crate) enum ActiveModal {
     Shortcuts,
     Changelog,
     ChatInfo,
+    RoomEditor,
 }
 
 pub(crate) enum UiBridgeEvent {
@@ -183,6 +186,8 @@ pub(crate) struct SharedAppStore {
     pub pending_permissions: HashMap<String, Vec<PermissionPrompt>>,
     pub(crate) host_connections: HashMap<String, HostConnectionState>,
     pub(crate) host_sessions: Vec<(String, SessionSummary)>,
+    /// Rooms per connected host (MBRU-10), applied once at App scope for every window.
+    pub(crate) host_rooms: HashMap<String, Vec<RoomSummary>>,
     pub settings: MultibotSettings,
     pub sessions: Vec<SessionSummary>,
     pub workspace_store: WorkspaceStore,
@@ -282,6 +287,7 @@ impl SharedAppStore {
         Self {
             host_connections: HashMap::new(),
             host_sessions: Vec::new(),
+            host_rooms: HashMap::new(),
             settings,
             sessions: Vec::new(),
             workspace_store: WorkspaceStore::new(),
@@ -330,6 +336,7 @@ impl SharedAppStore {
         Self {
             host_connections: HashMap::new(),
             host_sessions: Vec::new(),
+            host_rooms: HashMap::new(),
             settings,
             sessions: Vec::new(),
             workspace_store: WorkspaceStore::load(),

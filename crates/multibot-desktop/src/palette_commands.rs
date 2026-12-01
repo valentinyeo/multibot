@@ -1054,6 +1054,10 @@ impl MultibotView {
                     return;
                 }
 
+                if crate::rooms::is_room_palette_command(&id) {
+                    self.run_room_palette_command(&id, window, cx);
+                    return;
+                }
                 match id.as_str() {
                     "pal-cmd-set-session-favicon" => {
                         if let Some(key) = favicon_session {
@@ -1502,6 +1506,7 @@ impl MultibotView {
                     }
                     "pal-cmd-refresh" => {
                         self.refresh_all_hosts();
+                        self.refresh_rooms_all_hosts();
                     }
                     "pal-cmd-usage" => {
                         self.notice = Some(format!(

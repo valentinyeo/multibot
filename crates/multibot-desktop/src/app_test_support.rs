@@ -56,15 +56,18 @@ impl MultibotView {
                 }
                 ServerEvent::CrashRecorded { .. }
                 | ServerEvent::RepoFavicon { .. }
-                | ServerEvent::Rooms { .. }
+                | ServerEvent::Unknown => {}
+                ServerEvent::PromptQueueSnapshot { session_id, items } => {
+                    self.apply_queue_snapshot(&event_host, &session_id, items);
+                }
+                ev @ (ServerEvent::Rooms { .. }
                 | ServerEvent::RoomCreated { .. }
                 | ServerEvent::RoomUpdated { .. }
                 | ServerEvent::RoomDeleted { .. }
                 | ServerEvent::RoomHistory { .. }
-                | ServerEvent::RoomMessageAppend { .. }
-                | ServerEvent::Unknown => {}
-                ServerEvent::PromptQueueSnapshot { session_id, items } => {
-                    self.apply_queue_snapshot(&event_host, &session_id, items);
+                | ServerEvent::RoomMessageAppend { .. }) => {
+                    cx.global_mut::<SharedAppStore>().apply_room_event(&event_host, &ev);
+                    self.on_room_event(&event_host, &ev, cx);
                 }
                 ServerEvent::BrowserCommand {
                     request_id,
@@ -253,6 +256,7 @@ impl MultibotView {
                     }
                     self.sync_sessions_to_shared(cx);
                     if self.selection.selected_session.is_none()
+                        && self.rooms.open.is_none()
                         && let Some(first) = self
                             .connection
                             .sessions
@@ -553,6 +557,7 @@ impl MultibotView {
         let host = self.active_session_host().to_string();
         cx.global_mut::<SharedAppStore>()
             .apply_permission_event(&host, &event);
+        cx.global_mut::<SharedAppStore>().apply_room_event(&host, &event);
         self.handle_daemon_server_event_with_hint(&host, event, false, cx);
     }
 

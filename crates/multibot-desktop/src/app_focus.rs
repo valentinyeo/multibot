@@ -119,6 +119,12 @@ impl MultibotView {
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window))
+            || (self.active_modal == ActiveModal::RoomEditor
+                && self
+                    .rooms
+                    .name_input
+                    .as_ref()
+                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window)))
             || (self.table_modal_state.is_open()
                 && self
                     .table_modal_state
@@ -189,6 +195,11 @@ impl MultibotView {
             self.inputs
                 .shortcuts_search_input
                 .update(cx, |state, cx| state.focus(window, cx));
+        } else if self.active_modal == ActiveModal::RoomEditor
+            && let Some(input) = self.rooms.name_input.as_ref()
+        {
+            self.shell_host.focus_parent();
+            input.update(cx, |state, cx| state.focus(window, cx));
         } else if self.active_modal == ActiveModal::None
             && self.is_group_rename_mounted()
             && let Some(rename) = &self.sidebar_state.group_rename
@@ -225,7 +236,7 @@ impl MultibotView {
                 self.shell_host.focus_parent();
                 open.url_input
                     .update(cx, |state, cx| state.focus(window, cx));
-            } else if self.chat_state.draft_session.is_some() {
+            } else if self.chat_state.draft_session.is_some() || self.rooms.open.is_some() {
                 self.inputs
                     .prompt_input
                     .update(cx, |state, cx| state.focus(window, cx));
@@ -273,6 +284,12 @@ impl MultibotView {
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window))
+            || (self.active_modal != ActiveModal::RoomEditor
+                && self
+                    .rooms
+                    .name_input
+                    .as_ref()
+                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window)))
             || (!self.table_modal_state.is_open()
                 && self
                     .table_modal_state

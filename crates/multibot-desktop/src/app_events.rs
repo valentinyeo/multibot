@@ -83,13 +83,15 @@ impl MultibotView {
             }
             ServerEvent::CrashRecorded { .. }
             | ServerEvent::RepoFavicon { .. }
-            | ServerEvent::Rooms { .. }
+            | ServerEvent::Unknown => {}
+            ev @ (ServerEvent::Rooms { .. }
             | ServerEvent::RoomCreated { .. }
             | ServerEvent::RoomUpdated { .. }
             | ServerEvent::RoomDeleted { .. }
             | ServerEvent::RoomHistory { .. }
-            | ServerEvent::RoomMessageAppend { .. }
-            | ServerEvent::Unknown => {}
+            | ServerEvent::RoomMessageAppend { .. }) => {
+                changed = self.on_room_event(host_label, &ev, cx);
+            }
             ServerEvent::BrowserCommand {
                 request_id,
                 session_id,
@@ -129,6 +131,7 @@ impl MultibotView {
             ServerEvent::Sessions { .. } => {
                 if self.selection.selected_session.is_none()
                     && self.chat_state.draft_session.is_none()
+                    && self.rooms.open.is_none()
                     && let Some(first) = self
                         .connection
                         .sessions
@@ -204,7 +207,8 @@ impl MultibotView {
                         .as_deref()
                         .is_none_or(|h| h == host_label))
                     || (self.selection.selected_session.is_none()
-                        && self.chat_state.draft_session.is_none())
+                        && self.chat_state.draft_session.is_none()
+                        && self.rooms.open.is_none())
                 {
                     self.selection.pending_spawn_open = false;
                     self.selection.pending_spawn_host = None;

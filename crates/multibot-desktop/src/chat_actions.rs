@@ -1,7 +1,7 @@
 use super::*;
 
 impl MultibotView {
-    pub(super) fn register_chat_actions(
+    pub(crate) fn register_chat_actions(
         &self,
         root: gpui_kit::Stateful<gpui_kit::Div>,
         cx: &mut Context<Self>,

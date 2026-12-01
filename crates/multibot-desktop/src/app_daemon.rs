@@ -175,6 +175,7 @@ impl MultibotView {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let store = cx.global_mut::<SharedAppStore>();
         store.clear_host_permissions(&label);
+        store.clear_host_rooms(&label);
         if let Ok(mut shared) = store.shared_chat_outbox.lock() {
             shared.outbox.clear_dispatch_for_host(&label);
         }
@@ -247,6 +248,7 @@ impl MultibotView {
                     let _ = conn.send(ClientRequest::ListLifecycleSessions {
                         limit: Some(SESSION_LIST_LIMIT),
                     });
+                    let _ = conn.send(ClientRequest::ListRooms);
 
                     loop {
                         tokio::select! {

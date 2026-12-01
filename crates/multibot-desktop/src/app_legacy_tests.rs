@@ -80,6 +80,7 @@ impl MultibotView {
                     .unwrap_or_else(|| "local".into());
                 cx.global_mut::<SharedAppStore>()
                     .apply_permission_event(&host, &server_ev);
+                cx.global_mut::<SharedAppStore>().apply_room_event(&host, &server_ev);
                 match &server_ev {
                     ServerEvent::HelloAck {
                         hostname,

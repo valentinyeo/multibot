@@ -187,6 +187,8 @@ mod renaming_1;
 mod renaming_2;
 #[path = "app_tests/repo_favicons.rs"]
 mod repo_favicons;
+#[path = "app_tests/rooms.rs"]
+mod rooms;
 #[path = "app_tests/sessions.rs"]
 mod sessions;
 #[path = "app_tests/settings.rs"]

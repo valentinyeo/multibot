@@ -432,6 +432,9 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         self.apply_pending_draft(window, cx);
+        if self.send_room_message(window, cx) {
+            return;
+        }
         self.sync_chat_interaction_session(cx);
         if self
             .chat_state

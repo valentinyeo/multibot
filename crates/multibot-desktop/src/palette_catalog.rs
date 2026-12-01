@@ -1013,6 +1013,8 @@ impl MultibotView {
             });
         }
 
+        cmds.extend(self.room_palette_commands());
+
         // Pluggable updater commands contributed by `update_ui.rs` (M2)
         for entry in self.update_palette_commands() {
             cmds.push(PaletteCommandSpec {
