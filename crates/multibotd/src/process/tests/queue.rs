@@ -20,6 +20,7 @@ async fn replayed_queued_prompts_carry_clean_single_line_previews() {
             ),
         ] {
             q.push_back(QueuedPrompt {
+                room: None,
                 message_id: id.into(),
                 agent: AgentKind::Claude,
                 cwd: None,
@@ -75,6 +76,7 @@ async fn steer_behind_busy_turn_reports_queued_preview() {
         .entry("sess-steer".to_string())
         .or_default()
         .push_back(QueuedPrompt {
+            room: None,
             message_id: "q-earlier".into(),
             agent: AgentKind::Claude,
             cwd: None,
