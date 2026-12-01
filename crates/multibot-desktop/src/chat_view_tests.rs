@@ -110,6 +110,3 @@ mod draft_session;
 
 #[path = "chat_view_tests/permissions.rs"]
 mod permissions;
-
-#[path = "chat_view_tests/watchdog.rs"]
-mod watchdog;

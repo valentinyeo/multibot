@@ -47,7 +47,7 @@ use gpui_kit::{
     InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt, Window,
-    base::{ElementExt, TestTextExt, TextSelection, text::CodeBlock},
+    base::{ElementExt, TextSelection, text::CodeBlock},
     component::{
         Disableable, Selectable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
@@ -96,42 +96,6 @@ const REMOTE_NAME_MAX_BYTES: usize = 80;
 // ============================================================================
 
 impl MultibotView {
-    fn render_blocked_banner(&self) -> Option<AnyElement> {
-        let reason = self
-            .selection
-            .selected_session
-            .as_ref()?
-            .blocked_reason
-            .as_ref()?;
-        let resume_note = "Fix login or quota, then send a new message to resume retries.";
-        Some(
-            v_flex()
-                .id("auth-quota-blocked-banner")
-                .test_support()
-                .w_full()
-                .when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0)))
-                .mx_auto()
-                .mb_2()
-                .px_3()
-                .py_2()
-                .gap_1()
-                .rounded(RADIUS_ROW)
-                .bg(theme::bg_surface())
-                .border_1()
-                .border_color(theme::border_subtle())
-                .text_xs()
-                .text_color(theme::accent_amber())
-                .child(div().child(reason.clone()).test_text(reason.clone()))
-                .child(
-                    div()
-                        .text_color(theme::text_secondary())
-                        .child(resume_note)
-                        .test_text(resume_note),
-                )
-                .into_any_element(),
-        )
-    }
-
     fn active_chat_tab_key(&self) -> String {
         self.selection
             .selected_session

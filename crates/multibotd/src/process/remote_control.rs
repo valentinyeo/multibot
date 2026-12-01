@@ -52,10 +52,6 @@ impl RemoteControl {
         }
     }
 
-    pub(super) fn enabled(&self) -> bool {
-        self.enabled
-    }
-
     fn send(&self, request: Request) {
         if !self.enabled {
             return;
