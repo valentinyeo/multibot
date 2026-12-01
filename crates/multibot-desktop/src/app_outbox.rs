@@ -399,6 +399,10 @@ impl MultibotView {
         if session.agent == AgentKind::Shell {
             return;
         }
+        if self.voice.phase != multibot_core::voice::DictationPhase::Off {
+            self.send_current_prompt(window, cx);
+            return;
+        }
         let key = ChatOutbox::session_key(self.active_session_host(), session.agent, &session.id);
         if let Some(id) = self.first_queued_entry_id(&key) {
             self.force_send_queued_entry(&id, cx);

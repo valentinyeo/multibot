@@ -1349,3 +1349,68 @@ fn old_daemon_never_shows_an_answered_prompt_as_queued(cx: &mut TestAppContext) 
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn force_send_shortcut_submits_active_dictation_instead_of_queued_message(
+    cx: &mut TestAppContext,
+) {
+    use multibot_core::voice::DictationPhase;
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("dictation-busy", AgentKind::Claude, "Busy", true);
+            v.connection.sessions = vec![session.clone()];
+            v.connection.daemon_tx = Some(tx);
+            v.select_session(session.clone(), cx);
+            v.send_or_queue_prompt(&session, "queued".into(), "already queued".into());
+            v.apply_pending_draft(window, cx);
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("dictated words", window, cx);
+                input.focus(window, cx);
+            });
+            v.begin_listening(window, cx);
+        });
+        while rx.try_recv().is_ok() {}
+        window.render_frame(cx);
+        window.press("ctrl-enter", cx);
+        assert!(rx.try_recv().is_err(), "listening Ctrl+Enter must not force-send");
+        {
+            let v = view.read(cx);
+            assert_eq!(v.voice.phase, DictationPhase::Finishing);
+            assert!(v.voice.submit_after_finish);
+            assert_eq!(v.outbox.chat_outbox.entries.len(), 1);
+            assert_eq!(v.outbox.chat_outbox.entries[0].text, "already queued");
+        }
+
+        view.update(cx, |v, _| v.voice.submit_after_finish = false);
+        window.press("ctrl-enter", cx);
+        assert!(rx.try_recv().is_err(), "finishing Ctrl+Enter must not force-send");
+        {
+            let v = view.read(cx);
+            assert_eq!(v.voice.phase, DictationPhase::Finishing);
+            assert!(v.voice.submit_after_finish);
+            assert_eq!(v.outbox.chat_outbox.entries.len(), 1);
+        }
+
+        // Dictation finishing with submit_after_finish set sends the composer normally,
+        // which queues the dictated text behind the existing entry on a busy session.
+        view.update(cx, |v, cx| {
+            v.voice.phase.finish();
+            assert!(std::mem::take(&mut v.voice.submit_after_finish));
+            v.send_current_prompt(window, cx);
+        });
+        assert!(rx.try_recv().is_err(), "busy session queues the dictated text");
+        {
+            let v = view.read(cx);
+            let texts: Vec<_> = v.outbox.chat_outbox.entries.iter().map(|e| e.text.as_str()).collect();
+            assert_eq!(texts, ["already queued", "dictated words"]);
+        }
+
+        window.press("ctrl-enter", cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::InterruptSession { session_id, .. }) if session_id == "dictation-busy"));
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { text, .. }) if text == "already queued"));
+        assert_eq!(view.read(cx).outbox.chat_outbox.entries.len(), 1);
+    })
+    .unwrap();
+}
