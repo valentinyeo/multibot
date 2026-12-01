@@ -460,6 +460,7 @@ impl ProcessManager {
                                     message_id: String::new(),
                                     status: "failed".into(),
                                     detail: "Antigravity stdin closed before delivery".into(),
+                                    preview: None,
                                 });
                                 mgr_stdin.notify_session_working(&sid_stdin, false);
                                 mgr_stdin.drain_next_queued(&sid_stdin);

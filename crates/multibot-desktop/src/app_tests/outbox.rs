@@ -382,6 +382,7 @@ fn wave1_queue_bar_tracks_daemon_acknowledgements_and_offline_outbox(cx: &mut Te
                     message_id: "q-1".into(),
                     status: "queued".into(),
                     detail: String::new(),
+                    preview: None,
                 },
                 cx,
             )
@@ -395,6 +396,7 @@ fn wave1_queue_bar_tracks_daemon_acknowledgements_and_offline_outbox(cx: &mut Te
                     message_id: "q-1".into(),
                     status: "sent".into(),
                     detail: String::new(),
+                    preview: None,
                 },
                 cx,
             )
@@ -1063,4 +1065,110 @@ fn outbox_retry_queues_behind_dispatch_and_provider_switch_waits(cx: &mut TestAp
             assert!(rx.try_recv().is_err());
         });
     }).unwrap();
+}
+
+fn queued_tray_text(window: &Window, id: &str) -> Option<String> {
+    let id = gpui_kit::ElementId::from(gpui_kit::SharedString::from(id.to_string()));
+    gpui_kit::base::test_support::texts(window)
+        .iter()
+        .find(|t| t.path().contains(&id))
+        .map(|t| t.text().to_string())
+}
+
+#[gpui_kit::test]
+fn server_queued_rows_show_real_prompt_previews_and_clear_cleanly(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let queued = |id: &str, preview: Option<&str>| ServerEvent::PromptStatus {
+        session_id: "queued".into(),
+        message_id: id.into(),
+        status: "queued".into(),
+        detail: "queued behind active turn".into(),
+        preview: preview.map(str::to_string),
+    };
+    let status = |id: &str, status: &str| ServerEvent::PromptStatus {
+        session_id: "queued".into(),
+        message_id: id.into(),
+        status: status.into(),
+        detail: String::new(),
+        preview: None,
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![make_session("queued", AgentKind::Claude, "Queue", true)];
+            v.selection.selected_session = Some(v.connection.sessions[0].clone());
+            v.handle_daemon_server_event(queued("q-1", Some("Fix the queued tray")), cx);
+            v.handle_daemon_server_event(queued("q-2", Some("From Postbox: ping back")), cx);
+            v.handle_daemon_server_event(queued("q-3", None), cx);
+            // A reconnect replays the same queue; rows must not double up.
+            v.handle_daemon_server_event(queued("q-1", Some("Fix the queued tray")), cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            queued_tray_text(window, "queue-preview-0-body").as_deref(),
+            Some("Fix the queued tray")
+        );
+        assert_eq!(
+            queued_tray_text(window, "queue-preview-1-body").as_deref(),
+            Some("From Postbox: ping back")
+        );
+        assert_eq!(
+            queued_tray_text(window, "queue-preview-2-body").as_deref(),
+            Some("Queued message"),
+            "an old daemon without previews gets a neutral label"
+        );
+        assert!(window.try_find("queue-preview-3-body").is_none());
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .all(|t| !t.text().contains("Waiting for the agent to finish"))
+        );
+
+        while rx.try_recv().is_ok() {}
+        window.click("queue-preview-cancel-1", cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::CancelQueuedPrompt { session_id, message_id })
+                if session_id == "queued" && message_id == "q-2"
+        ));
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(status("q-2", "cancelled"), cx);
+            v.handle_daemon_server_event(status("q-1", "sent"), cx);
+            v.handle_daemon_server_event(queued("q-4", Some("Ship it now")), cx);
+            v.clear_echoed_queued_prompts(
+                "queued",
+                &[
+                    ChatMessage {
+                        id: "echo-assistant".into(),
+                        role: MessageRole::Assistant,
+                        text: "Queued message".into(),
+                        ..Default::default()
+                    },
+                    ChatMessage {
+                        id: "echo-user".into(),
+                        role: MessageRole::User,
+                        text: "Ship it\n now".into(),
+                        ..Default::default()
+                    },
+                ],
+            );
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            queued_tray_text(window, "queue-preview-0-body").as_deref(),
+            Some("Queued message")
+        );
+        assert!(window.try_find("queue-preview-1-body").is_none());
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(status("q-3", "not_found"), cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("queued-messages-bar").is_none());
+        assert!(view.read(cx).chat_state.queued_prompts.is_empty());
+    })
+    .unwrap();
 }

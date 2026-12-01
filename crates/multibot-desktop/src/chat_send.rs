@@ -184,8 +184,8 @@ impl MultibotView {
         cx.notify();
     }
 
-    pub(crate) fn track_queued_prompt(&mut self, session_id: &str, message_id: &str, status: &str) {
-        let Some(session) = self
+    fn queued_prompt_session_key(&self, session_id: &str) -> Option<String> {
+        let session = self
             .selection
             .selected_session
             .as_ref()
@@ -197,24 +197,102 @@ impl MultibotView {
                     .find(|(h, s)| h == self.active_session_host() && s.id == session_id)
                     .map(|(_, s)| s)
             })
-            .or_else(|| self.connection.sessions.iter().find(|s| s.id == session_id))
-        else {
+            .or_else(|| self.connection.sessions.iter().find(|s| s.id == session_id))?;
+        Some(self.session_key_for(session))
+    }
+
+    /// Mirrors the daemon's server-side prompt queue into the queued messages tray.
+    ///
+    /// Rows show the daemon's `preview` of the real prompt. Older daemons send none, so the
+    /// newest prompt this window sent to the session stands in, then a neutral label.
+    pub(crate) fn track_queued_prompt(
+        &mut self,
+        session_id: &str,
+        message_id: &str,
+        status: &str,
+        preview: Option<&str>,
+    ) {
+        let Some(key) = self.queued_prompt_session_key(session_id) else {
             return;
         };
-        let key = self.session_key_for(session);
         if status == "queued" {
-            let preview = "Waiting for the agent to finish".to_string();
-            let queue = self.chat_state.queued_prompts.entry(key).or_default();
-            if queue.len() < 20 && !queue.iter().any(|(id, _)| id == message_id) {
-                queue.push((message_id.to_string(), preview));
-            }
-        } else if matches!(status, "sent" | "cancelled" | "failed") {
-            if let Some(queue) = self.chat_state.queued_prompts.get_mut(&key) {
-                queue.retain(|(id, _)| id != message_id);
-                if queue.is_empty() {
-                    self.chat_state.queued_prompts.remove(&key);
+            let preview = preview.map(str::trim).filter(|p| !p.is_empty());
+            let queue = self.chat_state.queued_prompts.entry(key.clone()).or_default();
+            if let Some((_, row)) = queue.iter_mut().find(|(id, _)| id == message_id) {
+                if let Some(preview) = preview {
+                    *row = preview.to_string();
                 }
+                return;
             }
+            if queue.len() >= 20 {
+                return;
+            }
+            let preview = preview.map(str::to_string).unwrap_or_else(|| {
+                self.history
+                    .pending_sent_messages
+                    .get(&key)
+                    .and_then(|pending| {
+                        pending
+                            .iter()
+                            .rev()
+                            .map(|sent| multibot_proto::queued_prompt_preview(&sent.message.text))
+                            .find(|text| {
+                                !text.is_empty() && !queue.iter().any(|(_, row)| row == text)
+                            })
+                    })
+                    .unwrap_or_else(|| "Queued message".to_string())
+            });
+            queue.push((message_id.to_string(), preview));
+        } else if matches!(status, "sent" | "cancelled" | "failed" | "not_found") {
+            self.remove_queued_prompt_rows(&key, |id, _| id == message_id);
+        }
+    }
+
+    /// Drops one tray row per user line that reached the transcript, for when the daemon's
+    /// `sent` status never arrived (for example across a reconnect).
+    pub(crate) fn clear_echoed_queued_prompts(&mut self, session_id: &str, messages: &[ChatMessage]) {
+        let Some(key) = self.queued_prompt_session_key(session_id) else {
+            return;
+        };
+        for message in messages.iter().filter(|m| m.role == MessageRole::User) {
+            let echoed = multibot_proto::queued_prompt_preview(&message.text);
+            if echoed.is_empty() {
+                continue;
+            }
+            let mut matched = false;
+            self.remove_queued_prompt_rows(&key, |_, row| {
+                let hit = !matched && row == echoed;
+                matched |= hit;
+                hit
+            });
+        }
+    }
+
+    fn remove_queued_prompt_rows(&mut self, key: &str, mut remove: impl FnMut(&str, &str) -> bool) {
+        if let Some(queue) = self.chat_state.queued_prompts.get_mut(key) {
+            queue.retain(|(id, row)| !remove(id.as_str(), row.as_str()));
+            if queue.is_empty() {
+                self.chat_state.queued_prompts.remove(key);
+            }
+        }
+    }
+
+    /// Asks the daemon to drop a prompt from its server-side queue. The row leaves the tray when
+    /// the daemon answers `cancelled` (or `not_found`, once it already ran).
+    pub(crate) fn cancel_server_queued_prompt(&mut self, message_id: &str) {
+        let Some(session) = self.selection.selected_session.clone() else {
+            return;
+        };
+        let host = self.active_session_host().to_string();
+        let sent = self.tx_for_host(&host).is_some_and(|tx| {
+            tx.send(ClientRequest::CancelQueuedPrompt {
+                session_id: session.id.clone(),
+                message_id: message_id.to_string(),
+            })
+            .is_ok()
+        });
+        if !sent {
+            self.notice = Some("Could not cancel the queued message: not connected".into());
         }
     }
 

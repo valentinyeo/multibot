@@ -396,8 +396,9 @@ impl MultibotView {
                     message_id,
                     status,
                     detail,
+                    preview,
                 } => {
-                    self.track_queued_prompt(&session_id, &message_id, &status);
+                    self.track_queued_prompt(&session_id, &message_id, &status, preview.as_deref());
                     match status.as_str() {
                         "failed" => {
                             let (msg_id, text) = if !message_id.is_empty() {

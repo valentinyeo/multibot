@@ -1,5 +1,121 @@
 use super::*;
 
+/// Reconnecting clients rebuild the queued tray from the replay, so each row must carry the
+/// real prompt text as one short line, not the generic queue detail.
+#[tokio::test]
+async fn replayed_queued_prompts_carry_clean_single_line_previews() {
+    let home = temp_home("queued-preview-replay");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    let long = format!("Please review\n\n   {}", "the tray ".repeat(40));
+    {
+        let mut guard = mgr.state.lock().unwrap();
+        let q = guard.queues.entry("sess-preview".to_string()).or_default();
+        for (id, text) in [
+            ("q-plain", "  Fix the\n  queued   tray  ".to_string()),
+            ("q-long", long),
+            (
+                "q-cross",
+                crate::sessions::cross_session_envelope("Postbox (abc-123)", "ping\nback", 1, "abc-123"),
+            ),
+        ] {
+            q.push_back(QueuedPrompt {
+                message_id: id.into(),
+                agent: AgentKind::Claude,
+                cwd: None,
+                text,
+                options: None,
+            });
+        }
+    }
+
+    mgr.replay_queued_prompts("sess-preview");
+
+    let mut previews = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        let ServerEvent::PromptStatus {
+            message_id,
+            status,
+            detail,
+            preview,
+            ..
+        } = event
+        else {
+            panic!("expected only queued statuses, got {event:?}");
+        };
+        assert_eq!(status, "queued");
+        assert_eq!(detail, "queued behind active turn");
+        previews.push((message_id, preview.expect("queued replay carries a preview")));
+    }
+    assert_eq!(previews.len(), 3);
+    assert_eq!(previews[0], ("q-plain".into(), "Fix the queued tray".into()));
+    let (id, long_preview) = &previews[1];
+    assert_eq!(id, "q-long");
+    assert!(long_preview.starts_with("Please review the tray the tray"));
+    assert!(long_preview.ends_with('…'));
+    assert!(long_preview.chars().count() <= multibot_proto::QUEUED_PREVIEW_MAX_CHARS);
+    assert!(!long_preview.contains('\n'));
+    assert_eq!(previews[2], ("q-cross".into(), "From Postbox: ping back".into()));
+    for (_, preview) in &previews {
+        assert_ne!(preview, "Waiting for the agent to finish");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// A prompt queued behind a busy turn reports its own text in the `queued` status.
+#[tokio::test]
+async fn steer_behind_busy_turn_reports_queued_preview() {
+    let home = temp_home("queued-preview-steer");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.state
+        .lock()
+        .unwrap()
+        .queues
+        .entry("sess-steer".to_string())
+        .or_default()
+        .push_back(QueuedPrompt {
+            message_id: "q-earlier".into(),
+            agent: AgentKind::Claude,
+            cwd: None,
+            text: "earlier".into(),
+            options: None,
+        });
+    mgr.state.lock().unwrap().active.insert(
+        "sess-steer".into(),
+        ActiveSlot::Running(ActiveProcess {
+            options: SessionOptions::default(),
+            pid: 999_997,
+            cwd: None,
+            source_path: hosted_history_path(&home, "sess-steer"),
+            stdin_tx: None,
+            busy: true,
+            awaiting_result: true,
+            interrupted: false,
+            acp: false,
+        }),
+    );
+    let event = mgr
+        .steer_session(
+            "sess-steer".into(),
+            AgentKind::Claude,
+            None,
+            "Second\nthought   here".into(),
+            None,
+        )
+        .await;
+    let ServerEvent::PromptStatus {
+        status, preview, ..
+    } = event
+    else {
+        panic!("expected PromptStatus, got {event:?}");
+    };
+    assert_eq!(status, "queued", "{preview:?}");
+    assert_eq!(preview.as_deref(), Some("Second thought here"));
+    while rx.try_recv().is_ok() {}
+    let _ = fs::remove_dir_all(&home);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn drain_next_queued_continues_past_failed_prompt() {

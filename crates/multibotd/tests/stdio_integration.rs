@@ -2609,12 +2609,16 @@ signal.pause()
     })
     .await;
     let ServerEvent::PromptStatus {
-        message_id, status, ..
+        message_id,
+        status,
+        preview,
+        ..
     } = b.next().await
     else {
         panic!("steering response missing");
     };
     assert_eq!(status, "queued");
+    assert_eq!(preview.as_deref(), Some("steered"));
     b.send(ClientRequest::CancelQueuedPrompt {
         session_id: "shared".into(),
         message_id: message_id.clone(),
