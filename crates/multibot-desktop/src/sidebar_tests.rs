@@ -387,7 +387,7 @@ fn inline_group_rename_escape_cancels_and_blur_saves_only_nonblank(cx: &mut Test
             window.render_frame(cx);
         })
         .unwrap();
-        cx.run_until_parked();
+        // InputEvent::Blur is delivered when the outer GPUI update finishes.
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(view.read(cx).sidebar_state.group_rename.is_none());
