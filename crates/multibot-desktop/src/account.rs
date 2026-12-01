@@ -314,7 +314,7 @@ fn start_sidebar_sync(cx: &mut App, runtime: Arc<tokio::runtime::Runtime>) {
     });
     cx.spawn(async move |cx| {
         while let Some((result, ack)) = results_rx.recv().await {
-            let applied = cx.update(|cx| {
+            cx.update(|cx| {
                 let store = cx.global_mut::<SharedAppStore>();
                 if store.account.sync_epoch != epoch {
                     return;
@@ -335,9 +335,6 @@ fn start_sidebar_sync(cx: &mut App, runtime: Arc<tokio::runtime::Runtime>) {
                 }
             });
             let _ = ack.send(());
-            if applied.is_err() {
-                break;
-            }
         }
     })
     .detach();
