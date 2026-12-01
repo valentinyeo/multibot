@@ -45,6 +45,7 @@ mod shell;
 mod stream;
 
 use args::*;
+pub(crate) use args::{agent_binary_name, is_binary_installed};
 #[cfg(test)]
 use shell::{switch_shell_client_at, validate_client_tty};
 #[cfg(test)]
@@ -863,7 +864,7 @@ impl ProcessManager {
                         session_id: session_id.to_string(),
                         message_id: qp.message_id,
                         status: "failed".to_string(),
-                        detail: err.to_string(),
+                        detail: format!("{err:#}"),
                         preview: None,
                     });
                 }
@@ -914,7 +915,7 @@ impl ProcessManager {
                 if queued.is_some() { "queued" } else { "sent" },
                 detail,
             ),
-            Err(err) => (message_id, "failed", err.to_string()),
+            Err(err) => (message_id, "failed", format!("{err:#}")),
         };
         let preview = (status == "queued").then(|| multibot_proto::queued_prompt_preview(&text));
         self.emit_prompt_event(ServerEvent::PromptStatus {

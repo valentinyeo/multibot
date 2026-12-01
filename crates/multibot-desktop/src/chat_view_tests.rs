@@ -84,6 +84,8 @@ mod composer_options;
 mod delivery;
 #[path = "chat_view_tests/drag_selection.rs"]
 mod drag_selection;
+#[path = "chat_view_tests/image_viewer.rs"]
+mod image_viewer;
 #[path = "chat_view_tests/navigation.rs"]
 mod navigation;
 #[path = "chat_view_tests/pickers.rs"]

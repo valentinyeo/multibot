@@ -46,6 +46,163 @@ pub(crate) struct ImageViewerState {
     pub local_path: Option<PathBuf>,
     pub url: Option<String>,
     pub alt: String,
+    pub zoom: ImageZoom,
+    /// Pointer position and pan offset when the current drag-to-pan started.
+    pub pan_drag: Option<((f32, f32), (f32, f32))>,
+    /// The last press moved the image, so its release must not count as a backdrop click.
+    pub panned: bool,
+}
+
+impl ImageViewerState {
+    pub(crate) fn new(local_path: Option<PathBuf>, url: Option<String>, alt: String) -> Self {
+        Self {
+            local_path,
+            url,
+            alt,
+            zoom: ImageZoom::default(),
+            pan_drag: None,
+            panned: false,
+        }
+    }
+}
+
+pub(crate) const IMAGE_ZOOM_MIN: f32 = 1.0;
+pub(crate) const IMAGE_ZOOM_MAX: f32 = 4.0;
+pub(crate) const IMAGE_ZOOM_STEP: f32 = 0.25;
+pub(crate) const IMAGE_ZOOM_TOGGLE: f32 = 2.0;
+/// Zoom factor per wheel line; Windows sends three lines per notch by default.
+pub(crate) const IMAGE_ZOOM_WHEEL_BASE: f32 = 1.06;
+const IMAGE_ZOOM_EPSILON: f32 = 0.001;
+
+/// The fit-to-window image size and the largest frame a zoomed image may fill.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ImageViewBounds {
+    pub fit: (f32, f32),
+    pub max_frame: (f32, f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageZoomCommand {
+    In,
+    Out,
+    Fit,
+    Toggle,
+}
+
+impl ImageZoomCommand {
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "+" | "=" => Some(Self::In),
+            "-" => Some(Self::Out),
+            "0" => Some(Self::Fit),
+            _ => None,
+        }
+    }
+}
+
+/// Zoom scale (1.0 = fit) and pan offset of the image from the frame center, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ImageZoom {
+    pub scale: f32,
+    pub pan: (f32, f32),
+}
+
+impl Default for ImageZoom {
+    fn default() -> Self {
+        Self {
+            scale: IMAGE_ZOOM_MIN,
+            pan: (0.0, 0.0),
+        }
+    }
+}
+
+impl ImageZoom {
+    pub(crate) fn is_zoomed(&self) -> bool {
+        self.scale > IMAGE_ZOOM_MIN
+    }
+
+    pub(crate) fn percent_label(&self) -> String {
+        format!("{}%", (self.scale * 100.0).round() as i32)
+    }
+
+    pub(crate) fn image_size(&self, bounds: ImageViewBounds) -> (f32, f32) {
+        (bounds.fit.0 * self.scale, bounds.fit.1 * self.scale)
+    }
+
+    /// The visible frame grows with the image until it fills the window's viewer area.
+    pub(crate) fn frame_size(&self, bounds: ImageViewBounds) -> (f32, f32) {
+        let (width, height) = self.image_size(bounds);
+        (
+            width.min(bounds.max_frame.0.max(bounds.fit.0)),
+            height.min(bounds.max_frame.1.max(bounds.fit.1)),
+        )
+    }
+
+    pub(crate) fn max_pan(&self, bounds: ImageViewBounds) -> (f32, f32) {
+        let (image_w, image_h) = self.image_size(bounds);
+        let (frame_w, frame_h) = self.frame_size(bounds);
+        (
+            ((image_w - frame_w) / 2.0).max(0.0),
+            ((image_h - frame_h) / 2.0).max(0.0),
+        )
+    }
+
+    /// Top-left corner of the image inside its frame.
+    pub(crate) fn image_offset(&self, bounds: ImageViewBounds) -> (f32, f32) {
+        let (image_w, image_h) = self.image_size(bounds);
+        let (frame_w, frame_h) = self.frame_size(bounds);
+        (
+            (frame_w - image_w) / 2.0 + self.pan.0,
+            (frame_h - image_h) / 2.0 + self.pan.1,
+        )
+    }
+
+    /// Clamps to 100%..=400% and keeps the same image point centered; back at fit, pan resets.
+    pub(crate) fn set_scale(&mut self, scale: f32, bounds: ImageViewBounds) {
+        let next = scale.clamp(IMAGE_ZOOM_MIN, IMAGE_ZOOM_MAX);
+        if next - IMAGE_ZOOM_MIN < IMAGE_ZOOM_EPSILON {
+            *self = Self::default();
+            return;
+        }
+        let ratio = next / self.scale;
+        self.scale = next;
+        self.pan = (self.pan.0 * ratio, self.pan.1 * ratio);
+        self.clamp_pan(bounds);
+    }
+
+    pub(crate) fn pan_to(&mut self, pan: (f32, f32), bounds: ImageViewBounds) {
+        if !self.is_zoomed() {
+            return;
+        }
+        self.pan = pan;
+        self.clamp_pan(bounds);
+    }
+
+    pub(crate) fn zoom_by_wheel(&mut self, lines: f32, bounds: ImageViewBounds) {
+        self.set_scale(self.scale * IMAGE_ZOOM_WHEEL_BASE.powf(lines), bounds);
+    }
+
+    pub(crate) fn apply(&mut self, command: ImageZoomCommand, bounds: ImageViewBounds) {
+        let steps = self.scale / IMAGE_ZOOM_STEP;
+        match command {
+            ImageZoomCommand::In => self.set_scale(
+                ((steps + IMAGE_ZOOM_EPSILON).floor() + 1.0) * IMAGE_ZOOM_STEP,
+                bounds,
+            ),
+            ImageZoomCommand::Out => self.set_scale(
+                ((steps - IMAGE_ZOOM_EPSILON).ceil() - 1.0) * IMAGE_ZOOM_STEP,
+                bounds,
+            ),
+            ImageZoomCommand::Fit => *self = Self::default(),
+            ImageZoomCommand::Toggle if self.is_zoomed() => *self = Self::default(),
+            ImageZoomCommand::Toggle => self.set_scale(IMAGE_ZOOM_TOGGLE, bounds),
+        }
+    }
+
+    fn clamp_pan(&mut self, bounds: ImageViewBounds) {
+        let (max_x, max_y) = self.max_pan(bounds);
+        self.pan = (self.pan.0.clamp(-max_x, max_x), self.pan.1.clamp(-max_y, max_y));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

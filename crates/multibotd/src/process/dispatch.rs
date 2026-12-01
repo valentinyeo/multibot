@@ -12,15 +12,20 @@ impl ProcessManager {
         token: u64,
     ) -> Result<String> {
         validate_options(agent, options)?;
-        let bin_name = match agent {
-            AgentKind::Claude => "claude",
-            AgentKind::Codex => "codex",
-            AgentKind::Antigravity => "agy",
-            AgentKind::Shell => return Err(anyhow!("Use the embedded terminal for shell input")),
-            AgentKind::Pi => "pi",
-            AgentKind::Cursor => "cursor-agent",
-        };
+        let bin_name = agent_binary_name(agent)
+            .ok_or_else(|| anyhow!("Use the embedded terminal for shell input"))?;
         let bin_path = self.resolve_agent_binary(bin_name);
+        if !bin_path.is_file() {
+            return Err(anyhow!(
+                "{} ({bin_name}) is not installed on this server",
+                agent.label()
+            ));
+        }
+        if let Some(dir) = cwd.filter(|dir| !dir.trim().is_empty())
+            && !Path::new(dir).is_dir()
+        {
+            return Err(anyhow!("Working folder does not exist: {dir}"));
+        }
 
         match agent {
             AgentKind::Shell => Err(anyhow!("Use the embedded terminal for shell input")),

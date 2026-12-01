@@ -52,11 +52,11 @@ impl MultibotView {
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.chat_state.image_viewer = Some(ImageViewerState {
-                                    local_path: Some(att_path.clone()),
-                                    url: None,
-                                    alt: att_name.clone(),
-                                });
+                                this.chat_state.image_viewer = Some(ImageViewerState::new(
+                                    Some(att_path.clone()),
+                                    None,
+                                    att_name.clone(),
+                                ));
                                 cx.notify();
                             }),
                         )

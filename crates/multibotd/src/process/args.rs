@@ -287,6 +287,21 @@ pub(super) fn mint_uuid_v4(seq: u64, salt: &str) -> String {
     )
 }
 
+pub(crate) fn agent_binary_name(agent: AgentKind) -> Option<&'static str> {
+    match agent {
+        AgentKind::Claude => Some("claude"),
+        AgentKind::Codex => Some("codex"),
+        AgentKind::Antigravity => Some("agy"),
+        AgentKind::Pi => Some("pi"),
+        AgentKind::Cursor => Some("cursor-agent"),
+        AgentKind::Shell => None,
+    }
+}
+
+pub(crate) fn is_binary_installed(home: &Path, name: &str) -> bool {
+    resolve_binary(home, name).is_file()
+}
+
 pub(super) fn resolve_binary(home: &Path, name: &str) -> PathBuf {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {

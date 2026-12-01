@@ -124,6 +124,9 @@ impl MultibotView {
             }),
         )
         .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            if this.handle_image_viewer_key(ev, window, cx) {
+                return;
+            }
             if this.active_modal == ActiveModal::Shortcuts
                 && !this.table_modal_state.is_open()
                 && ev.keystroke.key == "escape"

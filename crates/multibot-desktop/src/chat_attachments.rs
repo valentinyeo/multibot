@@ -1133,11 +1133,11 @@ mod remote_image_tests {
             assert!(view.read(cx).chat_image_cache.read(cx).entries.is_empty());
             view.update(cx, |v, cx| {
                 v.set_main_surface(MainSurface::Chat);
-                v.chat_state.image_viewer = Some(ImageViewerState {
-                    local_path: Some(path.clone()),
-                    url: None,
-                    alt: "test".into(),
-                });
+                v.chat_state.image_viewer = Some(ImageViewerState::new(
+                    Some(path.clone()),
+                    None,
+                    "test".into(),
+                ));
                 v.connection.sessions.push(SessionSummary {
                     id: "open-chat".into(),
                     ..Default::default()
