@@ -847,7 +847,7 @@ fn parent_reply_remains_visible_alongside_one_worker(cx: &mut TestAppContext) {
                 .any(|t| t.text() == "Ready to chat · 1 worker running")
         );
         assert!(window.try_find("chat-busy-dots").is_none());
-        assert!(window.try_find("stop-agent").is_none());
+        assert!(window.find("stop-agent").visible());
         assert!(view.read(cx).chat_state.busy_timer.is_none());
         view.update(cx, |v, cx| {
             v.selection.selected_session.as_mut().unwrap().working = true;
@@ -861,6 +861,15 @@ fn parent_reply_remains_visible_alongside_one_worker(cx: &mut TestAppContext) {
         );
         assert!(window.find("chat-busy-dots").visible());
         assert!(window.find("stop-agent").visible());
+        view.update(cx, |v, cx| {
+            let session = v.selection.selected_session.as_mut().unwrap();
+            session.working = false;
+            session.subworkers.clear();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("chat-busy-dots").is_none());
+        assert!(window.try_find("stop-agent").is_none());
     })
     .unwrap();
 }
