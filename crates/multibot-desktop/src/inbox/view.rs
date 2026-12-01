@@ -83,9 +83,7 @@ impl MultibotView {
             lifecycle_count(self.inbox_state.lifecycle)
         );
         let lifecycle_pill = div()
-            .absolute()
-            .top_0()
-            .right_0()
+            .relative()
             .w(px(INBOX_SCOPE_WIDTH))
             .flex_shrink_0()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -114,7 +112,14 @@ impl MultibotView {
                     .text_xs()
                     .text_color(theme::text_primary())
                     .cursor_pointer()
-                    .child(label.clone().test_text(label))
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(lucide_icon(icons::INBOX, 14.0))
+                            .child(label.clone().test_text(label)),
+                    )
                     .child(lucide_icon(icons::CHEVRON_DOWN, 12.0))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -326,6 +331,11 @@ impl MultibotView {
                 .iter()
                 .map(|r| r.session_key.clone())
                 .collect();
+            let age_column = if self.inbox_state.lifecycle == SessionLifecycle::Hibernated {
+                INBOX_HIBERNATED_TIMESTAMP_COLUMN
+            } else {
+                INBOX_TIMESTAMP_COLUMN
+            };
             for (idx, row) in filtered_rows.into_iter().enumerate() {
                 let is_selected = idx == selected_idx;
                 let key_click = row.session_key.clone();
@@ -369,16 +379,23 @@ impl MultibotView {
                 let preview_text = row
                     .reminder_note
                     .as_deref()
-                    .map(clean_inbox_preview)
+                    .map(inbox_preview_text)
                     .filter(|preview| !preview.is_empty())
                     .or_else(|| {
                         row.preview
                             .as_deref()
-                            .map(clean_inbox_preview)
+                            .map(inbox_preview_text)
                             .filter(|preview| !preview.is_empty())
                     })
-                    .or_else(|| row.cwd.clone())
+                    .or_else(|| {
+                        row.cwd
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|cwd| !cwd.is_empty())
+                            .map(|cwd| path_leaf(cwd).to_string())
+                    })
                     .unwrap_or_else(|| row.agent.label().to_string());
+                let agent_repo = session_subtitle(row.agent, row.cwd.as_deref(), None);
 
                 rows_el = rows_el.child(
                     h_flex()
@@ -423,59 +440,48 @@ impl MultibotView {
                                 }
                             }),
                         )
-                        .child(
-                            div()
-                                .id(format!("inbox-row-unread-{idx}"))
-                                .test_support()
-                                .flex_shrink_0()
-                                .w(px(5.0))
-                                .h(px(5.0))
-                                .rounded(RADIUS_CHIP)
-                                .bg(if row.unread {
-                                    theme::text_secondary()
-                                } else {
-                                    gpui_kit::transparent_black()
-                                }),
-                        )
                         .child(self.render_session_favicon(&row.session_key, row.agent, "inbox"))
+                        // Fixed title column: every preview starts on one vertical gridline.
+                        .child(if let Some(draft) = rename_text {
+                            div()
+                                .id("inbox-rename-input")
+                                .w(px(INBOX_TITLE_COLUMN))
+                                .flex_shrink_0()
+                                .min_w_0()
+                                .px_1p5()
+                                .rounded(px(6.0))
+                                .bg(theme::bg_canvas())
+                                .border_1()
+                                .border_color(theme::accent_blue())
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(draft)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id(format!("inbox-row-title-{idx}"))
+                                .test_support()
+                                .w(px(INBOX_TITLE_COLUMN))
+                                .flex_shrink_0()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(if row.unread {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(theme::text_primary())
+                                .truncate()
+                                .child(row.title)
+                                .into_any_element()
+                        })
                         .child(
                             h_flex()
+                                .relative()
                                 .flex_1()
                                 .min_w_0()
                                 .items_center()
-                                .gap_2()
-                                .child(if let Some(draft) = rename_text {
-                                    div()
-                                        .id("inbox-rename-input")
-                                        .max_w(gpui_kit::relative(0.45))
-                                        .min_w_0()
-                                        .px_1p5()
-                                        .rounded(px(6.0))
-                                        .bg(theme::bg_canvas())
-                                        .border_1()
-                                        .border_color(theme::accent_blue())
-                                        .text_sm()
-                                        .text_color(theme::text_primary())
-                                        .truncate()
-                                        .child(draft)
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .id(format!("inbox-row-title-{idx}"))
-                                        .test_support()
-                                        .max_w(gpui_kit::relative(0.45))
-                                        .min_w_0()
-                                        .text_sm()
-                                        .font_weight(if row.unread {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(theme::text_primary())
-                                        .truncate()
-                                        .child(row.title)
-                                        .into_any_element()
-                                })
                                 .child(
                                     div()
                                         .id(format!("inbox-row-preview-{idx}"))
@@ -487,26 +493,38 @@ impl MultibotView {
                                         .truncate()
                                         .child(preview_text.clone().test_text(preview_text)),
                                 )
-                                .when(!matches!(active_split, InboxSplit::Workspace(_)), |el| {
-                                    el.child(
-                                        div()
-                                            .id(format!("inbox-row-workspace-{idx}"))
-                                            .test_support()
-                                            .max_w(px(112.0))
-                                            .min_w_0()
-                                            .px_2()
-                                            .rounded(RADIUS_CHIP)
-                                            .border_1()
-                                            .border_color(theme::border_subtle())
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .truncate()
-                                            .invisible()
-                                            .group_hover("inbox-row", |s| s.visible())
-                                            .child(row.workspace_name),
-                                    )
-                                }),
+                                // The agent + repo pill overlays the preview tail on hover, so
+                                // showing it never shifts the preview or the right columns.
+                                .child(
+                                    h_flex()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .right_0()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .id(format!("inbox-row-meta-{idx}"))
+                                                .test_support()
+                                                .max_w(px(160.0))
+                                                .min_w_0()
+                                                .px_1p5()
+                                                .rounded(RADIUS_CHIP)
+                                                .bg(theme::bg_surface())
+                                                .border_1()
+                                                .border_color(theme::border_subtle())
+                                                .text_size(px(10.5))
+                                                .line_height(px(16.0))
+                                                .text_color(theme::text_muted())
+                                                .truncate()
+                                                .invisible()
+                                                .group_hover("inbox-row", |s| s.visible())
+                                                .child(agent_repo.clone().test_text(agent_repo)),
+                                        ),
+                                ),
                         )
+                        // Right edge: variable chips first, then fixed bookmark, dot and age
+                        // columns that line up on every row.
                         .child(
                             h_flex()
                                 .flex_shrink_0()
@@ -550,27 +568,60 @@ impl MultibotView {
                                             .child("Approval"),
                                     )
                                 })
-                                .when(row.favorite, |el| {
+                                .when(row.subworker_count > 0, |el| {
+                                    let workers = row.subworker_count.to_string();
                                     el.child(
-                                        lucide_icon(icons::BOOKMARK_FILLED, 14.0)
-                                            .text_color(theme::text_secondary()),
+                                        h_flex()
+                                            .id(format!("inbox-row-workers-{idx}"))
+                                            .test_support()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                lucide_icon(icons::BOT, 13.0)
+                                                    .text_color(theme::text_muted()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_secondary())
+                                                    .child(workers.clone().test_text(workers)),
+                                            ),
                                     )
                                 })
-                                .when(row.working, |el| {
-                                    el.child(
-                                        div()
-                                            .w(px(5.0))
-                                            .h(px(5.0))
-                                            .rounded(RADIUS_CHIP)
-                                            .bg(theme::accent_blue()),
-                                    )
-                                })
+                                .child(
+                                    h_flex()
+                                        .id(format!("inbox-row-bookmark-{idx}"))
+                                        .test_support()
+                                        .flex_shrink_0()
+                                        .w(px(INBOX_BOOKMARK_COLUMN))
+                                        .h(px(INBOX_BOOKMARK_COLUMN))
+                                        .items_center()
+                                        .justify_center()
+                                        .when(row.favorite, |el| {
+                                            el.child(
+                                                lucide_icon(icons::BOOKMARK_FILLED, 14.0)
+                                                    .text_color(theme::text_secondary()),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("inbox-row-dot-{idx}"))
+                                        .test_support()
+                                        .flex_shrink_0()
+                                        .w(px(INBOX_DOT_COLUMN))
+                                        .h(px(INBOX_DOT_COLUMN))
+                                        .rounded(RADIUS_CHIP)
+                                        .when(row.working || row.unread, |el| {
+                                            el.bg(theme::accent_blue())
+                                        }),
+                                )
                                 .child(
                                     div()
                                         .id(format!("inbox-row-age-{idx}"))
                                         .test_support()
-                                        .min_w(px(INBOX_TIMESTAMP_COLUMN))
-                                        .max_w(px(200.0))
+                                        .w(px(age_column))
                                         .flex_shrink_0()
                                         .text_xs()
                                         .text_right()
@@ -582,6 +633,49 @@ impl MultibotView {
                 );
             }
         }
+
+        // The header spans the whole panel. A zero-basis spacer mirrors the rows' centered
+        // gutter, so the splits start on the rows' leading edge and run to the floating
+        // scope dropdown in the top-right corner, never underneath it.
+        let header = div()
+            .w_full()
+            .flex_shrink_0()
+            .pt(px(INBOX_CONTENT_PADDING))
+            .pl(px(INBOX_CONTENT_PADDING))
+            .child(
+                h_flex()
+                    .id("inbox-toolbar")
+                    .test_support()
+                    .w_full()
+                    .h(px(32.0))
+                    .items_center()
+                    .child(div().flex_1().min_w_0())
+                    .child(
+                        div()
+                            .flex_grow(1.0)
+                            .flex_shrink(1.0)
+                            .flex_basis(px(INBOX_SPLITS_BASIS))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id("inbox-splits-scroll")
+                                    .test_support()
+                                    .w_full()
+                                    .max_w(px(INBOX_ROWS_MAX_WIDTH))
+                                    .min_w_0()
+                                    .overflow_x_scroll()
+                                    .child(split_row),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(INBOX_SCOPE_SLOT))
+                            .pl(px(INBOX_SCOPE_GAP))
+                            .pr(px(INBOX_SCOPE_MARGIN))
+                            .child(lifecycle_pill),
+                    ),
+            );
 
         v_flex()
             .id("inbox-root")
@@ -625,6 +719,7 @@ impl MultibotView {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_inbox_keydown(ev, window, cx);
             }))
+            .child(header)
             .child(
                 div()
                     .id("inbox-scroll")
@@ -636,28 +731,12 @@ impl MultibotView {
                             .id("inbox-content")
                             .test_support()
                             .w_full()
-                            .max_w(px(960.0))
+                            .max_w(px(INBOX_CONTENT_MAX_WIDTH))
                             .mx_auto()
-                            .p_5()
+                            .px(px(INBOX_CONTENT_PADDING))
+                            .pt_3()
+                            .pb(px(INBOX_CONTENT_PADDING))
                             .gap_3()
-                            .child(
-                                div()
-                                    .id("inbox-toolbar")
-                                    .test_support()
-                                    .relative()
-                                    .w_full()
-                                    .h(px(32.0))
-                                    .pr(px(INBOX_SCOPE_CLEARANCE))
-                                    .child(
-                                        div()
-                                            .id("inbox-splits-scroll")
-                                            .test_support()
-                                            .w_full()
-                                            .overflow_x_scroll()
-                                            .child(split_row),
-                                    )
-                                    .child(lifecycle_pill),
-                            )
                             .when_some(filter_bar, |el, bar| el.child(bar))
                             .child(rows_el),
                     ),

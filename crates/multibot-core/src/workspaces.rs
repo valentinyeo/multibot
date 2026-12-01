@@ -697,6 +697,8 @@ pub struct InboxRow {
     pub workspace_position: usize,
     pub unread: bool,
     pub working: bool,
+    /// Live subworkers the agent started; the Inbox shows the bare count.
+    pub subworker_count: usize,
     pub waiting_for_permission: bool,
     pub favorite: bool,
     pub last_activity_ms: i64,
@@ -3293,6 +3295,7 @@ impl WorkspaceStore {
                 workspace_position: ws_pos,
                 unread,
                 working: input.summary.working || !input.summary.subworkers.is_empty(),
+                subworker_count: input.summary.subworkers.len(),
                 waiting_for_permission: input.summary.waiting_for_permission,
                 favorite: self.favorites.contains(&input.key),
                 last_activity_ms,

@@ -54,7 +54,11 @@ pub(crate) fn compute_sidebar_focus_scroll_y(
     ((target - current_scroll_y).abs() > 0.5).then_some(target)
 }
 
-fn session_subtitle(agent: AgentKind, cwd: Option<&str>, shell_preview: Option<&str>) -> String {
+pub(crate) fn session_subtitle(
+    agent: AgentKind,
+    cwd: Option<&str>,
+    shell_preview: Option<&str>,
+) -> String {
     let cli = match agent {
         AgentKind::Claude => "cld",
         AgentKind::Codex => "cdx",
@@ -70,14 +74,7 @@ fn session_subtitle(agent: AgentKind, cwd: Option<&str>, shell_preview: Option<&
     let directory = cwd
         .map(str::trim)
         .filter(|path| !path.is_empty())
-        .map(|path| {
-            let trimmed = path.trim_end_matches(['/', '\\']);
-            if trimmed.is_empty() {
-                path
-            } else {
-                trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
-            }
-        });
+        .map(multibot_core::inbox::path_leaf);
     match directory {
         Some(directory) => format!("{cli} · {directory}"),
         None => cli.to_string(),
