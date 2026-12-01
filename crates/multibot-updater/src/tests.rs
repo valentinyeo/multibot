@@ -1437,7 +1437,9 @@ fn check_update_fails_closed_on_tampered_manifest() {
         },
     ];
 
-    let cfg = UpdateClientConfig::for_endpoint(srv.url("/releases/latest"), "0.1.0", true).unwrap();
+    let mut cfg =
+        UpdateClientConfig::for_endpoint(srv.url("/releases/latest"), "0.1.0", true).unwrap();
+    cfg.target_arch = TargetArch::X64;
     let client = UpdateClient::new(cfg);
 
     for bad in bad_manifests {
@@ -2445,7 +2447,9 @@ fn notes_reject_forbidden_duration_wording_backticks_and_control_chars() {
     })
     .to_string();
 
-    let cfg = UpdateClientConfig::for_endpoint(srv.url("/releases/latest"), "0.1.0", true).unwrap();
+    let mut cfg =
+        UpdateClientConfig::for_endpoint(srv.url("/releases/latest"), "0.1.0", true).unwrap();
+    cfg.target_arch = TargetArch::X64;
     let client = UpdateClient::new(cfg);
     match client.check_for_update(None, dir.path()).unwrap() {
         CheckOutcome::UpdateAvailable { release, .. } => {
