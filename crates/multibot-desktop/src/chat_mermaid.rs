@@ -275,7 +275,7 @@ fn chain_body(steps: &[ChainStep]) -> AnyElement {
 fn chain_card(step: &ChainStep) -> AnyElement {
     let tone = node_tone(step.status);
     h_flex()
-        .max_w(px(240.0))
+        .max_w(px(220.0))
         .gap_1p5()
         .items_center()
         .px_3()
@@ -296,7 +296,10 @@ fn chain_card(step: &ChainStep) -> AnyElement {
                     .bg(dot),
             )
         })
-        .child(v_flex().children(step.label.split('\n').map(text_line)))
+        .child(v_flex().children(step.label.split('\n').map(|line| {
+            // Pipeline cards size to their text, so long steps wrap inside.
+            div().child(line.to_string()).test_text(line.to_string())
+        })))
         .into_any_element()
 }
 
