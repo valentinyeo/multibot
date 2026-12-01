@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::SharedAppStore;
 use gpui_kit::AppContext;
 use multibot_core::workspaces::{DEFAULT_WORKSPACE_ID, WorkspaceError};
 
