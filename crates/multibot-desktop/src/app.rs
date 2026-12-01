@@ -195,7 +195,7 @@ impl MultibotView {
                 && store.window_count == 0
                 && backfill_zigshel_workspaces(&mut store.workspace_store, &legacy_zigshel_dir())
             {
-                let _ = store.workspace_store.save();
+                let _ = crate::workspace_persistence::save(&store.workspace_store);
             }
             store.window_count = store.window_count.saturating_add(1);
             (
@@ -410,6 +410,7 @@ impl MultibotView {
         // App-scoped updater worker AND App-scoped daemon connection (`connection_shutdown_tx`
         // + `daemon_tx`) so closing Window 1 while Window 2 stays open keeps the connection live.
         cx.on_release(|_view, cx| {
+            crate::workspace_persistence::flush();
             if cx.has_global::<SharedAppStore>() {
                 let store = cx.global_mut::<SharedAppStore>();
                 store.window_count = store.window_count.saturating_sub(1);

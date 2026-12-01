@@ -174,6 +174,80 @@ fn sidebar_freezes_pins_and_group_members_with_collapsed_digit_order() {
 }
 
 #[test]
+fn deep_work_attention_policy_truth_table() {
+    use multibot_proto::{
+        EscalationSignal::{Notify, Silent},
+        TurnOrigin::{Background, CrossSession, Human},
+    };
+    for origin in [Human, Background, CrossSession] {
+        for escalation in [None, Some(Notify), Some(Silent)] {
+            for permission in [false, true] {
+                for attention in [false, true] {
+                    let mut store = WorkspaceStore::new();
+                    let mut session =
+                        make_session("policy", AgentKind::Claude, "Policy", 1000, false, false);
+                    let key = canonical_session_key("h", session.agent, &session.id);
+                    store.archive_to_waiting_session(&key, 1000, &session);
+                    session.last_turn_origin = origin;
+                    session.escalation = escalation;
+                    session.waiting_for_permission = permission;
+                    session.needs_attention = attention;
+                    session.last_assistant_id = Some("new-reply".into());
+                    session.last_assistant_ms = Some(2000);
+                    session.updated_at_ms = 2000;
+                    let unread = permission
+                        || escalation == Some(Notify)
+                        || (origin == Human && escalation.is_none() && attention);
+                    let wakes = permission
+                        || escalation == Some(Notify)
+                        || (origin == Human && escalation.is_none());
+                    let case = format!(
+                        "{origin:?}/{escalation:?}/permission={permission}/attention={attention}"
+                    );
+                    assert_eq!(store.is_session_unread(&key, &session), unread, "{case}");
+                    assert_eq!(
+                        store.auto_unarchive_waiting_if_active(&key, &session),
+                        wakes,
+                        "{case}"
+                    );
+                    assert_eq!(store.waiting_sessions.contains_key(&key), !wakes, "{case}");
+                    for unread in [false, true] {
+                        assert_eq!(
+                            session_needs_you(&session, unread),
+                            permission
+                                || escalation == Some(Notify)
+                                || attention
+                                || (unread && origin == Human && escalation != Some(Silent)),
+                            "{case}"
+                        );
+                    }
+                    store.mark_session_read(&key, &session);
+                    assert_eq!(
+                        store.is_session_unread(&key, &session),
+                        permission,
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn silent_reply_overrides_manual_unread_but_permission_overrides_silence() {
+    let mut store = WorkspaceStore::new();
+    let mut session = SessionSummary {
+        escalation: Some(multibot_proto::EscalationSignal::Silent),
+        needs_attention: true,
+        ..Default::default()
+    };
+    store.mark_session_unread("session");
+    assert!(!store.is_session_unread("session", &session));
+    session.waiting_for_permission = true;
+    assert!(store.is_session_unread("session", &session));
+}
+
+#[test]
 fn dissolved_shell_survives_save_reload_and_fresh_discovery() {
     let dir = unique_temp_dir("dissolved-shell-reload");
     let path = dir.join("workspaces.json");
@@ -3169,6 +3243,8 @@ fn routine_cross_session_turns_respect_attention_and_manual_marks() {
     session.waiting_for_permission = false;
     session.needs_attention = true;
     session.last_assistant_id = Some("attention-reply".into());
+    assert!(!store.is_session_unread(&key, &session));
+    session.escalation = Some(multibot_proto::EscalationSignal::Notify);
     assert!(store.is_session_unread(&key, &session));
 }
 
@@ -4302,24 +4378,27 @@ fn undo_done_restores_the_previous_unread_state() {
 }
 
 #[test]
-fn approval_pending_at_done_does_not_bounce_but_a_new_one_wakes() {
+fn approval_pending_at_done_always_wakes_even_without_a_new_reply() {
     let mut store = WorkspaceStore::new();
     let mut session = make_session("bounce", AgentKind::Claude, "Bounce", 1_000, true, false);
     session.waiting_for_permission = true;
     let key = canonical_session_key("h", session.agent, &session.id);
     store.archive_to_waiting_session(&key, 2_000, &session);
-    assert!(!store.auto_unarchive_waiting_if_active(&key, &session));
-    session.waiting_for_permission = false;
-    assert!(!store.auto_unarchive_waiting_if_active(&key, &session));
-    session.waiting_for_permission = true;
     assert!(store.auto_unarchive_waiting_if_active(&key, &session));
+    assert!(!store.waiting_sessions.contains_key(&key));
 
-    // A server-archived chat with a pending approval settles in Done instead of looping.
-    let mut legacy = make_session("legacy-perm", AgentKind::Claude, "Legacy", 1_000, true, false);
+    // A legacy server-side Done entry cannot hide a pending approval either.
+    let mut legacy = make_session(
+        "legacy-perm",
+        AgentKind::Claude,
+        "Legacy",
+        1_000,
+        true,
+        false,
+    );
     legacy.archived = true;
     legacy.waiting_for_permission = true;
     let legacy_key = canonical_session_key("h", legacy.agent, &legacy.id);
-    assert!(!store.auto_unarchive_waiting_if_active(&legacy_key, &legacy));
-    assert!(!store.auto_unarchive_waiting_if_active(&legacy_key, &legacy));
-    assert!(store.waiting_sessions.contains_key(&legacy_key));
+    assert!(store.auto_unarchive_waiting_if_active(&legacy_key, &legacy));
+    assert!(!store.waiting_sessions.contains_key(&legacy_key));
 }

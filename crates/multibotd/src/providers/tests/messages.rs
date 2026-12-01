@@ -1,6 +1,112 @@
 use super::*;
 
 #[test]
+fn explicit_escalation_is_stripped_before_preview_formatting_and_capping() {
+    for (marker, signal) in [
+        ("[notify]", EscalationSignal::Notify),
+        ("[NOTIFY-VALENTIN]", EscalationSignal::Notify),
+        ("<!-- MuLtIbOt:NoTiFy -->", EscalationSignal::Notify),
+        ("[silent]", EscalationSignal::Silent),
+        ("[NO-NOTIFY]", EscalationSignal::Silent),
+        ("<!-- multibot:silent -->", EscalationSignal::Silent),
+    ] {
+        for text in [
+            format!("  {marker}\n# **Shipped.**  "),
+            format!("# **Shipped.**\n{marker}"),
+            format!("{marker} # **Shipped.** {marker}"),
+        ] {
+            let mut parsed = ParsedSlice {
+                messages: vec![ChatMessage {
+                    id: "reply".into(),
+                    role: MessageRole::Assistant,
+                    text,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            populate_last_assistant_fields(&mut parsed);
+            assert_eq!(parsed.escalation, Some(signal), "{marker}");
+            assert_eq!(
+                parsed.last_assistant_preview.as_deref(),
+                Some("Shipped."),
+                "{marker}"
+            );
+        }
+        let payload = format!(
+            "{}\n",
+            json!({"type":"assistant", "uuid":"reply", "message":{"content": format!("{} {marker}", "Long reply ".repeat(MAX_PREVIEW_CHARS))}})
+        );
+        let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+        assert_eq!(parsed.escalation, Some(signal));
+        assert!(!parsed.last_assistant_preview.unwrap().contains('['));
+    }
+    for text in [
+        "The marker [notify] is documented here.",
+        "`[silent]`",
+        "```\n[notify]\n```",
+        "é[notify]é",
+    ] {
+        let payload = format!(
+            "{}\n",
+            json!({"type":"assistant", "message":{"content":text}})
+        );
+        assert_eq!(
+            ClaudeProvider.parse_slice(payload.as_bytes(), 0).escalation,
+            None,
+            "{text}"
+        );
+    }
+    let payload = format!(
+        "{}\n",
+        json!({"type":"assistant", "message":{"content":"[notify] Shipped. [silent]"}})
+    );
+    let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+    assert_eq!(parsed.escalation, Some(EscalationSignal::Silent));
+    assert_eq!(parsed.last_assistant_preview.as_deref(), Some("Shipped."));
+}
+
+#[test]
+fn explicit_signal_survives_when_the_final_reply_has_no_preview_prose() {
+    for text in [
+        "[silent]",
+        "Ran tests. [silent]",
+        "<!-- status only --> [silent]",
+        "```sh\necho done\n``` [silent]",
+    ] {
+        let payload = format!(
+            "{}\n{}\n",
+            json!({"type":"assistant", "uuid":"old", "message":{"content":"[notify] Previous notification."}}),
+            json!({"type":"assistant", "uuid":"final", "message":{"content":text}})
+        );
+        let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+        assert_eq!(parsed.last_assistant_id.as_deref(), Some("final"));
+        assert_eq!(parsed.escalation, Some(EscalationSignal::Silent));
+        assert_eq!(parsed.last_assistant_preview.as_deref(), Some(""));
+    }
+}
+
+#[test]
+fn escalation_tracks_latest_final_reply_not_tools_or_previous_replies() {
+    let payload = format!(
+        "{}\n{}\n",
+        json!({"type":"assistant", "uuid":"notify", "message":{"content":"[notify] Please approve."}}),
+        json!({"type":"assistant", "uuid":"tool", "message":{"content":[{"type":"tool_use", "id":"call", "name":"bash", "input":{"command":"echo [silent]"}}]}})
+    );
+    let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+    assert_eq!(parsed.escalation, Some(EscalationSignal::Notify));
+    let payload = format!(
+        "{payload}{}\n",
+        json!({"type":"assistant", "uuid":"routine", "message":{"content":"Routine progress."}})
+    );
+    let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+    assert_eq!(parsed.escalation, None);
+    assert_eq!(
+        parsed.last_assistant_preview.as_deref(),
+        Some("Routine progress.")
+    );
+}
+
+#[test]
 fn assistant_preview_preserves_scrubbing_whitespace_and_character_limit() {
     for text in [
         "A bounded prose segment. ".repeat(9000),

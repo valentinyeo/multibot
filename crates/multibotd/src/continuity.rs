@@ -41,6 +41,29 @@ pub(crate) fn load(home: &Path, id: &str) -> Result<Option<Handover>> {
     Ok(Some(serde_json::from_slice(&std::fs::read(path)?)?))
 }
 
+pub(crate) fn superseded_sources(
+    home: &Path,
+    target_ids: &std::collections::HashSet<&str>,
+) -> std::collections::HashSet<String> {
+    target_ids
+        .iter()
+        .filter_map(|target| {
+            let path = path(home, target).ok()?;
+            if path.metadata().ok()?.len() > 128 * 1024 {
+                return None;
+            }
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            let source = value
+                .get("previous")
+                .or_else(|| value.get("source"))?
+                .get("id")?
+                .as_str()?;
+            (!source.is_empty() && source != *target).then(|| source.to_string())
+        })
+        .collect()
+}
+
 pub(crate) fn save(home: &Path, id: &str, handover: &Handover) -> Result<()> {
     write_json_atomic(&path(home, id)?, handover)
 }

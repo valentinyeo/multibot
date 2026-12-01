@@ -1,11 +1,12 @@
 use super::*;
+use crate::state::SharedAppStore;
 use gpui_kit::AppContext;
 use multibot_core::workspaces::{DEFAULT_WORKSPACE_ID, WorkspaceError};
 
 impl MultibotView {
     /// Loads persisted `workspaces.json` and `palette-stats.json` (called by M6 startup wiring).
     pub(crate) fn load_persisted_workspace_state(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_state.workspace_store = WorkspaceStore::load();
+        self.sidebar_state.workspace_store = cx.global::<SharedAppStore>().workspace_store.clone();
         self.sidebar_state.recents_collapsed =
             self.sidebar_state.workspace_store.recents_section_collapsed;
         self.sidebar_state.persist_to_disk = true;
@@ -23,7 +24,7 @@ impl MultibotView {
                 let _ = self.sidebar_state.workspace_store.save_to(path);
                 return;
             }
-            let _ = self.sidebar_state.workspace_store.save();
+            let _ = crate::workspace_persistence::save(&self.sidebar_state.workspace_store);
         }
     }
 

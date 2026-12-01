@@ -1,6 +1,132 @@
 use super::*;
 
 #[gpui_kit::test]
+fn needs_you_pins_frozen_groups_and_keyboard_selection_crosses_headers(cx: &mut TestAppContext) {
+    use multibot_proto::{EscalationSignal, TurnOrigin};
+    let (handle, view) = super::layout::render_inbox_rows(
+        cx,
+        &[
+            ("routine-a", "Routine A", 0),
+            ("human", "Human reply", 1000),
+            ("routine-b", "Routine B", 2000),
+            ("notify", "Escalated", 3000),
+            ("approval", "Approval", 4000),
+        ],
+        |v| {
+            v.connection.sessions[1].needs_attention = true;
+            v.connection.sessions[2].last_turn_origin = TurnOrigin::Background;
+            v.connection.sessions[3].last_turn_origin = TurnOrigin::CrossSession;
+            v.connection.sessions[3].escalation = Some(EscalationSignal::Notify);
+            v.connection.sessions[4].last_turn_origin = TurnOrigin::Background;
+            v.connection.sessions[4].escalation = Some(EscalationSignal::Silent);
+            v.connection.sessions[4].waiting_for_permission = true;
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            inbox_row_ids(&view, cx),
+            ["human", "notify", "approval", "routine-a", "routine-b"]
+        );
+        assert!(window.find("inbox-needs-you").visible());
+        assert!(has_text(window, "Needs You"));
+        assert!(window.find("inbox-everything-else").visible());
+        assert!(
+            window.find("inbox-row-2").bounds().top()
+                < window.find("inbox-everything-else").bounds().top()
+        );
+        assert!(
+            window.find("inbox-everything-else").bounds().top()
+                < window.find("inbox-row-3").bounds().top()
+        );
+        window.press("alt-j", cx);
+        window.press("alt-j", cx);
+        window.press("alt-j", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).inbox_state.selected_row, 3);
+        window.press("alt-k", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).inbox_state.selected_row, 2);
+
+        // Live activity cannot reorder either frozen bucket.
+        view.update(cx, |v, cx| {
+            v.connection.sessions[2].updated_at_ms = now_unix_ms() + 60000;
+            v.connection.sessions[3].updated_at_ms = now_unix_ms() + 120000;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            inbox_row_ids(&view, cx),
+            ["human", "notify", "approval", "routine-a", "routine-b"]
+        );
+        window.press("r", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            inbox_row_ids(&view, cx),
+            ["notify", "human", "approval", "routine-b", "routine-a"]
+        );
+        assert_eq!(view.read(cx).inbox_state.selected_row, 2);
+
+        // Move from the urgent group to the ordinary group, then Done that exact chat.
+        window.press("alt-j", cx);
+        window.press("e", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            inbox_row_ids(&view, cx),
+            ["notify", "human", "approval", "routine-a"]
+        );
+        window.press("alt-e", cx);
+        window.render_frame(cx);
+        assert_eq!(inbox_row_ids(&view, cx), ["notify", "human", "approval"]);
+        assert!(window.try_find("inbox-everything-else").is_none());
+        window.press("g", cx);
+        window.press("g", cx);
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).main_surface, MainSurface::Chat);
+        assert_eq!(
+            view.read(cx)
+                .selection
+                .selected_session
+                .as_ref()
+                .unwrap()
+                .id,
+            "notify"
+        );
+        assert_eq!(view.read(cx).inbox_state.step_order.len(), 3);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn needs_you_has_no_chrome_when_empty_in_night_and_day(cx: &mut TestAppContext) {
+    let (handle, view) = super::layout::render_inbox_rows(cx, &[("routine", "Routine", 0)], |_| {});
+    cx.update_window(handle, |_, window, cx| {
+        for preference in [
+            multibot_core::ThemePreference::Night,
+            multibot_core::ThemePreference::Day,
+        ] {
+            crate::theme::apply_theme_preference(preference, gpui_kit::WindowAppearance::Dark, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inbox-needs-you").is_none());
+            assert!(window.try_find("inbox-everything-else").is_none());
+            view.update(cx, |v, cx| {
+                v.connection.sessions[0].waiting_for_permission = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.find("inbox-needs-you").visible());
+            assert!(window.try_find("inbox-everything-else").is_none());
+            view.update(cx, |v, cx| {
+                v.connection.sessions[0].waiting_for_permission = false;
+                cx.notify();
+            });
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn renders_minimal_inbox_without_header_or_filter_chips_and_opens_clicked_row(
     cx: &mut TestAppContext,
 ) {

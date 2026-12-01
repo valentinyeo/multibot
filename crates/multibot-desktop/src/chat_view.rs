@@ -123,6 +123,15 @@ impl MultibotView {
     }
 
     pub(crate) fn follow_chat_from_composer(&mut self, cx: &mut Context<Self>) {
+        if self.chat_state.scroll.follow_bottom
+            && !self.chat_state.scroll.scrolled_up
+            && self.chat_state.scroll.unread_divider_msg_idx.is_none()
+            && self.chat_state.scroll.unread_visit == multibot_core::chat_scroll::UnreadVisit::Read
+            && self.chat_state.scroll.new_messages_while_scrolled_up == 0
+            && self.chat_state.prepend_scroll_anchor.is_none()
+        {
+            return;
+        }
         self.chat_state.scroll.sent_message();
         self.chat_state.prepend_scroll_anchor = None;
         self.chat_state.scroll_handle.scroll_to_bottom();

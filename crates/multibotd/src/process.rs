@@ -945,6 +945,12 @@ impl ProcessManager {
         loop {
             let next = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if ArchiveStore::load(&self.home).is_archived(session_id) {
+                    guard.queues.remove(session_id);
+                    guard.dispatching.remove(session_id);
+                    self.persist_queue(&guard, session_id);
+                    return;
+                }
                 // A drain already dispatching this chat keeps draining once it finishes.
                 if guard.dispatching.contains_key(session_id)
                     || guard.active.get(session_id).is_some_and(ActiveSlot::busy)

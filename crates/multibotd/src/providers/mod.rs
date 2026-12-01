@@ -10,8 +10,8 @@ pub mod tmux;
 use crate::server_workspaces::ServerWorkspaceIndex;
 use anyhow::Result;
 use multibot_proto::{
-    AgentKind, ChatMessage, DiffBlock, EffortLevel, MessageBlock, MessageRole, PromptOption,
-    PromptQuestion, SessionSummary, TodoItem, TodoStatus, TurnOrigin,
+    AgentKind, ChatMessage, DiffBlock, EffortLevel, EscalationSignal, MessageBlock, MessageRole,
+    PromptOption, PromptQuestion, SessionSummary, TodoItem, TodoStatus, TurnOrigin,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,9 @@ pub struct ParsedSlice {
     pub last_assistant_id: Option<String>,
     pub last_assistant_preview: Option<String>,
     pub last_assistant_ms: Option<i64>,
+    pub escalation: Option<EscalationSignal>,
+    /// Message position of the last native wake that is not a visible user turn.
+    pub last_background_trigger: Option<usize>,
 }
 
 /// Result returned by `read_history_page` for `ClientRequest::ReadHistory` & `WatchSession`.
