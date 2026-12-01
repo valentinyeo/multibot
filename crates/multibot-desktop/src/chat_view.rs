@@ -11,6 +11,8 @@ mod blocks;
 mod composer;
 #[path = "chat_image_viewer.rs"]
 mod image_viewer;
+#[path = "chat_incoming.rs"]
+mod incoming;
 #[path = "chat_interaction.rs"]
 mod interaction;
 #[path = "chat_markdown.rs"]
@@ -30,6 +32,7 @@ mod text;
 #[path = "chat_view_state.rs"]
 mod view_state;
 pub(crate) use attachments::*;
+use incoming::classify_incoming;
 pub(crate) use markdown::*;
 pub(crate) use reactions::*;
 pub(crate) use screencast2::*;
@@ -407,11 +410,16 @@ impl MultibotView {
                 let msg_id_up = msg.id.clone();
                 let msg_visible_text = message_visible_text(msg);
                 let msg_text_up = msg_visible_text.clone();
+                let incoming = is_user
+                    .then(|| classify_incoming(&msg_visible_text))
+                    .flatten();
+                let user_bubble = is_user && incoming.is_none();
 
                 let mut body_col = v_flex().w_full().min_w_0().gap_2();
 
                 // Compact 1-line clickable quote header when message quotes an earlier turn.
-                let parsed_quote = parse_quoted_message(&msg_visible_text);
+                let parsed_quote = parse_quoted_message(&msg_visible_text)
+                    .filter(|_| incoming.is_none());
                 if let Some(ref pq) = parsed_quote {
                     let quoted_id_target = msg.quoted_message_id.clone();
                     let quoted_source_target = pq.source.clone();
@@ -462,7 +470,7 @@ impl MultibotView {
                     );
                 }
 
-                if !msg.blocks.is_empty() {
+                if incoming.is_none() && !msg.blocks.is_empty() {
                     let mut saw_primary_active_prompt = false;
                     let mut stripped_quote_prefix = false;
                     let tool_count = msg
@@ -618,7 +626,7 @@ impl MultibotView {
                             }
                         }
                     }
-                } else {
+                } else if incoming.is_none() {
                     let display_text = parsed_quote
                         .as_ref()
                         .map(|pq| pq.body.clone())
@@ -686,7 +694,15 @@ impl MultibotView {
                     theme::border_subtle()
                 };
 
-                let bubble = if is_user {
+                let bubble = if let Some(incoming) = incoming {
+                    self.render_incoming_message(
+                        msg,
+                        orig_idx,
+                        incoming,
+                        is_find_hit || is_focused,
+                        cx,
+                    )
+                } else if is_user {
                     v_flex()
                         .id(SharedString::from(format!("msg-bubble-{orig_idx}")))
                         .role(Role::Button)
@@ -873,8 +889,8 @@ impl MultibotView {
                     h_flex()
                         .w_full()
                         .min_w_0()
-                        .max_w(px(if is_user { 560.0 } else { 680.0 }))
-                        .when(is_user, |el| el.self_end().justify_end())
+                        .max_w(px(if user_bubble { 560.0 } else { 680.0 }))
+                        .when(user_bubble, |el| el.self_end().justify_end())
                         .child(bubble),
                 );
 
@@ -883,7 +899,7 @@ impl MultibotView {
                     let mut badges = h_flex()
                         .id(SharedString::from(format!("msg-reactions-{orig_idx}")))
                         .gap_1()
-                        .when(is_user, |el| el.justify_end());
+                        .when(user_bubble, |el| el.justify_end());
                     for &(emoji, count) in &vis.reactions {
                         let label = if count > 1 {
                             format!("{} {count}", emoji.glyph())
