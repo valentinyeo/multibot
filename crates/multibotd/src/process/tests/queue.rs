@@ -57,14 +57,20 @@ async fn replayed_queued_prompts_carry_clean_single_line_previews() {
         ));
     }
     assert_eq!(previews.len(), 3);
-    assert_eq!(previews[0], ("q-plain".into(), "Fix the queued tray".into()));
+    assert_eq!(
+        previews[0],
+        ("q-plain".into(), "Fix the queued tray".into())
+    );
     let (id, long_preview) = &previews[1];
     assert_eq!(id, "q-long");
     assert!(long_preview.starts_with("Please review the tray the tray"));
     assert!(long_preview.ends_with('…'));
     assert!(long_preview.chars().count() <= multibot_proto::QUEUED_PREVIEW_MAX_CHARS);
     assert!(!long_preview.contains('\n'));
-    assert_eq!(previews[2], ("q-cross".into(), "From Postbox: ping back".into()));
+    assert_eq!(
+        previews[2],
+        ("q-cross".into(), "From Postbox: ping back".into())
+    );
     for (_, preview) in &previews {
         assert_ne!(preview, "Waiting for the agent to finish");
     }
@@ -1014,7 +1020,10 @@ async fn opted_in_clients_get_authoritative_queue_snapshots() {
     };
 
     mgr.replay_queued_prompts("sess-snap");
-    assert!(snapshots(&mut rx).is_empty(), "no snapshots before a client opts in");
+    assert!(
+        snapshots(&mut rx).is_empty(),
+        "no snapshots before a client opts in"
+    );
 
     mgr.enable_queue_snapshots();
     mgr.replay_queued_prompts("sess-snap");
@@ -1055,4 +1064,63 @@ async fn opted_in_clients_get_authoritative_queue_snapshots() {
     assert_eq!(snapshots(&mut rx), vec![Vec::new()]);
 
     let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn force_send_dispatches_idle_queue_and_cancelled_starting_slot_immediately() {
+    for starting in [false, true] {
+        let home = temp_home("force-idle-or-starting");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.set_test_bin_override(Some("/bin/true".into()));
+        {
+            let mut state = mgr.state.lock().unwrap();
+            if starting {
+                state
+                    .active
+                    .insert("force".into(), ActiveSlot::Starting { token: 42 });
+            }
+            for id in ["older", "promoted"] {
+                state
+                    .queues
+                    .entry("force".into())
+                    .or_default()
+                    .push_back(QueuedPrompt {
+                        message_id: id.into(),
+                        agent: AgentKind::Claude,
+                        cwd: None,
+                        text: id.into(),
+                        options: None,
+                        room: None,
+                    });
+            }
+        }
+        let event = mgr
+            .force_send_queued_prompt("force".into(), "promoted".into())
+            .await;
+        assert!(matches!(event, ServerEvent::PromptStatus { status, .. }
+            if status == if starting { "queued" } else { "sent" }));
+        let first_sent = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                if let ServerEvent::PromptStatus {
+                    message_id, status, ..
+                } = event
+                    && status == "sent"
+                {
+                    return message_id;
+                }
+            }
+            panic!("no sent status");
+        })
+        .await
+        .unwrap();
+        assert_eq!(first_sent, "promoted");
+        assert!(
+            matches!(mgr.force_send_queued_prompt("force".into(), "missing".into()).await,
+            ServerEvent::PromptStatus { status, .. } if status == "not_found")
+        );
+        mgr.stop_session("force").await;
+        let _ = fs::remove_dir_all(home);
+    }
 }

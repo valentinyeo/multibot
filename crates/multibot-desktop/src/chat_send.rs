@@ -214,7 +214,9 @@ impl MultibotView {
         session_id: &str,
         items: Vec<multibot_proto::QueuedPromptSummary>,
     ) {
-        self.chat_state.queue_snapshot_hosts.insert(host.to_string());
+        self.chat_state
+            .queue_snapshot_hosts
+            .insert(host.to_string());
         let Some(key) = self.queued_prompt_session_key(session_id) else {
             return;
         };
@@ -338,7 +340,11 @@ impl MultibotView {
             } else {
                 HashSet::new()
             };
-            let queue = self.chat_state.queued_prompts.entry(key.clone()).or_default();
+            let queue = self
+                .chat_state
+                .queued_prompts
+                .entry(key.clone())
+                .or_default();
             if let Some((_, row)) = queue.iter_mut().find(|(id, _)| id == message_id) {
                 if let Some(preview) = preview {
                     *row = preview.to_string();
@@ -368,6 +374,35 @@ impl MultibotView {
             });
             queue.push((message_id.to_string(), preview));
         } else if matches!(status, "sent" | "cancelled" | "failed" | "not_found") {
+            if status == "cancelled" {
+                let preview = self
+                    .chat_state
+                    .queued_prompts
+                    .get(&key)
+                    .and_then(|rows| rows.iter().find(|(id, _)| id == message_id))
+                    .map(|(_, row)| multibot_proto::queued_prompt_preview(row));
+                let turn_id = self
+                    .chat_state
+                    .awaiting_reply_sessions
+                    .get(&key)
+                    .map(|turn| turn.message_id.clone());
+                let mut cancelled_turn = false;
+                if let Some(pending) = self.history.pending_sent_messages.get_mut(&key) {
+                    pending.retain(|p| {
+                        let cancelled = p.message.id == message_id
+                            || preview.as_ref().is_some_and(|preview| {
+                                preview != NEUTRAL_QUEUED_LABEL
+                                    && *preview
+                                        == multibot_proto::queued_prompt_preview(&p.message.text)
+                            });
+                        cancelled_turn |= cancelled && turn_id.as_ref() == Some(&p.message.id);
+                        !cancelled
+                    });
+                }
+                if cancelled_turn {
+                    self.finish_turn_without_reply(&key, "Cancelled prompt.");
+                }
+            }
             self.remove_queued_prompt_rows(&key, |id, _| id == message_id);
         }
         self.refresh_queued_message_visibility(&key);
@@ -392,7 +427,11 @@ impl MultibotView {
             .as_ref()
             .is_some_and(|s| s.id == session_id);
         let known: HashSet<&str> = if is_selected {
-            self.history.messages.iter().map(|m| m.id.as_str()).collect()
+            self.history
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect()
         } else {
             HashSet::new()
         };

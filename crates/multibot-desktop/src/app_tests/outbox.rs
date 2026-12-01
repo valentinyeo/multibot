@@ -1128,6 +1128,9 @@ fn server_queued_rows_show_real_prompt_previews_and_clear_cleanly(cx: &mut TestA
         assert!(view.read(cx).history.messages.is_empty(), "a request is not a sent bubble");
         window.render_frame(cx);
         assert!(window.try_find("queue-preview-row-1").is_some(), "keep queued until dispatch is confirmed");
+        window.press("ctrl-enter", cx);
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::ForceSendQueuedPrompt { message_id, .. })
+            if message_id == "q-1"));
         window.click("queue-preview-cancel-1", cx);
         assert!(matches!(
             rx.try_recv(),
@@ -1491,6 +1494,14 @@ fn server_queue_matches_pending_message_id_even_without_matching_preview(cx: &mu
                 v.chat_state.queued_prompts[&v.session_key_for(&session)].len(),
                 1
             );
+            v.handle_daemon_server_event(ServerEvent::PromptStatus {
+                session_id: session.id.clone(), message_id: "same-id".into(),
+                status: "cancelled".into(), detail: String::new(), preview: None,
+            }, cx);
+            assert!(v.history.messages.is_empty(), "cancelling must not restore a sent bubble");
+            let key = v.session_key_for(&session);
+            assert!(!v.history.pending_sent_messages.contains_key(&key));
+            assert!(!v.chat_state.awaiting_reply_sessions.contains_key(&key));
         });
     })
     .unwrap();
