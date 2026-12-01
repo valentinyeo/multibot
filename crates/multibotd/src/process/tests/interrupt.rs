@@ -35,7 +35,7 @@ async fn stuck_chat(signals: &str, expected_signal: i32) {
         }),
     );
     let (_, queued) = mgr
-        .send_prompt("stuck", AgentKind::Claude, None, "next", None)
+        .send_prompt("stuck", AgentKind::Claude, None, "next", None, None)
         .await
         .unwrap();
     assert!(queued.is_some());
@@ -282,6 +282,7 @@ async fn stop_stream_json_dispatch_closes_stdin_and_releases_the_hosted_slot() {
         AgentKind::Antigravity,
         home.to_str(),
         "hold",
+        None,
         None,
     )
     .await

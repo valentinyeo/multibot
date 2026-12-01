@@ -39,6 +39,7 @@ mod harness_rename;
 mod interrupt;
 mod permissions;
 mod queue_store;
+mod rooms;
 use permissions::PendingPermission;
 mod sessions;
 mod shell;
@@ -120,6 +121,8 @@ struct QueuedPrompt {
     cwd: Option<String>,
     text: String,
     options: Option<SessionOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    room: Option<crate::rooms::RoomTurn>,
 }
 
 #[derive(Default)]
@@ -130,6 +133,7 @@ struct ProcessState {
     /// The queued prompt a drain popped and is dispatching right now. It stays on disk, ahead
     /// of `queues`, until the dispatch is confirmed or reported failed.
     dispatching: HashMap<String, QueuedPrompt>,
+    room_turns: HashMap<String, rooms::RoomCapture>,
 }
 
 pub struct ProcessManager {
@@ -159,6 +163,7 @@ impl ProcessManager {
                 active: HashMap::new(),
                 queues,
                 dispatching: HashMap::new(),
+                room_turns: HashMap::new(),
             })),
             seq: AtomicU64::new(1),
             #[cfg(test)]
@@ -377,18 +382,20 @@ impl ProcessManager {
         self.seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub async fn send_prompt(
+    pub(crate) async fn send_prompt(
         self: &Arc<Self>,
         session_id: &str,
         agent: AgentKind,
         cwd: Option<&str>,
         text: &str,
         options: Option<SessionOptions>,
+        room: Option<crate::rooms::RoomTurn>,
     ) -> Result<(String, Option<String>)> {
         if text.trim().is_empty() {
             return Err(anyhow!("prompt text is empty"));
         }
-        let result = self.submit_prompt(session_id, agent, cwd, text, false, options.as_ref());
+        let result =
+            self.submit_prompt_scoped(session_id, agent, cwd, text, false, options.as_ref(), room);
         if result.as_ref().is_ok_and(|(_, queued)| queued.is_none()) {
             self.notify_session_working(session_id, true);
         }
@@ -456,6 +463,19 @@ impl ProcessManager {
         is_new: bool,
         options: Option<&SessionOptions>,
     ) -> Result<(String, Option<String>)> {
+        self.submit_prompt_scoped(session_id, agent, cwd, text, is_new, options, None)
+    }
+
+    fn submit_prompt_scoped(
+        self: &Arc<Self>,
+        session_id: &str,
+        agent: AgentKind,
+        cwd: Option<&str>,
+        text: &str,
+        is_new: bool,
+        options: Option<&SessionOptions>,
+        room: Option<crate::rooms::RoomTurn>,
+    ) -> Result<(String, Option<String>)> {
         if ArchiveStore::load(&self.home).is_archived(session_id) {
             return Err(anyhow!("Session is archived; unarchive it before sending"));
         }
@@ -478,7 +498,10 @@ impl ProcessManager {
                 self.prepare_dispatch(&mut state, session_id, agent, options)
             };
             match prepared {
-                Some(prepared) => prepared,
+                Some(prepared) => {
+                    self.reserve_room_turn(&mut state, session_id, agent, cwd, room);
+                    prepared
+                }
                 None => {
                     let queue = state.queues.entry(session_id.into()).or_default();
                     if queue.len() >= MAX_QUEUED_PROMPTS_PER_SESSION {
@@ -493,6 +516,7 @@ impl ProcessManager {
                         cwd: cwd.map(String::from),
                         text: text.into(),
                         options: options.cloned(),
+                        room,
                     };
                     if interrupted {
                         queue.push_front(prompt);
@@ -528,6 +552,48 @@ impl ProcessManager {
         prepared: PreparedDispatch,
         drain_on_error: bool,
     ) -> Result<String> {
+        let room_turn = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .room_turns
+            .get(session_id)
+            .map(|capture| capture.turn.clone());
+        let refreshed = room_turn
+            .as_ref()
+            .map(|turn| crate::rooms::RoomStore::new(&self.home).prompt(turn))
+            .transpose();
+        let refreshed = match refreshed {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.room_turns.remove(session_id);
+                match &prepared {
+                    PreparedDispatch::Launch { token, .. } if matches!(state.active.get(session_id), Some(ActiveSlot::Starting { token: current }) if current == token) =>
+                    {
+                        state.active.remove(session_id);
+                    }
+                    PreparedDispatch::Live { pid, .. } => {
+                        if let Some(p) = state
+                            .active
+                            .get_mut(session_id)
+                            .and_then(ActiveSlot::running_mut)
+                            && p.pid == *pid
+                        {
+                            p.busy = false;
+                            p.awaiting_result = false;
+                        }
+                    }
+                    _ => {}
+                }
+                drop(state);
+                if drain_on_error {
+                    self.drain_next_queued(session_id);
+                }
+                return Err(error);
+            }
+        };
+        let text = refreshed.as_deref().unwrap_or(text);
         let (token, previous) = match prepared {
             PreparedDispatch::Launch { token, previous } => (token, previous),
             PreparedDispatch::Live {
@@ -600,6 +666,7 @@ impl ProcessManager {
                 if matches!(state.active.get(session_id), Some(ActiveSlot::Starting { token: current }) if *current == token)
                 {
                     state.active.remove(session_id);
+                    state.room_turns.remove(session_id);
                     true
                 } else {
                     false
@@ -734,6 +801,9 @@ impl ProcessManager {
                 },
                 async {
                     match stdout {
+                        Some(stdout) if mgr.has_room_turn(&session_id) => {
+                            mgr.read_room_output(&session_id, pid, stdout).await
+                        }
                         Some(stdout) => stream::read_error_output(stdout).await,
                         None => None,
                     }
@@ -758,6 +828,18 @@ impl ProcessManager {
         status: std::io::Result<std::process::ExitStatus>,
         stderr: Option<String>,
     ) {
+        let requires_turn_end = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .room_turns
+            .get(session_id)
+            .is_some_and(|capture| capture.turn.member.agent == AgentKind::Antigravity);
+        self.finish_room_turn(
+            session_id,
+            pid,
+            status.as_ref().is_ok_and(|s| s.success()) && !requires_turn_end,
+        );
         if status.as_ref().is_ok_and(|s| s.success()) {
             return;
         }
@@ -797,6 +879,7 @@ impl ProcessManager {
                 .is_some_and(|p| p.pid == exited_pid)
             {
                 guard.active.remove(session_id);
+                guard.room_turns.remove(session_id);
                 self.clear_permissions(&mut guard, session_id);
                 true
             } else {
@@ -831,6 +914,13 @@ impl ProcessManager {
                     let prepared = self
                         .prepare_dispatch(&mut guard, session_id, qp.agent, qp.options.as_ref())
                         .expect("idle slot is dispatchable");
+                    self.reserve_room_turn(
+                        &mut guard,
+                        session_id,
+                        qp.agent,
+                        qp.cwd.as_deref(),
+                        qp.room.clone(),
+                    );
                     (qp, prepared)
                 })
             };

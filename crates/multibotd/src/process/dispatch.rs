@@ -177,6 +177,12 @@ impl ProcessManager {
                             ),
                             stream::read_codex_stderr(stderr),
                         );
+                        if let Some(text) = &summary.final_reply {
+                            mgr.room_text(&sid, pid, text);
+                        }
+                        if summary.last_error.is_some() {
+                            mgr.finish_room_turn(&sid, pid, false);
+                        }
                         let status = child.wait().await;
                         let interrupted = mgr
                             .state
@@ -310,7 +316,7 @@ impl ProcessManager {
                         child,
                     )?;
                     tokio::spawn(async move {
-                        let (_, stderr) = tokio::join!(
+                        let (summary, stderr) = tokio::join!(
                             read_harness_output(
                                 stdout,
                                 &mgr.home,
@@ -321,6 +327,12 @@ impl ProcessManager {
                             ),
                             stream::read_codex_stderr(stderr),
                         );
+                        if let Some(text) = &summary.final_reply {
+                            mgr.room_text(&sid, pid, text);
+                        }
+                        if summary.last_error.is_some() {
+                            mgr.finish_room_turn(&sid, pid, false);
+                        }
                         let status = child.wait().await;
                         mgr.report_child_failure(&sid, pid, status, stderr);
                         mgr.on_process_exit(&sid, pid);
@@ -499,6 +511,14 @@ impl ProcessManager {
                         }
                         let outputs = acc.feed_value(&val, Some(now_ms()), None);
                         for out in outputs {
+                            mgr_stdout.room_agy_output(&sid_stdout, pid, &out);
+                            if let AgyStreamOutput::TurnEnded { status, .. } = &out {
+                                mgr_stdout.finish_room_turn(
+                                    &sid_stdout,
+                                    pid,
+                                    status == "completed",
+                                );
+                            }
                             let signal = apply_agy_stream_output(
                                 &mgr_stdout.home,
                                 &sid_stdout,

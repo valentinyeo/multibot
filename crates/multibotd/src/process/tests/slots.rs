@@ -41,7 +41,7 @@ async fn concurrent_send_and_steer_reserve_one_launch_and_drain_sequentially() {
             } else {
                 assert!(
                     first_mgr
-                        .send_prompt("race", AgentKind::Claude, None, "first", None)
+                        .send_prompt("race", AgentKind::Claude, None, "first", None, None)
                         .await
                         .unwrap()
                         .1
@@ -63,7 +63,7 @@ async fn concurrent_send_and_steer_reserve_one_launch_and_drain_sequentially() {
             );
         } else {
             assert!(
-                mgr.send_prompt("race", AgentKind::Claude, None, "second", None)
+                mgr.send_prompt("race", AgentKind::Claude, None, "second", None, None)
                     .await
                     .unwrap()
                     .1
@@ -116,7 +116,7 @@ async fn failed_interrupt_drains_queued_prompts_for_zero_and_dead_pids() {
             }),
         );
         let (_, queued) = mgr
-            .send_prompt("dead", AgentKind::Claude, None, "queued", None)
+            .send_prompt("dead", AgentKind::Claude, None, "queued", None, None)
             .await
             .unwrap();
         assert!(queued.is_some());
@@ -149,7 +149,7 @@ async fn stopping_or_interrupting_starting_slot_kills_and_reaps_late_child() {
         let first_mgr = mgr.clone();
         let first = tokio::spawn(async move {
             first_mgr
-                .send_prompt("cancel", AgentKind::Claude, None, "first", None)
+                .send_prompt("cancel", AgentKind::Claude, None, "first", None, None)
                 .await
         });
         entered.wait();
@@ -185,12 +185,13 @@ async fn failed_launch_releases_reservation_and_drains_next_prompt() {
                 Some("/nonexistent-multibot-w41"),
                 "first",
                 None,
+                None,
             )
             .await
     });
     entered.wait();
     let (_, queued) = mgr
-        .send_prompt("failure", AgentKind::Claude, None, "second", None)
+        .send_prompt("failure", AgentKind::Claude, None, "second", None, None)
         .await
         .unwrap();
     assert!(queued.is_some());

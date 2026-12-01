@@ -80,7 +80,14 @@ impl MultibotView {
             ServerEvent::PermissionRequest { .. } | ServerEvent::PermissionResolved { .. } => {
                 changed = true;
             }
-            ServerEvent::CrashRecorded { .. } | ServerEvent::RepoFavicon { .. } => {}
+            ServerEvent::CrashRecorded { .. }
+            | ServerEvent::RepoFavicon { .. }
+            | ServerEvent::Rooms { .. }
+            | ServerEvent::RoomCreated { .. }
+            | ServerEvent::RoomUpdated { .. }
+            | ServerEvent::RoomDeleted { .. }
+            | ServerEvent::RoomHistory { .. }
+            | ServerEvent::RoomMessageAppend { .. } => {}
             ServerEvent::BrowserCommand {
                 request_id,
                 session_id,

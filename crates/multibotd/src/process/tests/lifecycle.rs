@@ -435,6 +435,7 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
             .entry("force-resume".into())
             .or_default()
             .push_back(QueuedPrompt {
+                room: None,
                 message_id: "older".into(),
                 agent,
                 cwd: None,
@@ -450,6 +451,7 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
                 agent,
                 home.to_str(),
                 "force this first",
+                None,
                 None,
             )
             .await

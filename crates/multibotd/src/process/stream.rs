@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct HarnessOutputSummary {
     pub wrote_reply: bool,
     pub last_error: Option<String>,
+    pub final_reply: Option<String>,
 }
 
 pub(super) async fn read_harness_output(
@@ -45,6 +46,9 @@ pub(super) async fn read_harness_output(
             let raw = String::from_utf8_lossy(&line);
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&strip_base64_cow(&raw)) {
                 let kind = value.get("type").and_then(serde_json::Value::as_str);
+                if let Some(text) = rooms::final_text(&value) {
+                    summary.final_reply = Some(text.chars().take(64 * 1024 + 1).collect());
+                }
                 if !turn_failed && let Some(error) = output_error(&value) {
                     summary.last_error = Some(error);
                 }
