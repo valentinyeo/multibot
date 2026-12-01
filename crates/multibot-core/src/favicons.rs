@@ -114,6 +114,49 @@ pub fn import_repo_favicon_to_dir(
     Ok(filename)
 }
 
+/// Validate a content-addressed sync blob without changing its bytes.
+pub fn validate_synced_favicon(hash: &str, png: &[u8]) -> Result<()> {
+    ensure!(
+        repo_favicon_filename(hash).is_some(),
+        "invalid favicon hash"
+    );
+    ensure!(png.len() <= 64 * 1024, "favicon exceeds 64 KiB");
+    ensure!(favicon_sha256_hex(png) == hash, "favicon hash mismatch");
+    ensure!(
+        image::guess_format(png).ok() == Some(image::ImageFormat::Png),
+        "sync favicon must be PNG"
+    );
+    ensure!(
+        normalized_favicon_png(png)? == png,
+        "sync favicon must be a square PNG at most 128px"
+    );
+    Ok(())
+}
+
+/// Cache only a verified PNG, using a safe manifest name and an atomic write.
+pub fn import_synced_favicon_to_dir(
+    filename: &str,
+    hash: &str,
+    png: &[u8],
+    dir: &Path,
+) -> Result<()> {
+    ensure!(valid_favicon_basename(filename), "invalid favicon filename");
+    validate_synced_favicon(hash, png)?;
+    let target = dir.join(filename);
+    if let Ok(metadata) = std::fs::symlink_metadata(&target) {
+        ensure!(
+            metadata.file_type().is_file(),
+            "favicon cache entry is not a regular file"
+        );
+        if read_source_bytes(&target).is_ok_and(|bytes| bytes == png) {
+            return Ok(());
+        }
+        // A corrupt cache entry must not prevent a verified download from repairing it.
+        std::fs::remove_file(&target)?;
+    }
+    store_favicon_png(png, dir, filename)
+}
+
 fn store_favicon_png(png: &[u8], dir: &Path, filename: &str) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let target = dir.join(filename);

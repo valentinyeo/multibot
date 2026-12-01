@@ -1,6 +1,14 @@
 use crate::{app::MultibotView, state::SharedAppStore};
 use gpui_kit::{App, Context};
-use multibot_core::account::{AccountClient, AccountSession, DEFAULT_ACCOUNT_ORIGIN};
+use multibot_core::account::{
+    AccountClient, AccountSession, DEFAULT_ACCOUNT_ORIGIN, load_sidebar_baseline,
+};
+use multibot_core::sync_store::{
+    SyncedSidebarState, apply_sidebar_state, export_sidebar_metadata, merge_sidebar_state,
+};
+use multibot_core::workspaces::{atomic_write_json, now_unix_ms};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::{mpsc, watch};
 
 pub(crate) struct AccountUi {
     pub email: Option<String>,
@@ -8,6 +16,11 @@ pub(crate) struct AccountUi {
     pub busy: bool,
     pub startup_started: bool,
     pub deepgram_key: Option<String>,
+    pub sidebar_status: String,
+    sync_state: Option<SyncedSidebarState>,
+    sync_tx: Option<watch::Sender<SyncedSidebarState>>,
+    sync_epoch: u64,
+    client_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for AccountUi {
@@ -25,10 +38,15 @@ impl Default for AccountUi {
     fn default() -> Self {
         Self {
             email: None,
-            status: "Signed out. Sign in to sync your Deepgram key.".into(),
+            status: "Signed out. Sign in to sync your sidebar, servers and Deepgram key.".into(),
             busy: false,
             startup_started: false,
             deepgram_key: None,
+            sidebar_status: String::new(),
+            sync_state: None,
+            sync_tx: None,
+            sync_epoch: 0,
+            client_lock: Arc::new(std::sync::Mutex::new(())),
         }
     }
 }
@@ -57,6 +75,16 @@ impl MultibotView {
             cx.notify();
             return;
         }
+        if matches!(job, AccountJob::SignOut) {
+            store.account.sync_tx = None;
+            store.account.sync_epoch = store.account.sync_epoch.wrapping_add(1);
+            store.account.sidebar_status.clear();
+        }
+        if matches!(job, AccountJob::Sync)
+            && let (Some(tx), Some(state)) = (&store.account.sync_tx, &store.account.sync_state)
+        {
+            let _ = tx.send(state.clone());
+        }
         store.account.busy = true;
         store.account.status = match job {
             AccountJob::SignIn => "Complete sign-in in your browser (up to three minutes)…",
@@ -66,11 +94,16 @@ impl MultibotView {
         }
         .into();
         store.bump_revision();
+        let client_lock = store.account.client_lock.clone();
         let voice = self.settings.voice.clone();
         let worker = self.runtime.spawn_blocking(move || {
+            let _guard = client_lock
+                .lock()
+                .map_err(|_| (None, "Account task stopped. Try again.".into()))?;
             let (voice, _) = voice.resolved(None);
             run_job(job, &voice.api_key)
         });
+        let runtime = self.runtime.clone();
         cx.spawn(async move |_, cx| {
             let result = worker.await;
             let _ = cx.update(|cx: &mut App| {
@@ -91,6 +124,9 @@ impl MultibotView {
                     Err(_) => store.account.status = "Account task stopped. Try again.".into(),
                 }
                 store.bump_revision();
+                if !matches!(job, AccountJob::SignOut) && store.account.email.is_some() {
+                    start_sidebar_sync(cx, runtime);
+                }
             });
         })
         .detach();
@@ -104,10 +140,209 @@ impl MultibotView {
         }
         store.account.startup_started = true;
         if AccountSession::path().exists() {
+            start_sidebar_sync(cx, self.runtime.clone());
             self.start_account_job(AccountJob::Sync, cx);
         }
     }
 }
+
+fn baseline_path() -> PathBuf {
+    multibot_core::MultibotSettings::data_dir().join("sidebar-sync.json")
+}
+
+impl SharedAppStore {
+    /// Clock metadata edits at the shared-store boundary, without reading icon files or
+    /// putting local SSH authentication/history on the background worker's channel.
+    pub(crate) fn queue_sidebar_sync(&mut self) {
+        let Some(previous) = &self.account.sync_state else {
+            return;
+        };
+        if self.account.sync_tx.is_none() {
+            return;
+        }
+        let next = export_sidebar_metadata(
+            &self.workspace_store,
+            &self.settings.ssh_hosts,
+            previous,
+            now_unix_ms(),
+        );
+        if &next != previous {
+            self.account.sync_state = Some(next.clone());
+            if let Some(tx) = &self.account.sync_tx {
+                let _ = tx.send(next);
+            }
+        }
+    }
+}
+
+/// Rebase the remote response onto edits made while the request was in flight.
+fn apply_sync_result(
+    store: &mut SharedAppStore,
+    remote: &SyncedSidebarState,
+) -> anyhow::Result<bool> {
+    store.queue_sidebar_sync();
+    let local = store
+        .account
+        .sync_state
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Sidebar sync stopped."))?;
+    let merged = merge_sidebar_state(local, remote);
+    let mut workspaces = store.workspace_store.clone();
+    let mut settings = store.settings.clone();
+    apply_sidebar_state(&merged, &mut workspaces, &mut settings.ssh_hosts)?;
+    let changed =
+        &merged != local || workspaces != store.workspace_store || settings != store.settings;
+    if store.persist_to_disk && changed {
+        workspaces.save()?;
+        settings.save()?;
+        atomic_write_json(&baseline_path(), &merged)?;
+    }
+    store.workspace_store = workspaces;
+    store.settings = settings;
+    store.account.sync_state = Some(merged.clone());
+    // Only a real metadata change schedules another debounced PUT, not an acknowledgement.
+    if let Some(tx) = &store.account.sync_tx {
+        tx.send_if_modified(|current| {
+            if *current == merged {
+                false
+            } else {
+                *current = merged;
+                true
+            }
+        });
+    }
+    Ok(changed)
+}
+
+fn sync_round(
+    client: &mut AccountClient,
+    mut local: SyncedSidebarState,
+    icons: &std::path::Path,
+    journal: &std::path::Path,
+) -> anyhow::Result<SyncedSidebarState> {
+    let hashes = multibot_core::favicons::list_favicon_hashes(icons);
+    // Only explicit sidebar icons belong in account sync, not daemon repo caches.
+    for name in local
+        .workspaces
+        .values()
+        .filter_map(|e| e.value.as_ref().and_then(|w| w.favicon.as_ref()))
+        .chain(
+            local
+                .session_meta
+                .values()
+                .filter_map(|e| e.value.as_ref().and_then(|m| m.favicon.as_ref())),
+        )
+    {
+        if let Some(hash) = hashes.get(name) {
+            local.favicon_hashes.insert(name.clone(), hash.clone());
+        }
+    }
+    // Persist local clocks and tombstones BEFORE attempting any network request.
+    atomic_write_json(journal, &local)?;
+    client.sync_sidebar(&local, icons)
+}
+
+fn start_sidebar_sync(cx: &mut App, runtime: Arc<tokio::runtime::Runtime>) {
+    let store = cx.global_mut::<SharedAppStore>();
+    if !store.persist_to_disk || store.account.sync_tx.is_some() {
+        return;
+    }
+    let baseline = match load_sidebar_baseline(&baseline_path()) {
+        Ok(baseline) => baseline,
+        Err(_) => {
+            store.account.sidebar_status =
+                "Sidebar sync paused: could not read its local journal. Local data is unchanged."
+                    .into();
+            return;
+        }
+    };
+    let initial = export_sidebar_metadata(
+        &store.workspace_store,
+        &store.settings.ssh_hosts,
+        &baseline,
+        now_unix_ms(),
+    );
+    let (tx, mut rx) = watch::channel(initial.clone());
+    store.account.sync_state = Some(initial);
+    store.account.sync_tx = Some(tx);
+    store.account.sync_epoch = store.account.sync_epoch.wrapping_add(1);
+    let epoch = store.account.sync_epoch;
+    let client_lock = store.account.client_lock.clone();
+    store.account.sidebar_status = "Syncing sidebar and servers…".into();
+    let (results_tx, mut results_rx) = mpsc::unbounded_channel();
+    runtime.spawn(async move {
+        let mut delay = Duration::from_millis(750);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {},
+                changed = rx.changed() => {
+                    if changed.is_err() { break; }
+                    delay = Duration::from_millis(750);
+                    continue;
+                }
+            }
+            let local = rx.borrow_and_update().clone();
+            let client_lock = client_lock.clone();
+            let cancel = rx.clone();
+            let result =
+                tokio::task::spawn_blocking(move || -> anyhow::Result<SyncedSidebarState> {
+                    let _guard = client_lock
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Account task stopped."))?;
+                    anyhow::ensure!(cancel.has_changed().is_ok(), "Sidebar sync stopped.");
+                    sync_round(
+                        &mut AccountClient::load()?,
+                        local,
+                        &multibot_core::MultibotSettings::favicons_dir(),
+                        &baseline_path(),
+                    )
+                })
+                .await;
+            let result = match result {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(_) => Err("Sidebar sync task stopped.".into()),
+            };
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if results_tx.send((result, ack_tx)).is_err() {
+                break;
+            }
+            if ack_rx.await.is_err() {
+                break;
+            }
+            delay = Duration::from_secs(60);
+        }
+    });
+    cx.spawn(async move |cx| {
+        while let Some((result, ack)) = results_rx.recv().await {
+            cx.update(|cx| {
+                let store = cx.global_mut::<SharedAppStore>();
+                if store.account.sync_epoch != epoch {
+                    return;
+                }
+                let result = result.and_then(|remote| {
+                    apply_sync_result(store, &remote).map_err(|error| error.to_string())
+                });
+                let changed = matches!(result, Ok(true));
+                let status = match result {
+                    Ok(_) => "Sidebar and servers synced.".to_string(),
+                    Err(error) => {
+                        format!("Sidebar sync will retry. Local data is available. {error}")
+                    }
+                };
+                if changed || store.account.sidebar_status != status {
+                    store.account.sidebar_status = status;
+                    store.bump_revision();
+                }
+            });
+            let _ = ack.send(());
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+#[path = "account_tests.rs"]
+mod tests;
 
 type JobResult = Result<(Option<String>, Option<String>, String), (Option<String>, String)>;
 

@@ -177,6 +177,21 @@ pub fn export_sidebar_state(
     previous: &SyncedSidebarState,
     now_ms: i64,
 ) -> SyncedSidebarState {
+    let mut state = export_sidebar_metadata(store, hosts, previous, now_ms);
+    state
+        .favicon_hashes
+        .extend(list_favicon_hashes(favicons_dir));
+    state
+}
+
+/// Export only sidebar metadata, without disk I/O. Retains the known icon manifest.
+/// Used by the desktop to clock edits immediately, even during an in-flight request.
+pub fn export_sidebar_metadata(
+    store: &WorkspaceStore,
+    hosts: &[SshHostConfig],
+    previous: &SyncedSidebarState,
+    now_ms: i64,
+) -> SyncedSidebarState {
     let hosts = hosts
         .iter()
         .map(|host| {
@@ -247,7 +262,7 @@ pub fn export_sidebar_state(
             now_ms,
         ),
         inbox_splits: inbox.get("inbox_splits").cloned(),
-        favicon_hashes: list_favicon_hashes(favicons_dir),
+        favicon_hashes: previous.favicon_hashes.clone(),
     }
 }
 

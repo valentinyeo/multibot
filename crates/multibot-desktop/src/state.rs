@@ -571,6 +571,7 @@ impl SharedAppStore {
     }
 
     pub(crate) fn bump_revision(&mut self) -> u64 {
+        self.queue_sidebar_sync();
         self.revision = self.revision.wrapping_add(1);
         self.revision
     }
