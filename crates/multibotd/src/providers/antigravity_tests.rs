@@ -377,11 +377,7 @@ fn native_system_activity_stays_hidden_without_changing_preview_or_activity() {
         );
         assert_eq!(
             parsed.last_assistant_preview.as_deref(),
-            Some(if working {
-                "Working answer"
-            } else {
-                "Clean answer"
-            })
+            if working { None } else { Some("Clean answer") }
         );
         assert!(parsed.title_hint.is_none());
         for message in &parsed.messages[1..] {

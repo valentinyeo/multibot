@@ -143,6 +143,12 @@ pub fn discover_all_sessions_with_ctx(
             workspace: meta.workspace.clone(),
             updated_at_ms: meta.updated_at_ms,
             working: ctx.active_session_ids.contains(sid),
+            last_assistant_preview: Some("New chat".into()),
+            last_turn_origin: if agent == AgentKind::Shell {
+                TurnOrigin::System
+            } else {
+                TurnOrigin::Human
+            },
             archived: ctx.is_archived(sid, path),
             archive_kill_process: ctx
                 .archive

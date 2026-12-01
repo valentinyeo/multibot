@@ -650,6 +650,11 @@ impl AntigravityProvider {
                     blocks.extend(extract_image_blocks(&text));
                 }
                 if !blocks.is_empty() {
+                    if !is_user && (!completed || has_tools) {
+                        parsed
+                            .non_final_assistant_ids
+                            .insert(format!("agy-native-{}", line.start_offset));
+                    }
                     parsed.messages.push(ChatMessage {
                         id: format!("agy-native-{}", line.start_offset),
                         role: if is_user {
@@ -713,6 +718,8 @@ impl AntigravityProvider {
 
         // Flush any unfinished streamed agent_response text at EOF
         for msg in stream_acc.flush_pending_text() {
+            parsed.tail_activity = TailActivity::Working;
+            parsed.non_final_assistant_ids.insert(msg.id.clone());
             parsed.messages.push(msg);
         }
 

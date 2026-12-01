@@ -1,6 +1,6 @@
 use super::{AgentProvider, ArchiveStore, HeaderMeta, LineSlice, MetadataStore, ParsedSlice};
 use crate::server_workspaces::ServerWorkspaceIndex;
-use multibot_proto::{AgentKind, ServerEvent, SessionSummary};
+use multibot_proto::{AgentKind, ServerEvent, SessionSummary, TurnOrigin};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -37,6 +37,7 @@ pub fn parse_tmux_sessions_output(stdout: &str) -> Vec<SessionSummary> {
             Some(SessionSummary {
                 id: name.into(),
                 agent: AgentKind::Shell,
+                last_turn_origin: TurnOrigin::System,
                 title: title.into(),
                 cwd: (!cwd.is_empty()).then(|| cwd.into()),
                 cwd_exists: (!cwd.is_empty()).then(|| Path::new(cwd).is_dir()),
@@ -77,6 +78,8 @@ pub fn apply_metadata(
     index: &ServerWorkspaceIndex,
     archive: &ArchiveStore,
 ) {
+    shell.last_turn_origin = TurnOrigin::System;
+    shell.needs_attention = false;
     shell.title = metadata
         .get(&shell.id)
         .and_then(|m| m.title.clone())

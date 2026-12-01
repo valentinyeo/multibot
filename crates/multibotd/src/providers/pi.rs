@@ -73,7 +73,7 @@ fn normalize(mut value: Value) -> Option<Value> {
         }
     }
     let mut normalized = json!({"type":kind, "uuid":value.get("id"), "timestamp":value.get("timestamp"),
-        "message":{"model":message.get("model")}});
+        "message":{"model":message.get("model"), "stop_reason":message.get("stopReason")}});
     normalized["message"]["content"] = content;
     Some(normalized)
 }

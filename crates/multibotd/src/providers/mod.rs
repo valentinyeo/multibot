@@ -11,7 +11,7 @@ use crate::server_workspaces::ServerWorkspaceIndex;
 use anyhow::Result;
 use multibot_proto::{
     AgentKind, ChatMessage, DiffBlock, EffortLevel, MessageBlock, MessageRole, PromptOption,
-    PromptQuestion, SessionSummary, TodoItem, TodoStatus,
+    PromptQuestion, SessionSummary, TodoItem, TodoStatus, TurnOrigin,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -95,6 +95,8 @@ pub struct ParsedSlice {
     pub session_id_hint: Option<String>,
     pub tail_activity: TailActivity,
     pub has_pending_question: bool,
+    /// Provider records known to be commentary, streaming, or tool continuations.
+    pub non_final_assistant_ids: HashSet<String>,
     pub last_assistant_id: Option<String>,
     pub last_assistant_preview: Option<String>,
     pub last_assistant_ms: Option<i64>,
@@ -190,9 +192,14 @@ fn parse_normalized_messages(
     normalize: impl FnMut(Value) -> Option<Value>,
 ) -> ParsedSlice {
     let mut parsed = ClaudeProvider.parse_records(lines, normalize);
+    let non_final_ids = std::mem::take(&mut parsed.non_final_assistant_ids);
     for message in &mut parsed.messages {
+        let non_final = non_final_ids.contains(&message.id);
         if let Some(offset) = message.id.strip_prefix("claude-") {
             message.id = format!("{prefix}-{offset}");
+        }
+        if non_final {
+            parsed.non_final_assistant_ids.insert(message.id.clone());
         }
     }
     populate_last_assistant_fields(&mut parsed);

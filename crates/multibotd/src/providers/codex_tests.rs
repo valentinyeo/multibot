@@ -178,7 +178,7 @@ fn codex_interrupted_or_superseded_request_user_input_is_not_pending() {
 
     let sessions = discover_all_sessions(&dir, 10);
     assert_eq!(sessions.len(), 1);
-    assert!(!sessions[0].needs_attention);
+    assert!(sessions[0].needs_attention);
 
     let _ = fs::remove_dir_all(&dir);
 }

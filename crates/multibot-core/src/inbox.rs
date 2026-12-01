@@ -54,11 +54,13 @@ pub fn clean_inbox_preview(text: &str) -> String {
         .join(" ")
 }
 
-/// Inbox preview text: [`clean_inbox_preview`] plus home-directory paths shortened to
-/// their last folder or file name, so rows read `multibot` instead of
-/// `/home/valentin/projects/multibot`.
+/// Keep paths within prose short, but never present a bare working directory as a verdict.
 pub fn inbox_preview_text(text: &str) -> String {
-    clean_inbox_preview(text)
+    let plain = clean_inbox_preview(text);
+    if is_local_path(&plain) && !plain.contains(' ') {
+        return "New chat".into();
+    }
+    plain
         .split(' ')
         .map(shorten_home_path_word)
         .collect::<Vec<_>>()
@@ -92,9 +94,7 @@ fn is_local_path(word: &str) -> bool {
 fn shorten_home_path_word(word: &str) -> String {
     let core = word.trim_start_matches(['(', '[', '<', '"', '\'']);
     let prefix = &word[..word.len() - core.len()];
-    let path = core.trim_end_matches([
-        ')', ']', '>', '"', '\'', ',', '.', ';', ':', '!', '?', '…',
-    ]);
+    let path = core.trim_end_matches([')', ']', '>', '"', '\'', ',', '.', ';', ':', '!', '?', '…']);
     let suffix = &core[path.len()..];
     if is_local_path(path) {
         format!("{prefix}{}{suffix}", path_leaf(path))

@@ -243,3 +243,63 @@ fn format_tool_summary_diffs_todos_and_questions_scrub_base64_before_truncation(
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn verdict_preview_skips_tools_queues_wrappers_and_unfinished_prose() {
+    let mut parsed = ParsedSlice {
+        messages: vec![
+            ChatMessage {
+                id: "verdict".into(),
+                text: "# **Shipped** [the fix](https://example.com).\nTests pass.".into(),
+                timestamp_ms: Some(42),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "tool".into(),
+                text: "Ran mkdir -p handoffs && cat > handoffs/result".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "queue".into(),
+                text: "Message queued".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "wrapper".into(),
+                text: "<system-reminder>Internal metadata</system-reminder>".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "stream".into(),
+                text: "Working on the next".into(),
+                ..Default::default()
+            },
+        ],
+        non_final_assistant_ids: HashSet::from(["stream".into()]),
+        ..Default::default()
+    };
+    populate_last_assistant_fields(&mut parsed);
+    assert_eq!(
+        parsed.last_assistant_preview.as_deref(),
+        Some("Shipped the fix.")
+    );
+    assert_eq!(parsed.last_assistant_id.as_deref(), Some("verdict"));
+    assert_eq!(parsed.last_assistant_ms, Some(42));
+}
+
+#[test]
+fn codex_commentary_and_antigravity_streaming_text_do_not_replace_a_verdict() {
+    let codex = concat!(
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Shipped.\"}]}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking the next thing\"}]}}\n",
+    );
+    let parsed = CodexProvider.parse_slice(codex.as_bytes(), 0);
+    assert_eq!(parsed.last_assistant_preview.as_deref(), Some("Shipped."));
+    let agy = format!(
+        "{}\n{}\n",
+        json!({"type":"PLANNER_RESPONSE", "status":"DONE", "content":"Shipped."}),
+        json!({"type":"PLANNER_RESPONSE", "status":"RUNNING", "content":"Checking the next thing"})
+    );
+    let parsed = AntigravityProvider.parse_slice(agy.as_bytes(), 0);
+    assert_eq!(parsed.last_assistant_preview.as_deref(), Some("Shipped."));
+}

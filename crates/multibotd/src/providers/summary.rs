@@ -125,8 +125,12 @@ pub fn summarize_session(
         now,
     );
 
+    let (last_turn_origin, needs_attention) =
+        turn_attention(provider.kind(), working, false, &tail);
     let last_assistant_id = tail.last_assistant_id;
-    let last_assistant_preview = tail.last_assistant_preview;
+    let last_assistant_preview = tail
+        .last_assistant_preview
+        .or_else(|| Some("New chat".into()));
     let last_assistant_ms = match (tail.last_assistant_ms, &last_assistant_id) {
         (Some(ts), _) => Some(ts),
         (None, Some(_)) => Some(file_mtime_ms),
@@ -158,7 +162,8 @@ pub fn summarize_session(
         last_assistant_ms,
         todos_done,
         todos_total,
-        needs_attention: tail.has_pending_question,
+        needs_attention,
+        last_turn_origin,
         archived: ctx.is_archived(&id, path),
         archive_kill_process: ctx
             .archive
@@ -173,6 +178,73 @@ pub fn summarize_session(
             .and_then(|m| m.workspace.clone())
             .or_else(|| ctx.server_workspaces.workspace_for(&id).map(str::to_string)),
     }
+}
+
+pub(super) fn turn_attention(
+    agent: AgentKind,
+    working: bool,
+    waiting_for_permission: bool,
+    tail: &ParsedSlice,
+) -> (TurnOrigin, bool) {
+    if agent == AgentKind::Shell {
+        return (TurnOrigin::System, false);
+    }
+    let user = tail
+        .messages
+        .iter()
+        .rposition(|msg| msg.role == MessageRole::User);
+    let origin = if user.is_some_and(|idx| {
+        tail.messages[idx]
+            .text
+            .trim_start()
+            .starts_with("[Message from ")
+    }) {
+        TurnOrigin::CrossSession
+    } else {
+        TurnOrigin::Human
+    };
+    if waiting_for_permission || tail.has_pending_question {
+        return (origin, true);
+    }
+    let reply = tail
+        .last_assistant_id
+        .as_deref()
+        .and_then(|id| {
+            tail.messages
+                .iter()
+                .enumerate()
+                .find(|(_, msg)| msg.id == id)
+        })
+        .filter(|(idx, _)| user.is_none_or(|user| *idx > user));
+    let completed = !working
+        && matches!(
+            tail.tail_activity,
+            TailActivity::Idle | TailActivity::AwaitingUserInput
+        )
+        && reply.is_some();
+    let escalates = reply.is_some_and(|(_, msg)| {
+        let text = strip_system_reminders(&msg.text).to_ascii_lowercase();
+        static QUESTION_RE: OnceLock<Regex> = OnceLock::new();
+        let question = QUESTION_RE
+            .get_or_init(|| Regex::new(r"\?(?:\s|$)").expect("valid question marker regex"));
+        let mut in_code = false;
+        text.lines().any(|line| {
+            let line = line.trim();
+            if line.starts_with("```") || line.starts_with("~~~") {
+                in_code = !in_code;
+                return false;
+            }
+            !in_code
+                && (question.is_match(line)
+                    || ["[notify]", "decision needed", "waiting on you"]
+                        .iter()
+                        .any(|marker| line.contains(marker)))
+        })
+    });
+    (
+        origin,
+        completed && (origin == TurnOrigin::Human || escalates),
+    )
 }
 
 pub(super) fn reported_effort(value: Option<&str>) -> Option<EffortLevel> {
@@ -260,13 +332,76 @@ pub(super) fn read_tail_slice_for_summary(
     provider: &dyn AgentProvider,
     path: &Path,
 ) -> ParsedSlice {
+    let mut parsed = read_summary_slice_before(provider, path, None);
+    let Some(mut before) = parsed
+        .messages
+        .iter()
+        .filter_map(|msg| msg.source_byte_range.map(|r| r.0))
+        .min()
+    else {
+        return parsed;
+    };
+    let scan_end = before;
+    while before > 0
+        && scan_end - before < MAX_RAW_SCAN_BYTES_PER_PAGE
+        && (parsed.last_assistant_preview.is_none()
+            || !parsed
+                .messages
+                .iter()
+                .any(|msg| msg.role == MessageRole::User))
+    {
+        let mut older = read_summary_slice_before(provider, path, Some(before));
+        let next = older
+            .messages
+            .iter()
+            .filter_map(|msg| msg.source_byte_range.map(|r| r.0))
+            .min()
+            .unwrap_or_else(|| before.saturating_sub(SUMMARY_TAIL_SCAN_BYTES as u64));
+        if next >= before {
+            break;
+        }
+        before = next;
+        let need_user = !parsed
+            .messages
+            .iter()
+            .any(|msg| msg.role == MessageRole::User);
+        let user_id = need_user
+            .then(|| {
+                older
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|msg| msg.role == MessageRole::User)
+                    .map(|msg| msg.id.clone())
+            })
+            .flatten();
+        let verdict_id = parsed
+            .last_assistant_preview
+            .is_none()
+            .then_some(older.last_assistant_id.as_deref())
+            .flatten();
+        older
+            .messages
+            .retain(|msg| user_id.as_deref() == Some(&msg.id) || verdict_id == Some(&msg.id));
+        older.messages.append(&mut parsed.messages);
+        parsed.messages = older.messages;
+        populate_last_assistant_fields(&mut parsed);
+    }
+    parsed
+}
+
+fn read_summary_slice_before(
+    provider: &dyn AgentProvider,
+    path: &Path,
+    before: Option<u64>,
+) -> ParsedSlice {
     let Ok(mut file) = File::open(path) else {
         return ParsedSlice::default();
     };
     let Ok(meta) = file.metadata() else {
         return ParsedSlice::default();
     };
-    let file_size = meta.len();
+    let file_size = before.unwrap_or(meta.len()).min(meta.len());
     if file_size == 0 {
         return ParsedSlice::default();
     }

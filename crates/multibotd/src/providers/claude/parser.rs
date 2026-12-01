@@ -591,11 +591,28 @@ impl ClaudeProvider {
                     }
 
                     if !blocks.is_empty() {
+                        if had_tool_use
+                            || matches!(
+                                msg_obj.get("stop_reason").and_then(Value::as_str),
+                                Some(
+                                    "tool_use"
+                                        | "max_tokens"
+                                        | "pause_turn"
+                                        | "toolUse"
+                                        | "length"
+                                        | "aborted"
+                                        | "error"
+                                )
+                            )
+                        {
+                            parsed.non_final_assistant_ids.insert(msg_id.clone());
+                        }
                         let text = if text_segments.len() == 1 {
                             text_segments.pop().unwrap()
                         } else {
                             text_segments.join("\n\n")
                         };
+                        let non_final = parsed.non_final_assistant_ids.contains(&msg_id);
                         parsed.messages.push(ChatMessage {
                             id: msg_id,
                             role: MessageRole::Assistant,
@@ -606,7 +623,7 @@ impl ClaudeProvider {
                             source_byte_range: Some((line.start_offset, line.end_offset)),
                             quoted_message_id: None,
                         });
-                        parsed.tail_activity = if had_tool_use {
+                        parsed.tail_activity = if non_final {
                             TailActivity::Working
                         } else {
                             TailActivity::Idle
