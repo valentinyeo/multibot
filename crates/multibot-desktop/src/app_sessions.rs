@@ -110,6 +110,10 @@ impl MultibotView {
             "session:switch:{}",
             session.agent.label()
         ));
+        let unread_visit = self.unread_visit_for(
+            &canonical_session_key(&host, session.agent, &session.id),
+            &session,
+        );
         self.close_room();
         self.chat_state.draft_session = None;
         self.chat_state.draft_upload_task = None;
@@ -140,7 +144,8 @@ impl MultibotView {
         }
         self.history.auto_backfill_pages = 0;
         self.history.pending_older_page_before = HashMap::new();
-        self.chat_state.scroll.open_visit(UnreadVisit::Read);
+        let opens_unread = matches!(unread_visit, UnreadVisit::Unread { .. });
+        self.chat_state.scroll.open_visit(unread_visit);
         self.chat_state.scroll_handle = gpui_kit::ScrollHandle::default();
         self.chat_state.prepend_scroll_anchor = None;
         self.chat_state.live_activity_expanded = false;
@@ -188,6 +193,11 @@ impl MultibotView {
         }
         self.chat_state
             .reconcile_local_reactions(&self.history.messages);
+        if opens_unread && !self.history.messages.is_empty() {
+            self.chat_state
+                .scroll
+                .history_loaded(&self.history.messages, true);
+        }
 
         self.history.active_switch_token = Some(token.clone());
         self.history
@@ -590,10 +600,8 @@ impl MultibotView {
     }
 
     pub(crate) fn selected_inbox_session_key(&self) -> Option<String> {
-        let rows = self.compute_inbox_rows(now_unix_ms());
-        rows.get(self.inbox_state.selected_row)
-            .or_else(|| rows.first())
-            .map(|r| r.session_key.clone())
+        let keys = self.inbox_row_keys();
+        keys.get(self.inbox_state.selected_index(&keys)).cloned()
     }
 
     pub(crate) fn target_triage_session_key(&self) -> Option<String> {

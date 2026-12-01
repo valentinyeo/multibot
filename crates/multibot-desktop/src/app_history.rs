@@ -780,7 +780,9 @@ impl MultibotView {
         }
 
         if is_active && visible_changed {
-            self.chat_state.scroll.appended(added_count);
+            self.chat_state
+                .scroll
+                .history_appended(&self.history.messages, added_count);
         }
         (visible_changed, sessions_changed)
     }

@@ -586,6 +586,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn live_claude_records_exclude_print_and_detached_workers() {
+        use std::io::Read;
+
         let home = temp_home("worker-processes");
         for (args, env, hidden) in [
             (vec![], None, false),
@@ -608,15 +610,18 @@ mod tests {
             // The shell blocks on its pipe, exposing fixture argv/environ without running Claude.
             let mut command = Command::new("sh");
             command
-                .args(["-c", "read ignored", "claude"])
+                .args(["-c", "printf x; read ignored", "claude"])
                 .args(&args)
                 .env_remove("PLAN_PICK_AUTHOR_MODEL")
                 .env_remove("MULTIBOT_SESSION_ID")
-                .stdin(Stdio::piped());
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
             if let Some(key) = env {
                 command.env(key, "worker");
             }
             let mut child = command.spawn().unwrap();
+            // Wait for exec before inspecting the child's /proc argv and environment.
+            child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
             write_claude_session(&home, child.id() as i64, "interactive", Some("fixture"));
             let mut live = LiveActivity::default();
             live.collect_claude_sessions(&home, &HashSet::new());

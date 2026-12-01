@@ -79,6 +79,10 @@ pub struct ChatScrollTracker {
     pub new_messages_while_scrolled_up: usize,
     pub unread_visit: UnreadVisit,
     pub unread_divider_msg_idx: Option<usize>,
+    /// Id of the first unread message, so the divider stays on it when history reloads.
+    pub unread_divider_msg_id: Option<String>,
+    /// Visible row the view still has to align to the top once it is laid out.
+    pub divider_scroll_target: Option<usize>,
 }
 
 impl Default for ChatScrollTracker {
@@ -90,6 +94,8 @@ impl Default for ChatScrollTracker {
             new_messages_while_scrolled_up: 0,
             unread_visit: UnreadVisit::Read,
             unread_divider_msg_idx: None,
+            unread_divider_msg_id: None,
+            divider_scroll_target: None,
         }
     }
 }
@@ -104,27 +110,54 @@ impl ChatScrollTracker {
 
     pub fn history_loaded(&mut self, messages: &[ChatMessage], cached: bool) {
         if let UnreadVisit::Unread { previous_boundary } = &self.unread_visit {
-            self.unread_divider_msg_idx =
-                find_first_unread_message_idx(messages, previous_boundary.as_ref(), true);
-            self.pending_scroll = self
-                .unread_divider_msg_idx
-                .map(PendingScrollTarget::UnreadDivider)
-                .unwrap_or(PendingScrollTarget::Bottom);
-            self.follow_bottom = self.unread_divider_msg_idx.is_none();
+            let idx = find_first_unread_message_idx(messages, previous_boundary.as_ref(), true);
+            let id = idx.and_then(|i| messages.get(i)).map(|msg| msg.id.clone());
+            // The same cutoff again (cached tail, then fresh history) keeps the scroll the
+            // user already has instead of jumping back to the divider.
+            if idx.is_none() || idx != self.unread_divider_msg_idx || id != self.unread_divider_msg_id
+            {
+                self.pending_scroll = idx
+                    .map(PendingScrollTarget::UnreadDivider)
+                    .unwrap_or(PendingScrollTarget::Bottom);
+                self.follow_bottom = idx.is_none();
+            }
+            self.unread_divider_msg_idx = idx;
+            self.unread_divider_msg_id = id;
             if !cached {
                 self.unread_visit = UnreadVisit::Read;
             }
-        } else if self.follow_bottom {
-            self.pending_scroll = PendingScrollTarget::Bottom;
+        } else {
+            // A reloaded history can shift indices; keep the divider on the same message.
+            if let Some(id) = &self.unread_divider_msg_id
+                && let Some(idx) = messages.iter().position(|msg| msg.id == *id)
+            {
+                self.unread_divider_msg_idx = Some(idx);
+            }
+            if self.follow_bottom {
+                self.pending_scroll = PendingScrollTarget::Bottom;
+            }
+        }
+    }
+
+    /// New messages for the open chat. While its first fresh history is still pending
+    /// (an unread chat opened from a stale cache), the append is that fresh history and
+    /// places the `New` divider; afterwards it only follows the bottom.
+    pub fn history_appended(&mut self, messages: &[ChatMessage], added_messages: usize) {
+        if matches!(self.unread_visit, UnreadVisit::Unread { .. }) {
+            self.history_loaded(messages, false);
+        } else {
+            self.appended(added_messages);
         }
     }
 
     pub fn sent_message(&mut self) {
         self.unread_divider_msg_idx = None;
+        self.unread_divider_msg_id = None;
         self.jump_to_bottom();
     }
 
     pub fn jump_to_bottom(&mut self) {
+        self.divider_scroll_target = None;
         self.unread_visit = UnreadVisit::Read;
         self.follow_bottom = true;
         self.scrolled_up = false;

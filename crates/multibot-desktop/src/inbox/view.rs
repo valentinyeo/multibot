@@ -14,11 +14,12 @@ impl MultibotView {
         } else {
             splits.first().cloned().unwrap_or(InboxSplit::All)
         };
-        let filtered_rows = self.compute_inbox_rows_for(&active_split, now);
-        let selected_idx = self
-            .inbox_state
-            .selected_row
-            .min(filtered_rows.len().saturating_sub(1));
+        let (filtered_rows, pending_updates) = self.inbox_display_rows_for(&active_split, now);
+        let all_keys: Vec<String> = filtered_rows
+            .iter()
+            .map(|r| r.session_key.clone())
+            .collect();
+        let selected_idx = self.inbox_state.selected_index(&all_keys);
 
         let inputs = self.session_inputs();
         let lifecycle_count = |lifecycle| {
@@ -242,9 +243,99 @@ impl MultibotView {
             );
         }
 
+        let done_working = inputs
+            .iter()
+            .filter(|input| {
+                (input.summary.working || !input.summary.subworkers.is_empty())
+                    && self.sidebar_state.workspace_store.session_lifecycle(
+                        &input.key,
+                        input.summary,
+                        now,
+                    ) == SessionLifecycle::Done
+            })
+            .count();
+        if done_working > 0 && self.inbox_state.lifecycle != SessionLifecycle::Done {
+            let label = format!("Done · {done_working} working");
+            split_row = split_row.child(
+                h_flex()
+                    .id("inbox-done-working-pill")
+                    .role(Role::Button)
+                    .test_support()
+                    .flex_shrink_0()
+                    .h(px(32.0))
+                    .whitespace_nowrap()
+                    .items_center()
+                    .gap_1p5()
+                    .px_3()
+                    .rounded(RADIUS_CHIP)
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(RADIUS_CHIP)
+                            .bg(theme::accent_blue()),
+                    )
+                    .child(label.clone().test_text(label))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_lifecycle_view(SessionLifecycle::Done, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+
         if let Some(pill) = self.render_update_pill(cx) {
             split_row = split_row.child(pill);
         }
+
+        let refresh_pill = (pending_updates > 0).then(|| {
+            let label = format!(
+                "{pending_updates} {} · Press R to refresh",
+                if pending_updates == 1 { "update" } else { "updates" }
+            );
+            h_flex().justify_center().child(
+                div()
+                    .id("inbox-refresh-pill")
+                    .role(Role::Button)
+                    .test_support()
+                    .px_3()
+                    .py_1()
+                    .rounded(RADIUS_CHIP)
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .text_xs()
+                    .text_color(theme::text_secondary())
+                    .cursor_pointer()
+                    .child(label.clone().test_text(label))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.refresh_inbox_order(cx);
+                            this.focus_inbox(window, cx);
+                        }),
+                    ),
+            )
+        });
+        let notice = self.notice.clone().map(|note| {
+            div()
+                .id("inbox-notice")
+                .test_support()
+                .pl(px(INBOX_LEAD_PADDING))
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(note.clone().test_text(note))
+        });
 
         // 2. Filter Bar (workspace splits stay; the search bar only mounts on demand)
         let unread_only = self.sidebar_state.unread_only;
@@ -327,10 +418,6 @@ impl MultibotView {
                     }),
             );
         } else {
-            let all_keys: Vec<String> = filtered_rows
-                .iter()
-                .map(|r| r.session_key.clone())
-                .collect();
             let age_column = if self.inbox_state.lifecycle == SessionLifecycle::Hibernated {
                 INBOX_HIBERNATED_TIMESTAMP_COLUMN
             } else {
@@ -431,7 +518,7 @@ impl MultibotView {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.inbox_state.selected_row = idx;
+                                this.inbox_state.select_row(idx, &keys_for_step);
                                 this.inbox_state.step_order = keys_for_step.clone();
                                 this.inbox_state.step_index = Some(idx);
                                 if let Some((host, sess)) = this.host_for_session_key(&key_click) {
@@ -737,6 +824,8 @@ impl MultibotView {
                             .pb(px(INBOX_CONTENT_PADDING))
                             .gap_3()
                             .when_some(filter_bar, |el, bar| el.child(bar))
+                            .when_some(notice, |el, notice| el.child(notice))
+                            .when_some(refresh_pill, |el, pill| el.child(pill))
                             .child(rows_el),
                     ),
             )
