@@ -272,6 +272,11 @@ impl MultibotView {
             PendingScrollTarget::UnreadDivider(_) => {
                 if let Some(idx) = unread_visible_idx {
                     self.chat_state.scroll_handle.scroll_to_top_of_item(idx);
+                    // GPUI scrolls with the last frame's child bounds, so a divider on a
+                    // message that frame never laid out lands one frame later.
+                    if idx >= self.chat_state.scroll_handle.children_count() {
+                        window.request_animation_frame();
+                    }
                 } else {
                     self.chat_state.scroll.jump_to_bottom();
                     self.chat_state.scroll.pending_scroll = PendingScrollTarget::None;

@@ -758,6 +758,10 @@ fn selecting_unread_chat_from_stale_cache_shows_new_divider_on_history_append(
             );
             assert_eq!(v.chat_state.scroll.unread_divider_msg_idx, Some(30));
         });
+        // The appended reply is laid out on the first frame and scrolled to on the next
+        // frame, which the view requests itself (simulated here with a notify).
+        window.render_frame(cx);
+        view.update(cx, |_, cx| cx.notify());
         window.render_frame(cx);
         let scroll = view.read(cx).chat_state.scroll_handle.clone();
         let divider = window.find("chat-unread-divider");
