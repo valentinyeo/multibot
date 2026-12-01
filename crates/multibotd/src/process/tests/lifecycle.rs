@@ -324,24 +324,19 @@ async fn interrupt_unowned_returns_false_and_real_child_receives_sigint() {
     .unwrap();
     assert!(mgr.is_session_busy("live-sleep"));
 
-    // Queue two prompts while busy, cancel the first one
-    mgr.steer_session(
-        "live-sleep".into(),
-        AgentKind::Claude,
-        None,
-        "first queued".into(),
-        None,
-    )
-    .await;
-    let q1_id = match rx.recv().await.unwrap() {
-        ServerEvent::PromptStatus {
-            message_id, status, ..
-        } => {
-            assert_eq!(status, "queued");
-            message_id
-        }
-        other => panic!("expected PromptStatus(queued), got {other:?}"),
-    };
+    // A normal send queues while busy; steering would interrupt the child immediately.
+    let (_, q1_id) = mgr
+        .send_prompt(
+            "live-sleep",
+            AgentKind::Claude,
+            None,
+            "first queued",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let q1_id = q1_id.expect("normal send must queue behind the active turn");
 
     mgr.cancel_queued_prompt("live-sleep".into(), q1_id.clone());
     match rx.recv().await.unwrap() {
