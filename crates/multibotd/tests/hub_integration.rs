@@ -48,6 +48,7 @@ impl Client {
             .arg("--stdio")
             .env("HOME", &home.0)
             .env("MULTIBOT_HUB_IDLE_MS", "500")
+            .env("MULTIBOT_AGY_ACP", "0")
             .env_remove("MULTIBOT_DISABLE_HUB")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
@@ -339,8 +340,20 @@ async fn a_different_binary_replaces_an_idle_hub_without_interrupting_busy_work(
         .unwrap()
         .write_all(b"old-deployment")
         .unwrap();
-    let fake = home.0.join(".local/bin/codex");
-    fs::write(&fake, "#!/bin/sh\nIFS= read -r release < \"$HOME/gate\"\n").unwrap();
+    let fake = home.0.join(".local/bin/agy");
+    fs::write(
+        &fake,
+        r#"#!/usr/bin/python3
+import json, os, sys
+json.loads(sys.stdin.readline())
+with open(os.path.join(os.environ['HOME'], 'gate')) as gate:
+    gate.readline()
+print('{"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"DONE","text_delta":"reply"}}', flush=True)
+print('{"event":"result","result":{"status":"SUCCESS"}}', flush=True)
+assert sys.stdin.read() == ''
+"#,
+    )
+    .unwrap();
     fs::set_permissions(fake, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         std::process::Command::new("mkfifo")
@@ -352,7 +365,7 @@ async fn a_different_binary_replaces_an_idle_hub_without_interrupting_busy_work(
     let mut old = Client::start_binary(&home, &old_binary);
     let before = old.hello().await;
     old.send(
-        json!({"op":"spawn_session","agent":"codex","cwd":home.0,"initial_prompt":"Keep running"}),
+        json!({"op":"spawn_session","agent":"antigravity","cwd":home.0,"initial_prompt":"Keep running"}),
     )
     .await;
     old.event("session_spawned").await;
@@ -362,17 +375,69 @@ async fn a_different_binary_replaces_an_idle_hub_without_interrupting_busy_work(
         before["pid"], busy["pid"],
         "a busy hub must not be replaced"
     );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(current.hello().await["pid"], before["pid"]);
     let gate = home.0.join("gate");
     tokio::task::spawn_blocking(move || fs::write(gate, "go\n").unwrap())
         .await
         .unwrap();
-    // Wait on the hub's own process state, not an assumed agent duration.
+    // No new connection or replacement request: the mismatch must retire the hub
+    // once the gated turn finishes, even with both bridges still connected.
+    wait_stopped(&home).await;
+    let mut replacement = Client::start(&home);
+    let after = replacement.hello().await;
+    assert_ne!(before["pid"], after["pid"]);
+    assert_ne!(
+        after["pid"].as_u64().unwrap(),
+        replacement.child.id().unwrap() as u64,
+        "replacement must remain hub-backed"
+    );
+    assert_ne!(before["binary_hash"], after["binary_hash"]);
+    old.close().await;
+    current.close().await;
+    replacement.close().await;
+    wait_stopped(&home).await;
+}
+
+#[tokio::test]
+async fn a_different_binary_replaces_a_hub_with_an_idle_persistent_chat() {
+    use std::io::Write;
+    let home = Home::new();
+    let old_binary = home.0.join("old-multibotd");
+    fs::copy(env!("CARGO_BIN_EXE_multibotd"), &old_binary).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&old_binary)
+        .unwrap()
+        .write_all(b"old-deployment")
+        .unwrap();
+    let fake = home.0.join(".local/bin/agy");
+    fs::write(
+        &fake,
+        r#"#!/usr/bin/python3
+import json, os, sys
+json.loads(sys.stdin.readline())
+with open(os.path.join(os.environ['HOME'], 'agent-pid'), 'w') as marker:
+    marker.write(str(os.getpid()))
+print('{"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"DONE","text_delta":"reply"}}', flush=True)
+print('{"event":"result","result":{"status":"SUCCESS"}}', flush=True)
+assert sys.stdin.read() == ''
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut old = Client::start_binary(&home, &old_binary);
+    let before = old.hello().await;
+    old.send(json!({"op":"spawn_session","agent":"antigravity","cwd":home.0,"initial_prompt":"Finish but stay connected"})).await;
+    let session = old.event("session_spawned").await["session"].clone();
+    let history = PathBuf::from(session["source_path"].as_str().unwrap());
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let stream = tokio::net::UnixStream::connect(home.0.join(".multibot/hub.sock"))
                 .await
                 .unwrap();
             let (read, mut write) = stream.into_split();
+            // Old bridges send no hash. They must still be accepted without retiring the hub.
             write
                 .write_all(b"{\"__hub_op\":\"handshake\"}\n")
                 .await
@@ -390,18 +455,32 @@ async fn a_different_binary_replaces_an_idle_hub_without_interrupting_busy_work(
         }
     })
     .await
-    .unwrap();
+    .expect("persistent host never became idle");
+    // Let a mistakenly scheduled retirement fire before checking compatibility.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(old.hello().await["pid"], before["pid"]);
+    let transcript = fs::read_to_string(&history).unwrap();
+    assert!(transcript.contains("Finish but stay connected"));
+    let agent_pid: i32 = fs::read_to_string(home.0.join("agent-pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::kill(agent_pid, 0) },
+        0,
+        "idle host must still be alive"
+    );
+
     let mut replacement = Client::start(&home);
     let after = replacement.hello().await;
     assert_ne!(before["pid"], after["pid"]);
+    assert_ne!(before["binary_hash"], after["binary_hash"]);
     assert_ne!(
         after["pid"].as_u64().unwrap(),
-        replacement.child.id().unwrap() as u64,
-        "replacement must remain hub-backed"
+        replacement.child.id().unwrap() as u64
     );
-    assert_ne!(before["binary_hash"], after["binary_hash"]);
+    assert_eq!(fs::read_to_string(&history).unwrap(), transcript);
     old.close().await;
-    current.close().await;
     replacement.close().await;
     wait_stopped(&home).await;
 }

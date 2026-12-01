@@ -21,6 +21,8 @@ mod mermaid_block;
 mod permission_card;
 #[path = "chat_reactions.rs"]
 mod reactions;
+#[path = "chat_screencast2.rs"]
+mod screencast2;
 #[path = "chat_send.rs"]
 mod send;
 #[path = "chat_text.rs"]
@@ -30,6 +32,7 @@ mod view_state;
 pub(crate) use attachments::*;
 pub(crate) use markdown::*;
 pub(crate) use reactions::*;
+pub(crate) use screencast2::*;
 pub(crate) use text::*;
 pub(crate) use view_state::*;
 

@@ -340,7 +340,9 @@ impl ProcessManager {
 
     pub fn has_live_work(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        !state.active.is_empty() || state.queues.values().any(|queue| !queue.is_empty())
+        state.active.values().any(ActiveSlot::busy)
+            || !state.dispatching.is_empty()
+            || state.queues.values().any(|queue| !queue.is_empty())
     }
 
     pub fn replay_queued_prompts(&self, session_id: &str) {
