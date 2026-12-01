@@ -315,6 +315,7 @@ impl MultibotView {
                     {
                         let handle = &this.chat_state.scroll_handle;
                         let max = handle.max_offset().y;
+                        // GPUI stores item bounds before applying this handle's scroll offset.
                         let y = (handle.bounds().top() - item.top()).clamp(-max, px(0.0));
                         if handle.offset().y != y {
                             handle.set_offset(Point {
@@ -333,7 +334,7 @@ impl MultibotView {
                         offset.y -= handle.max_offset().y - old_max;
                         handle.set_offset(offset);
                         cx.notify();
-                    } else {
+                    } else if this.chat_state.scroll.divider_scroll_target.is_none() {
                         let handle = &this.chat_state.scroll_handle;
                         let distance = f32::from(handle.max_offset().y + handle.offset().y);
                         if this.chat_state.scroll.sync_position(distance) {

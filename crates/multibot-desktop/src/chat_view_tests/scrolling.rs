@@ -694,48 +694,26 @@ fn selecting_unread_chat_from_stale_cache_scrolls_to_new_divider(cx: &mut TestAp
     };
     use multibot_proto::ServerEvent;
 
-    fn dump(label: &str, view: &gpui_kit::Entity<MultibotView>, cx: &gpui_kit::App) {
-        let v = view.read(cx);
-        let handle = &v.chat_state.scroll_handle;
-        eprintln!(
-            "{label}: pending={:?} follow={} target={:?} children={} item30={:?} offset={:?} max={:?} bounds={:?}",
-            v.chat_state.scroll.pending_scroll,
-            v.chat_state.scroll.follow_bottom,
-            v.chat_state.scroll.divider_scroll_target,
-            handle.children_count(),
-            handle.bounds_for_item(30),
-            handle.offset(),
-            handle.max_offset(),
-            handle.bounds(),
-        );
-    }
-
-    for full_history in [false, true] {
+    for (full_history, unread_count) in [(false, 2), (true, 2), (false, 40), (true, 40)] {
         let (handle, view) = open_test_chat_window(cx);
         cx.update_window(handle, |_, window, cx| {
             let session = SessionSummary {
-                id: format!("stale-cache-{full_history}"),
+                id: format!("stale-cache-{full_history}-{unread_count}"),
                 agent: AgentKind::Claude,
                 needs_attention: true,
-                last_assistant_id: Some("woken-tail".into()),
+                last_assistant_id: Some(format!("woken-{}", unread_count - 1)),
                 ..Default::default()
             };
             let mut cached = chat_scroll_messages();
             cached.truncate(30);
-            let woken = vec![
-                ChatMessage {
-                    id: "woken-reply".into(),
+            let woken: Vec<_> = (0..unread_count)
+                .map(|i| ChatMessage {
+                    id: format!("woken-{i}"),
                     role: MessageRole::Assistant,
-                    text: "The job finished while this chat was Done.\n\n".repeat(100),
+                    text: format!("Reply {i} while this chat was Done."),
                     ..Default::default()
-                },
-                ChatMessage {
-                    id: "woken-tail".into(),
-                    role: MessageRole::Assistant,
-                    text: "Tail".into(),
-                    ..Default::default()
-                },
-            ];
+                })
+                .collect();
             view.update(cx, |v, cx| {
                 v.history.chat_cache.put(
                     CacheKey::new("local", session.agent, &session.id),
@@ -788,17 +766,27 @@ fn selecting_unread_chat_from_stale_cache_scrolls_to_new_divider(cx: &mut TestAp
                 v.handle_daemon_server_event(event, cx);
                 assert_eq!(v.chat_state.scroll.unread_divider_msg_idx, Some(30));
             });
-            dump("after event", &view, cx);
             window.render_frame(cx);
-            dump("frame 1", &view, cx);
-            view.update(cx, |_, cx| cx.notify());
-            window.render_frame(cx);
-            dump("frame 2", &view, cx);
             let scroll = view.read(cx).chat_state.scroll_handle.clone();
-            let divider = window.find("chat-unread-divider");
-            assert!(divider.visible());
-            assert_eq!(divider.bounds().top(), scroll.bounds().top());
-            assert!(view.read(cx).chat_state.scroll.scrolled_up);
+            let offset = scroll.offset();
+            for _ in 0..2 {
+                view.update(cx, |_, cx| cx.notify());
+                window.render_frame(cx);
+                let divider = window.find("chat-unread-divider");
+                assert!(divider.visible());
+                assert_eq!(scroll.offset(), offset);
+                let state = &view.read(cx).chat_state.scroll;
+                if unread_count > 2 {
+                    assert_eq!(divider.bounds().top(), scroll.bounds().top());
+                    assert!(state.scrolled_up);
+                    assert!(!state.follow_bottom);
+                } else {
+                    assert!(divider.bounds().top() > scroll.bounds().top());
+                    assert!(divider.bounds().bottom() <= scroll.bounds().bottom());
+                    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+                    assert!(!state.scrolled_up);
+                }
+            }
         })
         .unwrap();
     }
