@@ -95,6 +95,7 @@ impl MultibotView {
                 .workspace_store
                 .record_session_input(&key, now_unix_ms());
             self.persist_workspace_store_if_enabled();
+            self.reset_list_order(cx);
             self.sync_workspace_to_shared(cx);
         }
         cx.notify();
@@ -142,6 +143,7 @@ impl MultibotView {
             .workspace_store
             .record_session_input(&key, now_unix_ms());
         self.persist_workspace_store_if_enabled();
+        self.reset_list_order(cx);
         self.sync_workspace_to_shared(cx);
         let targets = self.mention_targets();
         let mut delivered = HashSet::new();

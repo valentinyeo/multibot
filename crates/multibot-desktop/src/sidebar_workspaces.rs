@@ -142,13 +142,6 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         let next_key = canonical_session_key(&host, session.agent, &session.id);
-        if self
-            .sidebar_state
-            .frozen_order()
-            .is_some_and(|order| !order.contains(&next_key))
-        {
-            self.sidebar_state.reset_order();
-        }
         if let Some(ref current) = self.selection.selected_session {
             let cur_key = self.session_key_for(current);
             if cur_key != next_key {
@@ -216,7 +209,7 @@ impl MultibotView {
             .effective_workspace_id(session_key);
         let in_frequent = self
             .sidebar_state
-            .frozen_sidebar_order
+            .frozen_frequent_order
             .as_ref()
             .is_some_and(|order| order.iter().any(|key| key == session_key))
             || (!self.sidebar_state.unread_only
@@ -253,7 +246,7 @@ impl MultibotView {
         }
         self.sidebar_state.active_workspace_id = target_ws.clone();
         self.sidebar_state.active_workspace_view = WorkspaceView::All;
-        self.sidebar_state.reset_order();
+        self.sidebar_state.frozen_frequent_order = None;
         self.sidebar_state
             .workspace_store
             .wake_workspace(&target_ws);
@@ -351,6 +344,7 @@ impl MultibotView {
     }
 
     pub(crate) fn toggle_active_favorite(&mut self, cx: &mut Context<Self>) {
+        self.reset_list_order(cx);
         if let Some(sess) = self.selection.selected_session.clone() {
             let key = self.session_key_for(&sess);
             self.sidebar_state.workspace_store.toggle_favorite(&key);
@@ -362,9 +356,8 @@ impl MultibotView {
     }
 
     pub(crate) fn toggle_unread_only(&mut self, cx: &mut Context<Self>) {
+        self.reset_list_order(cx);
         self.sidebar_state.unread_only = !self.sidebar_state.unread_only;
-        self.sidebar_state.reset_order();
-        self.reconcile_sidebar_order(true);
         self.sidebar_state.rename = None;
         self.inbox_state.rename = None;
         self.sync_workspace_to_shared(cx);
@@ -397,12 +390,16 @@ impl MultibotView {
         view: WorkspaceView,
         cx: &mut Context<Self>,
     ) {
+        self.reset_list_order(cx);
         self.sidebar_state.active_workspace_id = ws_id.clone();
         self.sidebar_state.active_workspace_view = view;
         self.sidebar_state.rename = None;
         self.sidebar_state.new_workspace_draft = None;
-        self.sidebar_state.reset_order();
-        self.reconcile_sidebar_order(true);
+        self.sidebar_state.frozen_frequent_order = if view == WorkspaceView::Frequent {
+            Some(self.frequent_ranked_order())
+        } else {
+            None
+        };
         self.cleanup_unmounted_surface_state();
         self.restore_workspace_session(&ws_id, cx);
         cx.notify();
@@ -482,10 +479,14 @@ impl MultibotView {
     }
 
     pub(crate) fn set_workspace_view(&mut self, view: WorkspaceView, cx: &mut Context<Self>) {
+        self.reset_list_order(cx);
         self.sidebar_state.active_workspace_view = view;
         self.sidebar_state.rename = None;
-        self.sidebar_state.reset_order();
-        self.reconcile_sidebar_order(true);
+        self.sidebar_state.frozen_frequent_order = if view == WorkspaceView::Frequent {
+            Some(self.frequent_ranked_order())
+        } else {
+            None
+        };
         self.cleanup_unmounted_surface_state();
         cx.notify();
     }
@@ -495,6 +496,7 @@ impl MultibotView {
         direction: ReorderDirection,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.reset_list_order(cx);
         let Some(sel) = self.selection.selected_session.clone() else {
             return false;
         };
@@ -519,8 +521,6 @@ impl MultibotView {
             .workspace_store
             .reorder_session(&ws_id, &key, direction, &inputs, now);
         if moved {
-            self.sidebar_state.reset_order();
-            self.reconcile_sidebar_order(true);
             self.persist_workspace_store_if_enabled();
             self.sync_workspace_to_shared(cx);
             cx.notify();
@@ -534,6 +534,7 @@ impl MultibotView {
         group_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        self.reset_list_order(cx);
         if self.find_session_by_key(session_key).is_none() {
             return;
         }

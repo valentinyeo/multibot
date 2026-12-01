@@ -23,25 +23,7 @@ impl MultibotView {
         {
             return false;
         }
-        let now = now_unix_ms();
-        let inputs = self.session_inputs();
-        let active_key = self
-            .selection
-            .selected_session
-            .as_ref()
-            .map(|s| self.session_key_for(s));
-        let layout = self
-            .sidebar_state
-            .workspace_store
-            .compute_sidebar_layout_in_scope(
-                &self.sidebar_state.active_workspace_id,
-                self.sidebar_state.active_workspace_view,
-                &inputs,
-                self.sidebar_state.unread_only,
-                active_key.as_deref(),
-                self.sidebar_state.frozen_order(),
-                now,
-            );
+        let layout = self.sidebar_layout(now_unix_ms());
         if layout
             .pinned_tiles
             .iter()
@@ -108,23 +90,7 @@ impl MultibotView {
         if self.sidebar_state.mode != SidebarMode::Open || !self.sidebar_rendered() {
             return false;
         }
-        let inputs = self.session_inputs();
-        let active_key = self
-            .selection
-            .selected_session
-            .as_ref()
-            .map(|s| self.session_key_for(s));
-        self.sidebar_state
-            .workspace_store
-            .compute_sidebar_layout_in_scope(
-                &self.sidebar_state.active_workspace_id,
-                self.sidebar_state.active_workspace_view,
-                &inputs,
-                self.sidebar_state.unread_only,
-                active_key.as_deref(),
-                self.sidebar_state.frozen_order(),
-                now_unix_ms(),
-            )
+        self.sidebar_layout(now_unix_ms())
             .groups
             .iter()
             .any(|group| group.group.id == rename.group_id)
@@ -170,7 +136,6 @@ impl MultibotView {
     /// Clears transient surface- or sidebar-local inline edit states whose UI subtree or
     /// target row is no longer visibly mounted.
     pub(crate) fn cleanup_unmounted_surface_state(&mut self) {
-        self.reconcile_sidebar_order(false);
         if self.main_surface != MainSurface::Inbox {
             self.inbox_state.lifecycle_menu_open = false;
             self.inbox_state.filter_focused = false;
@@ -205,7 +170,11 @@ impl MultibotView {
                 self.close_palette();
             }
             // Every Inbox visit starts from a fresh row order.
-            self.inbox_state.refresh_order();
+            self.list_order.sidebar_order.replace(None);
+            self.inbox_state.order.replace(None);
+            self.list_order.last_sort = None;
+            self.list_order.pending_list_resort = false;
+            self.list_order.timer = None;
             if self.main_surface == MainSurface::Chat {
                 self.clear_chat_images = true;
                 self.chat_state.image_viewer = None;

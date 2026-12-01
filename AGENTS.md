@@ -23,6 +23,7 @@
    - Keep `multibotd` peak RSS `< 10 MB` on VPS.
 
 ## Visual Style
+- Reduced, steady UX: never add new UI sections, buttons, pills, or banners without Valentin's explicit sign-off. Solve with existing tools (blue dots, sorting, existing controls) first; propose new UI elements before building them.
 - **Muse / Grok Bot obsidian dark OLED theme** (`crates/multibot-desktop/src/theme.rs`):
   - `#0D0D0D` canvas, `#111111` sidebar, `#1A1A1A` cards/modals, `#2B2B2B` user bubbles, `#2A2A2A` hairlines.
   - Generous soft radii: **`18px`** chat bubbles & modals (`RADIUS_BUBBLE`, `RADIUS_MODAL`), **`12px`** sidebar/list rows (`RADIUS_ROW`), **full-pill** (`9999px`) floating header, composer bar, filter tabs, and shortcut chips (`RADIUS_CHIP`).

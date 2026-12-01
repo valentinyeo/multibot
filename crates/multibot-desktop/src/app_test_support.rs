@@ -31,6 +31,12 @@ impl MultibotView {
             }
             should_flush = self.handle_outbox_event(&host, server_event);
         }
+        let list_event = match &event {
+            UiBridgeEvent::Server(ev @ (ServerEvent::HelloAck { .. } | ServerEvent::Sessions { .. }
+                | ServerEvent::SessionUpdated { .. } | ServerEvent::SessionArchived { .. }
+                | ServerEvent::SessionSpawned { .. })) => Some(ev.clone()),
+            _ => None,
+        };
         match event {
             UiBridgeEvent::Connected { host_label, req_tx } => {
                 self.connection.daemon_tx = Some(req_tx);
@@ -38,6 +44,7 @@ impl MultibotView {
                 self.sync_sessions_to_shared(cx);
             }
             UiBridgeEvent::Disconnected(reason) => {
+                self.list_order.hydrated_hosts.remove(&event_host);
                 self.connection.daemon_tx = None;
                 self.connection.connection_status = reason;
                 self.sync_sessions_to_shared(cx);
@@ -541,6 +548,9 @@ impl MultibotView {
                     self.notice = Some(format!("[{code}] {message}"));
                 }
             },
+        }
+        if let Some(event) = list_event {
+            self.observe_list_event(&event_host, &event, cx);
         }
         if should_flush {
             self.flush_outbox_for_host(&event_host);

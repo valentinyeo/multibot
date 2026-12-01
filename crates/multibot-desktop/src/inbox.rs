@@ -17,7 +17,6 @@ use multibot_core::workspaces::{
     InboxRow, InboxSplit, ReorderDirection, SessionLifecycle, now_unix_ms,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 const DOUBLE_G_WINDOW_MS: i64 = 600;
 
@@ -63,12 +62,10 @@ pub(crate) struct InboxState {
     pub step_index: Option<usize>,
     pub rename: Option<InlineRenameState>,
     pub focus_handle: Option<FocusHandle>,
-    /// Row order captured when this Inbox view opened, so live updates never move rows
-    /// under the cursor. Captured lazily on first render of a view; `R` refreshes it.
-    pub frozen_order: RefCell<Option<FrozenInboxOrder>>,
+    pub order: RefCell<Option<InboxOrder>>,
 }
 
-/// What a frozen Inbox order belongs to; a different view captures a fresh order.
+/// The scope of an Inbox order snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InboxOrderContext {
     pub lifecycle: SessionLifecycle,
@@ -78,54 +75,13 @@ pub(crate) struct InboxOrderContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FrozenInboxOrder {
+pub(crate) struct InboxOrder {
     pub context: InboxOrderContext,
     pub keys: Vec<String>,
     /// The selected row's session key and the `selected_row` it was taken at. It keeps the
     /// highlight on the same chat while rows above it leave; any direct `selected_row` write
     /// or a new view invalidates it.
     pub selected_session_key: Option<(String, usize)>,
-}
-
-/// Orders `live` rows by the frozen `order`. Rows that left the view drop out, rows that
-/// were not in the snapshot go to the bottom, and nothing else moves. Returns the rows
-/// and how many updates a refresh would apply (new rows plus rows that would move).
-pub(crate) fn apply_frozen_order(live: Vec<InboxRow>, order: &[String]) -> (Vec<InboxRow>, usize) {
-    let position: HashMap<&str, usize> = order
-        .iter()
-        .enumerate()
-        .map(|(idx, key)| (key.as_str(), idx))
-        .collect();
-    let live_positions: Vec<usize> = live
-        .iter()
-        .filter_map(|row| position.get(row.session_key.as_str()).copied())
-        .collect();
-    let moved = live_positions.len() - longest_increasing_run(&live_positions);
-    let mut known = Vec::with_capacity(live.len());
-    let mut fresh = Vec::new();
-    for row in live {
-        match position.get(row.session_key.as_str()) {
-            Some(&idx) => known.push((idx, row)),
-            None => fresh.push(row),
-        }
-    }
-    let new_rows = fresh.len();
-    known.sort_by_key(|(idx, _)| *idx);
-    let rows = known.into_iter().map(|(_, row)| row).chain(fresh).collect();
-    (rows, moved + new_rows)
-}
-
-/// Length of the longest strictly increasing subsequence: the rows that keep their order.
-fn longest_increasing_run(values: &[usize]) -> usize {
-    let mut tails: Vec<usize> = Vec::new();
-    for &value in values {
-        match tails.binary_search(&value) {
-            Ok(_) => {}
-            Err(idx) if idx == tails.len() => tails.push(value),
-            Err(idx) => tails[idx] = value,
-        }
-    }
-    tails.len()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,15 +98,16 @@ pub(crate) enum InboxKeyOutcome {
     StartRename(String),
     CommitRename { session_key: String, draft: String },
     CancelRename,
-    RefreshOrder,
 }
 
 impl InboxState {
     /// Index of the selected row in `keys`: follows the anchored session key while it is
     /// still listed, otherwise the clamped `selected_row`.
     pub(crate) fn selected_index(&self, keys: &[String]) -> usize {
-        let frozen = self.frozen_order.borrow();
-        if let Some((key, row)) = frozen.as_ref().and_then(|f| f.selected_session_key.as_ref())
+        let frozen = self.order.borrow();
+        if let Some((key, row)) = frozen
+            .as_ref()
+            .and_then(|f| f.selected_session_key.as_ref())
             && *row == self.selected_row
             && let Some(idx) = keys.iter().position(|k| k == key)
         {
@@ -168,14 +125,9 @@ impl InboxState {
     pub(crate) fn select_row(&mut self, idx: usize, keys: &[String]) {
         let idx = idx.min(keys.len().saturating_sub(1));
         self.selected_row = idx;
-        if let Some(frozen) = self.frozen_order.get_mut().as_mut() {
+        if let Some(frozen) = self.order.get_mut().as_mut() {
             frozen.selected_session_key = keys.get(idx).map(|key| (key.clone(), idx));
         }
-    }
-
-    /// Drops the frozen row order so the next render captures the live order.
-    pub(crate) fn refresh_order(&mut self) {
-        self.frozen_order.replace(None);
     }
 
     /// `true` when the Inbox search bar is open, focused, or holding a query.
@@ -485,11 +437,6 @@ impl InboxState {
                 .get(self.selected_row.min(max_idx))
                 .map(|key| InboxKeyOutcome::Hibernate(key.clone()))
                 .unwrap_or(InboxKeyOutcome::Handled);
-        }
-
-        // `r` -> apply live updates to the frozen row order
-        if no_mods && key_low == "r" {
-            return InboxKeyOutcome::RefreshOrder;
         }
 
         // `z` / `Alt+Z` -> undo last Waiting

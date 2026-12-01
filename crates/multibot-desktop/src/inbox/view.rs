@@ -14,7 +14,7 @@ impl MultibotView {
         } else {
             splits.first().cloned().unwrap_or(InboxSplit::All)
         };
-        let (filtered_rows, pending_updates) = self.inbox_display_rows_for(&active_split, now);
+        let filtered_rows = self.inbox_display_rows_for(&active_split, now);
         let all_keys: Vec<String> = filtered_rows
             .iter()
             .map(|r| r.session_key.clone())
@@ -296,37 +296,6 @@ impl MultibotView {
             split_row = split_row.child(pill);
         }
 
-        let refresh_pill = (pending_updates > 0).then(|| {
-            let label = format!(
-                "{pending_updates} {} · Press R to refresh",
-                if pending_updates == 1 { "update" } else { "updates" }
-            );
-            h_flex().justify_center().child(
-                div()
-                    .id("inbox-refresh-pill")
-                    .role(Role::Button)
-                    .test_support()
-                    .px_3()
-                    .py_1()
-                    .rounded(RADIUS_CHIP)
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border_subtle())
-                    .hover(|s| s.bg(theme::bg_hover()))
-                    .text_xs()
-                    .text_color(theme::text_secondary())
-                    .cursor_pointer()
-                    .child(label.clone().test_text(label))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.refresh_inbox_order(cx);
-                            this.focus_inbox(window, cx);
-                        }),
-                    ),
-            )
-        });
         let notice = self.notice.clone().map(|note| {
             div()
                 .id("inbox-notice")
@@ -395,12 +364,6 @@ impl MultibotView {
         });
 
         // 3. Session Rows
-        let needs_you_count = if self.inbox_state.lifecycle == SessionLifecycle::Active {
-            filtered_rows.iter().take_while(|row| row.needs_you).count()
-        } else {
-            0
-        };
-        let row_count = filtered_rows.len();
         let mut rows_el = v_flex().gap_0p5();
         if filtered_rows.is_empty() {
             rows_el = rows_el.child(
@@ -430,38 +393,6 @@ impl MultibotView {
                 INBOX_TIMESTAMP_COLUMN
             };
             for (idx, row) in filtered_rows.into_iter().enumerate() {
-                if needs_you_count > 0 && (idx == 0 || idx == needs_you_count) {
-                    let (id, label, count) = if idx == 0 {
-                        ("inbox-needs-you", "Needs You", needs_you_count)
-                    } else {
-                        (
-                            "inbox-everything-else",
-                            "Everything Else",
-                            row_count - needs_you_count,
-                        )
-                    };
-                    rows_el = rows_el.child(
-                        h_flex()
-                            .id(id)
-                            .test_support()
-                            .items_center()
-                            .gap_2()
-                            .pl(px(INBOX_LEAD_PADDING))
-                            .pt_3()
-                            .pb_1()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child(label.test_text(label))
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .rounded(RADIUS_CHIP)
-                                    .bg(theme::bg_surface())
-                                    .text_color(theme::text_muted())
-                                    .child(count.to_string()),
-                            ),
-                    );
-                }
                 let is_selected = idx == selected_idx;
                 let key_click = row.session_key.clone();
                 let key_dismiss = row.session_key.clone();
@@ -863,7 +794,6 @@ impl MultibotView {
                             .gap_3()
                             .when_some(filter_bar, |el, bar| el.child(bar))
                             .when_some(notice, |el, notice| el.child(notice))
-                            .when_some(refresh_pill, |el, pill| el.child(pill))
                             .child(rows_el),
                     ),
             )

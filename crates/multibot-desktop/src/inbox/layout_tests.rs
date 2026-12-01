@@ -97,7 +97,9 @@ fn inbox_split_chip_and_card_show_one_leading_edge(cx: &mut TestAppContext) {
             .workspace_store
             .record_session_input(&key, now_unix_ms());
     });
-    for width in [360.0, 720.0, 960.0, 1238.0, 1240.0, 1242.0, 1280.0, 1600.0, 1920.0] {
+    for width in [
+        360.0, 720.0, 960.0, 1238.0, 1240.0, 1242.0, 1280.0, 1600.0, 1920.0,
+    ] {
         cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(700.0)));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -149,8 +151,8 @@ fn inbox_row_timestamps_share_one_fixed_right_aligned_column(cx: &mut TestAppCon
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
 
-        // The unread human chat is pinned in Needs You; the rest stay newest first.
-        let ages = ["2m", "now", "3m", "9m"];
+        // Every row follows the same recency order, regardless of attention state.
+        let ages = ["now", "2m", "3m", "9m"];
         let mut column_edges = Vec::new();
         for (idx, age) in ages.iter().enumerate() {
             let column = window.find(format!("inbox-row-age-{idx}"));
