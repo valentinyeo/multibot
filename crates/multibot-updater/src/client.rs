@@ -21,6 +21,41 @@ pub const MAX_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(24 * 60 * 60);
 pub const MANIFEST_ASSET_NAME: &str = "update-manifest.json";
 pub const SHA256SUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 pub const WINDOWS_ZIP_ASSET_NAME: &str = "multibot-windows-x64.zip";
+pub const WINDOWS_ARM64_ZIP_ASSET_NAME: &str = "multibot-windows-arm64.zip";
+pub const SHA256SUMS_ARM64_ASSET_NAME: &str = "SHA256SUMS-arm64.txt";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetArch {
+    X64,
+    Arm64,
+}
+
+impl TargetArch {
+    pub const fn current() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self::Arm64
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self::X64
+        }
+    }
+
+    pub const fn zip_asset_name(self) -> &'static str {
+        match self {
+            Self::X64 => WINDOWS_ZIP_ASSET_NAME,
+            Self::Arm64 => WINDOWS_ARM64_ZIP_ASSET_NAME,
+        }
+    }
+
+    pub const fn sha256sums_asset_name(self) -> &'static str {
+        match self {
+            Self::X64 => SHA256SUMS_ASSET_NAME,
+            Self::Arm64 => SHA256SUMS_ARM64_ASSET_NAME,
+        }
+    }
+}
 
 /// Constructs a lean pure-Rust `ureq` HTTP agent for metadata/API requests with
 /// manual redirect enforcement (`max_redirects(0)`) and preserved error headers (`http_status_as_error(false)`).
@@ -51,6 +86,7 @@ pub fn download_http_agent(timeout: Duration) -> ureq::Agent {
 pub struct UpdateClientConfig {
     pub endpoint_url: String,
     pub current_version: String,
+    pub target_arch: TargetArch,
     pub allow_local_http: bool,
     pub download_timeout: Duration,
 }
@@ -73,6 +109,7 @@ impl UpdateClientConfig {
         Ok(Self {
             endpoint_url,
             current_version,
+            target_arch: TargetArch::current(),
             allow_local_http,
             download_timeout: Duration::from_secs(5 * 60),
         })
@@ -92,6 +129,7 @@ impl UpdateClientConfig {
         Ok(Self {
             endpoint_url,
             current_version,
+            target_arch: TargetArch::current(),
             allow_local_http,
             download_timeout: Duration::from_secs(5 * 60),
         })
@@ -111,6 +149,7 @@ impl UpdateClientConfig {
         Ok(Self {
             endpoint_url,
             current_version,
+            target_arch: TargetArch::current(),
             allow_local_http,
             download_timeout: Duration::from_secs(5 * 60),
         })
@@ -121,7 +160,7 @@ impl UpdateClientConfig {
 pub enum CheckOutcome {
     /// HTTP 304 Not Modified — zero rate-limit burn and zero UI redraw needed.
     NotModified,
-    /// Latest release is draft/prerelease, not strictly newer SemVer, or listed in `rejected.txt`.
+    /// Latest release is filtered out, or its ARM64 assets are still uploading (`etag: None`).
     UpToDate { etag: Option<String> },
     /// GitHub API returned 403/429 — caller should back off for at least `retry_after`.
     RateLimited {
@@ -521,8 +560,10 @@ impl UpdateClient {
 
         let expected_ver = normalize_version(&gh.tag_name)?;
 
-        // Primary path: update-manifest.json (fail-closed if present and invalid/tampered).
-        if let Some(manifest_asset) = gh.assets.iter().find(|a| a.name == MANIFEST_ASSET_NAME) {
+        // The manifest currently describes x64 only; ARM64 must use its own asset pair.
+        if self.config.target_arch == TargetArch::X64
+            && let Some(manifest_asset) = gh.assets.iter().find(|a| a.name == MANIFEST_ASSET_NAME)
+        {
             let manifest_json = self.fetch_metadata_text(&manifest_asset.browser_download_url)?;
             let manifest = parse_release_manifest(&manifest_json)?;
             self.validate_manifest(&manifest, &expected_ver)?;
@@ -553,15 +594,24 @@ impl UpdateClient {
             });
         }
 
-        // Fallback path: ONLY when update-manifest.json is absent from release assets.
-        let Some(sums_asset) = gh.assets.iter().find(|a| a.name == SHA256SUMS_ASSET_NAME) else {
+        let zip_asset_name = self.config.target_arch.zip_asset_name();
+        let sums_asset_name = self.config.target_arch.sha256sums_asset_name();
+        let sums_asset = gh.assets.iter().find(|a| a.name == sums_asset_name);
+        let zip_asset = gh.assets.iter().find(|a| a.name == zip_asset_name);
+        if self.config.target_arch == TargetArch::Arm64
+            && (sums_asset.is_none() || zip_asset.is_none())
+        {
+            // ARM64 uploads lag the release. Do not cache this incomplete asset list.
+            return Ok(CheckOutcome::UpToDate { etag: None });
+        }
+        let Some(sums_asset) = sums_asset else {
             bail!(
-                "release {} missing both {MANIFEST_ASSET_NAME} and {SHA256SUMS_ASSET_NAME}",
+                "release {} missing both {MANIFEST_ASSET_NAME} and {sums_asset_name}",
                 gh.tag_name
             );
         };
-        let Some(zip_asset) = gh.assets.iter().find(|a| a.name == WINDOWS_ZIP_ASSET_NAME) else {
-            bail!("release {} missing {WINDOWS_ZIP_ASSET_NAME}", gh.tag_name);
+        let Some(zip_asset) = zip_asset else {
+            bail!("release {} missing {zip_asset_name}", gh.tag_name);
         };
 
         if !is_allowed_https_url_with_local(
@@ -587,17 +637,34 @@ impl UpdateClient {
         let sums = parse_sha256sums(&sums_text)?;
 
         let zip_sha256 = sums
-            .get(WINDOWS_ZIP_ASSET_NAME)
+            .get(zip_asset_name)
             .cloned()
-            .with_context(|| format!("{SHA256SUMS_ASSET_NAME} missing {WINDOWS_ZIP_ASSET_NAME}"))?;
+            .with_context(|| format!("{sums_asset_name} missing {zip_asset_name}"))?;
         let exe_sha256 = sums
             .get("multibot.exe")
             .cloned()
-            .with_context(|| format!("{SHA256SUMS_ASSET_NAME} missing multibot.exe"))?;
-        let daemon_sha256 = sums
+            .with_context(|| format!("{sums_asset_name} missing multibot.exe"))?;
+        // ARM64 packages reuse the release's Linux daemon, whose hash is in the shared sums.
+        let (daemon_sums, daemon_sums_name) = if self.config.target_arch == TargetArch::Arm64
+            && !sums.contains_key("multibotd-linux-x86_64")
+        {
+            let shared_sums_asset = gh
+                .assets
+                .iter()
+                .find(|a| a.name == SHA256SUMS_ASSET_NAME)
+                .with_context(|| {
+                    format!("release {} missing {SHA256SUMS_ASSET_NAME}", gh.tag_name)
+                })?;
+            let shared_sums_text =
+                self.fetch_metadata_text(&shared_sums_asset.browser_download_url)?;
+            (parse_sha256sums(&shared_sums_text)?, SHA256SUMS_ASSET_NAME)
+        } else {
+            (sums, sums_asset_name)
+        };
+        let daemon_sha256 = daemon_sums
             .get("multibotd-linux-x86_64")
             .cloned()
-            .with_context(|| format!("{SHA256SUMS_ASSET_NAME} missing multibotd-linux-x86_64"))?;
+            .with_context(|| format!("{daemon_sums_name} missing multibotd-linux-x86_64"))?;
 
         let notes = gh
             .body
@@ -611,7 +678,7 @@ impl UpdateClient {
             published_at: gh.published_at,
             notes,
             asset: WindowsAssetInfo {
-                asset_name: WINDOWS_ZIP_ASSET_NAME.to_string(),
+                asset_name: zip_asset_name.to_string(),
                 url: zip_asset.browser_download_url.clone(),
                 sha256: zip_sha256,
                 size_bytes: zip_asset.size,
