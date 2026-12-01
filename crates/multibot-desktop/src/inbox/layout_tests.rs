@@ -530,7 +530,7 @@ fn inbox_scope_floats_top_right_outside_full_width_splits(cx: &mut TestAppContex
                 row.right().min(scope.left() - px(INBOX_SCOPE_GAP)),
                 "splits run to the rows' right edge or stop at the dropdown at {width}px"
             );
-            let gutter = (width - INBOX_CONTENT_MAX_WIDTH) / 2.0;
+            let gutter = (f32::from(root.size.width) - INBOX_CONTENT_MAX_WIDTH) / 2.0;
             if gutter >= INBOX_SCOPE_SLOT {
                 assert_eq!(viewport.right(), row.right(), "full-width splits at {width}px");
                 assert!(

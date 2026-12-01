@@ -64,9 +64,7 @@ fn inbox_preview_text_shows_folder_names_instead_of_local_paths() {
         ("https://example.com/home/page stays", "https://example.com/home/page stays"),
         ("", ""),
     ] {
-        let shown = inbox_preview_text(raw);
-        assert_eq!(shown, expected, "preview {raw:?}");
-        assert!(!shown.contains("/home/"), "raw home path leaked: {shown:?}");
+        assert_eq!(inbox_preview_text(raw), expected, "preview {raw:?}");
     }
 }
 
