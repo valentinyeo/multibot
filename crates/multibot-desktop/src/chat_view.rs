@@ -272,6 +272,7 @@ impl MultibotView {
             PendingScrollTarget::UnreadDivider(_) => {
                 if let Some(idx) = unread_visible_idx {
                     self.chat_state.scroll_handle.scroll_to_top_of_item(idx);
+                    self.chat_state.scroll.divider_scroll_target = Some(idx);
                 } else {
                     self.chat_state.scroll.jump_to_bottom();
                     self.chat_state.scroll.pending_scroll = PendingScrollTarget::None;
@@ -305,6 +306,25 @@ impl MultibotView {
                     }
                     this.chat_state.viewport_size = size;
                     this.chat_state.scroll_content_height = content_height;
+                    // A chat that already showed a frame can miss GPUI's item scroll when the
+                    // divider row is new; align it here once the row has bounds.
+                    if !this.chat_state.scroll.follow_bottom
+                        && this.chat_state.prepend_scroll_anchor.is_none()
+                        && let Some(idx) = this.chat_state.scroll.divider_scroll_target
+                        && let Some(item) = this.chat_state.scroll_handle.bounds_for_item(idx)
+                    {
+                        let handle = &this.chat_state.scroll_handle;
+                        let max = handle.max_offset().y;
+                        let y = (handle.bounds().top() - item.top()).clamp(-max, px(0.0));
+                        if handle.offset().y != y {
+                            handle.set_offset(Point {
+                                x: handle.offset().x,
+                                y,
+                            });
+                            cx.notify();
+                        }
+                        this.chat_state.scroll.divider_scroll_target = None;
+                    }
                     if let Some((old_max, old_offset)) =
                         this.chat_state.prepend_scroll_anchor.take()
                     {

@@ -81,6 +81,8 @@ pub struct ChatScrollTracker {
     pub unread_divider_msg_idx: Option<usize>,
     /// Id of the first unread message, so the divider stays on it when history reloads.
     pub unread_divider_msg_id: Option<String>,
+    /// Visible row the view still has to align to the top once it is laid out.
+    pub divider_scroll_target: Option<usize>,
 }
 
 impl Default for ChatScrollTracker {
@@ -93,6 +95,7 @@ impl Default for ChatScrollTracker {
             unread_visit: UnreadVisit::Read,
             unread_divider_msg_idx: None,
             unread_divider_msg_id: None,
+            divider_scroll_target: None,
         }
     }
 }
@@ -154,6 +157,7 @@ impl ChatScrollTracker {
     }
 
     pub fn jump_to_bottom(&mut self) {
+        self.divider_scroll_target = None;
         self.unread_visit = UnreadVisit::Read;
         self.follow_bottom = true;
         self.scrolled_up = false;

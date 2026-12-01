@@ -687,85 +687,119 @@ fn async_history_places_new_divider_by_id_or_timestamp_and_session_updates_keep_
 }
 
 #[gpui_kit::test]
-fn selecting_unread_chat_from_stale_cache_shows_new_divider_on_history_append(
-    cx: &mut TestAppContext,
-) {
+fn selecting_unread_chat_from_stale_cache_scrolls_to_new_divider(cx: &mut TestAppContext) {
     use multibot_core::{
         cache::{CacheKey, CachedSession},
         workspaces::{UnreadBoundary, canonical_session_key},
     };
     use multibot_proto::ServerEvent;
 
-    let (handle, view) = open_test_chat_window(cx);
-    cx.update_window(handle, |_, window, cx| {
-        let session = SessionSummary {
-            id: "stale-cache".into(),
-            agent: AgentKind::Claude,
-            needs_attention: true,
-            last_assistant_id: Some("woken-tail".into()),
-            ..Default::default()
-        };
-        view.update(cx, |v, cx| {
+    fn dump(label: &str, view: &gpui_kit::Entity<MultibotView>, cx: &gpui_kit::App) {
+        let v = view.read(cx);
+        let handle = &v.chat_state.scroll_handle;
+        eprintln!(
+            "{label}: pending={:?} follow={} target={:?} children={} item30={:?} offset={:?} max={:?} bounds={:?}",
+            v.chat_state.scroll.pending_scroll,
+            v.chat_state.scroll.follow_bottom,
+            v.chat_state.scroll.divider_scroll_target,
+            handle.children_count(),
+            handle.bounds_for_item(30),
+            handle.offset(),
+            handle.max_offset(),
+            handle.bounds(),
+        );
+    }
+
+    for full_history in [false, true] {
+        let (handle, view) = open_test_chat_window(cx);
+        cx.update_window(handle, |_, window, cx| {
+            let session = SessionSummary {
+                id: format!("stale-cache-{full_history}"),
+                agent: AgentKind::Claude,
+                needs_attention: true,
+                last_assistant_id: Some("woken-tail".into()),
+                ..Default::default()
+            };
             let mut cached = chat_scroll_messages();
             cached.truncate(30);
-            v.history.chat_cache.put(
-                CacheKey::new("local", session.agent, &session.id),
-                CachedSession {
-                    messages: cached,
+            let woken = vec![
+                ChatMessage {
+                    id: "woken-reply".into(),
+                    role: MessageRole::Assistant,
+                    text: "The job finished while this chat was Done.\n\n".repeat(100),
                     ..Default::default()
                 },
-            );
-            let key = canonical_session_key("local", session.agent, &session.id);
-            v.sidebar_state.workspace_store.unread_boundaries.insert(
-                key,
-                UnreadBoundary {
-                    last_read_assistant_id: Some("scroll-29".into()),
-                    last_read_ms: 2_900,
-                    manual_unread: Some(false),
+                ChatMessage {
+                    id: "woken-tail".into(),
+                    role: MessageRole::Assistant,
+                    text: "Tail".into(),
+                    ..Default::default()
                 },
-            );
-            // Done-advance and sidebar stepping select without the Inbox open path.
-            v.select_session_on_host("local".into(), session.clone(), cx);
-            assert_eq!(v.chat_state.scroll.unread_divider_msg_idx, None);
-        });
-        window.render_frame(cx);
-        assert!(window.try_find("chat-unread-divider").is_none());
+            ];
+            view.update(cx, |v, cx| {
+                v.history.chat_cache.put(
+                    CacheKey::new("local", session.agent, &session.id),
+                    CachedSession {
+                        messages: cached.clone(),
+                        ..Default::default()
+                    },
+                );
+                let key = canonical_session_key("local", session.agent, &session.id);
+                v.sidebar_state.workspace_store.unread_boundaries.insert(
+                    key,
+                    UnreadBoundary {
+                        last_read_assistant_id: Some("scroll-29".into()),
+                        last_read_ms: 2_900,
+                        manual_unread: Some(false),
+                    },
+                );
+                // Done-advance and sidebar stepping select without the Inbox open path.
+                v.select_session_on_host("local".into(), session.clone(), cx);
+                assert_eq!(v.chat_state.scroll.unread_divider_msg_idx, None);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("chat-unread-divider").is_none());
 
-        view.update(cx, |v, cx| {
-            v.handle_daemon_server_event(
-                ServerEvent::HistoryAppend {
-                    session_id: session.id.clone(),
-                    messages: vec![
-                        ChatMessage {
-                            id: "woken-reply".into(),
-                            role: MessageRole::Assistant,
-                            text: "The job finished while this chat was Done.\n\n".repeat(100),
-                            ..Default::default()
-                        },
-                        ChatMessage {
-                            id: "woken-tail".into(),
-                            role: MessageRole::Assistant,
-                            text: "Tail".into(),
-                            ..Default::default()
-                        },
-                    ],
-                    latest_offset: None,
-                    working: None,
-                    todos: vec![],
-                    probe_sha256: None,
-                },
-                cx,
-            );
-            assert_eq!(v.chat_state.scroll.unread_divider_msg_idx, Some(30));
-        });
-        window.render_frame(cx);
-        let scroll = view.read(cx).chat_state.scroll_handle.clone();
-        let divider = window.find("chat-unread-divider");
-        assert!(divider.visible());
-        // The New line is on screen, right where the woken reply starts.
-        assert!(divider.bounds().top() >= scroll.bounds().top());
-        assert!(divider.bounds().bottom() <= scroll.bounds().bottom());
-        assert!(!view.read(cx).chat_state.scroll.follow_bottom);
-    })
-    .unwrap();
+            view.update(cx, |v, cx| {
+                let event = if full_history {
+                    let mut all = cached.clone();
+                    all.extend(woken.clone());
+                    ServerEvent::History {
+                        session_id: session.id.clone(),
+                        messages: all,
+                        oldest_offset: None,
+                        latest_offset: None,
+                        has_more: false,
+                        file_size: None,
+                        file_mtime_ms: None,
+                        probe_sha256: None,
+                        todos: vec![],
+                    }
+                } else {
+                    ServerEvent::HistoryAppend {
+                        session_id: session.id.clone(),
+                        messages: woken.clone(),
+                        latest_offset: None,
+                        working: None,
+                        todos: vec![],
+                        probe_sha256: None,
+                    }
+                };
+                v.handle_daemon_server_event(event, cx);
+                assert_eq!(v.chat_state.scroll.unread_divider_msg_idx, Some(30));
+            });
+            dump("after event", &view, cx);
+            window.render_frame(cx);
+            dump("frame 1", &view, cx);
+            view.update(cx, |_, cx| cx.notify());
+            window.render_frame(cx);
+            dump("frame 2", &view, cx);
+            let scroll = view.read(cx).chat_state.scroll_handle.clone();
+            let divider = window.find("chat-unread-divider");
+            assert!(divider.visible());
+            assert_eq!(divider.bounds().top(), scroll.bounds().top());
+            assert!(view.read(cx).chat_state.scroll.scrolled_up);
+        })
+        .unwrap();
+    }
 }
