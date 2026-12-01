@@ -144,7 +144,7 @@ impl MultibotView {
         }
     }
 
-    pub(super) fn preserve_local_messages(
+    pub(crate) fn preserve_local_messages(
         &mut self,
         session_key: &str,
         server_msgs: Vec<ChatMessage>,
