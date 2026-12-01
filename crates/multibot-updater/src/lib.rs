@@ -11,8 +11,9 @@ pub mod swapper;
 
 pub use client::{
     CheckOutcome, DEFAULT_POLL_INTERVAL, DEFAULT_RELEASES_LATEST_URL, MANIFEST_ASSET_NAME,
-    MAX_RATE_LIMIT_BACKOFF, MIN_RATE_LIMIT_BACKOFF, SHA256SUMS_ASSET_NAME, UpdateClient,
-    UpdateClientConfig, WINDOWS_ZIP_ASSET_NAME, default_http_agent, download_http_agent,
+    MAX_RATE_LIMIT_BACKOFF, MIN_RATE_LIMIT_BACKOFF, SHA256SUMS_ARM64_ASSET_NAME,
+    SHA256SUMS_ASSET_NAME, TargetArch, UpdateClient, UpdateClientConfig,
+    WINDOWS_ARM64_ZIP_ASSET_NAME, WINDOWS_ZIP_ASSET_NAME, default_http_agent, download_http_agent,
     parse_rate_limit_backoff, parse_release_manifest, parse_sha256sums,
 };
 pub use download::{download_and_stage_update, extract_and_verify_archive};

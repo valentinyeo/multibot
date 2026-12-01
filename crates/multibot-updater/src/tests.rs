@@ -855,7 +855,9 @@ fn check_update_manifest_happy_path_and_headers() {
     })
     .to_string();
 
-    let cfg = UpdateClientConfig::for_endpoint(srv.url("/releases/latest"), "0.1.0", true).unwrap();
+    let mut cfg =
+        UpdateClientConfig::for_endpoint(srv.url("/releases/latest"), "0.1.0", true).unwrap();
+    cfg.target_arch = TargetArch::X64;
     let client = UpdateClient::new(cfg);
 
     let outcome = client
@@ -866,6 +868,11 @@ fn check_update_manifest_happy_path_and_headers() {
             assert_eq!(etag.as_deref(), Some("\"etag-v012\""));
             assert_eq!(release.version, "0.1.2");
             assert_eq!(release.tag, "v0.1.2");
+            assert_eq!(release.asset.asset_name, "multibot-windows-x64.zip");
+            assert_eq!(
+                release.asset.url,
+                srv.url("/assets/multibot-windows-x64.zip")
+            );
             // CI note filtered out by notes filter.
             assert_eq!(
                 release.notes,
@@ -947,13 +954,20 @@ fn check_update_fallback_to_sha256sums_when_manifest_missing() {
     })
     .to_string();
 
-    let cfg = UpdateClientConfig::for_endpoint(srv.url("/releases/latest"), "0.1.9", true).unwrap();
+    let mut cfg =
+        UpdateClientConfig::for_endpoint(srv.url("/releases/latest"), "0.1.9", true).unwrap();
+    cfg.target_arch = TargetArch::X64;
     let client = UpdateClient::new(cfg);
 
     let outcome = client.check_for_update(None, dir.path()).unwrap();
     match outcome {
         CheckOutcome::UpdateAvailable { release, etag } => {
             assert_eq!(etag.as_deref(), Some("\"etag-sums\""));
+            assert_eq!(release.asset.asset_name, "multibot-windows-x64.zip");
+            assert_eq!(
+                release.asset.url,
+                srv.url("/assets/multibot-windows-x64.zip")
+            );
             assert_eq!(release.version, "0.2.0");
             assert_eq!(release.notes, vec!["Fallback release notes work"]);
             assert_eq!(release.asset.sha256, manifest.windows_x64.sha256);
@@ -967,6 +981,231 @@ fn check_update_fallback_to_sha256sums_when_manifest_missing() {
             );
         }
         other => panic!("expected UpdateAvailable via SHA256SUMS fallback, got {other:?}"),
+    }
+    assert!(
+        srv.recorded()
+            .iter()
+            .any(|r| r.path == "/assets/SHA256SUMS.txt")
+    );
+    assert!(!srv.recorded().iter().any(|r| r.path.contains("arm64")));
+}
+
+#[test]
+fn target_arch_names_and_config_defaults() {
+    assert_eq!(TargetArch::X64.zip_asset_name(), "multibot-windows-x64.zip");
+    assert_eq!(TargetArch::X64.sha256sums_asset_name(), "SHA256SUMS.txt");
+    assert_eq!(
+        TargetArch::Arm64.zip_asset_name(),
+        "multibot-windows-arm64.zip"
+    );
+    assert_eq!(
+        TargetArch::Arm64.sha256sums_asset_name(),
+        "SHA256SUMS-arm64.txt"
+    );
+    let expected = if cfg!(target_arch = "aarch64") {
+        TargetArch::Arm64
+    } else {
+        TargetArch::X64
+    };
+    assert_eq!(TargetArch::current(), expected);
+    for config in [
+        UpdateClientConfig::from_override(None, "0.1.0").unwrap(),
+        UpdateClientConfig::from_env("0.1.0").unwrap(),
+        UpdateClientConfig::for_endpoint(DEFAULT_RELEASES_LATEST_URL, "0.1.0", false).unwrap(),
+    ] {
+        assert_eq!(config.target_arch, expected);
+    }
+}
+
+#[test]
+fn arm64_update_downloads_native_archive_and_rejects_checksum_mismatches() {
+    for tampered in [
+        None,
+        Some("archive zip"),
+        Some("multibot.exe"),
+        Some("multibotd-linux-x86_64"),
+    ] {
+        let dir = TempTestDir::new("arm64-download");
+        let exe = b"MZ-native-arm64-exe";
+        let daemon = b"\x7fELF-shared-daemon";
+        let zip = make_deflated_zip_bytes(&[
+            ("multibot.exe", exe.as_slice()),
+            ("multibotd-linux-x86_64", daemon.as_slice()),
+        ]);
+        let zip_sha = sha256_hex(&zip);
+        let exe_sha = sha256_hex(exe);
+        let daemon_sha = sha256_hex(daemon);
+        let bad_sha = "0".repeat(64);
+        let arm_sums = format!(
+            "{}  multibot-windows-arm64.zip\n{}  multibot.exe\n",
+            if tampered == Some("archive zip") {
+                &bad_sha
+            } else {
+                &zip_sha
+            },
+            if tampered == Some("multibot.exe") {
+                &bad_sha
+            } else {
+                &exe_sha
+            },
+        );
+        // The ARM64 workflow copies the daemon from x64 but only emits zip/exe hashes.
+        let shared_sums = format!(
+            "{bad_sha}  multibot-windows-x64.zip\n{bad_sha}  multibot.exe\n{}  multibotd-linux-x86_64\n",
+            if tampered == Some("multibotd-linux-x86_64") {
+                &bad_sha
+            } else {
+                &daemon_sha
+            },
+        );
+        let rel_holder = Arc::new(Mutex::new(String::new()));
+        let rel_srv = Arc::clone(&rel_holder);
+        let srv = MockHttpServer::start(move |req| match req.path.as_str() {
+            "/releases/latest" => MockResponse::ok_json(rel_srv.lock().unwrap().clone())
+                .with_header("ETag", "\"arm64-ready\""),
+            "/assets/SHA256SUMS-arm64.txt" => MockResponse::ok_bytes(arm_sums.as_bytes().to_vec()),
+            "/assets/SHA256SUMS.txt" => MockResponse::ok_bytes(shared_sums.as_bytes().to_vec()),
+            "/assets/multibot-windows-arm64.zip" => MockResponse::ok_bytes(zip.clone()),
+            _ => MockResponse::status(404, "Not Found"),
+        });
+        let assets: Vec<_> = [
+            "update-manifest.json",
+            "multibot-windows-x64.zip",
+            "SHA256SUMS.txt",
+            "multibot-windows-arm64.zip",
+            "SHA256SUMS-arm64.txt",
+        ]
+        .into_iter()
+        .map(|name| {
+            serde_json::json!({
+                "name": name,
+                "browser_download_url": srv.url(&format!("/assets/{name}")),
+            })
+        })
+        .collect();
+        *rel_holder.lock().unwrap() = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "assets": assets,
+        })
+        .to_string();
+        let mut cfg =
+            UpdateClientConfig::for_endpoint(srv.url("/releases/latest"), "0.1.0", true).unwrap();
+        cfg.target_arch = TargetArch::Arm64;
+        let client = UpdateClient::new(cfg);
+        let CheckOutcome::UpdateAvailable { release, etag } =
+            client.check_for_update(None, dir.path()).unwrap()
+        else {
+            panic!("expected native ARM64 update");
+        };
+        assert_eq!(etag.as_deref(), Some("\"arm64-ready\""));
+        assert_eq!(release.asset.asset_name, "multibot-windows-arm64.zip");
+        assert_eq!(
+            release.asset.url,
+            srv.url("/assets/multibot-windows-arm64.zip")
+        );
+        let result = client.download_and_stage_update(&release, dir.path(), |_, _| {});
+        if let Some(label) = tampered {
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("SHA-256 mismatch") && err.contains(label),
+                "{err}"
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        } else {
+            assert_eq!(release.asset.sha256, zip_sha);
+            assert_eq!(release.asset.multibot_exe_sha256, exe_sha);
+            assert_eq!(release.asset.multibotd_linux_x86_64_sha256, daemon_sha);
+            let staged = result.unwrap();
+            assert_eq!(fs::read(staged.multibot_exe_path).unwrap(), exe);
+            assert_eq!(fs::read(staged.multibotd_linux_path).unwrap(), daemon);
+        }
+        let paths: Vec<_> = srv.recorded().into_iter().map(|r| r.path).collect();
+        assert!(paths.iter().any(|p| p == "/assets/SHA256SUMS-arm64.txt"));
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "/assets/multibot-windows-arm64.zip")
+        );
+        assert!(!paths.iter().any(
+            |p| p == "/assets/multibot-windows-x64.zip" || p == "/assets/update-manifest.json"
+        ));
+    }
+}
+
+#[test]
+fn arm64_update_waits_for_both_assets_without_pinning_etag_then_rechecks() {
+    for include_manifest in [false, true] {
+        for partial_asset in [
+            None,
+            Some("multibot-windows-arm64.zip"),
+            Some("SHA256SUMS-arm64.txt"),
+        ] {
+            let dir = TempTestDir::new("arm64-upload-race");
+            let rel_holder = Arc::new(Mutex::new(String::new()));
+            let rel_srv = Arc::clone(&rel_holder);
+            let sums = format!(
+                "{0}  multibot-windows-arm64.zip\n{0}  multibot.exe\n{0}  multibotd-linux-x86_64\n",
+                "a".repeat(64)
+            );
+            let srv = MockHttpServer::start(move |req| match req.path.as_str() {
+                "/releases/latest" => MockResponse::ok_json(rel_srv.lock().unwrap().clone())
+                    .with_header("ETag", "\"release-etag\""),
+                "/assets/SHA256SUMS-arm64.txt" => MockResponse::ok_bytes(sums.as_bytes().to_vec()),
+                _ => MockResponse::status(404, "Not Found"),
+            });
+            let asset = |name: &str| {
+                serde_json::json!({
+                    "name": name,
+                    "browser_download_url": srv.url(&format!("/assets/{name}")),
+                })
+            };
+            let mut assets = vec![asset("multibot-windows-x64.zip"), asset("SHA256SUMS.txt")];
+            if include_manifest {
+                assets.push(asset("update-manifest.json"));
+            }
+            if let Some(name) = partial_asset {
+                assets.push(asset(name));
+            }
+            let mut release_json = serde_json::json!({ "tag_name": "v0.2.0", "assets": assets });
+            *rel_holder.lock().unwrap() = release_json.to_string();
+            let mut cfg =
+                UpdateClientConfig::for_endpoint(srv.url("/releases/latest"), "0.1.0", true)
+                    .unwrap();
+            cfg.target_arch = TargetArch::Arm64;
+            let client = UpdateClient::new(cfg);
+            let outcome = client
+                .check_for_update(Some("\"old-etag\""), dir.path())
+                .unwrap();
+            assert_eq!(outcome, CheckOutcome::UpToDate { etag: None });
+            assert_eq!(
+                srv.recorded().len(),
+                1,
+                "must not fetch any assets while ARM64 upload is incomplete"
+            );
+
+            release_json["assets"] = serde_json::json!([
+                asset("multibot-windows-arm64.zip"),
+                asset("SHA256SUMS-arm64.txt"),
+            ]);
+            *rel_holder.lock().unwrap() = release_json.to_string();
+            let CheckOutcome::UpToDate { etag } = outcome else {
+                unreachable!()
+            };
+            let next = client
+                .check_for_update(etag.as_deref(), dir.path())
+                .unwrap();
+            assert!(
+                matches!(next, CheckOutcome::UpdateAvailable { release, .. } if release.asset.asset_name == "multibot-windows-arm64.zip")
+            );
+            let requests = srv.recorded();
+            assert!(!requests[1].headers.contains_key("if-none-match"));
+            assert!(
+                requests
+                    .iter()
+                    .all(|r| r.path == "/releases/latest"
+                        || r.path == "/assets/SHA256SUMS-arm64.txt")
+            );
+        }
     }
 }
 
