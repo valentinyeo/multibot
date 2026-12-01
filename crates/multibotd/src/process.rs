@@ -78,7 +78,20 @@ enum ActiveSlot {
     Running(ActiveProcess),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveTurn {
+    Starting(u64),
+    Running(u32),
+}
+
 impl ActiveSlot {
+    fn turn(&self) -> ActiveTurn {
+        match self {
+            Self::Starting { token } => ActiveTurn::Starting(*token),
+            Self::Running(p) => ActiveTurn::Running(p.pid),
+        }
+    }
+
     fn running(&self) -> Option<&ActiveProcess> {
         match self {
             Self::Running(p) => Some(p),
@@ -1119,12 +1132,11 @@ impl ProcessManager {
                     "interrupting active turn".into(),
                     Some(preview),
                 ));
-                let interrupt = guard.active.get(&session_id).is_some_and(ActiveSlot::busy)
-                    && !guard
-                        .active
-                        .get(&session_id)
-                        .and_then(ActiveSlot::running)
-                        .is_some_and(|p| p.interrupted);
+                let interrupt = guard
+                    .active
+                    .get(&session_id)
+                    .filter(|slot| slot.busy() && !slot.running().is_some_and(|p| p.interrupted))
+                    .map(ActiveSlot::turn);
                 (None, None, Some((agent, queued, interrupt)))
             } else {
                 let prepared = self
@@ -1148,8 +1160,9 @@ impl ProcessManager {
             }
         };
         if let Some((agent, queued, interrupt)) = queued {
-            if interrupt {
-                self.interrupt_session(session_id.clone(), agent).await;
+            if let Some(turn) = interrupt {
+                self.interrupt_turn(session_id.clone(), agent, Some(turn))
+                    .await;
             }
             // A cancelled launch or an already exited process may have no reaper left.
             self.drain_next_queued(&session_id);

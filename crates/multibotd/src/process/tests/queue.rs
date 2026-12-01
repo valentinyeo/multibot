@@ -1124,3 +1124,31 @@ async fn force_send_dispatches_idle_queue_and_cancelled_starting_slot_immediatel
         let _ = fs::remove_dir_all(home);
     }
 }
+
+#[tokio::test]
+async fn force_interrupt_never_cancels_a_replacement_turn() {
+    let home = temp_home("force-stale-interrupt");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.state
+        .lock()
+        .unwrap()
+        .active
+        .insert("race".into(), ActiveSlot::Starting { token: 2 });
+    let event = mgr
+        .interrupt_turn(
+            "race".into(),
+            AgentKind::Claude,
+            Some(ActiveTurn::Starting(1)),
+        )
+        .await;
+    assert!(matches!(
+        event,
+        ServerEvent::SessionInterrupted { ok: false, .. }
+    ));
+    assert!(matches!(
+        mgr.state.lock().unwrap().active.get("race"),
+        Some(ActiveSlot::Starting { token: 2 })
+    ));
+    let _ = fs::remove_dir_all(home);
+}

@@ -369,6 +369,9 @@ impl MultibotView {
                 || cached_oldest_offset
                     .is_some_and(|co| co > 0 && latest_offset.is_some_and(|lo| lo <= co)));
 
+        if !is_older_page {
+            self.clear_echoed_queued_prompts(session_id, messages);
+        }
         if is_older_page {
             self.history.pending_older_page_before.remove(session_id);
             let Some(key) = cache_key else {

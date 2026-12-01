@@ -1570,3 +1570,32 @@ fn force_send_shortcut_submits_active_dictation_instead_of_queued_message(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn full_history_echo_removes_queued_row_before_showing_sent_bubble(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("snapshot-echo", AgentKind::Claude, "Echo", false);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            let host = v.active_session_host().to_string();
+            v.record_pending_sent_message(&host, &session, "local".into(), "Urgent task".into());
+            v.handle_daemon_server_event(ServerEvent::PromptQueueSnapshot {
+                session_id: session.id.clone(), items: vec![multibot_proto::QueuedPromptSummary {
+                    message_id: "q-urgent".into(), preview: "Urgent task".into(),
+                }],
+            }, cx);
+            assert!(v.history.messages.is_empty());
+            v.apply_history_event(ServerEvent::History {
+                session_id: session.id.clone(), messages: vec![ChatMessage {
+                    id: "server-echo".into(), role: MessageRole::User, text: "Urgent task".into(), ..Default::default()
+                }], oldest_offset: Some(0), latest_offset: Some(100), has_more: false,
+                file_size: Some(100), file_mtime_ms: None, probe_sha256: None, todos: vec![],
+            }, false);
+            assert_eq!(v.history.messages.len(), 1);
+            assert_eq!(v.history.messages[0].id, "server-echo");
+            assert!(!v.chat_state.queued_prompts.contains_key(&v.session_key_for(&session)));
+        });
+    }).unwrap();
+}
