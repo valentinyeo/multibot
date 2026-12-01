@@ -248,6 +248,14 @@ pub(crate) struct SharedAppStore {
 
 impl Global for SharedAppStore {}
 
+impl Drop for SharedAppStore {
+    fn drop(&mut self) {
+        if self.persist_to_disk {
+            crate::workspace_persistence::flush();
+        }
+    }
+}
+
 impl SharedAppStore {
     pub(crate) fn schedule_reminder_timer(cx: &mut App) {
         let now = now_unix_ms();
@@ -272,7 +280,7 @@ impl SharedAppStore {
                 let woken = store.workspace_store.wake_due_workspaces(now_unix_ms());
                 let sessions_woke = store.workspace_store.wake_due_sessions(now_unix_ms());
                 if (!woken.is_empty() || sessions_woke) && store.persist_to_disk {
-                    let _ = store.workspace_store.save();
+                    let _ = crate::workspace_persistence::save(&store.workspace_store);
                 }
                 store.reminder_wake_seq = store.reminder_wake_seq.wrapping_add(1);
                 store.bump_revision();
@@ -414,7 +422,7 @@ impl SharedAppStore {
             self.sessions.insert(0, session.clone());
         }
         if self.persist_to_disk {
-            let _ = self.workspace_store.save();
+            let _ = crate::workspace_persistence::save(&self.workspace_store);
         }
         self.bump_revision();
     }

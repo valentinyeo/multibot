@@ -182,7 +182,7 @@ impl MultibotView {
         self.notice = None;
         self.refresh_favicon_paths(cx);
         if self.is_disk_persistence_enabled(cx) {
-            let _ = self.sidebar_state.workspace_store.save();
+            let _ = crate::workspace_persistence::save(&self.sidebar_state.workspace_store);
         }
         self.sync_workspace_to_shared(cx);
         cx.notify();

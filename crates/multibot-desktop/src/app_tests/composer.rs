@@ -1,6 +1,90 @@
 use super::*;
 
 #[gpui_kit::test]
+fn plain_composer_edits_do_not_notify_root_but_picker_transitions_do(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.main_surface = MainSurface::Chat;
+            v.selection.selected_session = Some(make_session(
+                "instant-typing",
+                AgentKind::Claude,
+                "Instant typing",
+                false,
+            ));
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let count = Arc::new(AtomicU64::new(0));
+    let observed = count.clone();
+    let _observer = cx.update(|cx| {
+        cx.observe(&view, move |_, _| {
+            observed.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+
+    for (text, redraw) in [
+        ("h", false),
+        ("hello", false),
+        ("hello world", false),
+        ("", false),
+        ("/", true),
+        ("/plan", true),
+        ("ordinary", true),
+        ("ordinary text", false),
+        ("@", true),
+        ("@bot", true),
+        ("ordinary again", true),
+        ("ordinary again!", false),
+    ] {
+        count.store(0, Ordering::SeqCst);
+        cx.update_window(handle, |_, window, cx| {
+            window.press("ctrl-a", cx);
+            if text.is_empty() {
+                window.press("backspace", cx);
+            } else {
+                window.input(text, cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(count.load(Ordering::SeqCst) > 0, redraw, "{text:?}");
+        cx.update(|cx| assert_eq!(view.read(cx).inputs.prompt_input.read(cx).value(), text));
+    }
+}
+
+#[gpui_kit::test]
+fn composer_follows_newest_only_when_scroll_state_changes(cx: &mut TestAppContext) {
+    let (_, view) = open_test_view_with_entity(cx);
+    cx.run_until_parked();
+    let count = Arc::new(AtomicU64::new(0));
+    let observed = count.clone();
+    let _observer = cx.update(|cx| {
+        cx.observe(&view, move |_, _| {
+            observed.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    cx.update(|cx| {
+        view.update(cx, |v, cx| {
+            v.chat_state.scroll.sync_position(500.0);
+            v.follow_chat_from_composer(cx);
+            assert!(v.chat_state.scroll.follow_bottom);
+            assert!(!v.chat_state.scroll.scrolled_up);
+        })
+    });
+    assert!(count.load(Ordering::SeqCst) > 0);
+    count.store(0, Ordering::SeqCst);
+    cx.update(|cx| view.update(cx, |v, cx| v.follow_chat_from_composer(cx)));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
 fn daily_driver_session_switch_paths_focus_composer(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     cx.update_window(handle, |_, window, cx| {
