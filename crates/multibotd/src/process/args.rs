@@ -303,6 +303,11 @@ pub(crate) fn is_binary_installed(home: &Path, name: &str) -> bool {
 }
 
 pub(super) fn resolve_binary(home: &Path, name: &str) -> PathBuf {
+    if name == "claude"
+        && let Some(path) = std::env::var_os("MULTIBOT_CLAUDE_BIN").filter(|p| !p.is_empty())
+    {
+        return PathBuf::from(path);
+    }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(name);

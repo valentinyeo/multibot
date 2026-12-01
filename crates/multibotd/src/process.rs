@@ -39,6 +39,7 @@ mod harness_rename;
 mod interrupt;
 mod permissions;
 mod queue_store;
+mod remote_control;
 mod rooms;
 use permissions::PendingPermission;
 mod sessions;
@@ -153,6 +154,7 @@ pub struct ProcessManager {
     home: PathBuf,
     out_tx: mpsc::UnboundedSender<ServerEvent>,
     state: Arc<Mutex<ProcessState>>,
+    remote_control: remote_control::RemoteControl,
     seq: AtomicU64,
     /// A connected client asked for `PromptQueueSnapshot` events in its `Hello`.
     queue_snapshots: AtomicBool,
@@ -180,6 +182,16 @@ impl ProcessManager {
                 dispatching: HashMap::new(),
                 room_turns: HashMap::new(),
             })),
+            // Tests opt in with a stub; existing session tests must never run real Claude.
+            remote_control: remote_control::RemoteControl::new(
+                !cfg!(test)
+                    && remote_control::enabled(
+                        std::env::var("MULTIBOT_DISABLE_CLAUDE_REMOTE_CONTROL")
+                            .ok()
+                            .as_deref(),
+                        std::env::var("ANTHROPIC_BASE_URL").ok().as_deref(),
+                    ),
+            ),
             seq: AtomicU64::new(1),
             queue_snapshots: AtomicBool::new(false),
             #[cfg(test)]
@@ -221,6 +233,11 @@ impl ProcessManager {
             return p.clone();
         }
         resolve_binary(&self.home, bin_name)
+    }
+
+    pub async fn shutdown(&self) {
+        self.remote_control.stop_all().await;
+        self.shutdown_idle_hosts();
     }
 
     pub fn shutdown_idle_hosts(&self) {

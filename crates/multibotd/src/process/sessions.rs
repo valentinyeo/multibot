@@ -343,6 +343,11 @@ impl ProcessManager {
             }
         }
 
+        if !working && agent == AgentKind::Claude && self.remote_control.enabled() {
+            let binary = self.resolve_agent_binary("claude");
+            self.attach_claude_remote_control(&session_id, &binary, Some(&cwd), None);
+        }
+
         let mut summary = SessionSummary {
             id: session_id.clone(),
             agent,
@@ -376,6 +381,7 @@ impl ProcessManager {
             return;
         };
 
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(err) = MetadataStore::update(&self.home, |meta| {
             let entry = meta.sessions.entry(session_id.clone()).or_default();
             entry.title = Some(clean_title.clone());
@@ -391,6 +397,11 @@ impl ProcessManager {
             });
             return;
         }
+
+        if agent == AgentKind::Claude && !ArchiveStore::load(&self.home).is_archived(&session_id) {
+            self.remote_control.rename(&session_id, &clean_title);
+        }
+        drop(state);
 
         // Mirror the name into the harness so the same chat reads the same title there.
         // Best-effort: native storage that is missing or foreign never fails the rename.
@@ -532,6 +543,7 @@ impl ProcessManager {
             });
             return;
         }
+        self.remote_control.stop(&session_id).await;
         if let Err(err) = MetadataStore::update(&self.home, |metadata| {
             metadata
                 .sessions
@@ -600,6 +612,7 @@ impl ProcessManager {
                 .remove(session_id)
                 .and_then(|slot| slot.running().map(|p| p.pid))
         };
+        self.remote_control.stop(session_id).await;
         if let Some(pid) = pid_opt
             && pid > 0
         {
