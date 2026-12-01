@@ -25,19 +25,25 @@ impl MultibotView {
             unread_only: self.sidebar_state.unread_only,
         };
         let mut frozen = self.inbox_state.frozen_order.borrow_mut();
-        if let Some(order) = frozen
+        let (mut rows, updates) = if let Some(order) = frozen
             .as_ref()
             .filter(|order| order.context == context && !order.keys.is_empty())
         {
-            return apply_frozen_order(live, &order.keys);
+            apply_frozen_order(live, &order.keys)
+        } else {
+            // A new view (or one opened before any session arrived) freezes the live order.
+            *frozen = Some(FrozenInboxOrder {
+                context,
+                keys: live.iter().map(|row| row.session_key.clone()).collect(),
+                selected_session_key: None,
+            });
+            (live, 0)
+        };
+        if self.inbox_state.lifecycle == SessionLifecycle::Active {
+            // Stable sort preserves the frozen order within each bucket.
+            rows.sort_by_key(|row| !row.needs_you);
         }
-        // A new view (or one opened before any session arrived) freezes the live order.
-        *frozen = Some(FrozenInboxOrder {
-            context,
-            keys: live.iter().map(|row| row.session_key.clone()).collect(),
-            selected_session_key: None,
-        });
-        (live, 0)
+        (rows, updates)
     }
 
     /// Applies held-back live updates to the Inbox order (`R` or the updates pill).

@@ -446,6 +446,14 @@ pub enum TurnOrigin {
     Human,
     CrossSession,
     System,
+    Background,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscalationSignal {
+    Notify,
+    Silent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -479,6 +487,8 @@ pub struct SessionSummary {
     pub needs_attention: bool,
     #[serde(default)]
     pub last_turn_origin: TurnOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<EscalationSignal>,
     #[serde(default)]
     pub waiting_for_permission: bool,
     #[serde(default)]
@@ -522,6 +532,7 @@ impl Default for SessionSummary {
             todos_total: 0,
             needs_attention: false,
             last_turn_origin: TurnOrigin::Human,
+            escalation: None,
             waiting_for_permission: false,
             archived: false,
             archive_kill_process: false,
@@ -1047,6 +1058,53 @@ pub fn decode_line<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T, serde_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_work_signals_roundtrip_and_legacy_defaults() {
+        let mut legacy = serde_json::to_value(SessionSummary::default()).unwrap();
+        assert!(legacy.get("escalation").is_none());
+        legacy.as_object_mut().unwrap().remove("last_turn_origin");
+        let decoded: SessionSummary = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(decoded.last_turn_origin, TurnOrigin::Human);
+        assert_eq!(decoded.escalation, None);
+        for (origin, name) in [
+            (TurnOrigin::Human, "human"),
+            (TurnOrigin::CrossSession, "cross_session"),
+            (TurnOrigin::System, "system"),
+            (TurnOrigin::Background, "background"),
+        ] {
+            legacy["last_turn_origin"] = serde_json::json!(name);
+            let decoded: SessionSummary = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(decoded.last_turn_origin, origin);
+            assert_eq!(decoded.escalation, None);
+            for escalation in [
+                None,
+                Some(EscalationSignal::Notify),
+                Some(EscalationSignal::Silent),
+            ] {
+                let summary = SessionSummary {
+                    last_turn_origin: origin,
+                    escalation,
+                    ..Default::default()
+                };
+                let json = serde_json::to_value(&summary).unwrap();
+                assert_eq!(json["last_turn_origin"], name);
+                assert_eq!(
+                    json.get("escalation"),
+                    escalation
+                        .map(|s| serde_json::json!(match s {
+                            EscalationSignal::Notify => "notify",
+                            EscalationSignal::Silent => "silent",
+                        }))
+                        .as_ref()
+                );
+                assert_eq!(
+                    serde_json::from_value::<SessionSummary>(json).unwrap(),
+                    summary
+                );
+            }
+        }
+    }
 
     #[test]
     fn repo_favicons_roundtrip_and_legacy_sessions_omit_hash() {
@@ -1637,6 +1695,7 @@ mod tests {
             todos_total: 2,
             needs_attention: true,
             last_turn_origin: TurnOrigin::CrossSession,
+            escalation: Some(EscalationSignal::Notify),
             waiting_for_permission: false,
             archived: false,
             archive_kill_process: false,

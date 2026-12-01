@@ -1,6 +1,102 @@
 use super::*;
 
 #[test]
+fn antigravity_native_wakes_are_background_and_human_requests_rearm() {
+    for wake in [
+        json!({"type":"SYSTEM_MESSAGE", "content":"<SYSTEM_MESSAGE>Timer wake: check workers</SYSTEM_MESSAGE>"}),
+        json!({"type":"USER_INPUT", "content":"<SYSTEM_MESSAGE>Timer wake</SYSTEM_MESSAGE>"}),
+        json!({"type":"USER_INPUT", "source":"SYSTEM_TASK", "content":"Worker finished"}),
+        json!({"type":"USER_INPUT", "source":"USER_EXPLICIT", "content":"<USER_REQUEST>[Worker done] finished</USER_REQUEST>"}),
+    ] {
+        for (text, signal, attention) in [
+            ("Sub-worker is actively writing...", None, false),
+            (
+                "[NoTiFy] Please approve.",
+                Some(EscalationSignal::Notify),
+                true,
+            ),
+            (
+                "Please approve. <!-- multibot:silent -->",
+                Some(EscalationSignal::Silent),
+                false,
+            ),
+        ] {
+            let payload = format!(
+                "{}\n{wake}\n{}\n",
+                json!({"type":"USER_INPUT", "source":"USER_EXPLICIT", "content":"Original human request"}),
+                json!({"type":"PLANNER_RESPONSE", "status":"DONE", "content":text})
+            );
+            let parsed = AntigravityProvider.parse_slice(payload.as_bytes(), 0);
+            assert_eq!(parsed.escalation, signal);
+            assert_eq!(
+                super::super::summary::turn_attention(
+                    AgentKind::Antigravity,
+                    false,
+                    false,
+                    &parsed
+                ),
+                (TurnOrigin::Background, attention),
+                "{wake}"
+            );
+            assert!(
+                !parsed
+                    .last_assistant_preview
+                    .as_deref()
+                    .unwrap()
+                    .contains("[NoTiFy]")
+            );
+            let human = format!(
+                "{payload}{}\n{}\n",
+                json!({"type":"USER_INPUT", "source":"USER_EXPLICIT", "content":"<USER_REQUEST>Now reply to me</USER_REQUEST><SYSTEM_MESSAGE>metadata</SYSTEM_MESSAGE>"}),
+                json!({"type":"PLANNER_RESPONSE", "status":"DONE", "content":"Human reply."})
+            );
+            let parsed = AntigravityProvider.parse_slice(human.as_bytes(), 0);
+            assert_eq!(parsed.escalation, None);
+            assert_eq!(
+                super::super::summary::turn_attention(
+                    AgentKind::Antigravity,
+                    false,
+                    false,
+                    &parsed
+                ),
+                (TurnOrigin::Human, true)
+            );
+        }
+    }
+}
+
+#[test]
+fn native_wake_origin_and_escalation_survive_summary_tail_recovery() {
+    let dir = unique_temp_dir("background-tail");
+    let path = dir.join("agy.jsonl");
+    let mut payload = format!(
+        "{}\n{}\n{}\n",
+        json!({"type":"USER_INPUT", "source":"USER_EXPLICIT", "content":"Original request"}),
+        json!({"type":"SYSTEM_MESSAGE", "content":"<SYSTEM_MESSAGE>Timer wake</SYSTEM_MESSAGE>"}),
+        json!({"type":"PLANNER_RESPONSE", "status":"DONE", "content":"[notify] Please approve."})
+    );
+    let tool = format!(
+        "{}\n",
+        json!({"type":"GENERIC", "content":"x".repeat(6000)})
+    );
+    while payload.len() < SUMMARY_TAIL_SCAN_BYTES * 2 {
+        payload.push_str(&tool);
+    }
+    fs::write(&path, payload).unwrap();
+    let parsed = super::super::summary::read_tail_slice_for_summary(&AntigravityProvider, &path);
+    assert_eq!(parsed.escalation, Some(EscalationSignal::Notify));
+    assert_eq!(
+        parsed.last_assistant_preview.as_deref(),
+        Some("Please approve.")
+    );
+    assert_eq!(
+        super::super::summary::turn_attention(AgentKind::Antigravity, false, false, &parsed),
+        (TurnOrigin::Background, true)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn metadata_only_sessions_are_idle_even_immediately_after_creation() {
     let home = unique_temp_dir("metadata-idle");
     let ids = HashSet::new();
@@ -518,6 +614,26 @@ fn completed_verdicts_and_turn_origin_survive_tools_across_providers() {
     ] {
         for (prompt, origin) in [
             ("Please finish the fix", TurnOrigin::Human),
+            ("[Worker done] worker finished", TurnOrigin::Background),
+            (
+                " [WORKER ALERT — FAILED] check logs",
+                TurnOrigin::Background,
+            ),
+            ("[ci-done] CI passed", TurnOrigin::Background),
+            ("[release-done] published", TurnOrigin::Background),
+            ("[tests-done] passed", TurnOrigin::Background),
+            ("[verify-done] verified", TurnOrigin::Background),
+            ("Work Hypertask Board 15", TurnOrigin::Background),
+            (
+                "Work the Multibot board: next ticket",
+                TurnOrigin::Background,
+            ),
+            (
+                "[Multibot heartbeat] check progress",
+                TurnOrigin::Background,
+            ),
+            ("Work the problem out before answering", TurnOrigin::Human),
+            ("Explain [Worker done] markers", TurnOrigin::Human),
             (
                 "[Message from Design Lead]: Please finish the fix",
                 TurnOrigin::CrossSession,
@@ -527,57 +643,69 @@ fn completed_verdicts_and_turn_origin_survive_tools_across_providers() {
                 TurnOrigin::CrossSession,
             ),
         ] {
-            let (user, reply, tool) = match agent {
-                AgentKind::Codex => (
-                    json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":prompt}]}}),
-                    json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "phase":"final_answer", "content":[{"type":"output_text", "text":"# **Shipped** [the fix](https://example.com).\nChecks passed."}]}}),
-                    json!({"type":"response_item", "payload":{"type":"function_call", "call_id":"tool", "name":"exec_command", "arguments":"{\"command\":\"mkdir -p handoffs && cat > handoffs/result\"}"}}),
-                ),
-                AgentKind::Antigravity => (
-                    json!({"type":"USER_INPUT", "source":"USER_EXPLICIT", "content":prompt}),
-                    json!({"type":"PLANNER_RESPONSE", "status":"DONE", "content":"# **Shipped** [the fix](https://example.com).\nChecks passed."}),
-                    json!({"type":"PLANNER_RESPONSE", "status":"DONE", "tool_calls":[{"name":"run_command", "args":{"command":"mkdir -p handoffs && cat > handoffs/result"}}]}),
-                ),
-                AgentKind::Pi => (
-                    json!({"type":"message", "id":"user", "message":{"role":"user", "content":[{"type":"text", "text":prompt}]}}),
-                    json!({"type":"message", "id":"reply", "message":{"role":"assistant", "content":[{"type":"text", "text":"# **Shipped** [the fix](https://example.com).\nChecks passed."}]}}),
-                    json!({"type":"message", "id":"tool", "message":{"role":"assistant", "content":[{"type":"toolCall", "id":"call", "name":"bash", "arguments":{"command":"mkdir -p handoffs && cat > handoffs/result"}}]}}),
-                ),
-                _ => (
-                    json!({"type":"user", "uuid":"user", "message":{"content":prompt}}),
-                    json!({"type":"assistant", "uuid":"reply", "message":{"stop_reason":"end_turn", "content":[{"type":"text", "text":"# **Shipped** [the fix](https://example.com).\nChecks passed."}]}}),
-                    json!({"type":"assistant", "uuid":"tool", "message":{"stop_reason":"tool_use", "content":[{"type":"tool_use", "id":"call", "name":"bash", "input":{"command":"mkdir -p handoffs && cat > handoffs/result"}}]}}),
-                ),
-            };
-            let path = dir.join(format!("{agent:?}.jsonl"));
-            let completed = format!("{user}\n{reply}\n");
-            fs::write(&path, &completed).unwrap();
-            let summary = summarize_session_by_agent(agent, &path, now_ms(), &ctx);
-            assert_eq!(
-                summary.last_assistant_preview.as_deref(),
-                Some("Shipped the fix."),
-                "{agent:?}"
-            );
-            assert_eq!(summary.last_turn_origin, origin, "{agent:?}");
-            assert_eq!(
-                summary.needs_attention,
-                origin == TurnOrigin::Human,
-                "{agent:?}"
-            );
-            fs::write(&path, format!("{completed}{tool}\n")).unwrap();
-            // A stale tool is still not a completed reply, even after the working timeout.
-            for mtime in [now_ms(), now_ms() - WORKING_STALENESS_MS - 1] {
-                let running = summarize_session_by_agent(agent, &path, mtime, &ctx);
+            for (marker, escalation) in [
+                ("", None),
+                ("[notify]", Some(EscalationSignal::Notify)),
+                ("[silent]", Some(EscalationSignal::Silent)),
+            ] {
+                let reply_text = format!(
+                    "{marker} # **Shipped** [the fix](https://example.com).\nChecks passed."
+                );
+                let (user, reply, tool) = match agent {
+                    AgentKind::Codex => (
+                        json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":prompt}]}}),
+                        json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "phase":"final_answer", "content":[{"type":"output_text", "text":reply_text}]}}),
+                        json!({"type":"response_item", "payload":{"type":"function_call", "call_id":"tool", "name":"exec_command", "arguments":"{\"command\":\"mkdir -p handoffs && cat > handoffs/result\"}"}}),
+                    ),
+                    AgentKind::Antigravity => (
+                        json!({"type":"USER_INPUT", "source":"USER_EXPLICIT", "content":prompt}),
+                        json!({"type":"PLANNER_RESPONSE", "status":"DONE", "content":reply_text}),
+                        json!({"type":"PLANNER_RESPONSE", "status":"DONE", "tool_calls":[{"name":"run_command", "args":{"command":"mkdir -p handoffs && cat > handoffs/result"}}]}),
+                    ),
+                    AgentKind::Pi => (
+                        json!({"type":"message", "id":"user", "message":{"role":"user", "content":[{"type":"text", "text":prompt}]}}),
+                        json!({"type":"message", "id":"reply", "message":{"role":"assistant", "content":[{"type":"text", "text":reply_text}]}}),
+                        json!({"type":"message", "id":"tool", "message":{"role":"assistant", "content":[{"type":"toolCall", "id":"call", "name":"bash", "arguments":{"command":"mkdir -p handoffs && cat > handoffs/result"}}]}}),
+                    ),
+                    _ => (
+                        json!({"type":"user", "uuid":"user", "message":{"content":prompt}}),
+                        json!({"type":"assistant", "uuid":"reply", "message":{"stop_reason":"end_turn", "content":[{"type":"text", "text":reply_text}]}}),
+                        json!({"type":"assistant", "uuid":"tool", "message":{"stop_reason":"tool_use", "content":[{"type":"tool_use", "id":"call", "name":"bash", "input":{"command":"mkdir -p handoffs && cat > handoffs/result"}}]}}),
+                    ),
+                };
+                let path = dir.join(format!("{agent:?}.jsonl"));
+                let completed = format!("{user}\n{reply}\n");
+                fs::write(&path, &completed).unwrap();
+                let summary = summarize_session_by_agent(agent, &path, now_ms(), &ctx);
                 assert_eq!(
-                    running.last_assistant_preview, summary.last_assistant_preview,
+                    summary.last_assistant_preview.as_deref(),
+                    Some("Shipped the fix."),
                     "{agent:?}"
                 );
+                assert_eq!(summary.last_turn_origin, origin, "{agent:?}");
+                assert_eq!(summary.escalation, escalation, "{agent:?}");
                 assert_eq!(
-                    running.last_assistant_id, summary.last_assistant_id,
+                    summary.needs_attention,
+                    escalation == Some(EscalationSignal::Notify)
+                        || (origin == TurnOrigin::Human && escalation.is_none()),
                     "{agent:?}"
                 );
-                assert_eq!(running.last_turn_origin, origin, "{agent:?}");
-                assert!(!running.needs_attention, "{agent:?}");
+                fs::write(&path, format!("{completed}{tool}\n")).unwrap();
+                // A stale tool is still not a completed reply, even after the working timeout.
+                for mtime in [now_ms(), now_ms() - WORKING_STALENESS_MS - 1] {
+                    let running = summarize_session_by_agent(agent, &path, mtime, &ctx);
+                    assert_eq!(
+                        running.last_assistant_preview, summary.last_assistant_preview,
+                        "{agent:?}"
+                    );
+                    assert_eq!(
+                        running.last_assistant_id, summary.last_assistant_id,
+                        "{agent:?}"
+                    );
+                    assert_eq!(running.last_turn_origin, origin, "{agent:?}");
+                    assert!(!running.needs_attention, "{agent:?}");
+                    assert_eq!(running.escalation, escalation, "{agent:?}");
+                }
             }
         }
     }

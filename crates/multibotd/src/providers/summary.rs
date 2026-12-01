@@ -164,6 +164,7 @@ pub fn summarize_session(
         todos_total,
         needs_attention,
         last_turn_origin,
+        escalation: tail.escalation,
         archived: ctx.is_archived(&id, path),
         archive_kill_process: ctx
             .archive
@@ -180,6 +181,35 @@ pub fn summarize_session(
     }
 }
 
+pub(super) fn classify_user_turn(text: &str) -> TurnOrigin {
+    let text = text.trim_start();
+    if text.starts_with("[Message from ") {
+        TurnOrigin::CrossSession
+    } else if [
+        "[Worker done]",
+        "[WORKER ALERT",
+        "[ci-done]",
+        "[release-done]",
+        "[tests-done]",
+        "[verify-done]",
+        "Work Hypertask Board",
+        "[Multibot heartbeat]",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+        || (text.starts_with("Work the ")
+            && text
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains(" board:")))
+        || (text.starts_with("<SYSTEM_MESSAGE>") && !text.contains("<USER_REQUEST>"))
+    {
+        TurnOrigin::Background
+    } else {
+        TurnOrigin::Human
+    }
+}
+
 pub(super) fn turn_attention(
     agent: AgentKind,
     working: bool,
@@ -193,15 +223,14 @@ pub(super) fn turn_attention(
         .messages
         .iter()
         .rposition(|msg| msg.role == MessageRole::User);
-    let origin = if user.is_some_and(|idx| {
-        tail.messages[idx]
-            .text
-            .trim_start()
-            .starts_with("[Message from ")
-    }) {
-        TurnOrigin::CrossSession
+    let origin = if tail
+        .last_background_trigger
+        .is_some_and(|wake| user.is_none_or(|idx| idx < wake))
+    {
+        TurnOrigin::Background
     } else {
-        TurnOrigin::Human
+        user.map(|idx| classify_user_turn(&tail.messages[idx].text))
+            .unwrap_or(TurnOrigin::Human)
     };
     if waiting_for_permission || tail.has_pending_question {
         return (origin, true);
@@ -215,15 +244,29 @@ pub(super) fn turn_attention(
                 .enumerate()
                 .find(|(_, msg)| msg.id == id)
         })
-        .filter(|(idx, _)| user.is_none_or(|user| *idx > user));
+        .filter(|(idx, _)| {
+            user.is_none_or(|user| *idx > user)
+                && tail.last_background_trigger.is_none_or(|wake| *idx > wake)
+        });
     let completed = !working
         && matches!(
             tail.tail_activity,
             TailActivity::Idle | TailActivity::AwaitingUserInput
         )
         && reply.is_some();
-    if !completed || origin == TurnOrigin::Human {
-        return (origin, completed);
+    if !completed {
+        return (origin, false);
+    }
+    match tail.escalation {
+        Some(EscalationSignal::Notify) => return (origin, true),
+        Some(EscalationSignal::Silent) => return (origin, false),
+        None => {}
+    }
+    if origin == TurnOrigin::Human {
+        return (origin, true);
+    }
+    if origin == TurnOrigin::Background {
+        return (origin, false);
     }
     let escalates = reply.is_some_and(|(_, msg)| {
         let text = strip_system_reminders(&msg.text).to_ascii_lowercase();
@@ -381,9 +424,22 @@ pub(super) fn read_tail_slice_for_summary(
             .is_none()
             .then_some(older.last_assistant_id.as_deref())
             .flatten();
-        older
-            .messages
-            .retain(|msg| user_id.as_deref() == Some(&msg.id) || verdict_id == Some(&msg.id));
+        let wake_id = parsed
+            .last_background_trigger
+            .is_none()
+            .then_some(older.last_background_trigger)
+            .flatten()
+            .and_then(|idx| older.messages.get(idx))
+            .map(|msg| msg.id.clone());
+        older.messages.retain(|msg| {
+            user_id.as_deref() == Some(&msg.id)
+                || verdict_id == Some(&msg.id)
+                || wake_id.as_deref() == Some(&msg.id)
+        });
+        parsed.last_background_trigger = parsed
+            .last_background_trigger
+            .map(|idx| idx + older.messages.len())
+            .or_else(|| wake_id.and_then(|id| older.messages.iter().position(|msg| msg.id == id)));
         older.messages.append(&mut parsed.messages);
         parsed.messages = older.messages;
         populate_last_assistant_fields(&mut parsed);

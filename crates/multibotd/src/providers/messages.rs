@@ -5,20 +5,61 @@ pub fn populate_last_assistant_fields(parsed: &mut ParsedSlice) {
     parsed.last_assistant_id = None;
     parsed.last_assistant_ms = None;
     parsed.last_assistant_preview = None;
+    parsed.escalation = None;
     for msg in parsed.messages.iter().rev() {
         if parsed.non_final_assistant_ids.contains(&msg.id) {
             continue;
         }
-        if let Some(preview) = assistant_verdict_preview(msg) {
+        if let Some((preview, escalation)) = assistant_verdict_preview(msg) {
             parsed.last_assistant_id = Some(msg.id.clone());
             parsed.last_assistant_ms = msg.timestamp_ms;
             parsed.last_assistant_preview = Some(preview);
+            parsed.escalation = escalation;
             break;
         }
     }
 }
 
-pub(super) fn assistant_verdict_preview(msg: &ChatMessage) -> Option<String> {
+pub(super) fn parse_escalation(mut text: &str) -> (&str, Option<EscalationSignal>) {
+    let mut signal = None;
+    loop {
+        text = text.trim();
+        let marker = [
+            ("[notify]", EscalationSignal::Notify),
+            ("[notify-valentin]", EscalationSignal::Notify),
+            ("<!-- multibot:notify -->", EscalationSignal::Notify),
+            ("[silent]", EscalationSignal::Silent),
+            ("[no-notify]", EscalationSignal::Silent),
+            ("<!-- multibot:silent -->", EscalationSignal::Silent),
+        ]
+        .into_iter()
+        .find_map(|(tag, value)| {
+            if text
+                .get(..tag.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(tag))
+            {
+                Some((&text[tag.len()..], value))
+            } else if text
+                .get(text.len().saturating_sub(tag.len())..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(tag))
+            {
+                Some((&text[..text.len() - tag.len()], value))
+            } else {
+                None
+            }
+        });
+        let Some((rest, value)) = marker else {
+            return (text, signal);
+        };
+        text = rest;
+        // Conflicting markers fail quiet; a permission request still takes priority.
+        if signal != Some(EscalationSignal::Silent) {
+            signal = Some(value);
+        }
+    }
+}
+
+fn assistant_verdict_preview(msg: &ChatMessage) -> Option<(String, Option<EscalationSignal>)> {
     if msg.role != MessageRole::Assistant
         || msg.blocks.iter().any(|block| {
             matches!(block, MessageBlock::ToolUse { name, .. } if name != "Thinking")
@@ -46,13 +87,17 @@ pub(super) fn assistant_verdict_preview(msg: &ChatMessage) -> Option<String> {
     } else {
         scrubbed
     };
+    let (text, escalation) = parse_escalation(&text);
+    if text.is_empty() && escalation.is_some() {
+        return Some((String::new(), escalation));
+    }
     let start = text.trim_start();
     if start.starts_with("Ran ")
         || start.starts_with("Message queued")
         || start.starts_with('<')
         || start.starts_with("[Message from ")
     {
-        return None;
+        return escalation.map(|signal| (String::new(), Some(signal)));
     }
     let mut in_code = false;
     for line in text.lines() {
@@ -110,9 +155,9 @@ pub(super) fn assistant_verdict_preview(msg: &ChatMessage) -> Option<String> {
         {
             continue;
         }
-        return Some(cap_chars(&plain, MAX_PREVIEW_CHARS));
+        return Some((cap_chars(&plain, MAX_PREVIEW_CHARS), escalation));
     }
-    None
+    escalation.map(|signal| (String::new(), Some(signal)))
 }
 
 pub fn cap_chars(s: &str, max_chars: usize) -> String {

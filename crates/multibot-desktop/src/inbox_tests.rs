@@ -294,6 +294,7 @@ fn frozen_order_keeps_rows_in_place_and_counts_held_back_updates() {
         workspace_id: "general".into(),
         workspace_name: "General".into(),
         workspace_position: 0,
+        needs_you: false,
         unread: false,
         working: false,
         subworker_count: 0,

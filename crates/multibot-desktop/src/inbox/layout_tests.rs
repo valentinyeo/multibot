@@ -149,8 +149,8 @@ fn inbox_row_timestamps_share_one_fixed_right_aligned_column(cx: &mut TestAppCon
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
 
-        // Newest first: `now`, then 2m, 3m, and the plain 9m card.
-        let ages = ["now", "2m", "3m", "9m"];
+        // The unread human chat is pinned in Needs You; the rest stay newest first.
+        let ages = ["2m", "now", "3m", "9m"];
         let mut column_edges = Vec::new();
         for (idx, age) in ages.iter().enumerate() {
             let column = window.find(format!("inbox-row-age-{idx}"));

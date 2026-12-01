@@ -395,6 +395,12 @@ impl MultibotView {
         });
 
         // 3. Session Rows
+        let needs_you_count = if self.inbox_state.lifecycle == SessionLifecycle::Active {
+            filtered_rows.iter().take_while(|row| row.needs_you).count()
+        } else {
+            0
+        };
+        let row_count = filtered_rows.len();
         let mut rows_el = v_flex().gap_0p5();
         if filtered_rows.is_empty() {
             rows_el = rows_el.child(
@@ -424,6 +430,38 @@ impl MultibotView {
                 INBOX_TIMESTAMP_COLUMN
             };
             for (idx, row) in filtered_rows.into_iter().enumerate() {
+                if needs_you_count > 0 && (idx == 0 || idx == needs_you_count) {
+                    let (id, label, count) = if idx == 0 {
+                        ("inbox-needs-you", "Needs You", needs_you_count)
+                    } else {
+                        (
+                            "inbox-everything-else",
+                            "Everything Else",
+                            row_count - needs_you_count,
+                        )
+                    };
+                    rows_el = rows_el.child(
+                        h_flex()
+                            .id(id)
+                            .test_support()
+                            .items_center()
+                            .gap_2()
+                            .pl(px(INBOX_LEAD_PADDING))
+                            .pt_3()
+                            .pb_1()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(label.test_text(label))
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .rounded(RADIUS_CHIP)
+                                    .bg(theme::bg_surface())
+                                    .text_color(theme::text_muted())
+                                    .child(count.to_string()),
+                            ),
+                    );
+                }
                 let is_selected = idx == selected_idx;
                 let key_click = row.session_key.clone();
                 let key_dismiss = row.session_key.clone();
