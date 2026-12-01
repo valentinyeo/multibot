@@ -37,6 +37,10 @@ pub(crate) enum Request {
     Interrupt {
         session_id: String,
     },
+    ForceSendQueued {
+        session_id: String,
+        prompt_id: String,
+    },
     CancelQueued {
         session_id: String,
         prompt_id: String,
@@ -263,6 +267,25 @@ impl Sessions {
                                         unreachable!()
                                     };
                                     Ok(Reply::InterruptResult { ok, detail })
+                                }
+                                Request::ForceSendQueued {
+                                    session_id,
+                                    prompt_id,
+                                } => {
+                                    router.user_turn(&session_id);
+                                    let multibot_proto::ServerEvent::PromptStatus {
+                                        message_id: id,
+                                        status,
+                                        detail,
+                                        ..
+                                    } = router
+                                        .manager
+                                        .force_send_queued_prompt(session_id, prompt_id)
+                                        .await
+                                    else {
+                                        unreachable!()
+                                    };
+                                    Ok(Reply::PromptStatus { id, status, detail })
                                 }
                                 Request::CancelQueued {
                                     session_id,

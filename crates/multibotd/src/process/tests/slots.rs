@@ -56,20 +56,13 @@ async fn concurrent_send_and_steer_reserve_one_launch_and_drain_sequentially() {
         assert!(!mgr.session_accepts_live_stdin("race"));
         assert!(!mgr.active_session_pids().contains_key("race"));
         mgr.shutdown_idle_hosts();
-        if steer {
-            assert!(
-                matches!(mgr.steer_session("race".into(), AgentKind::Claude, None, "second".into(), None).await,
-                ServerEvent::PromptStatus { status, .. } if status == "queued")
-            );
-        } else {
-            assert!(
-                mgr.send_prompt("race", AgentKind::Claude, None, "second", None, None)
-                    .await
-                    .unwrap()
-                    .1
-                    .is_some()
-            );
-        }
+        assert!(
+            mgr.send_prompt("race", AgentKind::Claude, None, "second", None, None)
+                .await
+                .unwrap()
+                .1
+                .is_some()
+        );
         assert_eq!(mgr.state.lock().unwrap().queues["race"].len(), 1);
         release.wait();
         first.await.unwrap();

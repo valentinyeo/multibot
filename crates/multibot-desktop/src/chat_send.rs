@@ -214,7 +214,9 @@ impl MultibotView {
         session_id: &str,
         items: Vec<multibot_proto::QueuedPromptSummary>,
     ) {
-        self.chat_state.queue_snapshot_hosts.insert(host.to_string());
+        self.chat_state
+            .queue_snapshot_hosts
+            .insert(host.to_string());
         let Some(key) = self.queued_prompt_session_key(session_id) else {
             return;
         };
@@ -234,8 +236,48 @@ impl MultibotView {
         if rows.is_empty() {
             self.chat_state.queued_prompts.remove(&key);
         } else {
-            self.chat_state.queued_prompts.insert(key, rows);
+            self.chat_state.queued_prompts.insert(key.clone(), rows);
         }
+        self.refresh_queued_message_visibility(&key);
+    }
+
+    pub(crate) fn is_server_queued_message(&self, key: &str, message: &ChatMessage) -> bool {
+        self.chat_state.queued_prompts.get(key).is_some_and(|rows| {
+            let preview = multibot_proto::queued_prompt_preview(&message.text);
+            rows.iter().any(|(id, row)| {
+                id == &message.id
+                    || (!preview.is_empty()
+                        && row != NEUTRAL_QUEUED_LABEL
+                        && multibot_proto::queued_prompt_preview(row) == preview)
+            })
+        })
+    }
+
+    fn refresh_queued_message_visibility(&mut self, key: &str) {
+        if !self
+            .selection
+            .selected_session
+            .as_ref()
+            .is_some_and(|s| self.session_key_for(s) == key)
+        {
+            return;
+        }
+        let pending_ids: HashSet<_> = self
+            .history
+            .pending_sent_messages
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(|p| p.message.id.clone())
+            .collect();
+        let confirmed = self
+            .history
+            .messages
+            .iter()
+            .filter(|m| !pending_ids.contains(&m.id))
+            .cloned()
+            .collect();
+        self.history.messages = self.preserve_local_messages(key, confirmed);
     }
 
     /// Previews of user messages the server already echoed into the open transcript of `key`.
@@ -298,11 +340,16 @@ impl MultibotView {
             } else {
                 HashSet::new()
             };
-            let queue = self.chat_state.queued_prompts.entry(key.clone()).or_default();
+            let queue = self
+                .chat_state
+                .queued_prompts
+                .entry(key.clone())
+                .or_default();
             if let Some((_, row)) = queue.iter_mut().find(|(id, _)| id == message_id) {
                 if let Some(preview) = preview {
                     *row = preview.to_string();
                 }
+                self.refresh_queued_message_visibility(&key);
                 return;
             }
             if queue.len() >= MAX_QUEUED_TRAY_ROWS {
@@ -327,13 +374,47 @@ impl MultibotView {
             });
             queue.push((message_id.to_string(), preview));
         } else if matches!(status, "sent" | "cancelled" | "failed" | "not_found") {
+            if status == "cancelled" {
+                let preview = self
+                    .chat_state
+                    .queued_prompts
+                    .get(&key)
+                    .and_then(|rows| rows.iter().find(|(id, _)| id == message_id))
+                    .map(|(_, row)| multibot_proto::queued_prompt_preview(row));
+                let turn_id = self
+                    .chat_state
+                    .awaiting_reply_sessions
+                    .get(&key)
+                    .map(|turn| turn.message_id.clone());
+                let mut cancelled_turn = false;
+                if let Some(pending) = self.history.pending_sent_messages.get_mut(&key) {
+                    pending.retain(|p| {
+                        let cancelled = p.message.id == message_id
+                            || preview.as_ref().is_some_and(|preview| {
+                                preview != NEUTRAL_QUEUED_LABEL
+                                    && *preview
+                                        == multibot_proto::queued_prompt_preview(&p.message.text)
+                            });
+                        cancelled_turn |= cancelled && turn_id.as_ref() == Some(&p.message.id);
+                        !cancelled
+                    });
+                }
+                if cancelled_turn {
+                    self.finish_turn_without_reply(&key, "Cancelled prompt.");
+                }
+            }
             self.remove_queued_prompt_rows(&key, |id, _| id == message_id);
         }
+        self.refresh_queued_message_visibility(&key);
     }
 
     /// Drops one tray row per user line that reached the transcript, for when the daemon's
     /// `sent` status never arrived (for example across a reconnect).
-    pub(crate) fn clear_echoed_queued_prompts(&mut self, session_id: &str, messages: &[ChatMessage]) {
+    pub(crate) fn clear_echoed_queued_prompts(
+        &mut self,
+        session_id: &str,
+        messages: &[ChatMessage],
+    ) {
         if self.chat_state.queued_prompts.is_empty() {
             return;
         }
@@ -346,7 +427,11 @@ impl MultibotView {
             .as_ref()
             .is_some_and(|s| s.id == session_id);
         let known: HashSet<&str> = if is_selected {
-            self.history.messages.iter().map(|m| m.id.as_str()).collect()
+            self.history
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect()
         } else {
             HashSet::new()
         };
@@ -399,6 +484,24 @@ impl MultibotView {
             if queue.is_empty() {
                 self.chat_state.queued_prompts.remove(key);
             }
+        }
+    }
+
+    pub(crate) fn force_send_server_queued_prompt(&mut self, message_id: &str) {
+        let Some(session) = self.selection.selected_session.as_ref() else {
+            return;
+        };
+        let sent = self
+            .tx_for_host(self.active_session_host())
+            .is_some_and(|tx| {
+                tx.send(ClientRequest::ForceSendQueuedPrompt {
+                    session_id: session.id.clone(),
+                    message_id: message_id.to_string(),
+                })
+                .is_ok()
+            });
+        if !sent {
+            self.notice = Some("Could not force send the queued message: not connected".into());
         }
     }
 

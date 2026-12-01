@@ -78,7 +78,20 @@ enum ActiveSlot {
     Running(ActiveProcess),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveTurn {
+    Starting(u64),
+    Running(u32),
+}
+
 impl ActiveSlot {
+    fn turn(&self) -> ActiveTurn {
+        match self {
+            Self::Starting { token } => ActiveTurn::Starting(*token),
+            Self::Running(p) => ActiveTurn::Running(p.pid),
+        }
+    }
+
     fn running(&self) -> Option<&ActiveProcess> {
         match self {
             Self::Running(p) => Some(p),
@@ -1026,31 +1039,160 @@ impl ProcessManager {
             });
         }
 
-        let result = self.submit_prompt(
-            &session_id,
-            agent,
-            cwd.as_deref(),
-            &text,
-            false,
-            options.as_ref(),
-        );
         let message_id = format!("q-{}-{}", now_ms(), self.next_seq());
-        let (message_id, status, detail) = match result {
-            Ok((detail, queued)) => (
-                queued.clone().unwrap_or(message_id),
-                if queued.is_some() { "queued" } else { "sent" },
-                detail,
-            ),
-            Err(err) => (message_id, "failed", format!("{err:#}")),
-        };
-        let preview = (status == "queued").then(|| multibot_proto::queued_prompt_preview(&text));
-        self.emit_prompt_event(ServerEvent::PromptStatus {
+        self.force_prompt(
             session_id,
-            message_id,
+            message_id.clone(),
+            Some(QueuedPrompt {
+                message_id,
+                agent,
+                cwd,
+                text,
+                options,
+                room: None,
+            }),
+        )
+        .await
+    }
+
+    pub async fn force_send_queued_prompt(
+        self: &Arc<Self>,
+        session_id: String,
+        message_id: String,
+    ) -> ServerEvent {
+        self.force_prompt(session_id, message_id, None).await
+    }
+
+    async fn force_prompt(
+        self: &Arc<Self>,
+        session_id: String,
+        message_id: String,
+        new_prompt: Option<QueuedPrompt>,
+    ) -> ServerEvent {
+        let status = |status: &str, detail: String, preview| ServerEvent::PromptStatus {
+            session_id: session_id.clone(),
+            message_id: message_id.clone(),
             status: status.into(),
             detail,
             preview,
-        })
+        };
+        let (prompt, prepared, queued) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if ArchiveStore::load(&self.home).is_archived(&session_id) {
+                return self.emit_prompt_event(status(
+                    "failed",
+                    "Session is archived; unarchive it before sending".into(),
+                    None,
+                ));
+            }
+            let prompt = if let Some(prompt) = new_prompt {
+                if let Err(err) = validate_options(prompt.agent, prompt.options.as_ref()) {
+                    return self.emit_prompt_event(status("failed", format!("{err:#}"), None));
+                }
+                if guard
+                    .queues
+                    .get(&session_id)
+                    .is_some_and(|q| q.len() >= MAX_QUEUED_PROMPTS_PER_SESSION)
+                {
+                    return self.emit_prompt_event(status(
+                        "failed",
+                        "session prompt queue full".into(),
+                        None,
+                    ));
+                }
+                prompt
+            } else {
+                let prompt = guard.queues.get_mut(&session_id).and_then(|queue| {
+                    let pos = queue.iter().position(|p| p.message_id == message_id)?;
+                    queue.remove(pos)
+                });
+                let Some(prompt) = prompt else {
+                    return self.emit_prompt_event(status(
+                        "not_found",
+                        "prompt not queued or already dispatched".into(),
+                        None,
+                    ));
+                };
+                prompt
+            };
+            let busy = guard.active.get(&session_id).is_some_and(ActiveSlot::busy)
+                || guard.dispatching.contains_key(&session_id);
+            if busy {
+                let preview = multibot_proto::queued_prompt_preview(&prompt.text);
+                let agent = prompt.agent;
+                guard
+                    .queues
+                    .entry(session_id.clone())
+                    .or_default()
+                    .push_front(prompt);
+                self.persist_queue(&guard, &session_id);
+                // Publish before interrupting: the reaper can dispatch and emit `sent` immediately.
+                let queued = self.emit_prompt_event(status(
+                    "queued",
+                    "interrupting active turn".into(),
+                    Some(preview),
+                ));
+                let interrupt = guard
+                    .active
+                    .get(&session_id)
+                    .filter(|slot| slot.busy() && !slot.running().is_some_and(|p| p.interrupted))
+                    .map(ActiveSlot::turn);
+                (None, None, Some((agent, queued, interrupt)))
+            } else {
+                let prepared = self
+                    .prepare_dispatch(
+                        &mut guard,
+                        &session_id,
+                        prompt.agent,
+                        prompt.options.as_ref(),
+                    )
+                    .expect("idle slot is dispatchable");
+                self.reserve_room_turn(
+                    &mut guard,
+                    &session_id,
+                    prompt.agent,
+                    prompt.cwd.as_deref(),
+                    prompt.room.clone(),
+                );
+                guard.dispatching.insert(session_id.clone(), prompt.clone());
+                self.persist_queue(&guard, &session_id);
+                (Some(prompt), Some(prepared), None)
+            }
+        };
+        if let Some((agent, queued, interrupt)) = queued {
+            if let Some(turn) = interrupt {
+                self.interrupt_turn(session_id.clone(), agent, Some(turn))
+                    .await;
+            }
+            // A cancelled launch or an already exited process may have no reaper left.
+            self.drain_next_queued(&session_id);
+            return queued;
+        }
+        let prompt = prompt.unwrap();
+        let result = self.dispatch_prepared(
+            &session_id,
+            prompt.agent,
+            prompt.cwd.as_deref(),
+            &prompt.text,
+            false,
+            prompt.options.as_ref(),
+            prepared.unwrap(),
+            false,
+        );
+        let event = match result {
+            Ok(detail) => {
+                self.notify_session_working(&session_id, true);
+                self.emit_prompt_event(status("sent", detail, None))
+            }
+            Err(err) => self.emit_prompt_event(status("failed", format!("{err:#}"), None)),
+        };
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.dispatching.remove(&session_id);
+            self.persist_queue(&guard, &session_id);
+        }
+        self.drain_next_queued(&session_id);
+        event
     }
 
     pub fn cancel_queued_prompt(&self, session_id: String, message_id: String) -> ServerEvent {

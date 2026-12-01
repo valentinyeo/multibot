@@ -144,7 +144,7 @@ impl MultibotView {
         }
     }
 
-    pub(super) fn preserve_local_messages(
+    pub(crate) fn preserve_local_messages(
         &mut self,
         session_key: &str,
         server_msgs: Vec<ChatMessage>,
@@ -153,6 +153,15 @@ impl MultibotView {
         let mut out = server_msgs;
         let mut unconfirmed = Vec::new();
         let mut newly_skipped = Vec::new();
+        let queued_ids: HashSet<_> = self
+            .history
+            .pending_sent_messages
+            .get(session_key)
+            .into_iter()
+            .flatten()
+            .filter(|p| self.is_server_queued_message(session_key, &p.message))
+            .map(|p| p.message.id.clone())
+            .collect();
         if let Some(pending) = self.history.pending_sent_messages.get_mut(session_key) {
             let users: Vec<_> = out.iter().filter(|m| m.role == MessageRole::User).collect();
             let mut consumed_user_ids = HashSet::new();
@@ -171,6 +180,9 @@ impl MultibotView {
                 }
             });
             pending.retain(|sent| {
+                if queued_ids.contains(&sent.message.id) {
+                    return true;
+                }
                 match overtaking_user_message(&out, sent, &consumed_user_ids) {
                     Some(before_message_id) => {
                         newly_skipped.push((sent.message.clone(), before_message_id));
@@ -179,7 +191,12 @@ impl MultibotView {
                     None => true,
                 }
             });
-            unconfirmed.extend(pending.iter().map(|p| p.message.clone()));
+            unconfirmed.extend(
+                pending
+                    .iter()
+                    .filter(|p| !queued_ids.contains(&p.message.id))
+                    .map(|p| p.message.clone()),
+            );
             if pending.is_empty() {
                 self.history.pending_sent_messages.remove(session_key);
             }
@@ -352,6 +369,9 @@ impl MultibotView {
                 || cached_oldest_offset
                     .is_some_and(|co| co > 0 && latest_offset.is_some_and(|lo| lo <= co)));
 
+        if !is_older_page {
+            self.clear_echoed_queued_prompts(session_id, messages);
+        }
         if is_older_page {
             self.history.pending_older_page_before.remove(session_id);
             let Some(key) = cache_key else {

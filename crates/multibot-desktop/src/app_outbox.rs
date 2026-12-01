@@ -408,6 +408,17 @@ impl MultibotView {
             self.force_send_queued_entry(&id, cx);
             return;
         }
+        if let Some(id) = self
+            .chat_state
+            .queued_prompts
+            .get(&self.session_key_for(session))
+            .and_then(|rows| rows.first())
+            .map(|(id, _)| id.clone())
+        {
+            self.force_send_server_queued_prompt(&id);
+            cx.notify();
+            return;
+        }
         self.send_current_prompt_with_force(true, window, cx);
     }
 
@@ -469,23 +480,15 @@ impl MultibotView {
             cx.notify();
             return;
         }
-        let sent = (agent == AgentKind::Antigravity
-            || tx
-                .send(ClientRequest::InterruptSession {
-                    session_id: sid.into(),
-                    agent,
-                })
-                .is_ok())
-            && tx
-                .send(ClientRequest::SendPrompt {
-                    client_request_id: None,
-                    session_id: sid.into(),
-                    agent,
-                    cwd: session.cwd.clone(),
-                    text: entry.text.clone(),
-                    options: entry.options.clone(),
-                })
-                .is_ok();
+        let sent = tx
+            .send(ClientRequest::SteerSession {
+                session_id: sid.into(),
+                agent,
+                cwd: session.cwd.clone(),
+                text: entry.text.clone(),
+                options: entry.options.clone(),
+            })
+            .is_ok();
         if sent {
             self.notice = None;
         } else {

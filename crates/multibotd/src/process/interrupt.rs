@@ -61,8 +61,27 @@ impl ProcessManager {
         session_id: String,
         agent: AgentKind,
     ) -> ServerEvent {
+        self.interrupt_turn(session_id, agent, None).await
+    }
+
+    pub(super) async fn interrupt_turn(
+        self: &Arc<Self>,
+        session_id: String,
+        agent: AgentKind,
+        expected: Option<ActiveTurn>,
+    ) -> ServerEvent {
         let (pid, cancelled_launch, stop_workers, acp) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // A finishing turn may already have drained the forced prompt. Never cancel its replacement.
+            if expected.is_some_and(|turn| {
+                state.active.get(&session_id).map(ActiveSlot::turn) != Some(turn)
+            }) {
+                return self.emit_prompt_event(ServerEvent::SessionInterrupted {
+                    session_id,
+                    ok: false,
+                    detail: "active turn already ended".into(),
+                });
+            }
             self.clear_permissions(&mut state, &session_id);
             match state.active.get_mut(&session_id) {
                 Some(ActiveSlot::Starting { .. }) => {

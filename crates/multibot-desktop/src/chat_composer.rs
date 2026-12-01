@@ -697,14 +697,24 @@ impl MultibotView {
                 ),
             );
         // Server-queued and local rows share one layout: the preview, then muted icon actions.
-        // Only the actions differ, since the daemon can only drop a prompt it already holds.
         for (index, (message_id, preview)) in queued_previews.iter().enumerate() {
+            let force_id = message_id.clone();
             let cancel_id = message_id.clone();
             queue_bar = queue_bar.child(render_queued_row(
                 format!("queue-preview-row-{index}"),
                 &format_queued_message_display(preview),
                 &format!("queue-preview-{index}"),
                 vec![
+                    queued_row_action(
+                        format!("queue-preview-send-{index}"),
+                        icons::ARROW_UP,
+                        "Send now",
+                        crate::icons::shortcut_tooltip("Send now", "chat.force_send").into(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.force_send_server_queued_prompt(&force_id);
+                        cx.notify();
+                    })),
                     queued_row_action(
                         format!("queue-preview-cancel-{index}"),
                         icons::TRASH_2,
