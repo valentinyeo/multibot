@@ -356,6 +356,7 @@ impl MultibotView {
             message_id,
             status,
             detail,
+            ..
         } = event
             && matches!(status.as_str(), "failed" | "cancelled")
         {

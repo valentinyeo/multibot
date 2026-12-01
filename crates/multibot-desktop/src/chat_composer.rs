@@ -601,7 +601,7 @@ impl MultibotView {
         if let Some(session) = &self.selection.selected_session {
             let key = self.session_key_for(session);
             if let Some(queue) = self.chat_state.queued_prompts.get(&key) {
-                queued_previews.extend(queue.iter().map(|(_, text)| text.clone()));
+                queued_previews.extend(queue.iter().cloned());
             }
             let outbox_key = multibot_core::outbox::ChatOutbox::session_key(
                 self.active_session_host(),
@@ -643,12 +643,36 @@ impl MultibotView {
                     .text_color(theme::text_muted()),
                 ),
             );
-        for (index, preview) in queued_previews.iter().enumerate() {
+        for (index, (message_id, preview)) in queued_previews.iter().enumerate() {
             let display = format_queued_message_display(preview);
-            queue_bar = queue_bar.child(render_queued_message_body(
-                &display,
-                &format!("queue-preview-{index}"),
-            ));
+            let cancel_id = message_id.clone();
+            queue_bar = queue_bar.child(
+                h_flex()
+                    .id(SharedString::from(format!("queue-preview-row-{index}")))
+                    .test_support()
+                    .gap_2p5()
+                    .items_start()
+                    .text_xs()
+                    .child(render_queued_message_body(
+                        &display,
+                        &format!("queue-preview-{index}"),
+                    ))
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new(format!("queue-preview-cancel-{index}"))
+                                .ghost()
+                                .size(px(24.0))
+                                .rounded(RADIUS_CHIP)
+                                .icon(lucide_icon(icons::X, 14.0))
+                                .accessibility_label("Cancel queued message")
+                                .tooltip("Cancel queued message")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_server_queued_prompt(&cancel_id);
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            );
         }
         for (index, entry) in queued_entries.iter().enumerate() {
             let force_id = entry.id.clone();

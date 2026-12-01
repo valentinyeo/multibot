@@ -496,6 +496,7 @@ impl Daemon {
                                 message_id: id.clone(),
                                 status: "queued".into(),
                                 detail: detail.clone(),
+                                preview: Some(multibot_proto::queued_prompt_preview(&text)),
                             });
                         }
                         let _ = out_tx.send(ServerEvent::SendAccepted {
@@ -615,11 +616,14 @@ impl Daemon {
                     .await
                 {
                     Ok(Some(sessions::OwnerReply::PromptStatus { id, status, detail })) => {
+                        let preview = (status == "queued")
+                            .then(|| multibot_proto::queued_prompt_preview(&text));
                         let _ = out_tx.send(ServerEvent::PromptStatus {
                             session_id,
                             message_id: id,
                             status,
                             detail,
+                            preview,
                         });
                     }
                     Ok(None) => {
@@ -666,6 +670,7 @@ impl Daemon {
                                 "prompt not queued or already dispatched"
                             }
                             .into(),
+                            preview: None,
                         });
                     }
                     Ok(None) => {

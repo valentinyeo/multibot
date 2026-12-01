@@ -540,6 +540,7 @@ impl ProcessManager {
                 message_id: mid,
                 status: "cancelled".to_string(),
                 detail: "session archived".to_string(),
+                preview: None,
             });
         }
 

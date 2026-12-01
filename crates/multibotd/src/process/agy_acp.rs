@@ -779,6 +779,7 @@ impl ProcessManager {
                 message_id: String::new(),
                 status: "failed".into(),
                 detail: format!("Antigravity turn failed: {detail}"),
+                preview: None,
             });
         }
         self.notify_session_working(session_id, false);

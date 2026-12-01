@@ -839,6 +839,9 @@ pub enum ServerEvent {
         status: String,
         #[serde(default)]
         detail: String,
+        /// One-line preview of the queued prompt text, sent with `status: "queued"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
     },
     SearchResults {
         request_id: String,
@@ -857,6 +860,59 @@ pub enum ServerEvent {
         code: String,
         message: String,
     },
+}
+
+/// Longest queued prompt preview, in characters, including the trailing ellipsis.
+pub const QUEUED_PREVIEW_MAX_CHARS: usize = 160;
+
+/// Single-line preview of a queued prompt for the queued messages tray.
+///
+/// Whitespace collapses to single spaces and long text ends in `…`. A cross-session envelope
+/// (`[Message from X (id)]: body` plus the `[Multibot cross-session …]` footer) reads `From X: body`,
+/// and a reply that opens with a `> quote` block and a blank line shows only the reply.
+pub fn queued_prompt_preview(text: &str) -> String {
+    let text = strip_reply_quote(text.trim()).trim();
+    let envelope = text.strip_prefix("[Message from ").and_then(|rest| {
+        let (sender, body) = rest.split_once("]: ")?;
+        let body = body
+            .rfind("[Multibot cross-session ")
+            .map_or(body, |footer| &body[..footer]);
+        let name = sender
+            .strip_suffix(')')
+            .and_then(|s| s.rsplit_once(" ("))
+            .map_or(sender, |(name, _)| name);
+        Some(format!("From {}: {body}", name.trim()))
+    });
+    let collapsed = envelope
+        .as_deref()
+        .unwrap_or(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.chars().count() <= QUEUED_PREVIEW_MAX_CHARS {
+        return collapsed;
+    }
+    let mut out: String = collapsed
+        .chars()
+        .take(QUEUED_PREVIEW_MAX_CHARS - 1)
+        .collect();
+    out.truncate(out.trim_end().len());
+    out.push('…');
+    out
+}
+
+fn strip_reply_quote(text: &str) -> &str {
+    let mut rest = text;
+    let mut quoted = false;
+    while rest.starts_with('>') {
+        quoted = true;
+        rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
+    }
+    let body = rest.trim_start_matches([' ', '\t', '\r']);
+    match body.strip_prefix('\n') {
+        Some(body) if quoted && !body.trim().is_empty() => body,
+        _ => text,
+    }
 }
 
 pub fn encode_line<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
@@ -1495,6 +1551,7 @@ mod tests {
                 message_id: "q-1".into(),
                 status: "queued".into(),
                 detail: String::new(),
+                preview: None,
             },
             ServerEvent::SearchResults {
                 request_id: "req-1".into(),
@@ -1752,6 +1809,78 @@ mod correlation_tests {
         assert!(
             matches!(decode_line::<ServerEvent>(&wire).unwrap(), ServerEvent::SendAccepted { queue_id: Some(q), client_request_id: Some(r), .. } if q == "q1" && r == "r1")
         );
+    }
+
+    #[test]
+    fn prompt_status_preview_is_additive_and_old_wire_is_unchanged() {
+        let old: ServerEvent = decode_line(
+            r#"{"event":"prompt_status","session_id":"s1","message_id":"q1","status":"queued","detail":"queued behind active turn"}"#,
+        )
+        .unwrap();
+        assert!(matches!(old, ServerEvent::PromptStatus { preview: None, .. }));
+        let event = ServerEvent::PromptStatus {
+            session_id: "s1".into(),
+            message_id: "q1".into(),
+            status: "sent".into(),
+            detail: String::new(),
+            preview: None,
+        };
+        assert!(!encode_line(&event).unwrap().contains("preview"));
+        let event = ServerEvent::PromptStatus {
+            session_id: "s1".into(),
+            message_id: "q1".into(),
+            status: "queued".into(),
+            detail: "queued behind active turn".into(),
+            preview: Some("Fix the tray".into()),
+        };
+        assert!(matches!(
+            decode_line::<ServerEvent>(&encode_line(&event).unwrap()).unwrap(),
+            ServerEvent::PromptStatus { preview: Some(p), detail, .. } if p == "Fix the tray" && detail == "queued behind active turn"
+        ));
+    }
+
+    #[test]
+    fn queued_prompt_preview_is_one_clean_line() {
+        assert_eq!(
+            queued_prompt_preview("  Fix the\n\n  queued   tray\tplease  "),
+            "Fix the queued tray please"
+        );
+        let long = format!("{} tail", "word ".repeat(60));
+        let preview = queued_prompt_preview(&long);
+        assert_eq!(preview.chars().count(), QUEUED_PREVIEW_MAX_CHARS);
+        assert!(preview.ends_with("word…"), "{preview}");
+        assert!(!preview.contains('\n'));
+        assert_eq!(queued_prompt_preview(&"é".repeat(200)).chars().count(), 160);
+    }
+
+    #[test]
+    fn queued_prompt_preview_strips_cross_session_envelope() {
+        let envelope = "[Message from Postbox (abc-123)]: ping\nthe   reviewer\n[Multibot cross-session depth 1/4; do not auto-reply without useful new information. Reply via `\"$MULTIBOT_BIN\" sessions send abc-123 \"<message>\"`.]";
+        assert_eq!(
+            queued_prompt_preview(envelope),
+            "From Postbox: ping the reviewer"
+        );
+        assert_eq!(
+            queued_prompt_preview("[Message from CLI]: hello\n[Multibot cross-session depth 1/4; do not auto-reply without useful new information.]"),
+            "From CLI: hello"
+        );
+        assert_eq!(
+            queued_prompt_preview("mention [Multibot cross-session depth] inline"),
+            "mention [Multibot cross-session depth] inline"
+        );
+    }
+
+    #[test]
+    fn queued_prompt_preview_shows_the_reply_under_a_quote() {
+        assert_eq!(
+            queued_prompt_preview("> Built **MBRU-155**\r\n>\n> - Design\n\nmy clean\n reply"),
+            "my clean reply"
+        );
+        assert_eq!(
+            queued_prompt_preview("> no separator\nreply"),
+            "> no separator reply"
+        );
+        assert_eq!(queued_prompt_preview("> only a quote\n\n  "), "> only a quote");
     }
 }
 
