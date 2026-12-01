@@ -118,7 +118,7 @@ fn dispatched_messages_survive_history_until_each_echo(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
-fn force_sent_message_survives_quiet_interrupt_and_history(cx: &mut TestAppContext) {
+fn force_sent_message_survives_interrupt_notice_and_history(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     let (tx, mut rx) = mpsc::unbounded_channel();
     cx.update_window(handle, |_, window, cx| {
@@ -144,12 +144,12 @@ fn force_sent_message_survives_quiet_interrupt_and_history(cx: &mut TestAppConte
             assert_eq!(v.history.messages.len(), 2);
             assert_eq!(v.history.messages[1].text, "urgent");
             assert!(v.notice.is_none());
-            for (ok, detail) in [(true, "sent SIGINT to pid 12345"),
+            for (ok, detail) in [(true, "Stopped chat (press Stop again to stop 2 subworkers)"),
                 (false, "no active hosted process for session"), (false, "process already exited")] {
                 v.handle_bridge_event(UiBridgeEvent::Server(ServerEvent::SessionInterrupted {
                     session_id: session.id.clone(), ok, detail: detail.into(),
                 }), cx);
-                assert!(v.notice.is_none());
+                assert_eq!(v.notice.as_deref(), Some("Stopped chat (press Stop again to stop 2 subworkers)"));
                 assert!(v.is_active_chat_working(), "an old interrupt acknowledgement must not end the newly sent prompt");
             }
             v.apply_history_append_event(ServerEvent::HistoryAppend {
