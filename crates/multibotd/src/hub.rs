@@ -25,7 +25,7 @@ use tokio::{
     sync::mpsc,
 };
 
-const START_TIMEOUT: Duration = Duration::from_secs(2);
+const START_TIMEOUT: Duration = Duration::from_secs(8);
 type ClientId = u64;
 type Clients = Arc<Mutex<HashMap<ClientId, ClientConn>>>;
 
