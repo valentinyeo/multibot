@@ -1,62 +1,43 @@
 use super::*;
 
 impl MultibotView {
-    /// The Inbox rows exactly as shown: frozen order while the Inbox is on screen.
     pub(crate) fn compute_inbox_rows(&self, now_ms: i64) -> Vec<InboxRow> {
         self.inbox_display_rows_for(&self.inbox_state.active_split, now_ms)
-            .0
     }
 
-    /// Rows for `split` in the order the Inbox shows them, plus how many live updates the
-    /// frozen order is holding back. Outside the Inbox surface rows use the live order.
-    pub(crate) fn inbox_display_rows_for(
-        &self,
-        split: &InboxSplit,
-        now_ms: i64,
-    ) -> (Vec<InboxRow>, usize) {
-        let live = self.compute_inbox_rows_for(split, now_ms);
-        if self.main_surface != MainSurface::Inbox {
-            return (live, 0);
-        }
+    pub(crate) fn inbox_display_rows_for(&self, split: &InboxSplit, now_ms: i64) -> Vec<InboxRow> {
+        let mut rows = self.compute_inbox_rows_for(split, now_ms);
         let context = InboxOrderContext {
             lifecycle: self.inbox_state.lifecycle,
             split: split.clone(),
             filter_query: self.inbox_state.filter_query.clone(),
             unread_only: self.sidebar_state.unread_only,
         };
-        let mut frozen = self.inbox_state.frozen_order.borrow_mut();
-        let (mut rows, updates) = if let Some(order) = frozen
+        let mut snapshot = self.inbox_state.order.borrow_mut();
+        let selected = snapshot
             .as_ref()
-            .filter(|order| order.context == context && !order.keys.is_empty())
-        {
-            apply_frozen_order(live, &order.keys)
-        } else {
-            // A new view (or one opened before any session arrived) freezes the live order.
-            *frozen = Some(FrozenInboxOrder {
-                context,
-                keys: live.iter().map(|row| row.session_key.clone()).collect(),
-                selected_session_key: None,
+            .filter(|order| order.context == context)
+            .and_then(|order| order.selected_session_key.clone());
+        if let Some(order) = snapshot.as_ref().filter(|order| order.context == context) {
+            let positions: std::collections::HashMap<&str, usize> = order
+                .keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| (key.as_str(), i))
+                .collect();
+            rows.sort_by_key(|row| {
+                positions
+                    .get(row.session_key.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX)
             });
-            (live, 0)
-        };
-        if self.inbox_state.lifecycle == SessionLifecycle::Active {
-            // Stable sort preserves the frozen order within each bucket.
-            rows.sort_by_key(|row| !row.needs_you);
         }
-        (rows, updates)
-    }
-
-    /// Applies held-back live updates to the Inbox order (`R` or the updates pill).
-    pub(crate) fn refresh_inbox_order(&mut self, cx: &mut Context<Self>) {
-        let keys = self.inbox_row_keys();
-        let selected = keys.get(self.inbox_state.selected_index(&keys)).cloned();
-        self.inbox_state.refresh_order();
-        let keys = self.inbox_row_keys();
-        if let Some(idx) = selected.and_then(|key| keys.iter().position(|k| *k == key)) {
-            self.inbox_state.selected_row = idx;
-        }
-        self.inbox_state.anchor_selection(&keys);
-        cx.notify();
+        *snapshot = Some(InboxOrder {
+            context,
+            keys: rows.iter().map(|row| row.session_key.clone()).collect(),
+            selected_session_key: selected,
+        });
+        rows
     }
 
     pub(crate) fn inbox_row_keys(&self) -> Vec<String> {
@@ -107,6 +88,7 @@ impl MultibotView {
     }
 
     pub(crate) fn cycle_inbox_split(&mut self, reverse: bool, cx: &mut Context<Self>) {
+        self.reset_list_order(cx);
         if self.active_modal != ActiveModal::None
             || self.table_modal_state.is_open()
             || self.is_sidebar_rename_mounted()
@@ -247,9 +229,6 @@ impl MultibotView {
                 self.commit_session_rename(&session_key, &draft, cx);
             }
             InboxKeyOutcome::CancelRename => {}
-            InboxKeyOutcome::RefreshOrder => {
-                self.refresh_inbox_order(cx);
-            }
         }
         let keys = self.inbox_row_keys();
         self.inbox_state.anchor_selection(&keys);

@@ -2553,70 +2553,147 @@ fn switching_workspaces_restores_the_remembered_session_and_prefers_the_top_one_
 }
 
 #[gpui_kit::test]
-fn sidebar_ignores_file_ticks_and_sorts_new_replies_without_a_refresh_pill(cx: &mut TestAppContext) {
+fn both_lists_hold_background_order_then_resort_automatically_at_thirty_seconds(
+    cx: &mut TestAppContext,
+) {
     use crate::state::UiBridgeEvent;
     use multibot_proto::ServerEvent;
+    use std::time::Duration;
 
     let (handle, view) = open_view(cx);
+    let keys = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.sidebar_state.workspace_store = WorkspaceStore::new();
+                v.connection.sessions = sample_sessions();
+                v.main_surface = crate::state::MainSurface::Inbox;
+                v.inbox_state.active_split = multibot_core::workspaces::InboxSplit::All;
+                v.reset_list_order(cx);
+            });
+            window.render_frame(cx);
+            let keys = view.read(cx).active_ctrl_digit_order();
+            assert_eq!(view.read(cx).inbox_row_keys(), keys);
+            assert!(view.read(cx).list_order.timer.is_none());
+            view.update(cx, |v, cx| {
+                // Raw mid-turn transcript writes do not count as a new reply.
+                let mut session = v.connection.sessions[1].clone();
+                session.updated_at_ms = 90_000;
+                session.working = true;
+                v.handle_bridge_event(
+                    UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }),
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_ctrl_digit_order(), keys);
+            assert_eq!(view.read(cx).inbox_row_keys(), keys);
+            view.update(cx, |v, cx| {
+                let mut session = v.connection.sessions[1].clone();
+                session.last_assistant_ms = Some(95_000);
+                session.last_assistant_id = Some("new-reply".into());
+                session.working = false;
+                v.handle_bridge_event(
+                    UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }),
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_ctrl_digit_order(), keys);
+            assert_eq!(view.read(cx).inbox_row_keys(), keys);
+            assert!(view.read(cx).list_order.pending_list_resort);
+            assert!(view.read(cx).list_order.timer.is_some());
+            assert!(window.try_find("inbox-refresh-pill").is_none());
+            assert!(window.try_find("sidebar-refresh-pill").is_none());
+            keys
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(29));
+    cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
-        for scope in [ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID] {
-            for mode in [SidebarMode::Open, SidebarMode::Collapsed] {
-                let keys = view.update(cx, |v, cx| {
-                    v.sidebar_state.workspace_store = WorkspaceStore::new();
-                    v.connection.sessions = sample_sessions();
-                    v.switch_to_workspace_and_select(scope.into(), WorkspaceView::All, cx);
-                    v.set_sidebar_mode_synced(mode, cx);
-                    v.active_ctrl_digit_order()
-                });
-                window.render_frame(cx);
-                assert!(window.try_find("sidebar-refresh-pill").is_none());
-
-                let mut changed = sample_sessions()[1].clone();
-                changed.updated_at_ms = 90_000;
-                changed.working = true;
-                view.update(cx, |v, cx| {
-                    v.handle_bridge_event(
-                        UiBridgeEvent::Server(ServerEvent::SessionUpdated {
-                            session: changed.clone(),
-                        }),
-                        cx,
-                    );
-                });
-                window.render_frame(cx);
-                assert_eq!(view.read(cx).active_ctrl_digit_order(), keys);
-                assert!(window.try_find("sidebar-refresh-pill").is_none());
-
-                changed.last_assistant_ms = Some(95_000);
-                changed.last_assistant_id = Some("new-reply".into());
-                changed.working = false;
-                view.update(cx, |v, cx| {
-                    v.handle_bridge_event(
-                        UiBridgeEvent::Server(ServerEvent::SessionUpdated {
-                            session: changed,
-                        }),
-                        cx,
-                    );
-                });
-                window.render_frame(cx);
-                assert_eq!(
-                    view.read(cx).active_ctrl_digit_order(),
-                    [keys[1].clone(), keys[0].clone(), keys[2].clone()]
-                );
-                assert!(window.try_find("sidebar-refresh-pill").is_none());
-                window.press("ctrl-1", cx);
-                window.render_frame(cx);
-                assert_eq!(
-                    view.read(cx)
-                        .selection
-                        .selected_session
-                        .as_ref()
-                        .unwrap()
-                        .id,
-                    "s2"
-                );
-                assert!(window.try_find("sidebar-refresh-pill").is_none());
-            }
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_ctrl_digit_order(), keys);
+        assert_eq!(view.read(cx).inbox_row_keys(), keys);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let sorted = [keys[1].clone(), keys[0].clone(), keys[2].clone()];
+        assert_eq!(view.read(cx).active_ctrl_digit_order(), sorted);
+        assert_eq!(view.read(cx).inbox_row_keys(), sorted);
+        assert!(!view.read(cx).list_order.pending_list_resort);
+        assert!(view.read(cx).list_order.timer.is_none());
+        view.update(cx, |v, _| v.main_surface = crate::state::MainSurface::Chat);
+        window.render_frame(cx);
+        for mode in [SidebarMode::Open, SidebarMode::Collapsed] {
+            view.update(cx, |v, cx| v.set_sidebar_mode_synced(mode, cx));
+            window.render_frame(cx);
+            assert!(window.try_find("sidebar-refresh-pill").is_none());
+            window.press("ctrl-1", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx)
+                    .selection
+                    .selected_session
+                    .as_ref()
+                    .unwrap()
+                    .id,
+                "s2"
+            );
         }
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(v.list_order.timer.is_none()));
+}
+
+#[gpui_kit::test]
+fn every_hosts_initial_sessions_load_sorts_both_lists_immediately(cx: &mut TestAppContext) {
+    use multibot_proto::ServerEvent;
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.sidebar_state.workspace_store = WorkspaceStore::new();
+            v.main_surface = crate::state::MainSurface::Inbox;
+            v.inbox_state.active_split = multibot_core::workspaces::InboxSplit::All;
+            let first = sample_sessions()[1].clone();
+            v.connection.host_sessions = vec![("alpha".into(), first.clone())];
+            v.observe_list_event(
+                "alpha",
+                &ServerEvent::Sessions {
+                    sessions: vec![first],
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let first = view.read(cx).inbox_row_keys();
+        assert_eq!(first.len(), 1);
+        assert_eq!(view.read(cx).active_ctrl_digit_order(), first);
+        view.update(cx, |v, cx| {
+            let second = sample_sessions()[0].clone();
+            v.connection
+                .host_sessions
+                .push(("beta".into(), second.clone()));
+            v.observe_list_event(
+                "beta",
+                &ServerEvent::Sessions {
+                    sessions: vec![second],
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let sorted = view.read(cx).inbox_row_keys();
+        assert_eq!(sorted.len(), 2);
+        assert!(sorted[0].starts_with("beta:"));
+        assert_eq!(sorted[1], first[0]);
+        assert_eq!(view.read(cx).active_ctrl_digit_order(), sorted);
+        assert_eq!(view.read(cx).list_order.hydrated_hosts.len(), 2);
+        assert!(view.read(cx).list_order.timer.is_none());
     })
     .unwrap();
 }

@@ -30,6 +30,7 @@ impl MultibotView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reset_list_order(cx);
         self.inbox_state.lifecycle_menu_open = false;
         self.table_modal_state.close();
         self.close_palette();
@@ -50,6 +51,7 @@ impl MultibotView {
     }
 
     pub(crate) fn mark_done_or_inbox(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.reset_list_order(cx);
         if let Some(session) = self.find_session_by_key(key) {
             let advance = self.main_surface == MainSurface::Chat
                 && self
@@ -312,6 +314,7 @@ impl MultibotView {
     }
 
     pub(crate) fn reactivate_session_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        self.reset_list_order(cx);
         let Some((host, session)) = self.host_for_session_key(key) else {
             return false;
         };

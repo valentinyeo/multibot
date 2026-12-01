@@ -280,63 +280,14 @@ fn inbox_gg_rejects_clock_regression_and_up_clamps_shrunk_list_and_hl_recovers_v
 }
 
 #[test]
-fn frozen_order_keeps_rows_in_place_and_counts_held_back_updates() {
-    let row = |key: &str| InboxRow {
-        due_reminder: false,
-        reminder_note: None,
-        session_key: key.into(),
-        session_id: key.into(),
-        host: "local".into(),
-        agent: AgentKind::Claude,
-        title: key.into(),
-        cwd: None,
-        preview: None,
-        workspace_id: "general".into(),
-        workspace_name: "General".into(),
-        workspace_position: 0,
-        needs_you: false,
-        unread: false,
-        working: false,
-        subworker_count: 0,
-        waiting_for_permission: false,
-        favorite: false,
-        last_activity_ms: 0,
-        last_visit_ms: 0,
-        sort_ms: 0,
-        frequent_key_ms: 0,
-    };
-    let frozen: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
-    let keys = |rows: &[InboxRow]| {
-        rows.iter()
-            .map(|r| r.session_key.clone())
-            .collect::<Vec<_>>()
-    };
-
-    // Same order: nothing to refresh.
-    let (rows, updates) = apply_frozen_order(["a", "b", "c", "d"].map(row).to_vec(), &frozen);
-    assert_eq!(keys(&rows), frozen);
-    assert_eq!(updates, 0);
-
-    // `d` jumped to the top live: it stays put and counts as one update.
-    let (rows, updates) = apply_frozen_order(["d", "a", "b", "c"].map(row).to_vec(), &frozen);
-    assert_eq!(keys(&rows), frozen);
-    assert_eq!(updates, 1);
-
-    // `b` left (marked Done) and `e` woke up: `b` drops out, `e` waits at the bottom.
-    let (rows, updates) = apply_frozen_order(["e", "a", "c", "d"].map(row).to_vec(), &frozen);
-    assert_eq!(keys(&rows), ["a", "c", "d", "e"]);
-    assert_eq!(updates, 1);
-}
-
-#[test]
-fn inbox_r_refreshes_order_only_outside_search_and_rename() {
+fn inbox_r_is_not_a_manual_refresh_and_still_types_into_search() {
     let mut st = InboxState::default();
     let splits = sample_splits();
     let keys = sample_keys();
     let none = Modifiers::default();
     assert_eq!(
         st.handle_key("r", Some("r"), none, 1_000, &splits, &keys),
-        InboxKeyOutcome::RefreshOrder
+        InboxKeyOutcome::Ignored
     );
     st.open_search();
     assert_eq!(

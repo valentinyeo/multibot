@@ -717,6 +717,7 @@ impl MultibotView {
             }
             if this.main_surface == MainSurface::Inbox {
                 if let Some(key) = this.selected_inbox_session_key() {
+                    this.reset_list_order(cx);
                     this.sidebar_state.workspace_store.toggle_favorite(&key);
                     this.cleanup_unmounted_surface_state();
                     this.persist_workspace_store_if_enabled();

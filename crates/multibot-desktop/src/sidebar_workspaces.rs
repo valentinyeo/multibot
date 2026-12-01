@@ -344,6 +344,7 @@ impl MultibotView {
     }
 
     pub(crate) fn toggle_active_favorite(&mut self, cx: &mut Context<Self>) {
+        self.reset_list_order(cx);
         if let Some(sess) = self.selection.selected_session.clone() {
             let key = self.session_key_for(&sess);
             self.sidebar_state.workspace_store.toggle_favorite(&key);
@@ -355,6 +356,7 @@ impl MultibotView {
     }
 
     pub(crate) fn toggle_unread_only(&mut self, cx: &mut Context<Self>) {
+        self.reset_list_order(cx);
         self.sidebar_state.unread_only = !self.sidebar_state.unread_only;
         self.sidebar_state.rename = None;
         self.inbox_state.rename = None;
@@ -388,6 +390,7 @@ impl MultibotView {
         view: WorkspaceView,
         cx: &mut Context<Self>,
     ) {
+        self.reset_list_order(cx);
         self.sidebar_state.active_workspace_id = ws_id.clone();
         self.sidebar_state.active_workspace_view = view;
         self.sidebar_state.rename = None;
@@ -476,6 +479,7 @@ impl MultibotView {
     }
 
     pub(crate) fn set_workspace_view(&mut self, view: WorkspaceView, cx: &mut Context<Self>) {
+        self.reset_list_order(cx);
         self.sidebar_state.active_workspace_view = view;
         self.sidebar_state.rename = None;
         self.sidebar_state.frozen_frequent_order = if view == WorkspaceView::Frequent {
@@ -492,6 +496,7 @@ impl MultibotView {
         direction: ReorderDirection,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.reset_list_order(cx);
         let Some(sel) = self.selection.selected_session.clone() else {
             return false;
         };
@@ -529,6 +534,7 @@ impl MultibotView {
         group_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        self.reset_list_order(cx);
         if self.find_session_by_key(session_key).is_none() {
             return;
         }

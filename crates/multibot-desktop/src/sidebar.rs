@@ -636,23 +636,7 @@ impl MultibotView {
     pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_unix_ms();
         let inputs = self.session_inputs();
-        let active_key = self
-            .selection
-            .selected_session
-            .as_ref()
-            .map(|s| self.session_key_for(s));
-        let layout = self
-            .sidebar_state
-            .workspace_store
-            .compute_sidebar_layout_in_scope(
-                &self.sidebar_state.active_workspace_id,
-                self.sidebar_state.active_workspace_view,
-                &inputs,
-                self.sidebar_state.unread_only,
-                active_key.as_deref(),
-                self.sidebar_state.frozen_frequent_order.as_deref(),
-                now,
-            );
+        let layout = self.sidebar_layout(now);
         let unread_count = self
             .sidebar_state
             .workspace_store

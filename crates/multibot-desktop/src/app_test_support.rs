@@ -22,6 +22,7 @@ impl MultibotView {
         let mut should_flush = false;
         let event_host = self.current_host_label().to_string();
         if let UiBridgeEvent::Server(ref server_event) = event {
+            self.observe_list_event(&event_host, server_event, cx);
             let host = self.current_host_label().to_string();
             if let Ok(mut shared) = self.outbox.shared_chat_outbox.lock() {
                 shared.outbox.observe_server_event(&host, server_event);
@@ -38,6 +39,7 @@ impl MultibotView {
                 self.sync_sessions_to_shared(cx);
             }
             UiBridgeEvent::Disconnected(reason) => {
+                self.list_order.hydrated_hosts.remove(&event_host);
                 self.connection.daemon_tx = None;
                 self.connection.connection_status = reason;
                 self.sync_sessions_to_shared(cx);

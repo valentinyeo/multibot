@@ -3359,8 +3359,7 @@ impl WorkspaceStore {
             let last_activity_ms = input
                 .summary
                 .last_assistant_ms
-                .unwrap_or(0)
-                .max(input.summary.updated_at_ms);
+                .unwrap_or(input.summary.updated_at_ms);
             let last_visit_ms = recent_view_map
                 .get(input.key.as_str())
                 .copied()

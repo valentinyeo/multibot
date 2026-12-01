@@ -12,6 +12,9 @@ use view_state::*;
 mod actions;
 #[path = "app_daemon.rs"]
 mod daemon;
+#[path = "app_list_order.rs"]
+mod list_order;
+use list_order::ListReorderState;
 #[path = "app_events.rs"]
 mod events;
 #[path = "app_focus.rs"]
@@ -119,6 +122,7 @@ pub struct MultibotView {
     pub(crate) active_modal: ActiveModal,
     pub(crate) sidebar_state: SidebarState,
     pub(crate) inbox_state: InboxState,
+    pub(crate) list_order: ListReorderState,
     pub(crate) palette_state: PaletteState,
     pub(crate) chat_state: ChatViewState,
     pub(crate) chat_image_cache: Entity<crate::chat_view::BoundedImageCache>,
@@ -313,9 +317,8 @@ impl MultibotView {
             // gpui just repainted the title bar from the OS look; re-sync it on the next frame.
             #[cfg(target_os = "windows")]
             {
-                this.native_title_bar_dark = Some(
-                    gpui_kit::component::ThemeMode::from(window.appearance()).is_dark(),
-                );
+                this.native_title_bar_dark =
+                    Some(gpui_kit::component::ThemeMode::from(window.appearance()).is_dark());
                 cx.notify();
             }
             if this.settings.theme == multibot_core::ThemePreference::System {
@@ -464,9 +467,8 @@ impl MultibotView {
         let browser =
             crate::browser_pane::DesktopBrowserPane::with_split_ratio(settings.browser_split_ratio);
         #[cfg(target_os = "windows")]
-        let native_title_bar_dark = Some(
-            gpui_kit::component::ThemeMode::from(window.appearance()).is_dark(),
-        );
+        let native_title_bar_dark =
+            Some(gpui_kit::component::ThemeMode::from(window.appearance()).is_dark());
         let mut view = Self {
             #[cfg(target_os = "windows")]
             native_title_bar_dark,
@@ -486,6 +488,7 @@ impl MultibotView {
             active_modal: ActiveModal::None,
             sidebar_state,
             inbox_state: InboxState::default(),
+            list_order: ListReorderState::default(),
             chat_image_cache: crate::chat_view::BoundedImageCache::new(cx),
             clear_chat_images: false,
             palette_state,
@@ -780,6 +783,7 @@ impl Render for MultibotView {
             self.chat_image_cache
                 .update(cx, |cache, cx| cache.clear(Some(window), cx));
         }
+        self.sync_list_order_context(cx);
         self.apply_pending_draft(window, cx);
         self.sync_room_placeholder(window, cx);
         self.sync_busy_dots_timer(cx);

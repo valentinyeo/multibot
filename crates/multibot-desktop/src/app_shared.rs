@@ -377,6 +377,14 @@ impl MultibotView {
                 }
                 changed = true;
             }
+            self.list_order.hydrated_hosts.retain(|host| {
+                !reconnected_hosts.contains(host.as_str())
+                    && cx
+                        .global::<SharedAppStore>()
+                        .host_connections
+                        .get(host)
+                        .is_some_and(|entry| entry.connected)
+            });
             self.sync.last_synced_host_gens = host_gens;
             self.sync.last_synced_connection_gen = connection_gen;
             let store = cx.global::<SharedAppStore>();
@@ -394,6 +402,17 @@ impl MultibotView {
                     self.selection.selected_session = Some(fresh);
                 }
                 changed = true;
+            }
+            if workspace_store.session_meta.iter().any(|(key, meta)| {
+                meta.last_input_ms
+                    != self
+                        .sidebar_state
+                        .workspace_store
+                        .session_meta
+                        .get(key)
+                        .and_then(|old| old.last_input_ms)
+            }) {
+                self.reset_list_order(cx);
             }
             if self.sidebar_state.workspace_store != workspace_store {
                 self.sidebar_state.recents_collapsed = workspace_store.recents_section_collapsed;

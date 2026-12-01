@@ -274,6 +274,18 @@ async fn claude_creation_rename_archive_and_dissolve_manage_the_bridge() {
         let ServerEvent::SessionSpawned { session } = events.recv().await.unwrap() else {
             panic!("expected created session");
         };
+        assert!(stub.launches().is_empty());
+        manager
+            .send_prompt(
+                &session.id,
+                AgentKind::Claude,
+                Some(&stub.home.to_string_lossy()),
+                "Start working",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
         let launches = stub.wait_launches(1).await;
         assert_eq!(launches[0][4], session.id);
         assert_eq!(launches[0][6], "Created");

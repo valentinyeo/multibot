@@ -11,6 +11,7 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         self.sync_from_shared_store(cx);
+        self.observe_list_event(host_label, &event, cx);
         if !is_older_page_hint {
             self.observe_turn_event(host_label, &event);
         }

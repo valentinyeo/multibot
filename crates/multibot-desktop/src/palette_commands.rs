@@ -1423,6 +1423,7 @@ impl MultibotView {
                         }
                     }
                     "pal-cmd-favorite" => {
+                        self.reset_list_order(cx);
                         if let Some(ref key) = target_key {
                             self.sidebar_state.workspace_store.toggle_favorite(key);
                             self.cleanup_unmounted_surface_state();
@@ -1433,6 +1434,7 @@ impl MultibotView {
                         }
                     }
                     "pal-cmd-pin" => {
+                        self.reset_list_order(cx);
                         if let Some(ref key) = target_key {
                             let in_starred =
                                 self.sidebar_state.active_workspace_id == STARRED_WORKSPACE_ID;

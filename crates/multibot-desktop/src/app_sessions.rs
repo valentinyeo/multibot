@@ -278,6 +278,7 @@ impl MultibotView {
     }
 
     pub(crate) fn open_blank_draft_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_list_order(cx);
         let top = gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0));
         self.sidebar_state.scroll_handle.set_offset(top);
         self.sidebar_state.rail_scroll_handle.set_offset(top);
@@ -473,6 +474,7 @@ impl MultibotView {
         session_id: String,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.reset_list_order(cx);
         let Some(tx) = self.tx_for_host(host) else {
             return false;
         };
@@ -494,24 +496,7 @@ impl MultibotView {
     // =========================================================================
 
     pub(crate) fn active_ctrl_digit_order(&self) -> Vec<String> {
-        let inputs = self.session_inputs();
-        let active_key = self
-            .selection
-            .selected_session
-            .as_ref()
-            .map(|s| self.session_key_for(s));
-        let layout = self
-            .sidebar_state
-            .workspace_store
-            .compute_sidebar_layout_in_scope(
-                &self.sidebar_state.active_workspace_id,
-                self.sidebar_state.active_workspace_view,
-                &inputs,
-                self.sidebar_state.unread_only,
-                active_key.as_deref(),
-                self.sidebar_state.frozen_frequent_order.as_deref(),
-                now_unix_ms(),
-            );
+        let layout = self.sidebar_layout(now_unix_ms());
         layout.ctrl_digit_order
     }
 

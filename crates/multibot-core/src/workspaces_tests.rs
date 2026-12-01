@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn sidebar_recency_uses_assistant_activity_and_falls_back_only_when_absent() {
+fn list_recency_uses_assistant_activity_and_falls_back_only_when_absent() {
     let store = WorkspaceStore::new();
     let mut older = make_session("older", AgentKind::Claude, "Older", 100, false, false);
     let newer = make_session("newer", AgentKind::Claude, "Newer", 200, false, false);
@@ -18,12 +18,36 @@ fn sidebar_recency_uses_assistant_activity_and_falls_back_only_when_absent() {
             ["newer", "older"]
         );
         assert_eq!(layout.recents[1].used_ms, 100);
+        let rows = store.query_lifecycle(
+            SessionLifecycle::Active,
+            &InboxSplit::All,
+            &inputs,
+            false,
+            "",
+            10_000,
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["newer", "older"]
+        );
+        assert_eq!(rows[1].last_activity_ms, 100);
     }
     older.last_assistant_ms = None;
     let inputs = [make_input("host", &older), make_input("host", &newer)];
     let layout = store.compute_sidebar_layout(ALL_WORKSPACES_ID, &inputs, false, 10_000);
     assert_eq!(layout.recents[0].session_id, "older");
     assert_eq!(layout.recents[0].used_ms, 9_000);
+    let rows = store.query_lifecycle(
+        SessionLifecycle::Active,
+        &InboxSplit::All,
+        &inputs,
+        false,
+        "",
+        10_000,
+    );
+    assert_eq!(rows[0].session_id, "older");
     older.last_assistant_ms = Some(0);
     let inputs = [make_input("host", &older), make_input("host", &newer)];
     assert_eq!(
