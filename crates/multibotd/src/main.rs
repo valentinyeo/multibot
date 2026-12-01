@@ -301,7 +301,12 @@ impl Daemon {
                 #[cfg(not(unix))]
                 let _ = request;
             }
-            ClientRequest::Hello { .. } => {
+            ClientRequest::Hello {
+                queue_snapshots, ..
+            } => {
+                if queue_snapshots {
+                    process_mgr.enable_queue_snapshots();
+                }
                 let _ = out_tx.send(ServerEvent::HelloAck {
                     protocol_version: PROTOCOL_VERSION,
                     daemon_version: build_version().to_string(),

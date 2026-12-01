@@ -94,6 +94,42 @@ fn composer_model_label(agent: AgentKind, model: &str) -> String {
         )
 }
 
+const REMOVE_QUEUED_LABEL: &str = "Remove queued message";
+
+/// One muted 24px icon action at the end of a queued message row.
+fn queued_row_action(id: String, icon: &'static [u8], label: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .size(px(24.0))
+        .rounded(RADIUS_CHIP)
+        .icon(lucide_icon(icon, 14.0))
+        .accessibility_label(label)
+}
+
+/// The single queued message row layout: the preview fills the row and the actions sit right.
+fn render_queued_row(
+    row_id: String,
+    display: &QueuedMessageDisplay,
+    body_id_prefix: &str,
+    actions: Vec<Button>,
+) -> AnyElement {
+    h_flex()
+        .id(SharedString::from(row_id))
+        .test_support()
+        .gap_2p5()
+        .items_start()
+        .text_xs()
+        .child(render_queued_message_body(display, body_id_prefix))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_0p5()
+                .flex_shrink_0()
+                .children(actions),
+        )
+        .into_any_element()
+}
+
 fn render_queued_message_body(display: &QueuedMessageDisplay, row_id_prefix: &str) -> AnyElement {
     let body = div()
         .id(SharedString::from(format!("{row_id_prefix}-body")))
@@ -599,10 +635,6 @@ impl MultibotView {
         let mut queued_entries = Vec::new();
         let mut queued_previews = Vec::new();
         if let Some(session) = &self.selection.selected_session {
-            let key = self.session_key_for(session);
-            if let Some(queue) = self.chat_state.queued_prompts.get(&key) {
-                queued_previews.extend(queue.iter().cloned());
-            }
             let outbox_key = multibot_core::outbox::ChatOutbox::session_key(
                 self.active_session_host(),
                 session.agent,
@@ -619,6 +651,21 @@ impl MultibotView {
                 .filter(|entry| entry.session_key == outbox_key)
                 .cloned()
                 .collect();
+            // A prompt both waiting here and already queued on the daemon shows once.
+            let local: HashSet<String> = queued_entries
+                .iter()
+                .map(|entry| multibot_proto::queued_prompt_preview(&entry.text))
+                .collect();
+            if let Some(queue) = self.chat_state.queued_prompts.get(&self.session_key_for(session)) {
+                queued_previews.extend(
+                    queue
+                        .iter()
+                        .filter(|(_, preview)| {
+                            !local.contains(&multibot_proto::queued_prompt_preview(preview))
+                        })
+                        .cloned(),
+                );
+            }
         }
         let mut queue_bar = v_flex()
             .id("queued-messages-bar")
@@ -643,134 +690,82 @@ impl MultibotView {
                     .text_color(theme::text_muted()),
                 ),
             );
+        // Server-queued and local rows share one layout: the preview, then muted icon actions.
+        // Only the actions differ, since the daemon can only drop a prompt it already holds.
         for (index, (message_id, preview)) in queued_previews.iter().enumerate() {
-            let display = format_queued_message_display(preview);
             let cancel_id = message_id.clone();
-            queue_bar = queue_bar.child(
-                h_flex()
-                    .id(SharedString::from(format!("queue-preview-row-{index}")))
-                    .test_support()
-                    .gap_2p5()
-                    .items_start()
-                    .text_xs()
-                    .child(render_queued_message_body(
-                        &display,
-                        &format!("queue-preview-{index}"),
-                    ))
-                    .child(
-                        div().flex_shrink_0().child(
-                            Button::new(format!("queue-preview-cancel-{index}"))
-                                .ghost()
-                                .size(px(24.0))
-                                .rounded(RADIUS_CHIP)
-                                .icon(lucide_icon(icons::X, 14.0))
-                                .accessibility_label("Cancel queued message")
-                                .tooltip("Cancel queued message")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cancel_server_queued_prompt(&cancel_id);
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-            );
+            queue_bar = queue_bar.child(render_queued_row(
+                format!("queue-preview-row-{index}"),
+                &format_queued_message_display(preview),
+                &format!("queue-preview-{index}"),
+                vec![
+                    queued_row_action(
+                        format!("queue-preview-cancel-{index}"),
+                        icons::TRASH_2,
+                        REMOVE_QUEUED_LABEL,
+                    )
+                    .tooltip(REMOVE_QUEUED_LABEL)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cancel_server_queued_prompt(&cancel_id);
+                        cx.notify();
+                    })),
+                ],
+            ));
         }
         for (index, entry) in queued_entries.iter().enumerate() {
             let force_id = entry.id.clone();
             let edit_id = entry.id.clone();
             let remove_id = entry.id.clone();
-            let display = format_queued_message_display(&entry.text);
-            queue_bar = queue_bar.child(
-                h_flex()
-                    .id(SharedString::from(format!("queue-row-{index}")))
-                    .test_support()
-                    .gap_2p5()
-                    .items_start()
-                    .text_xs()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("queue-badge-{index}")))
-                            .test_support()
-                            .pt(px(3.0))
-                            .flex_shrink_0()
-                            .text_color(theme::accent_amber())
-                            .child("Queued"),
+            queue_bar = queue_bar.child(render_queued_row(
+                format!("queue-row-{index}"),
+                &format_queued_message_display(&entry.text),
+                &format!("queue-entry-{index}"),
+                vec![
+                    queued_row_action(format!("queue-send-{index}"), icons::ARROW_UP, "Send now")
+                        .tooltip(crate::icons::shortcut_tooltip("Send now", "chat.force_send"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.force_send_queued_entry(&force_id, cx);
+                        })),
+                    queued_row_action(
+                        format!("queue-edit-{index}"),
+                        icons::PENCIL,
+                        "Edit queued message",
                     )
-                    .child(render_queued_message_body(
-                        &display,
-                        &format!("queue-entry-{index}"),
-                    ))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_0p5()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new(format!("queue-send-{index}"))
-                                    .ghost()
-                                    .size(px(24.0))
-                                    .rounded(RADIUS_CHIP)
-                                    .icon(lucide_icon(icons::ARROW_UP, 14.0))
-                                    .accessibility_label("Send now")
-                                    .tooltip(crate::icons::shortcut_tooltip(
-                                        "Send now",
-                                        "chat.force_send",
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.force_send_queued_entry(&force_id, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(format!("queue-edit-{index}"))
-                                    .ghost()
-                                    .size(px(24.0))
-                                    .rounded(RADIUS_CHIP)
-                                    .icon(lucide_icon(icons::PENCIL, 14.0))
-                                    .accessibility_label("Edit queued message")
-                                    .tooltip("Edit queued message")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let draft =
-                                            this.inputs.prompt_input.read(cx).value().to_string();
-                                        if let Some(mut entry) = this.remove_queued_entry(&edit_id)
-                                        {
-                                            let text =
-                                                std::mem::replace(&mut entry.text, draft.clone());
-                                            if !draft.is_empty()
-                                                && let Ok(mut shared) =
-                                                    this.outbox.shared_chat_outbox.lock()
-                                            {
-                                                let _ = shared.outbox.enqueue_entry(entry);
-                                                if shared.persist_to_disk
-                                                    || this.outbox.persist_outbox_to_disk
-                                                {
-                                                    if let Err(err) = shared.outbox.save() {
-                                                        this.notice = Some(err.to_string());
-                                                    }
-                                                }
-                                                this.outbox.chat_outbox = shared.outbox.clone();
-                                            }
-                                            this.inputs.prompt_input.update(cx, |input, cx| {
-                                                input.set_value(text, window, cx);
-                                                input.focus(window, cx);
-                                            });
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(format!("queue-remove-{index}"))
-                                    .ghost()
-                                    .size(px(24.0))
-                                    .rounded(RADIUS_CHIP)
-                                    .icon(lucide_icon(icons::TRASH_2, 14.0))
-                                    .accessibility_label("Remove queued message")
-                                    .tooltip("Remove queued message")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_queued_entry(&remove_id);
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            );
+                    .tooltip("Edit queued message")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let draft = this.inputs.prompt_input.read(cx).value().to_string();
+                        if let Some(mut entry) = this.remove_queued_entry(&edit_id) {
+                            let text = std::mem::replace(&mut entry.text, draft.clone());
+                            if !draft.is_empty()
+                                && let Ok(mut shared) = this.outbox.shared_chat_outbox.lock()
+                            {
+                                let _ = shared.outbox.enqueue_entry(entry);
+                                if shared.persist_to_disk || this.outbox.persist_outbox_to_disk {
+                                    if let Err(err) = shared.outbox.save() {
+                                        this.notice = Some(err.to_string());
+                                    }
+                                }
+                                this.outbox.chat_outbox = shared.outbox.clone();
+                            }
+                            this.inputs.prompt_input.update(cx, |input, cx| {
+                                input.set_value(text, window, cx);
+                                input.focus(window, cx);
+                            });
+                        }
+                        cx.notify();
+                    })),
+                    queued_row_action(
+                        format!("queue-remove-{index}"),
+                        icons::TRASH_2,
+                        REMOVE_QUEUED_LABEL,
+                    )
+                    .tooltip(REMOVE_QUEUED_LABEL)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.remove_queued_entry(&remove_id);
+                        cx.notify();
+                    })),
+                ],
+            ));
         }
 
         let permission_card = self.render_permission_card(window, cx);

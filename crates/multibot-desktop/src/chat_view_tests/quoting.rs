@@ -671,12 +671,11 @@ fn queued_quoted_message_is_clean_top_aligned_and_edits_the_raw_prompt(cx: &mut 
         let row = window.find("queue-row-0").bounds();
         let quote = window.find("queue-entry-0-quote").bounds();
         let body = window.find("queue-entry-0-body").bounds();
-        let badge = window.find("queue-badge-0").bounds();
+        assert!(window.try_find("queue-badge-0").is_none());
         assert!(body.top() > quote.top());
         assert!(body.top() >= quote.bottom());
-        assert!((f32::from(badge.top() - row.top())).abs() <= 4.0);
-        assert!(badge.top() < row.center().y);
-        assert_eq!(badge.left(), row.left());
+        assert_eq!(quote.left(), row.left());
+        assert_eq!(body.left(), row.left());
         for id in ["queue-send-0", "queue-edit-0", "queue-remove-0"] {
             let button = window.find(id).bounds();
             assert_eq!(button.size, gpui_kit::size(px(24.0), px(24.0)), "{id}");
@@ -704,7 +703,13 @@ fn queued_quoted_message_is_clean_top_aligned_and_edits_the_raw_prompt(cx: &mut 
             .iter()
             .find(|t| t.text() == "Queued messages · 1")
             .unwrap();
-        assert_eq!(badge.left(), heading.bounds().left());
+        assert_eq!(row.left(), heading.bounds().left());
+        assert!(
+            queue_texts
+                .iter()
+                .all(|t| !t.text().starts_with("Queued") || t.text() == "Queued messages · 1"),
+            "the header is the only queued status"
+        );
         assert_eq!(
             view.read(cx)
                 .outbox

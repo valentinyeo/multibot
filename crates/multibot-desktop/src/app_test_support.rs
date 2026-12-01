@@ -54,7 +54,12 @@ impl MultibotView {
                     self.sync_from_shared_store(cx);
                     cx.notify();
                 }
-                ServerEvent::CrashRecorded { .. } | ServerEvent::RepoFavicon { .. } => {}
+                ServerEvent::CrashRecorded { .. }
+                | ServerEvent::RepoFavicon { .. }
+                | ServerEvent::Unknown => {}
+                ServerEvent::PromptQueueSnapshot { session_id, items } => {
+                    self.apply_queue_snapshot(&event_host, &session_id, items);
+                }
                 ServerEvent::BrowserCommand {
                     request_id,
                     session_id,

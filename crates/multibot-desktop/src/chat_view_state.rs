@@ -440,6 +440,9 @@ pub(crate) struct ChatViewState {
     pub draft_options: SessionOptions,
     pub pending_spawn_options: Option<SessionOptions>,
     pub queued_prompts: HashMap<String, Vec<(String, String)>>,
+    /// Hosts whose daemon sends `PromptQueueSnapshot`. Their snapshots are the truth, so the
+    /// tray skips the guesses it makes for older daemons.
+    pub queue_snapshot_hosts: HashSet<String>,
     pub focus_handle: Option<FocusHandle>,
 }
 
@@ -517,6 +520,7 @@ impl Default for ChatViewState {
             draft_options: SessionOptions::default(),
             pending_spawn_options: None,
             queued_prompts: HashMap::new(),
+            queue_snapshot_hosts: HashSet::new(),
             focus_handle: None,
         }
     }

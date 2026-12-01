@@ -531,6 +531,7 @@ impl ProcessManager {
                 .remove(session_id)
                 .map(|q| q.into_iter().map(|p| p.message_id).collect())
                 .unwrap_or_default();
+            self.publish_queue_snapshot(&guard, session_id);
             (pid, cancelled)
         };
 

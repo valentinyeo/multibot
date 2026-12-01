@@ -1172,3 +1172,180 @@ fn server_queued_rows_show_real_prompt_previews_and_clear_cleanly(cx: &mut TestA
     })
     .unwrap();
 }
+
+fn queued_status(session_id: &str, id: &str, preview: Option<&str>) -> ServerEvent {
+    ServerEvent::PromptStatus {
+        session_id: session_id.into(),
+        message_id: id.into(),
+        status: "queued".into(),
+        detail: "queued behind active turn".into(),
+        preview: preview.map(str::to_string),
+    }
+}
+
+#[gpui_kit::test]
+fn local_and_server_queued_rows_share_one_layout_without_a_status_badge(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("unified", AgentKind::Claude, "Unified", true);
+            v.connection.sessions = vec![session.clone()];
+            v.connection.daemon_tx = Some(tx);
+            v.select_session(session.clone(), cx);
+            v.send_or_queue_prompt(&session, "local".into(), "Polish the tray".into());
+            v.handle_daemon_server_event(queued_status("unified", "q-1", Some("Ship the fix")), cx);
+            // The same prompt held locally and queued on the daemon shows once.
+            v.handle_daemon_server_event(
+                queued_status("unified", "q-2", Some("Polish the tray")),
+                cx,
+            );
+            cx.notify();
+        });
+        while rx.try_recv().is_ok() {}
+        window.render_frame(cx);
+        let texts = gpui_kit::base::test_support::texts(window);
+        let tray: Vec<_> = texts
+            .iter()
+            .filter(|t| t.path().contains(&"queued-messages-bar".into()))
+            .map(|t| t.text().to_string())
+            .collect();
+        assert_eq!(
+            tray,
+            ["Queued messages · 2", "Ship the fix", "Polish the tray"],
+            "one header, then plain previews with no per-row status"
+        );
+        assert!(window.try_find("queue-badge-0").is_none());
+        assert!(window.try_find("queue-preview-row-1").is_none());
+
+        let server_row = window.find("queue-preview-row-0").bounds();
+        let local_row = window.find("queue-row-0").bounds();
+        assert_eq!(server_row.size, local_row.size);
+        assert_eq!(server_row.left(), local_row.left());
+        assert_eq!(
+            window.find("queue-preview-0-body").bounds().left(),
+            window.find("queue-entry-0-body").bounds().left()
+        );
+        let cancel = window.find("queue-preview-cancel-0");
+        let remove = window.find("queue-remove-0");
+        assert_eq!(cancel.label(), Some("Remove queued message"));
+        assert_eq!(remove.label(), cancel.label());
+        assert_eq!(cancel.bounds().size, remove.bounds().size);
+        assert_eq!(cancel.bounds().size, gpui_kit::size(px(24.0), px(24.0)));
+        assert_eq!(cancel.bounds().right(), remove.bounds().right());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn prompt_queue_snapshot_replaces_and_clears_stuck_server_rows(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![make_session("snap", AgentKind::Claude, "Snap", true)];
+            v.selection.selected_session = Some(v.connection.sessions[0].clone());
+            // A daemon that missed its `sent` left these behind.
+            v.handle_daemon_server_event(queued_status("snap", "q-old", Some("Already answered")), cx);
+            v.handle_daemon_server_event(queued_status("snap", "q-1", Some("Still waiting")), cx);
+            v.handle_daemon_server_event(
+                ServerEvent::PromptQueueSnapshot {
+                    session_id: "snap".into(),
+                    items: vec![multibot_proto::QueuedPromptSummary {
+                        message_id: "q-1".into(),
+                        preview: "Still waiting".into(),
+                    }],
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            queued_tray_text(window, "queue-preview-0-body").as_deref(),
+            Some("Still waiting")
+        );
+        assert!(window.try_find("queue-preview-1-body").is_none());
+
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::PromptQueueSnapshot {
+                    session_id: "snap".into(),
+                    items: Vec::new(),
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("queued-messages-bar").is_none());
+        assert!(view.read(cx).chat_state.queued_prompts.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn old_daemon_never_shows_an_answered_prompt_as_queued(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let answered = "how would lauren tan do this? /poteto-mode";
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("old-hub", AgentKind::Claude, "Old hub", true);
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session.clone());
+            let key = v.session_key_for(&session);
+            v.history.messages = vec![
+                ChatMessage {
+                    id: "server-user".into(),
+                    role: MessageRole::User,
+                    text: answered.into(),
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "server-reply".into(),
+                    role: MessageRole::Assistant,
+                    text: "Here is how.".into(),
+                    ..Default::default()
+                },
+            ];
+            // The local send was never matched to its echo, so it still looks pending.
+            v.history.pending_sent_messages.insert(
+                key,
+                vec![PendingSentMessage {
+                    message: ChatMessage {
+                        id: "local-user".into(),
+                        role: MessageRole::User,
+                        text: answered.into(),
+                        ..Default::default()
+                    },
+                    awaiting_reply: false,
+                    baseline_user_ids: HashSet::new(),
+                }],
+            );
+            v.handle_daemon_server_event(queued_status("old-hub", "q-1", None), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            queued_tray_text(window, "queue-preview-0-body").as_deref(),
+            Some("Queued message"),
+            "the answered prompt is never borrowed as a preview"
+        );
+
+        view.update(cx, |v, cx| {
+            v.chat_state.queued_prompts.clear();
+            v.history.pending_sent_messages.clear();
+            // An old daemon's own preview of a prompt whose `sent` never arrived.
+            v.handle_daemon_server_event(queued_status("old-hub", "q-2", Some(answered)), cx);
+            v.handle_daemon_server_event(queued_status("old-hub", "q-3", Some("Next task")), cx);
+            let mut idle = v.connection.sessions[0].clone();
+            idle.working = false;
+            v.handle_daemon_server_event(ServerEvent::SessionUpdated { session: idle }, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).chat_state.queued_prompts.values().flatten().cloned().collect::<Vec<_>>(),
+            vec![("q-3".to_string(), "Next task".to_string())],
+            "the idle session drops the answered row and keeps the real one"
+        );
+    })
+    .unwrap();
+}
