@@ -895,7 +895,7 @@ impl Daemon {
 
     async fn shutdown(&mut self) {
         self.watch_mgr.shutdown().await;
-        self.process_mgr.shutdown_idle_hosts();
+        self.process_mgr.shutdown().await;
     }
 }
 

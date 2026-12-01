@@ -73,6 +73,7 @@ impl ProcessManager {
                     },
                     child,
                 )?;
+                self.attach_claude_remote_control(session_id, &bin_path, cwd, Some(pid));
                 tokio::spawn(async move {
                     while let Some(line) = stdin_rx.recv().await {
                         if stdin.write_all(line.as_bytes()).await.is_err()
