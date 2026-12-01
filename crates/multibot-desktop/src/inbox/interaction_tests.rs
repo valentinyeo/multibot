@@ -19,6 +19,7 @@ fn inbox_is_flat_and_recency_sorted_even_with_attention_signals(cx: &mut TestApp
         },
     );
     cx.update_window(handle, |_, window, cx| {
+        window.press("alt-i", cx);
         window.render_frame(cx);
         assert_eq!(
             inbox_row_ids(&view, cx),
