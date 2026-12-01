@@ -1,5 +1,164 @@
 use super::*;
 
+#[tokio::test]
+async fn switch_harness_rejects_missing_cli_without_changing_the_chat() {
+    use multibot_proto::{HandoverContext, HarnessChoice};
+    for target in HarnessChoice::defaults() {
+        let home = temp_home("switch-missing-cli");
+        let source = home.join("original.jsonl");
+        let history = b"{\"type\":\"user\",\"message\":{\"content\":\"Keep this chat\"}}\n";
+        fs::write(&source, history).unwrap();
+        let previous = SessionSummary {
+            id: "original".into(),
+            agent: AgentKind::Claude,
+            title: "Keep this chat".into(),
+            cwd: Some(home.to_string_lossy().into()),
+            source_path: source.to_string_lossy().into(),
+            ..Default::default()
+        };
+        MetadataStore::update(&home, |metadata| {
+            metadata.sessions.insert(
+                previous.id.clone(),
+                SessionMetaEntry {
+                    title: Some(previous.title.clone()),
+                    agent: Some(previous.agent),
+                    source_path: Some(previous.source_path.clone()),
+                    ..Default::default()
+                },
+            );
+        })
+        .unwrap();
+        let metadata = fs::read(MetadataStore::path(&home)).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.set_test_bin_override(Some(home.join("missing-agent")));
+        let err = mgr
+            .switch_harness(
+                &mgr.out_tx,
+                previous.clone(),
+                target.clone(),
+                HandoverContext { turns: Vec::new() },
+            )
+            .await
+            .unwrap_err();
+        let bin = match target.agent {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+            AgentKind::Antigravity => "agy",
+            AgentKind::Pi => "pi",
+            AgentKind::Cursor => "cursor-agent",
+            AgentKind::Shell => unreachable!(),
+        };
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{} ({bin}) is not installed on this server",
+                target.agent.label()
+            )
+        );
+        assert!(!ArchiveStore::load(&home).is_archived(&previous.id));
+        assert!(!ArchiveStore::path(&home).exists());
+        assert_eq!(fs::read(MetadataStore::path(&home)).unwrap(), metadata);
+        assert_eq!(fs::read(&source).unwrap(), history);
+        assert!(!home.join(".multibot/handovers").exists());
+        assert!(rx.try_recv().is_err());
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn send_prompt_explains_missing_cli_and_working_folder() {
+    for (agent, bin) in [
+        (AgentKind::Claude, "claude"),
+        (AgentKind::Codex, "codex"),
+        (AgentKind::Antigravity, "agy"),
+        (AgentKind::Pi, "pi"),
+        (AgentKind::Cursor, "cursor-agent"),
+    ] {
+        let home = temp_home("send-missing-launch-input");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        let binary = home.join("agent");
+        mgr.set_test_bin_override(Some(binary.clone()));
+        let err = mgr
+            .send_prompt(
+                "original",
+                agent,
+                Some(home.to_str().unwrap()),
+                "hello",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("{} ({bin}) is not installed on this server", agent.label())
+        );
+        fs::write(&binary, "fake agent").unwrap();
+        let missing_cwd = home.join("missing-folder");
+        let err = mgr
+            .send_prompt(
+                "original",
+                agent,
+                Some(missing_cwd.to_str().unwrap()),
+                "hello",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("Working folder does not exist: {}", missing_cwd.display())
+        );
+        assert!(mgr.active_session_ids().is_empty());
+        assert!(!home.join(".multibot/pi").exists());
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn send_prompt_keeps_unexpected_spawn_error_causes() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("send-spawn-error-cause");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    let binary = home.join("agent");
+    mgr.set_test_bin_override(Some(binary.clone()));
+    for (script, mode, kind) in [
+        ("#!/bin/sh\n", 0o644, std::io::ErrorKind::PermissionDenied),
+        (
+            "#!/missing-multibot-interpreter\n",
+            0o755,
+            std::io::ErrorKind::NotFound,
+        ),
+    ] {
+        fs::write(&binary, script).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(mode)).unwrap();
+        let err = mgr
+            .send_prompt(
+                "original",
+                AgentKind::Claude,
+                Some(home.to_str().unwrap()),
+                "hello",
+                None,
+            )
+            .await
+            .unwrap_err();
+        let cause = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(cause.kind(), kind);
+        let message = format!("{err:#}");
+        assert!(message.contains("spawning"), "{message}");
+        assert!(message.contains(&cause.to_string()), "{message}");
+        assert!(!message.contains("is not installed"), "{message}");
+        assert!(
+            !message.contains("Working folder does not exist"),
+            "{message}"
+        );
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn switch_harness_delivers_handover_to_target_only_on_first_prompt() {
@@ -20,6 +179,7 @@ async fn switch_harness_delivers_handover_to_target_only_on_first_prompt() {
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.set_test_bin_override(Some(std::env::current_exe().unwrap()));
         mgr.switch_harness(
             &mgr.out_tx,
             previous,
@@ -166,6 +326,7 @@ async fn switch_harness_preserves_metadata_history_and_rejects_busy_sessions() {
         }]);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.set_test_bin_override(Some(std::env::current_exe().unwrap()));
         let mut busy = previous.clone();
         busy.working = true;
         assert!(
@@ -356,6 +517,7 @@ async fn owned_codex_recovers_failed_handover_then_resumes_native_thread() {
     fs::write(&original, "").unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(std::env::current_exe().unwrap()));
     mgr.switch_harness(
         &mgr.out_tx,
         SessionSummary {
@@ -626,6 +788,7 @@ async fn switch_harness_rolls_back_handover_on_storage_failure() {
         fs::write(&corrupt_path, b"{invalid").unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.set_test_bin_override(Some(std::env::current_exe().unwrap()));
         assert!(
             mgr.switch_harness(
                 &mgr.out_tx,
@@ -1054,6 +1217,7 @@ async fn switch_harness_to_the_same_agent_restarts_with_a_fresh_id_and_handover(
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(std::env::current_exe().unwrap()));
     mgr.switch_harness(
         &mgr.out_tx,
         previous.clone(),

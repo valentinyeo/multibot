@@ -239,6 +239,10 @@ pub(crate) fn harnesses(home: &Path) -> Vec<HarnessChoice> {
             add(provider, model);
         }
     }
+    choices.retain(|choice| {
+        crate::process::agent_binary_name(choice.agent)
+            .is_some_and(|bin| crate::process::is_binary_installed(home, bin))
+    });
     choices
 }
 
@@ -384,6 +388,78 @@ mod tests {
     }
 
     #[test]
+    fn harnesses_only_lists_installed_agents() {
+        const CHILD_HOME: &str = "MULTIBOT_TEST_HARNESSES_HOME";
+        let Some(home) = std::env::var_os(CHILD_HOME).map(PathBuf::from) else {
+            let home = std::env::temp_dir().join(format!(
+                "multibot-installed-harnesses-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&home).unwrap();
+            // Isolate PATH without changing the environment of parallel tests.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "continuity::tests::harnesses_only_lists_installed_agents",
+                    "--nocapture",
+                ])
+                .env(CHILD_HOME, &home)
+                .env("HOME", &home)
+                .env("PATH", home.join("path-bin"))
+                .current_dir(&home)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(home).unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        };
+        assert!(harnesses(&home).is_empty());
+        std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        std::fs::write(
+            home.join(".pi/agent/settings.json"),
+            r#"{"defaultProvider":"custom","defaultModel":"fast"}"#,
+        )
+        .unwrap();
+        assert!(harnesses(&home).is_empty());
+        for (agent, bin, dir) in [
+            (AgentKind::Claude, "claude", ".claude/local"),
+            (AgentKind::Codex, "codex", ".local/bin"),
+            (AgentKind::Antigravity, "agy", ".npm-global/bin"),
+            (AgentKind::Pi, "pi", ".bun/bin"),
+            (AgentKind::Cursor, "cursor-agent", ".local/bin"),
+        ] {
+            let binary = home.join(dir).join(bin);
+            std::fs::create_dir_all(&binary).unwrap();
+            assert!(harnesses(&home).is_empty());
+            std::fs::remove_dir(&binary).unwrap();
+            std::fs::write(&binary, "fake agent").unwrap();
+            let choices = harnesses(&home);
+            assert!(!choices.is_empty(), "{agent:?}");
+            assert!(choices.iter().all(|choice| choice.agent == agent));
+            assert_eq!(choices.len(), if agent == AgentKind::Pi { 2 } else { 1 });
+            if agent == AgentKind::Pi {
+                assert!(
+                    choices
+                        .iter()
+                        .any(|choice| choice.model.as_deref() == Some("custom/fast"))
+                );
+            }
+            std::fs::remove_file(&binary).unwrap();
+            assert!(harnesses(&home).is_empty());
+            let path_bin = home.join("path-bin");
+            std::fs::create_dir_all(&path_bin).unwrap();
+            std::fs::write(path_bin.join(bin), "fake agent").unwrap();
+            assert_eq!(harnesses(&home), choices);
+            std::fs::remove_file(path_bin.join(bin)).unwrap();
+            assert!(harnesses(&home).is_empty());
+        }
+    }
+
+    #[test]
     fn configured_pi_providers_and_models_are_listed_without_credentials() {
         let home = std::env::temp_dir().join(format!("multibot-harnesses-{}", std::process::id()));
         std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
@@ -393,6 +469,10 @@ mod tests {
             r#"{"defaultProvider":"openai","defaultModel":"gpt-5.4"}"#,
         )
         .unwrap();
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        for bin in ["claude", "codex", "agy", "pi", "cursor-agent"] {
+            std::fs::write(home.join(".local/bin").join(bin), "fake agent").unwrap();
+        }
         let choices = harnesses(&home);
         assert_eq!(choices.len(), 8);
         assert!(
