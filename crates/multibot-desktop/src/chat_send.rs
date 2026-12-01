@@ -251,14 +251,29 @@ impl MultibotView {
     /// Drops one tray row per user line that reached the transcript, for when the daemon's
     /// `sent` status never arrived (for example across a reconnect).
     pub(crate) fn clear_echoed_queued_prompts(&mut self, session_id: &str, messages: &[ChatMessage]) {
+        if self.chat_state.queued_prompts.is_empty() {
+            return;
+        }
         let Some(key) = self.queued_prompt_session_key(session_id) else {
             return;
         };
-        for message in messages.iter().filter(|m| m.role == MessageRole::User) {
-            let echoed = multibot_proto::queued_prompt_preview(&message.text);
-            if echoed.is_empty() {
-                continue;
-            }
+        let is_selected = self
+            .selection
+            .selected_session
+            .as_ref()
+            .is_some_and(|s| s.id == session_id);
+        let known: HashSet<&str> = if is_selected {
+            self.history.messages.iter().map(|m| m.id.as_str()).collect()
+        } else {
+            HashSet::new()
+        };
+        let echoes: Vec<String> = messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User && !known.contains(m.id.as_str()))
+            .map(|m| multibot_proto::queued_prompt_preview(&m.text))
+            .filter(|echoed| !echoed.is_empty())
+            .collect();
+        for echoed in echoes {
             let mut matched = false;
             self.remove_queued_prompt_rows(&key, |_, row| {
                 let hit = !matched && row == echoed;
