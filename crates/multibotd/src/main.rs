@@ -672,6 +672,49 @@ impl Daemon {
                     }
                 }
             }
+            ClientRequest::ForceSendQueuedPrompt {
+                session_id,
+                message_id,
+            } => {
+                sessions.user_turn(&session_id);
+                match sessions
+                    .forward_user_operation(
+                        &session_id,
+                        sessions::UserOperation::ForceSendQueued {
+                            session_id: session_id.clone(),
+                            prompt_id: message_id.clone(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(Some(sessions::OwnerReply::PromptStatus { id, status, detail })) => {
+                        let _ = out_tx.send(ServerEvent::PromptStatus {
+                            session_id,
+                            message_id: id,
+                            status,
+                            detail,
+                            preview: None,
+                        });
+                    }
+                    Ok(None) => {
+                        process_mgr
+                            .force_send_queued_prompt(session_id, message_id)
+                            .await;
+                    }
+                    result => {
+                        let _ = out_tx.send(ServerEvent::Error {
+                            code: "force_send_failed".into(),
+                            message: format!(
+                                "Owner operation failed: {}",
+                                result.err().map_or_else(
+                                    || "unexpected response".into(),
+                                    |e| e.to_string()
+                                )
+                            ),
+                        });
+                    }
+                }
+            }
             ClientRequest::CancelQueuedPrompt {
                 session_id,
                 message_id,

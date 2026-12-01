@@ -2602,6 +2602,16 @@ signal.pause()
     assert!(
         matches!(b.next().await, ServerEvent::PromptStatus { message_id, status, .. } if message_id == qid2 && status == "cancelled")
     );
+    b.send(ClientRequest::ForceSendQueuedPrompt {
+        session_id: "shared".into(),
+        message_id: qid1.clone(),
+    })
+    .await;
+    assert!(
+        matches!(b.next().await, ServerEvent::PromptStatus { message_id, status, .. }
+        if message_id == qid1 && status == "queued")
+    );
+    wait_for_feature_receipt(&receipt, "ordinary large prompt").await;
     b.send(ClientRequest::SteerSession {
         session_id: "shared".into(),
         agent: AgentKind::Claude,
@@ -2611,49 +2621,25 @@ signal.pause()
     })
     .await;
     let ServerEvent::PromptStatus {
-        message_id,
-        status,
-        preview,
-        ..
+        status, preview, ..
     } = b.next().await
     else {
         panic!("steering response missing");
     };
     assert_eq!(status, "queued");
     assert_eq!(preview.as_deref(), Some("steered"));
-    b.send(ClientRequest::CancelQueuedPrompt {
-        session_id: "shared".into(),
-        message_id: message_id.clone(),
-    })
-    .await;
-    assert!(
-        matches!(b.next().await, ServerEvent::PromptStatus { status, .. } if status == "cancelled")
-    );
-    assert_eq!(
-        fs::read_to_string(&receipt).unwrap().lines().count(),
-        1,
-        "only owner's original child may run"
-    );
-    b.send(ClientRequest::InterruptSession {
-        session_id: "shared".into(),
-        agent: AgentKind::Claude,
-    })
-    .await;
-    assert!(matches!(
-        b.reply().await,
-        ServerEvent::SessionInterrupted { ok: true, .. }
-    ));
-    wait_for_feature_receipt(&receipt, "ordinary large prompt").await;
+    wait_for_feature_receipt(&receipt, "steered").await;
     let rows: Vec<serde_json::Value> = fs::read_to_string(&receipt)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(
         rows[1]["text"], text,
         "ordinary prompt must not gain a cross-session envelope"
     );
+    assert_eq!(rows[2]["text"], "steered");
     b.send(ClientRequest::ArchiveSession {
         session_id: "shared".into(),
         agent: AgentKind::Claude,
@@ -2665,7 +2651,7 @@ signal.pause()
         b.reply().await,
         ServerEvent::SessionArchived { archived: true, .. }
     ));
-    let pid = rows[1]["pid"].as_u64().unwrap();
+    let pid = rows[2]["pid"].as_u64().unwrap();
     assert!(
         !std::path::Path::new(&format!("/proc/{pid}")).exists(),
         "archive must reap owner's live child"
@@ -2679,7 +2665,7 @@ signal.pause()
         b.reply().await,
         ServerEvent::SessionInterrupted { ok: false, .. }
     ));
-    assert_eq!(fs::read_to_string(&receipt).unwrap().lines().count(), 2);
+    assert_eq!(fs::read_to_string(&receipt).unwrap().lines().count(), 3);
     a.stop().await;
     b.stop().await;
     fs::remove_dir_all(home).unwrap();

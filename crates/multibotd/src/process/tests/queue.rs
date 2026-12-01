@@ -16,7 +16,12 @@ async fn replayed_queued_prompts_carry_clean_single_line_previews() {
             ("q-long", long),
             (
                 "q-cross",
-                crate::sessions::cross_session_envelope("Postbox (abc-123)", "ping\nback", 1, "abc-123"),
+                crate::sessions::cross_session_envelope(
+                    "Postbox (abc-123)",
+                    "ping\nback",
+                    1,
+                    "abc-123",
+                ),
             ),
         ] {
             q.push_back(QueuedPrompt {
@@ -46,7 +51,10 @@ async fn replayed_queued_prompts_carry_clean_single_line_previews() {
         };
         assert_eq!(status, "queued");
         assert_eq!(detail, "queued behind active turn");
-        previews.push((message_id, preview.expect("queued replay carries a preview")));
+        previews.push((
+            message_id,
+            preview.expect("queued replay carries a preview"),
+        ));
     }
     assert_eq!(previews.len(), 3);
     assert_eq!(previews[0], ("q-plain".into(), "Fix the queued tray".into()));
@@ -63,59 +71,118 @@ async fn replayed_queued_prompts_carry_clean_single_line_previews() {
     let _ = fs::remove_dir_all(&home);
 }
 
-/// A prompt queued behind a busy turn reports its own text in the `queued` status.
-#[tokio::test]
-async fn steer_behind_busy_turn_reports_queued_preview() {
-    let home = temp_home("queued-preview-steer");
+#[cfg(unix)]
+async fn assert_force_interrupts_and_dispatches_first(existing_id: Option<&str>) {
+    let home = temp_home("force-front");
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
-    mgr.state
-        .lock()
-        .unwrap()
-        .queues
-        .entry("sess-steer".to_string())
-        .or_default()
-        .push_back(QueuedPrompt {
-            room: None,
-            message_id: "q-earlier".into(),
-            agent: AgentKind::Claude,
-            cwd: None,
-            text: "earlier".into(),
-            options: None,
-        });
-    mgr.state.lock().unwrap().active.insert(
-        "sess-steer".into(),
-        ActiveSlot::Running(ActiveProcess {
-            options: SessionOptions::default(),
-            pid: 999_997,
-            cwd: None,
-            source_path: hosted_history_path(&home, "sess-steer"),
-            stdin_tx: None,
-            busy: true,
-            awaiting_result: true,
-            interrupted: false,
-            acp: false,
-        }),
-    );
-    let event = mgr
-        .steer_session(
-            "sess-steer".into(),
+    mgr.enable_queue_snapshots();
+    mgr.set_test_bin_override(Some("/bin/true".into()));
+    let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let pid = child.id().unwrap();
+    let sid = "force-session";
+    {
+        let mut state = mgr.state.lock().unwrap();
+        state
+            .active
+            .insert(sid.into(), ActiveSlot::Starting { token: 1 });
+        for id in ["q-old", "q-middle", "q-back"] {
+            state
+                .queues
+                .entry(sid.into())
+                .or_default()
+                .push_back(QueuedPrompt {
+                    room: None,
+                    message_id: id.into(),
+                    agent: AgentKind::Claude,
+                    cwd: None,
+                    text: id.into(),
+                    options: None,
+                });
+        }
+    }
+    mgr.register_one_shot_child(sid.into(), None, home.join("history.jsonl"), child, 1)
+        .unwrap();
+    let reply = if let Some(id) = existing_id {
+        mgr.force_send_queued_prompt(sid.into(), id.into()).await
+    } else {
+        mgr.steer_session(
+            sid.into(),
             AgentKind::Claude,
             None,
-            "Second\nthought   here".into(),
+            "Urgent\n  change".into(),
             None,
         )
-        .await;
-    let ServerEvent::PromptStatus {
-        status, preview, ..
-    } = event
-    else {
-        panic!("expected PromptStatus, got {event:?}");
+        .await
     };
-    assert_eq!(status, "queued", "{preview:?}");
-    assert_eq!(preview.as_deref(), Some("Second thought here"));
-    while rx.try_recv().is_ok() {}
+    let ServerEvent::PromptStatus {
+        message_id,
+        status,
+        preview,
+        ..
+    } = reply
+    else {
+        panic!("expected prompt status");
+    };
+    assert_eq!(status, "queued");
+    if let Some(id) = existing_id {
+        assert_eq!(message_id, id, "promotion keeps the existing ID");
+    } else {
+        assert_eq!(preview.as_deref(), Some("Urgent change"));
+    }
+    let mut saw_front = false;
+    let mut sent = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = rx.recv().await {
+            match event {
+                ServerEvent::PromptQueueSnapshot { items, .. }
+                    if !items.is_empty() && !saw_front =>
+                {
+                    assert_eq!(items[0].message_id, message_id);
+                    assert_eq!(items[1].message_id, "q-old");
+                    assert_eq!(items.len(), if existing_id.is_some() { 3 } else { 4 });
+                    saw_front = true;
+                }
+                ServerEvent::PromptStatus {
+                    message_id, status, ..
+                } if status == "sent" => {
+                    sent.push(message_id);
+                    if sent.len() == if existing_id.is_some() { 3 } else { 4 } {
+                        break;
+                    }
+                }
+                ServerEvent::PromptStatus { status, detail, .. } if status == "failed" => {
+                    panic!("dispatch failed: {detail}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("Force Send must dispatch without waiting for the 30-second turn");
+    assert!(saw_front);
+    assert_eq!(sent.first(), Some(&message_id));
+    assert_eq!(
+        unsafe { libc::kill(pid as libc::pid_t, 0) },
+        -1,
+        "old turn must be gone"
+    );
+    mgr.stop_session(sid).await;
     let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn steer_session_interrupts_busy_turn_and_dispatches_ahead_of_older_prompts() {
+    assert_force_interrupts_and_dispatches_first(None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn force_send_queued_prompt_promotes_middle_or_back_and_interrupts_busy_turn() {
+    for id in ["q-middle", "q-back"] {
+        assert_force_interrupts_and_dispatches_first(Some(id)).await;
+    }
 }
 
 #[cfg(unix)]
@@ -251,7 +318,7 @@ async fn agy_stale_stdin_fallback_does_not_duplicate_user_history_row() {
 /// the turn is still open must wait in the queue, then land in the same live process.
 #[cfg(unix)]
 #[tokio::test]
-async fn steering_while_agy_turn_is_open_queues_until_result() {
+async fn normal_send_while_agy_turn_is_open_queues_until_result() {
     let home = temp_home("agy-queue-mid-turn");
     let gated = fake_agy_gated(&home);
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -274,14 +341,19 @@ async fn steering_while_agy_turn_is_open_queues_until_result() {
         .pid;
     assert!(mgr.is_session_busy("agy-1"));
 
-    mgr.steer_session(
-        "agy-1".into(),
-        AgentKind::Antigravity,
-        None,
-        "follow-up while mid-turn".into(),
-        None,
-    )
-    .await;
+    let (_, queue_id) = mgr
+        .send_prompt(
+            "agy-1",
+            AgentKind::Antigravity,
+            None,
+            "follow-up while mid-turn",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(queue_id.is_some());
+    mgr.replay_queued_prompts("agy-1");
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -601,37 +673,6 @@ async fn queued_prompts_survive_daemon_restart() {
     })
     .await
     .expect("resumed queue never reported the prompt as sent");
-    let _ = fs::remove_dir_all(&home);
-}
-
-#[tokio::test]
-async fn steer_session_on_busy_claude_still_queues() {
-    let home = temp_home("claude-queue");
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let mgr = ProcessManager::new(home.clone(), tx);
-    {
-        let mut guard = mgr.state.lock().unwrap();
-        guard.active.insert(
-            "s1".into(),
-            ActiveSlot::Running(ActiveProcess {
-                options: SessionOptions::default(),
-                pid: 999_998,
-                cwd: None,
-                source_path: home.join("s1.jsonl"),
-                stdin_tx: None,
-                busy: true,
-                awaiting_result: false,
-                interrupted: false,
-                acp: false,
-            }),
-        );
-    }
-    mgr.steer_session("s1".into(), AgentKind::Claude, None, "later".into(), None)
-        .await;
-    match rx.recv().await.unwrap() {
-        ServerEvent::PromptStatus { status, .. } => assert_eq!(status, "queued"),
-        other => panic!("expected queued, got {other:?}"),
-    }
     let _ = fs::remove_dir_all(&home);
 }
 

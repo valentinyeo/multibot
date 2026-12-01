@@ -739,6 +739,10 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         options: Option<SessionOptions>,
     },
+    ForceSendQueuedPrompt {
+        session_id: String,
+        message_id: String,
+    },
     CancelQueuedPrompt {
         session_id: String,
         message_id: String,
@@ -1552,6 +1556,10 @@ mod tests {
                 cwd: Some("/repo".into()),
                 text: "focus on tests".into(),
                 options: None,
+            },
+            ClientRequest::ForceSendQueuedPrompt {
+                session_id: "s1".into(),
+                message_id: "q-1".into(),
             },
             ClientRequest::CancelQueuedPrompt {
                 session_id: "s1".into(),
