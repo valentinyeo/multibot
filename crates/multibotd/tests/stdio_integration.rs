@@ -2609,7 +2609,7 @@ signal.pause()
     .await;
     assert!(
         matches!(b.next().await, ServerEvent::PromptStatus { message_id, status, .. }
-        if message_id == qid1 && status == "queued")
+        if message_id == qid1 && status == "forcing")
     );
     wait_for_feature_receipt(&receipt, "ordinary large prompt").await;
     b.send(ClientRequest::SteerSession {
@@ -2626,7 +2626,7 @@ signal.pause()
     else {
         panic!("steering response missing");
     };
-    assert_eq!(status, "queued");
+    assert_eq!(status, "forcing");
     assert_eq!(preview.as_deref(), Some("steered"));
     wait_for_feature_receipt(&receipt, "steered").await;
     let rows: Vec<serde_json::Value> = fs::read_to_string(&receipt)

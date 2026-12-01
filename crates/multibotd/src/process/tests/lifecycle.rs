@@ -434,6 +434,7 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
             .entry("force-resume".into())
             .or_default()
             .push_back(QueuedPrompt {
+                forcing: false,
                 room: None,
                 message_id: "older".into(),
                 agent,
