@@ -2906,14 +2906,23 @@ impl WorkspaceStore {
         if summary.waiting_for_permission {
             return true;
         }
+        if summary.agent == AgentKind::Shell {
+            return self
+                .unread_boundaries
+                .get(session_key)
+                .and_then(|b| b.manual_unread)
+                .unwrap_or(false);
+        }
         if let Some(boundary) = self.unread_boundaries.get(session_key) {
             let has_new_id = summary.last_assistant_id.is_some()
                 && summary.last_assistant_id != boundary.last_read_assistant_id;
-            let effective_ms = summary
+            let has_new_ms = summary
                 .last_assistant_ms
-                .unwrap_or(summary.updated_at_ms)
-                .max(summary.updated_at_ms);
-            let has_new_ms = effective_ms > boundary.last_read_ms;
+                .is_some_and(|at| at > boundary.last_read_ms)
+                || (summary.last_assistant_id.is_none()
+                    && summary.last_assistant_ms.is_none()
+                    && !summary.working
+                    && summary.updated_at_ms > boundary.last_read_ms);
             let has_new = summary.needs_attention && (has_new_id || has_new_ms);
             if has_new {
                 return true;

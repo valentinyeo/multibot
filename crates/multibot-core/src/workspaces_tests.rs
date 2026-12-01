@@ -2907,6 +2907,113 @@ fn waiting_unread_session_does_not_immediately_unarchive_until_new_activity() {
 }
 
 #[test]
+fn read_chat_ignores_tool_activity_and_stays_done_until_a_new_reply() {
+    for working in [true, false] {
+        for new_id in [true, false] {
+            let mut store = WorkspaceStore::new();
+            let mut session = make_session("s1", AgentKind::Claude, "Chat", 1000, true, working);
+            let key = canonical_session_key("h", session.agent, &session.id);
+            session.last_assistant_ms = Some(900);
+            store.mark_session_read(&key, &session);
+            store.archive_to_waiting_session(&key, 1000, &session);
+            assert!(!store.is_session_unread(&key, &session));
+
+            session.updated_at_ms = 3000;
+            assert!(!store.is_session_unread(&key, &session));
+            assert!(!store.auto_unarchive_waiting_if_active(&key, &session));
+            assert_eq!(
+                store.session_lifecycle(&key, &session, 3000),
+                SessionLifecycle::Done
+            );
+
+            if new_id {
+                session.last_assistant_id = Some("new-reply".into());
+            } else {
+                session.last_assistant_ms = Some(3001);
+            }
+            assert!(store.is_session_unread(&key, &session));
+            assert!(store.auto_unarchive_waiting_if_active(&key, &session));
+            assert_eq!(
+                store.session_lifecycle(&key, &session, 3001),
+                SessionLifecycle::Active
+            );
+            store.mark_session_read(&key, &session);
+            assert!(!store.is_session_unread(&key, &session));
+        }
+    }
+}
+
+#[test]
+fn file_activity_is_not_a_reply_when_any_assistant_metadata_exists() {
+    for (id, at) in [(Some("reply".into()), None), (None, Some(900))] {
+        let mut store = WorkspaceStore::new();
+        let mut session = make_session("s1", AgentKind::Claude, "Chat", 1000, true, false);
+        session.last_assistant_id = id;
+        session.last_assistant_ms = at;
+        let key = canonical_session_key("h", session.agent, &session.id);
+        store.mark_session_read(&key, &session);
+        session.updated_at_ms = 3000;
+        assert!(!store.is_session_unread(&key, &session));
+    }
+}
+
+#[test]
+fn shell_is_unread_only_for_manual_marks_or_permission_requests() {
+    let mut store = WorkspaceStore::new();
+    let mut session = make_session("btop", AgentKind::Shell, "BTOP", 1000, true, true);
+    let key = canonical_session_key("h", session.agent, &session.id);
+    assert!(!store.is_session_unread(&key, &session));
+    store.mark_session_read(&key, &session);
+    session.updated_at_ms = 3000;
+    session.last_assistant_id = Some("shell-output".into());
+    session.last_assistant_ms = Some(3000);
+    assert!(!store.is_session_unread(&key, &session));
+    store.mark_session_unread(&key);
+    assert!(store.is_session_unread(&key, &session));
+    store.mark_session_read(&key, &session);
+    assert!(!store.is_session_unread(&key, &session));
+    session.waiting_for_permission = true;
+    assert!(store.is_session_unread(&key, &session));
+}
+
+#[test]
+fn routine_cross_session_turns_respect_attention_and_manual_marks() {
+    let mut store = WorkspaceStore::new();
+    let mut session = make_session("s1", AgentKind::Claude, "Chat", 1000, false, true);
+    session.last_turn_origin = multibot_proto::TurnOrigin::CrossSession;
+    let key = canonical_session_key("h", session.agent, &session.id);
+    assert!(!store.is_session_unread(&key, &session));
+    store.mark_session_read(&key, &session);
+    session.updated_at_ms = 3000;
+    session.last_assistant_id = Some("cross-session-reply".into());
+    session.last_assistant_ms = Some(3000);
+    assert!(!store.is_session_unread(&key, &session));
+    store.mark_session_unread(&key);
+    assert!(store.is_session_unread(&key, &session));
+    store.mark_session_read(&key, &session);
+    session.waiting_for_permission = true;
+    assert!(store.is_session_unread(&key, &session));
+    session.waiting_for_permission = false;
+    session.needs_attention = true;
+    session.last_assistant_id = Some("attention-reply".into());
+    assert!(store.is_session_unread(&key, &session));
+}
+
+#[test]
+fn mark_session_read_covers_assistant_timestamps_ahead_of_file_time() {
+    let mut store = WorkspaceStore::new();
+    let mut session = make_session("s1", AgentKind::Claude, "Chat", 1000, true, true);
+    session.last_assistant_ms = Some(2000);
+    let key = canonical_session_key("h", session.agent, &session.id);
+    store.mark_session_read(&key, &session);
+    assert!(!store.is_session_unread(&key, &session));
+    session.updated_at_ms = 3000;
+    assert!(!store.is_session_unread(&key, &session));
+    session.last_assistant_ms = Some(3001);
+    assert!(store.is_session_unread(&key, &session));
+}
+
+#[test]
 fn is_session_unread_recovers_when_assistant_id_and_ms_are_none() {
     let mut store = WorkspaceStore::new();
     let mut s = SessionSummary {
@@ -2926,9 +3033,13 @@ fn is_session_unread_recovers_when_assistant_id_and_ms_are_none() {
     store.mark_session_read(&key, &s);
     assert!(!store.is_session_unread(&key, &s));
 
-    // New activity arrives with updated_at_ms advanced (still None for assistant id/ms)
     s.updated_at_ms = 2000;
-    s.needs_attention = true;
+    s.working = true;
+    assert!(!store.is_session_unread(&key, &s));
+    s.waiting_for_permission = true;
+    assert!(store.is_session_unread(&key, &s));
+    s.waiting_for_permission = false;
+    s.working = false;
     assert!(store.is_session_unread(&key, &s));
 }
 
