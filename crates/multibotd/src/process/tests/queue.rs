@@ -17,6 +17,7 @@ async fn drain_next_queued_continues_past_failed_prompt() {
         let mut guard = mgr.state.lock().unwrap();
         let q = guard.queues.entry("sess-drain".to_string()).or_default();
         q.push_back(QueuedPrompt {
+            room: None,
             message_id: "q-bad".into(),
             agent: AgentKind::Claude,
             cwd: Some(home.join("does-not-exist").to_string_lossy().into()),
@@ -24,6 +25,7 @@ async fn drain_next_queued_continues_past_failed_prompt() {
             options: None,
         });
         q.push_back(QueuedPrompt {
+            room: None,
             message_id: "q-good".into(),
             agent: AgentKind::Claude,
             cwd: Some(valid_cwd.to_string_lossy().into()),
@@ -97,9 +99,16 @@ async fn agy_stale_stdin_fallback_does_not_duplicate_user_history_row() {
         );
     }
 
-    mgr.send_prompt(sid, AgentKind::Antigravity, None, "single message", None)
-        .await
-        .unwrap();
+    mgr.send_prompt(
+        sid,
+        AgentKind::Antigravity,
+        None,
+        "single message",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         mgr.state.lock().unwrap().active[sid]
@@ -131,9 +140,16 @@ async fn steering_while_agy_turn_is_open_queues_until_result() {
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.set_test_bin_override(Some(gated.bin));
 
-    mgr.send_prompt("agy-1", AgentKind::Antigravity, None, "first message", None)
-        .await
-        .unwrap();
+    mgr.send_prompt(
+        "agy-1",
+        AgentKind::Antigravity,
+        None,
+        "first message",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let pid = mgr.state.lock().unwrap().active["agy-1"]
         .running()
         .unwrap()
@@ -229,6 +245,7 @@ async fn send_prompt_queues_behind_busy_chat_and_enforces_queue_limit() {
                 AgentKind::Claude,
                 None,
                 "Cross-session message",
+                None,
                 None
             )
             .await
@@ -238,7 +255,7 @@ async fn send_prompt_queues_behind_busy_chat_and_enforces_queue_limit() {
         );
     }
     assert!(
-        mgr.send_prompt("busy", AgentKind::Claude, None, "Overflow", None)
+        mgr.send_prompt("busy", AgentKind::Claude, None, "Overflow", None, None)
             .await
             .unwrap_err()
             .to_string()
@@ -265,9 +282,16 @@ async fn send_after_agent_response_but_before_result_queues_until_result() {
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.set_test_bin_override(Some(gated.bin));
 
-    mgr.send_prompt("agy-2", AgentKind::Antigravity, None, "first message", None)
-        .await
-        .unwrap();
+    mgr.send_prompt(
+        "agy-2",
+        AgentKind::Antigravity,
+        None,
+        "first message",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let pid = mgr.state.lock().unwrap().active["agy-2"]
         .running()
         .unwrap()
@@ -280,6 +304,7 @@ async fn send_after_agent_response_but_before_result_queues_until_result() {
             AgentKind::Antigravity,
             None,
             "follow-up during background task",
+            None,
             None,
         )
         .await
@@ -336,9 +361,16 @@ async fn idle_agy_reuses_live_stdin_without_respawning() {
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.set_test_bin_override(Some(gated.bin));
 
-    mgr.send_prompt("agy-3", AgentKind::Antigravity, None, "first message", None)
-        .await
-        .unwrap();
+    mgr.send_prompt(
+        "agy-3",
+        AgentKind::Antigravity,
+        None,
+        "first message",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let pid = mgr.state.lock().unwrap().active["agy-3"]
         .running()
         .unwrap()
@@ -351,6 +383,7 @@ async fn idle_agy_reuses_live_stdin_without_respawning() {
             AgentKind::Antigravity,
             None,
             "second message",
+            None,
             None,
         )
         .await
@@ -406,6 +439,7 @@ async fn queued_prompts_survive_daemon_restart() {
             AgentKind::Antigravity,
             None,
             "survive restart",
+            None,
             None,
         )
         .await
@@ -507,7 +541,7 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.set_test_bin_override(Some(bin));
-    mgr.send_prompt("broken", AgentKind::Antigravity, None, "first", None)
+    mgr.send_prompt("broken", AgentKind::Antigravity, None, "first", None, None)
         .await
         .unwrap();
     let pid = mgr.state.lock().unwrap().active["broken"]
@@ -531,6 +565,7 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
         None,
         "must report failure",
         None,
+        None,
     )
     .await
     .unwrap();
@@ -542,6 +577,7 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
         .entry("broken".into())
         .or_default()
         .push_back(QueuedPrompt {
+            room: None,
             message_id: "after-stdin-failure".into(),
             agent: AgentKind::Claude,
             cwd: None,
@@ -627,6 +663,7 @@ async fn cross_session_send_queues_on_busy_antigravity_host_and_keeps_options() 
             None,
             "Incoming message",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -657,6 +694,7 @@ fn connected_sessions_include_nonempty_queues_without_active_child() {
             .entry("queued".into())
             .or_default()
             .push_back(QueuedPrompt {
+                room: None,
                 message_id: "q1".into(),
                 agent: AgentKind::Claude,
                 cwd: None,
@@ -682,6 +720,7 @@ async fn new_prompt_waits_behind_persisted_queue_on_idle_session() {
         .into_iter()
         .enumerate()
         .map(|(i, text)| QueuedPrompt {
+            room: None,
             message_id: format!("q-older-{i}"),
             agent: AgentKind::Antigravity,
             cwd: None,
@@ -698,7 +737,7 @@ async fn new_prompt_waits_behind_persisted_queue_on_idle_session() {
     assert!(!mgr.state.lock().unwrap().active.contains_key(sid));
 
     let (detail, queued) = mgr
-        .send_prompt(sid, AgentKind::Antigravity, None, "newest", None)
+        .send_prompt(sid, AgentKind::Antigravity, None, "newest", None, None)
         .await
         .unwrap();
     assert_eq!(detail, "queued behind active turn");
@@ -724,7 +763,10 @@ async fn new_prompt_waits_behind_persisted_queue_on_idle_session() {
     fs::write(&gated.release, "").unwrap();
     wait_for_log_line(&gated.log, "newest").await;
     let log = fs::read_to_string(&gated.log).unwrap();
-    let position = |needle: &str| log.find(needle).unwrap_or_else(|| panic!("{needle}: {log}"));
+    let position = |needle: &str| {
+        log.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {log}"))
+    };
     assert!(position("older one") < position("older two"), "{log}");
     assert!(position("older two") < position("newest"), "{log}");
     let queue_file = home.join(".multibot/queues").join(format!("{sid}.json"));
@@ -754,6 +796,7 @@ fn in_flight_prompt_stays_persisted_until_dispatch_finishes() {
     let (tx, _rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     let prompt = |id: &str| QueuedPrompt {
+        room: None,
         message_id: id.into(),
         agent: AgentKind::Claude,
         cwd: None,

@@ -391,10 +391,7 @@ impl AcpLink {
     }
 }
 
-async fn read_acp_lines(
-    stdout: ChildStdout,
-    tx: mpsc::UnboundedSender<Value>,
-) -> Option<String> {
+async fn read_acp_lines(stdout: ChildStdout, tx: mpsc::UnboundedSender<Value>) -> Option<String> {
     let mut last_error = None;
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -536,11 +533,8 @@ impl ProcessManager {
         let sid = session_id.to_string();
         tokio::spawn(async move {
             let mut child = child;
-            let (status, stderr, driver) = tokio::join!(
-                child.wait(),
-                stream::read_codex_stderr(stderr),
-                driver
-            );
+            let (status, stderr, driver) =
+                tokio::join!(child.wait(), stream::read_codex_stderr(stderr), driver);
             mgr.report_child_failure(&sid, pid, status, driver.ok().flatten().or(stderr));
             mgr.on_process_exit(&sid, pid);
         });
@@ -648,6 +642,8 @@ impl ProcessManager {
                             for out in acc.finish_turn(stop_reason.as_deref(), Some(now_ms())) {
                                 self.apply_acp_output(&launch, out);
                             }
+                            self.finish_room_turn(sid, pid, failure.is_none()
+                                && !matches!(stop_reason.as_deref(), Some("cancelled" | "refusal")));
                             self.finish_acp_turn(sid, pid, failure);
                         }
                         Incoming::Request { id, method, params } => {
@@ -721,6 +717,7 @@ impl ProcessManager {
     }
 
     fn apply_acp_output(&self, launch: &AcpLaunch, out: AgyStreamOutput) {
+        self.room_agy_output(&launch.session_id, launch.pid, &out);
         apply_agy_stream_output(
             &self.home,
             &launch.session_id,
@@ -733,6 +730,10 @@ impl ProcessManager {
     /// The open turn's reply landed and only background work keeps it open. The chat takes the
     /// next prompt live now, the way stream-json only can after `result`.
     fn acp_reply_landed(self: &Arc<Self>, session_id: &str, pid: u32) {
+        // A room turn must retain its scope until the prompt response, not an early text chunk.
+        if self.has_room_turn(session_id) {
+            return;
+        }
         let freed = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match state
@@ -756,6 +757,7 @@ impl ProcessManager {
     /// A `session/prompt` answered: the chat is idle and its next queued prompt goes out live
     /// over the same process, even while background work keeps running.
     fn finish_acp_turn(self: &Arc<Self>, session_id: &str, pid: u32, failure: Option<String>) {
+        self.finish_room_turn(session_id, pid, failure.is_none());
         let matched = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match state
@@ -799,13 +801,18 @@ impl ProcessManager {
             state.active.remove(sid);
             if !interrupted {
                 let prompt = QueuedPrompt {
+                    room: state.room_turns.remove(sid).map(|capture| capture.turn),
                     message_id: format!("q-{}-{}", now_ms(), self.next_seq()),
                     agent: AgentKind::Antigravity,
                     cwd: launch.cwd.clone(),
                     text: launch.text.clone(),
                     options: Some(launch.options.clone()),
                 };
-                state.queues.entry(sid.clone()).or_default().push_front(prompt);
+                state
+                    .queues
+                    .entry(sid.clone())
+                    .or_default()
+                    .push_front(prompt);
                 self.persist_queue(&state, sid);
             }
             interrupted

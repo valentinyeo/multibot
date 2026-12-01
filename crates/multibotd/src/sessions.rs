@@ -293,6 +293,7 @@ impl Sessions {
                 target.cwd.as_deref(),
                 &envelope,
                 None,
+                None,
             )
             .await
             .map(|(detail, _)| detail)

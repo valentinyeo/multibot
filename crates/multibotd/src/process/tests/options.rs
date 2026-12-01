@@ -310,7 +310,8 @@ async fn composer_unsupported_options_fail_without_spawning_or_writing_metadata(
             AgentKind::Cursor,
             None,
             "hello",
-            Some(options.clone())
+            Some(options.clone()),
+            None
         )
         .await
         .is_err()
@@ -335,7 +336,7 @@ async fn composer_unsupported_options_fail_without_spawning_or_writing_metadata(
             ..Default::default()
         };
         assert!(
-            mgr.send_prompt("s1", AgentKind::Claude, None, "hello", Some(options))
+            mgr.send_prompt("s1", AgentKind::Claude, None, "hello", Some(options), None)
                 .await
                 .is_err()
         );

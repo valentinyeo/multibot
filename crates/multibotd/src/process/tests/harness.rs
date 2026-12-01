@@ -87,6 +87,7 @@ async fn send_prompt_explains_missing_cli_and_working_folder() {
                 Some(home.to_str().unwrap()),
                 "hello",
                 None,
+                None,
             )
             .await
             .unwrap_err();
@@ -102,6 +103,7 @@ async fn send_prompt_explains_missing_cli_and_working_folder() {
                 agent,
                 Some(missing_cwd.to_str().unwrap()),
                 "hello",
+                None,
                 None,
             )
             .await
@@ -141,6 +143,7 @@ async fn send_prompt_keeps_unexpected_spawn_error_causes() {
                 AgentKind::Claude,
                 Some(home.to_str().unwrap()),
                 "hello",
+                None,
                 None,
             )
             .await
@@ -476,6 +479,7 @@ async fn every_chat_client_reports_exit_without_a_transcript_write() {
             agent,
             Some(home.to_str().unwrap()),
             "prompt",
+            None,
             None,
         )
         .await
@@ -830,6 +834,7 @@ async fn switch_harness_stops_idle_antigravity_host() {
             Some(home.to_str().unwrap()),
             "hello",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -895,7 +900,14 @@ async fn archived_sessions_reject_send_and_steer_for_every_harness() {
         )
         .await;
         let err = mgr
-            .send_prompt("archived", agent, Some(home.to_str().unwrap()), "no", None)
+            .send_prompt(
+                "archived",
+                agent,
+                Some(home.to_str().unwrap()),
+                "no",
+                None,
+                None,
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Session is archived"));
@@ -961,6 +973,7 @@ printf '%s\n' '{{"type":"thread.started","thread_id":"native-thread"}}' '{{"type
                 agent,
                 session.cwd.as_deref(),
                 &format!("prompt-{turn}"),
+                None,
                 None,
             )
             .await
@@ -1131,6 +1144,7 @@ async fn native_codex_only_resumes_when_a_transcript_or_native_id_exists() {
             AgentKind::Codex,
             Some(home.to_str().unwrap()),
             "hello",
+            None,
             None,
         )
         .await

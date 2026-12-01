@@ -77,6 +77,7 @@ async fn new_agy_session_first_prompt_uses_hosted_path_and_records_conversation(
                 session.cwd.as_deref(),
                 "first message",
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -138,9 +139,16 @@ async fn hosted_agy_reports_turn_complete_while_the_process_stays_connected() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.set_test_bin_override(Some(bin));
-    mgr.send_prompt("turn-session", AgentKind::Antigravity, None, "prompt", None)
-        .await
-        .unwrap();
+    mgr.send_prompt(
+        "turn-session",
+        AgentKind::Antigravity,
+        None,
+        "prompt",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(event) = rx.recv().await {
             if matches!(
@@ -197,6 +205,7 @@ async fn resumed_brain_conversation_passes_conversation_flag_and_writes_watched_
         AgentKind::Antigravity,
         None,
         "resume me",
+        None,
         None,
     )
     .await
@@ -284,6 +293,7 @@ async fn persistent_agy_restarts_on_each_option_change_and_resumes_conversation(
             None,
             "switch",
             Some(options.clone()),
+            None,
         )
         .await
         .unwrap();
@@ -346,6 +356,7 @@ async fn persistent_agy_restarts_on_each_option_change_and_resumes_conversation(
             None,
             "reuse",
             Some(options.clone()),
+            None,
         )
         .await
         .unwrap();
