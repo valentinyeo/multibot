@@ -222,11 +222,15 @@ pub(super) fn turn_attention(
             TailActivity::Idle | TailActivity::AwaitingUserInput
         )
         && reply.is_some();
+    if !completed || origin == TurnOrigin::Human {
+        return (origin, completed);
+    }
     let escalates = reply.is_some_and(|(_, msg)| {
         let text = strip_system_reminders(&msg.text).to_ascii_lowercase();
-        static QUESTION_RE: OnceLock<Regex> = OnceLock::new();
-        let question = QUESTION_RE
-            .get_or_init(|| Regex::new(r"\?(?:\s|$)").expect("valid question marker regex"));
+        static NOISE_RE: OnceLock<Regex> = OnceLock::new();
+        let noise = NOISE_RE.get_or_init(|| {
+            Regex::new(r"`+[^`\n]*`+|https?://\S+").expect("valid escalation noise regex")
+        });
         let mut in_code = false;
         text.lines().any(|line| {
             let line = line.trim();
@@ -234,11 +238,18 @@ pub(super) fn turn_attention(
                 in_code = !in_code;
                 return false;
             }
+            let prose = noise.replace_all(line, "");
             !in_code
-                && (question.is_match(line)
-                    || ["[notify]", "decision needed", "waiting on you"]
-                        .iter()
-                        .any(|marker| line.contains(marker)))
+                && (prose.contains('?')
+                    || [
+                        "[notify]",
+                        "[question]",
+                        "[decision]",
+                        "decision needed",
+                        "waiting on you",
+                    ]
+                    .iter()
+                    .any(|marker| prose.contains(marker)))
         })
     });
     (
@@ -332,15 +343,7 @@ pub(super) fn read_tail_slice_for_summary(
     provider: &dyn AgentProvider,
     path: &Path,
 ) -> ParsedSlice {
-    let mut parsed = read_summary_slice_before(provider, path, None);
-    let Some(mut before) = parsed
-        .messages
-        .iter()
-        .filter_map(|msg| msg.source_byte_range.map(|r| r.0))
-        .min()
-    else {
-        return parsed;
-    };
+    let (mut parsed, mut before) = read_summary_slice_before(provider, path, None);
     let scan_end = before;
     while before > 0
         && scan_end - before < MAX_RAW_SCAN_BYTES_PER_PAGE
@@ -350,13 +353,11 @@ pub(super) fn read_tail_slice_for_summary(
                 .iter()
                 .any(|msg| msg.role == MessageRole::User))
     {
-        let mut older = read_summary_slice_before(provider, path, Some(before));
-        let next = older
-            .messages
-            .iter()
-            .filter_map(|msg| msg.source_byte_range.map(|r| r.0))
-            .min()
-            .unwrap_or_else(|| before.saturating_sub(SUMMARY_TAIL_SCAN_BYTES as u64));
+        let (mut older, next) = read_summary_slice_before(provider, path, Some(before));
+        if parsed.tail_activity == TailActivity::Unknown {
+            parsed.tail_activity = older.tail_activity;
+            parsed.has_pending_question = older.has_pending_question;
+        }
         if next >= before {
             break;
         }
@@ -394,25 +395,25 @@ fn read_summary_slice_before(
     provider: &dyn AgentProvider,
     path: &Path,
     before: Option<u64>,
-) -> ParsedSlice {
+) -> (ParsedSlice, u64) {
     let Ok(mut file) = File::open(path) else {
-        return ParsedSlice::default();
+        return (ParsedSlice::default(), 0);
     };
     let Ok(meta) = file.metadata() else {
-        return ParsedSlice::default();
+        return (ParsedSlice::default(), 0);
     };
     let file_size = before.unwrap_or(meta.len()).min(meta.len());
     if file_size == 0 {
-        return ParsedSlice::default();
+        return (ParsedSlice::default(), 0);
     }
     let read_len = (file_size as usize).min(SUMMARY_TAIL_SCAN_BYTES);
     let raw_start = file_size - read_len as u64;
     if file.seek(SeekFrom::Start(raw_start)).is_err() {
-        return ParsedSlice::default();
+        return (ParsedSlice::default(), 0);
     }
     let mut buf = vec![0u8; read_len];
     if file.read_exact(&mut buf).is_err() {
-        return ParsedSlice::default();
+        return (ParsedSlice::default(), 0);
     }
     let first_nl = buf.iter().position(|&b| b == b'\n');
     let (slice_start_idx, aligned_start) = if raw_start == 0 {
@@ -421,7 +422,7 @@ fn read_summary_slice_before(
         (pos + 1, raw_start + pos as u64 + 1)
     } else {
         // Single line larger than 64 KiB with no '\n' in last 64 KiB; skip tail parse safely
-        return ParsedSlice::default();
+        return (ParsedSlice::default(), 0);
     };
     let tail_slice = &buf[slice_start_idx..];
     let complete_len = tail_slice
@@ -436,23 +437,17 @@ fn read_summary_slice_before(
             .iter()
             .any(|msg| !msg.id.starts_with("agy-native-") || !msg.text.trim().is_empty())
         {
-            return parsed;
+            return (parsed, aligned_start);
         }
         parsed
     } else {
         ParsedSlice::default()
     };
 
-    // When the tail 64 KiB yielded no chat messages (either the last complete line exceeded
-    // 64 KiB, or it was followed only by non-message metadata/turn-end records such as Claude
-    // `file-history-snapshot`/`progress`/`system`/`isSidechain` or Antigravity `multibot_turn_end`)
-    // and the straddling line's tail looks like base64, perform a bounded backward scan +
-    // streaming scrub and parse the scrubbed line together with any trailing complete lines in
-    // chronological order. This accurately recovers `last_assistant_preview`, semantic `working`
-    // state, and trailing metadata while keeping 20 MiB non-base64 files at zero seeks.
+    // Recover a straddling message without allocating an unbounded raw line. Base64 may
+    // expand the raw record to 16 MiB; ordinary prose stays within the history line ceiling.
     if raw_start > 0
         && let Some(pos) = first_nl
-        && tail_looks_like_base64(&buf[..=pos])
     {
         let line_end = raw_start + pos as u64 + 1;
         let tail_complete = if complete_len > 0 {
@@ -460,8 +455,13 @@ fn read_summary_slice_before(
         } else {
             Vec::new()
         };
+        let max_line = if tail_looks_like_base64(&buf[..=pos]) {
+            MAX_SCRUB_RAW_LINE_BYTES
+        } else {
+            MAX_HISTORY_LINE_BYTES as u64
+        };
         drop(buf);
-        let max_back = MAX_SCRUB_RAW_LINE_BYTES.saturating_sub(line_end - raw_start);
+        let max_back = max_line.saturating_sub(line_end - raw_start);
         if let Ok(Some(line_start)) =
             find_line_start_backward_bounded(&mut file, raw_start, max_back)
             && let Ok(Some(scrubbed)) = scrub_line_range_from_file(
@@ -480,8 +480,8 @@ fn read_summary_slice_before(
             if !tail_complete.is_empty() {
                 lines.extend(iter_complete_lines(&tail_complete, aligned_start));
             }
-            return provider.parse_lines(&lines);
+            return (provider.parse_lines(&lines), line_start);
         }
     }
-    tail_parsed
+    (tail_parsed, aligned_start)
 }

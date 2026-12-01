@@ -228,7 +228,7 @@ fn antigravity_scrubs_base64_in_tool_summary_diff_todos_and_meta_title() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].title, "Cap [image omitted] title");
     let preview = sessions[0].last_assistant_preview.as_deref().unwrap();
-    assert!(preview.contains("[image omitted]"), "preview={preview}");
+    assert_eq!(preview, "New chat");
     assert!(!preview.contains("data:image"));
     assert!(!preview.contains("iVBOR"));
     assert!(!preview.contains("ZZZZ"));

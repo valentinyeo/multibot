@@ -595,8 +595,14 @@ fn attention_requires_a_completed_current_reply_or_an_explicit_request() {
     for (text, escalates) in [
         ("Done. No follow-up needed.", false),
         ("See https://example.com/?q=done", false),
+        ("See https://example.com/?", false),
+        ("Use `echo Ready?` to check.", false),
+        ("The marker is `[notify]` in the log.", false),
         ("Done.\n```sh\necho 'Ready?'\n```", false),
         ("Done.\nShould we deploy?", true),
+        ("**Should we deploy?**", true),
+        ("[question] Please confirm the result.", true),
+        ("[decision] Choose before release.", true),
         ("Done.\n[notify] Please check the result.", true),
         ("Done.\nDecision needed before publishing.", true),
         ("Done.\nWaiting on you to approve.", true),
@@ -658,6 +664,40 @@ fn verdict_and_cross_session_origin_survive_more_than_one_tail_of_tools() {
         parsed.last_assistant_preview.as_deref(),
         Some("The fix is ready.")
     );
+    assert_eq!(
+        super::super::summary::turn_attention(AgentKind::Claude, false, false, &parsed),
+        (TurnOrigin::CrossSession, false)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn verdict_recovery_handles_metadata_only_tails_and_large_prose_records() {
+    let dir = unique_temp_dir("verdict-long-tail");
+    let path = dir.join("session.jsonl");
+    let verdict = "A bounded prose verdict. ".repeat(9000);
+    let mut payload = format!(
+        "{}\n{}\n",
+        json!({"type":"user", "message":{"content":"[Message from CLI]: Check this"}}),
+        json!({"type":"assistant", "uuid":"verdict", "message":{"content":verdict}})
+    );
+    for i in 0..2500 {
+        payload.push_str(&format!(
+            "{}\n",
+            json!({"type":"progress", "data":{"step":i}})
+        ));
+    }
+    fs::write(&path, payload).unwrap();
+    let parsed = super::super::summary::read_tail_slice_for_summary(&ClaudeProvider, &path);
+    assert_eq!(parsed.last_assistant_id.as_deref(), Some("verdict"));
+    assert!(
+        parsed
+            .last_assistant_preview
+            .as_deref()
+            .unwrap()
+            .starts_with("A bounded prose verdict.")
+    );
+    assert_eq!(parsed.tail_activity, TailActivity::Idle);
     assert_eq!(
         super::super::summary::turn_attention(AgentKind::Claude, false, false, &parsed),
         (TurnOrigin::CrossSession, false)

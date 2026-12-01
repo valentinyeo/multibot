@@ -36,11 +36,16 @@ pub(super) fn assistant_verdict_preview(msg: &ChatMessage) -> Option<String> {
             })
             .collect::<Vec<_>>()
             .join("\n")
+            .into()
     } else {
-        msg.text.clone()
+        Cow::Borrowed(msg.text.as_str())
     };
     let scrubbed = strip_base64_cow(&text);
-    let text = strip_system_reminders(&scrubbed);
+    let text = if scrubbed.contains("<system-reminder>") {
+        Cow::Owned(strip_system_reminders(&scrubbed))
+    } else {
+        scrubbed
+    };
     let start = text.trim_start();
     if start.starts_with("Ran ")
         || start.starts_with("Message queued")
@@ -49,11 +54,6 @@ pub(super) fn assistant_verdict_preview(msg: &ChatMessage) -> Option<String> {
     {
         return None;
     }
-    static LINK_RE: OnceLock<Regex> = OnceLock::new();
-    let links = LINK_RE.get_or_init(|| {
-        Regex::new(r"!?\[([^\]]*)\]\((?:[^()\s]|\([^()\s]*\))*\)")
-            .expect("valid preview link regex")
-    });
     let mut in_code = false;
     for line in text.lines() {
         let line = line.trim();
@@ -65,12 +65,44 @@ pub(super) fn assistant_verdict_preview(msg: &ChatMessage) -> Option<String> {
             continue;
         }
         let line = line.trim_start_matches(['#', '>', '-', '+']).trim();
-        let plain = collapse_whitespace(
-            &links
+        let linked = if line.contains("](") {
+            static LINK_RE: OnceLock<Regex> = OnceLock::new();
+            LINK_RE
+                .get_or_init(|| {
+                    Regex::new(r"!?\[([^\]]*)\]\((?:[^()\s]|\([^()\s]*\))*\)")
+                        .expect("valid preview link regex")
+                })
                 .replace_all(line, "$1")
-                .replace(['`', '*'], "")
-                .replace("__", ""),
-        );
+        } else {
+            Cow::Borrowed(line)
+        };
+        let mut plain = String::with_capacity(MAX_PREVIEW_CHARS + 1);
+        let mut chars = linked.chars().peekable();
+        let mut count = 0;
+        let mut space = false;
+        while let Some(ch) = chars.next() {
+            if matches!(ch, '`' | '*') {
+                continue;
+            }
+            if ch == '_' && chars.peek() == Some(&'_') {
+                chars.next();
+                continue;
+            }
+            if ch.is_whitespace() {
+                space = !plain.is_empty();
+                continue;
+            }
+            if space {
+                plain.push(' ');
+                count += 1;
+                space = false;
+            }
+            plain.push(ch);
+            count += 1;
+            if count > MAX_PREVIEW_CHARS {
+                break;
+            }
+        }
         if plain.is_empty()
             || plain.starts_with("Ran ")
             || plain.starts_with("Message queued")
