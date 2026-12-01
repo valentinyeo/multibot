@@ -1,6 +1,168 @@
 use super::*;
 
 #[test]
+fn sidebar_recency_uses_assistant_activity_and_falls_back_only_when_absent() {
+    let store = WorkspaceStore::new();
+    let mut older = make_session("older", AgentKind::Claude, "Older", 100, false, false);
+    let newer = make_session("newer", AgentKind::Claude, "Newer", 200, false, false);
+    older.updated_at_ms = 9_000;
+    for scope in [ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID] {
+        let inputs = [make_input("host", &older), make_input("host", &newer)];
+        let layout = store.compute_sidebar_layout(scope, &inputs, false, 10_000);
+        assert_eq!(
+            layout
+                .recents
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["newer", "older"]
+        );
+        assert_eq!(layout.recents[1].used_ms, 100);
+    }
+    older.last_assistant_ms = None;
+    let inputs = [make_input("host", &older), make_input("host", &newer)];
+    let layout = store.compute_sidebar_layout(ALL_WORKSPACES_ID, &inputs, false, 10_000);
+    assert_eq!(layout.recents[0].session_id, "older");
+    assert_eq!(layout.recents[0].used_ms, 9_000);
+    older.last_assistant_ms = Some(0);
+    let inputs = [make_input("host", &older), make_input("host", &newer)];
+    assert_eq!(
+        store
+            .compute_sidebar_layout(ALL_WORKSPACES_ID, &inputs, false, 10_000)
+            .recents[0]
+            .session_id,
+        "newer"
+    );
+}
+
+#[test]
+fn sidebar_all_and_workspace_recents_freeze_rows_and_digit_targets() {
+    let store = WorkspaceStore::new();
+    let first = make_session("first", AgentKind::Claude, "First", 200, false, false);
+    let mut second = make_session("second", AgentKind::Codex, "Second", 100, false, false);
+    let arrival = make_session("arrival", AgentKind::Claude, "Arrival", 400, false, false);
+    let frozen = vec![
+        canonical_session_key("host", first.agent, &first.id),
+        canonical_session_key("host", second.agent, &second.id),
+    ];
+    second.last_assistant_ms = Some(300);
+    second.working = true;
+    second.needs_attention = true;
+    for scope in [ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID] {
+        let inputs = [
+            make_input("host", &arrival),
+            make_input("host", &second),
+            make_input("host", &first),
+        ];
+        let layout = store.compute_sidebar_layout_in_scope(
+            scope,
+            WorkspaceView::All,
+            &inputs,
+            false,
+            None,
+            Some(&frozen),
+            1_000,
+        );
+        assert_eq!(layout.flat_display_order, frozen);
+        assert_eq!(layout.ctrl_digit_order, frozen);
+        assert_eq!(layout.resolve_ctrl_digit(2), Some(frozen[1].as_str()));
+        assert!(layout.recents[1].working);
+        assert!(layout.recents[1].unread);
+        let inputs = [make_input("host", &arrival), make_input("host", &second)];
+        let layout = store.compute_sidebar_layout_in_scope(
+            scope,
+            WorkspaceView::All,
+            &inputs,
+            false,
+            None,
+            Some(&frozen),
+            1_000,
+        );
+        assert_eq!(layout.ctrl_digit_order, [frozen[1].clone()]);
+        let refreshed = store.compute_sidebar_layout_in_scope(
+            scope,
+            WorkspaceView::All,
+            &inputs,
+            false,
+            None,
+            None,
+            1_000,
+        );
+        assert_eq!(
+            refreshed
+                .recents
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["arrival", "second"]
+        );
+    }
+}
+
+#[test]
+fn sidebar_freezes_pins_and_group_members_with_collapsed_digit_order() {
+    let mut store = WorkspaceStore::new();
+    let sessions: Vec<_> = (0..6)
+        .map(|i| {
+            make_session(
+                &format!("row-{i}"),
+                AgentKind::Claude,
+                "Chat",
+                100 - i,
+                false,
+                false,
+            )
+        })
+        .collect();
+    let inputs: Vec<_> = sessions.iter().map(|s| make_input("host", s)).collect();
+    let keys: Vec<_> = inputs.iter().map(|s| s.key.clone()).collect();
+    store.toggle_pin(&keys[0], false);
+    store.toggle_pin(&keys[1], false);
+    let group = store.create_group(DEFAULT_WORKSPACE_ID, "Group", None);
+    store.assign_session_group(&keys[2], Some(&group.id));
+    store.assign_session_group(&keys[3], Some(&group.id));
+    let frozen: Vec<_> = [1, 0, 3, 2, 5, 4]
+        .into_iter()
+        .map(|i| keys[i].clone())
+        .collect();
+    let layout = store.compute_sidebar_layout_in_scope(
+        DEFAULT_WORKSPACE_ID,
+        WorkspaceView::All,
+        &inputs,
+        false,
+        None,
+        Some(&frozen),
+        1_000,
+    );
+    assert_eq!(layout.flat_display_order, frozen);
+    assert_eq!(layout.ctrl_digit_order, frozen);
+    store
+        .groups
+        .iter_mut()
+        .find(|g| g.id == group.id)
+        .unwrap()
+        .collapsed = true;
+    let layout = store.compute_sidebar_layout_in_scope(
+        DEFAULT_WORKSPACE_ID,
+        WorkspaceView::All,
+        &inputs,
+        false,
+        None,
+        Some(&frozen),
+        1_000,
+    );
+    assert_eq!(
+        layout.ctrl_digit_order,
+        [
+            keys[1].clone(),
+            keys[0].clone(),
+            keys[5].clone(),
+            keys[4].clone()
+        ]
+    );
+}
+
+#[test]
 fn dissolved_shell_survives_save_reload_and_fresh_discovery() {
     let dir = unique_temp_dir("dissolved-shell-reload");
     let path = dir.join("workspaces.json");

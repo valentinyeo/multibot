@@ -222,6 +222,14 @@ pub(crate) struct GroupRenameState {
     pub input: Entity<InputState>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidebarOrderIntent {
+    auto_sort: bool,
+    favorites: std::collections::BTreeSet<String>,
+    placements:
+        std::collections::BTreeMap<String, (bool, Option<String>, Option<usize>, Option<i64>)>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SidebarState {
     pub hovered_session_key: Option<String>,
@@ -252,8 +260,11 @@ pub(crate) struct SidebarState {
     pub focus_handle: Option<FocusHandle>,
     /// Last session opened inside each workspace, so a workspace switch restores it.
     pub last_selected_session_by_workspace: std::collections::HashMap<String, String>,
-    /// Ranked `Frequent` order captured on entry, so a click cannot re-sort rows.
-    pub frozen_frequent_order: Option<Vec<String>>,
+    /// Row keys only: indicators always come from the latest session summaries.
+    pub frozen_sidebar_order: Option<Vec<String>>,
+    pub sidebar_pending_updates: usize,
+    frozen_sidebar_scope: Option<(String, WorkspaceView, bool)>,
+    frozen_sidebar_intent: Option<SidebarOrderIntent>,
 }
 
 impl Default for SidebarState {
@@ -285,12 +296,67 @@ impl Default for SidebarState {
             workspace_path_override: None,
             focus_handle: None,
             last_selected_session_by_workspace: Default::default(),
-            frozen_frequent_order: None,
+            frozen_sidebar_order: None,
+            sidebar_pending_updates: 0,
+            frozen_sidebar_scope: None,
+            frozen_sidebar_intent: None,
         }
     }
 }
 
 impl SidebarState {
+    fn order_scope(&self) -> (String, WorkspaceView, bool) {
+        (
+            self.active_workspace_id.clone(),
+            self.active_workspace_view,
+            self.unread_only,
+        )
+    }
+
+    fn order_intent(&self) -> SidebarOrderIntent {
+        let starred = self.active_workspace_id == STARRED_WORKSPACE_ID;
+        SidebarOrderIntent {
+            auto_sort: self.workspace_store.auto_sort,
+            favorites: self.workspace_store.favorites.iter().cloned().collect(),
+            placements: self
+                .workspace_store
+                .session_meta
+                .iter()
+                .filter_map(|(key, meta)| {
+                    let placement = if starred {
+                        (
+                            meta.starred_pinned,
+                            meta.starred_group_id.clone(),
+                            meta.starred_manual_order,
+                            meta.last_input_ms,
+                        )
+                    } else {
+                        (
+                            meta.pinned,
+                            meta.group_id.clone(),
+                            meta.manual_order,
+                            meta.last_input_ms,
+                        )
+                    };
+                    // Discovery adds default metadata; it is not user intent to re-sort.
+                    (placement != (false, None, None, None)).then(|| (key.clone(), placement))
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn frozen_order(&self) -> Option<&[String]> {
+        (self.frozen_sidebar_scope.as_ref() == Some(&self.order_scope())
+            && self.frozen_sidebar_intent.as_ref() == Some(&self.order_intent()))
+        .then_some(self.frozen_sidebar_order.as_deref())
+        .flatten()
+    }
+
+    pub(crate) fn reset_order(&mut self) {
+        self.frozen_sidebar_order = None;
+        self.sidebar_pending_updates = 0;
+    }
+
     pub(crate) fn confirm_shell_dissolve(&mut self, key: &str, now: std::time::Instant) -> bool {
         if self
             .pending_shell_dissolve
@@ -633,7 +699,106 @@ impl MultibotView {
         }
     }
 
-    pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn reconcile_sidebar_order(&mut self) {
+        let inputs = self.session_inputs();
+        let active_key = self
+            .selection
+            .selected_session
+            .as_ref()
+            .map(|s| self.session_key_for(s));
+        let live = self
+            .sidebar_state
+            .workspace_store
+            .compute_sidebar_layout_in_scope(
+                &self.sidebar_state.active_workspace_id,
+                self.sidebar_state.active_workspace_view,
+                &inputs,
+                self.sidebar_state.unread_only,
+                active_key.as_deref(),
+                None,
+                now_unix_ms(),
+            )
+            .flat_display_order;
+        if self.sidebar_state.frozen_order().is_none() {
+            self.sidebar_state.sidebar_pending_updates = 0;
+            self.sidebar_state.frozen_sidebar_scope = Some(self.sidebar_state.order_scope());
+            self.sidebar_state.frozen_sidebar_intent = Some(self.sidebar_state.order_intent());
+            self.sidebar_state.frozen_sidebar_order = (!live.is_empty()).then_some(live);
+            return;
+        }
+        let live_keys: std::collections::HashSet<_> = live.iter().collect();
+        let frozen = self.sidebar_state.frozen_sidebar_order.as_mut().unwrap();
+        frozen.retain(|key| live_keys.contains(key));
+        let ranks: std::collections::HashMap<_, _> = frozen
+            .iter()
+            .enumerate()
+            .map(|(index, key)| (key, index))
+            .collect();
+        let mut existing_index = 0;
+        self.sidebar_state.sidebar_pending_updates = live
+            .iter()
+            .filter(|key| {
+                if let Some(&rank) = ranks.get(key) {
+                    let moved_up = existing_index < rank;
+                    existing_index += 1;
+                    moved_up
+                } else {
+                    true
+                }
+            })
+            .count();
+    }
+
+    pub(crate) fn refresh_sidebar_order(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_state.reset_order();
+        self.reconcile_sidebar_order();
+        cx.notify();
+    }
+
+    pub(super) fn render_sidebar_refresh_pill(
+        &self,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let count = self.sidebar_state.sidebar_pending_updates;
+        (count > 0).then(|| {
+            let label = format!(
+                "{count} {} · Refresh",
+                if count == 1 { "update" } else { "updates" }
+            );
+            div()
+                .id("sidebar-refresh-pill")
+                .role(Role::Button)
+                .test_support()
+                .px_2()
+                .py_1()
+                .rounded(RADIUS_CHIP)
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border_subtle())
+                .hover(|s| s.bg(theme::bg_hover()))
+                .text_xs()
+                .text_color(theme::text_secondary())
+                .cursor_pointer()
+                .tooltip({
+                    let label = label.clone();
+                    move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+                    }
+                })
+                .child(if compact { count.to_string() } else { label })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.refresh_sidebar_order(cx);
+                    }),
+                )
+        })
+    }
+
+    pub(crate) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reconcile_sidebar_order();
         let now = now_unix_ms();
         let inputs = self.session_inputs();
         let active_key = self
@@ -650,7 +815,7 @@ impl MultibotView {
                 &inputs,
                 self.sidebar_state.unread_only,
                 active_key.as_deref(),
-                self.sidebar_state.frozen_frequent_order.as_deref(),
+                self.sidebar_state.frozen_order(),
                 now,
             );
         let unread_count = self
@@ -730,6 +895,11 @@ impl MultibotView {
             .px_3()
             .pt(px(top_inset))
             .pb(px(bottom_inset));
+
+        if let Some(pill) = self.render_sidebar_refresh_pill(false, cx) {
+            sessions_content = sessions_content.child(pill);
+            child_idx += 1;
+        }
 
         if let Some(draft) = self.chat_state.draft_session.as_ref() {
             let subtitle = session_subtitle(draft.agent, draft.cwd.as_deref(), None);
