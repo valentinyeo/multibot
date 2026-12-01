@@ -589,3 +589,180 @@ fn older_history_pill_loads_non_overflowing_chat_and_backfill_stays_at_bottom(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn async_history_places_new_divider_by_id_or_timestamp_and_session_updates_keep_it(
+    cx: &mut TestAppContext,
+) {
+    use multibot_core::workspaces::{UnreadBoundary, canonical_session_key};
+    use multibot_proto::ServerEvent;
+
+    for by_timestamp in [false, true] {
+        let (handle, view) = open_test_chat_window(cx);
+        cx.update_window(handle, |_, window, cx| {
+            let session = SessionSummary {
+                id: format!("async-unread-{by_timestamp}"),
+                agent: AgentKind::Claude,
+                needs_attention: true,
+                last_assistant_id: Some("scroll-39".into()),
+                last_assistant_ms: Some(3_900),
+                updated_at_ms: 3_900,
+                ..Default::default()
+            };
+            let mut messages = chat_scroll_messages();
+            messages[25].role = MessageRole::Assistant;
+            messages[25].text = "First reply after Done.\n\n".repeat(100);
+            // The timestamp case reads a boundary whose message is no longer in the slice.
+            let boundary = if by_timestamp {
+                UnreadBoundary {
+                    last_read_assistant_id: Some("trimmed-from-slice".into()),
+                    last_read_ms: 2_450,
+                    manual_unread: Some(false),
+                }
+            } else {
+                UnreadBoundary {
+                    last_read_assistant_id: Some("scroll-24".into()),
+                    last_read_ms: 2_400,
+                    manual_unread: Some(false),
+                }
+            };
+            view.update(cx, |v, cx| {
+                let key = canonical_session_key("local", session.agent, &session.id);
+                v.sidebar_state
+                    .workspace_store
+                    .unread_boundaries
+                    .insert(key, boundary);
+                v.connection.sessions = vec![session.clone()];
+                v.open_session_on_host("local".into(), session.clone(), false, cx);
+                assert_eq!(v.chat_state.scroll.unread_divider_msg_idx, None);
+                // The live status update lands before the history round trip finishes.
+                v.handle_daemon_server_event(
+                    ServerEvent::SessionUpdated {
+                        session: session.clone(),
+                    },
+                    cx,
+                );
+                v.handle_daemon_server_event(
+                    ServerEvent::History {
+                        session_id: session.id.clone(),
+                        messages,
+                        oldest_offset: None,
+                        latest_offset: None,
+                        has_more: false,
+                        file_size: None,
+                        file_mtime_ms: None,
+                        probe_sha256: None,
+                        todos: vec![],
+                    },
+                    cx,
+                );
+                assert_eq!(v.chat_state.scroll.unread_divider_msg_idx, Some(25));
+            });
+            window.render_frame(cx);
+            let scroll = view.read(cx).chat_state.scroll_handle.clone();
+            let divider = window.find("chat-unread-divider");
+            assert!(divider.visible());
+            assert_eq!(divider.bounds().top(), scroll.bounds().top());
+            assert!(window.find("msg-bubble-25").bounds().top() >= divider.bounds().bottom());
+            assert!(view.read(cx).chat_state.scroll.scrolled_up);
+
+            // Another status update while reading must not wipe the divider.
+            view.update(cx, |v, cx| {
+                v.handle_daemon_server_event(
+                    ServerEvent::SessionUpdated {
+                        session: session.clone(),
+                    },
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert!(window.find("chat-unread-divider").visible());
+            assert_eq!(
+                view.read(cx).chat_state.scroll.unread_divider_msg_idx,
+                Some(25)
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn selecting_unread_chat_from_stale_cache_shows_new_divider_on_history_append(
+    cx: &mut TestAppContext,
+) {
+    use multibot_core::{
+        cache::{CacheKey, CachedSession},
+        workspaces::{UnreadBoundary, canonical_session_key},
+    };
+    use multibot_proto::ServerEvent;
+
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let session = SessionSummary {
+            id: "stale-cache".into(),
+            agent: AgentKind::Claude,
+            needs_attention: true,
+            last_assistant_id: Some("woken-tail".into()),
+            ..Default::default()
+        };
+        view.update(cx, |v, cx| {
+            let mut cached = chat_scroll_messages();
+            cached.truncate(30);
+            v.history.chat_cache.put(
+                CacheKey::new("local", session.agent, &session.id),
+                CachedSession {
+                    messages: cached,
+                    ..Default::default()
+                },
+            );
+            let key = canonical_session_key("local", session.agent, &session.id);
+            v.sidebar_state.workspace_store.unread_boundaries.insert(
+                key,
+                UnreadBoundary {
+                    last_read_assistant_id: Some("scroll-29".into()),
+                    last_read_ms: 2_900,
+                    manual_unread: Some(false),
+                },
+            );
+            // Done-advance and sidebar stepping select without the Inbox open path.
+            v.select_session_on_host("local".into(), session.clone(), cx);
+            assert_eq!(v.chat_state.scroll.unread_divider_msg_idx, None);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("chat-unread-divider").is_none());
+
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::HistoryAppend {
+                    session_id: session.id.clone(),
+                    messages: vec![
+                        ChatMessage {
+                            id: "woken-reply".into(),
+                            role: MessageRole::Assistant,
+                            text: "The job finished while this chat was Done.\n\n".repeat(100),
+                            ..Default::default()
+                        },
+                        ChatMessage {
+                            id: "woken-tail".into(),
+                            role: MessageRole::Assistant,
+                            text: "Tail".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    latest_offset: None,
+                    working: None,
+                    todos: vec![],
+                    probe_sha256: None,
+                },
+                cx,
+            );
+            assert_eq!(v.chat_state.scroll.unread_divider_msg_idx, Some(30));
+        });
+        window.render_frame(cx);
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        let divider = window.find("chat-unread-divider");
+        assert!(divider.visible());
+        assert_eq!(divider.bounds().top(), scroll.bounds().top());
+    })
+    .unwrap();
+}

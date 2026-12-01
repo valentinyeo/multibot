@@ -203,6 +203,8 @@ impl MultibotView {
             if self.active_modal == ActiveModal::Palette {
                 self.close_palette();
             }
+            // Every Inbox visit starts from a fresh row order.
+            self.inbox_state.refresh_order();
             if self.main_surface == MainSurface::Chat {
                 self.clear_chat_images = true;
                 self.chat_state.image_viewer = None;

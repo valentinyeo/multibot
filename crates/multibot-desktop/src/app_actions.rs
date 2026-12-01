@@ -617,11 +617,9 @@ impl MultibotView {
                 return;
             }
             if this.main_surface == MainSurface::Inbox {
-                let count = this.compute_inbox_rows(now_unix_ms()).len();
-                if count > 0 {
-                    this.inbox_state.selected_row =
-                        (this.inbox_state.selected_row + 1).min(count - 1);
-                }
+                let keys = this.inbox_row_keys();
+                let next = this.inbox_state.selected_index(&keys) + 1;
+                this.inbox_state.select_row(next, &keys);
                 cx.notify();
             } else {
                 if !this.step_inbox_session(1, cx) {
@@ -639,16 +637,9 @@ impl MultibotView {
                 return;
             }
             if this.main_surface == MainSurface::Inbox {
-                let count = this.compute_inbox_rows(now_unix_ms()).len();
-                if count > 0 {
-                    this.inbox_state.selected_row = this
-                        .inbox_state
-                        .selected_row
-                        .min(count - 1)
-                        .saturating_sub(1);
-                } else {
-                    this.inbox_state.selected_row = 0;
-                }
+                let keys = this.inbox_row_keys();
+                let prev = this.inbox_state.selected_index(&keys).saturating_sub(1);
+                this.inbox_state.select_row(prev, &keys);
                 cx.notify();
             } else {
                 if !this.step_inbox_session(-1, cx) {

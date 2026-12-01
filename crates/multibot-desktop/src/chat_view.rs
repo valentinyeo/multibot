@@ -834,7 +834,7 @@ impl MultibotView {
                                     .border_color(theme::accent_blue())
                                     .px_2()
                                     .py_0p5()
-                                    .child("NEW"),
+                                    .child("New"),
                             )
                             .child(div().flex_1().h(px(1.0)).bg(theme::accent_blue())),
                     );
