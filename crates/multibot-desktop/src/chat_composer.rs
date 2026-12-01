@@ -97,13 +97,19 @@ fn composer_model_label(agent: AgentKind, model: &str) -> String {
 const REMOVE_QUEUED_LABEL: &str = "Remove queued message";
 
 /// One muted 24px icon action at the end of a queued message row.
-fn queued_row_action(id: String, icon: &'static [u8], label: &'static str) -> Button {
+fn queued_row_action(
+    id: String,
+    icon: &'static [u8],
+    label: &'static str,
+    tooltip: SharedString,
+) -> Button {
     Button::new(id)
         .ghost()
         .size(px(24.0))
         .rounded(RADIUS_CHIP)
         .icon(lucide_icon(icon, 14.0))
         .accessibility_label(label)
+        .tooltip(tooltip)
 }
 
 /// The single queued message row layout: the preview fills the row and the actions sit right.
@@ -703,8 +709,8 @@ impl MultibotView {
                         format!("queue-preview-cancel-{index}"),
                         icons::TRASH_2,
                         REMOVE_QUEUED_LABEL,
+                        REMOVE_QUEUED_LABEL.into(),
                     )
-                    .tooltip(REMOVE_QUEUED_LABEL)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.cancel_server_queued_prompt(&cancel_id);
                         cx.notify();
@@ -721,17 +727,21 @@ impl MultibotView {
                 &format_queued_message_display(&entry.text),
                 &format!("queue-entry-{index}"),
                 vec![
-                    queued_row_action(format!("queue-send-{index}"), icons::ARROW_UP, "Send now")
-                        .tooltip(crate::icons::shortcut_tooltip("Send now", "chat.force_send"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    queued_row_action(
+                        format!("queue-send-{index}"),
+                        icons::ARROW_UP,
+                        "Send now",
+                        crate::icons::shortcut_tooltip("Send now", "chat.force_send").into(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
                             this.force_send_queued_entry(&force_id, cx);
                         })),
                     queued_row_action(
                         format!("queue-edit-{index}"),
                         icons::PENCIL,
                         "Edit queued message",
+                        "Edit queued message".into(),
                     )
-                    .tooltip("Edit queued message")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let draft = this.inputs.prompt_input.read(cx).value().to_string();
                         if let Some(mut entry) = this.remove_queued_entry(&edit_id) {
@@ -758,8 +768,8 @@ impl MultibotView {
                         format!("queue-remove-{index}"),
                         icons::TRASH_2,
                         REMOVE_QUEUED_LABEL,
+                        REMOVE_QUEUED_LABEL.into(),
                     )
-                    .tooltip(REMOVE_QUEUED_LABEL)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.remove_queued_entry(&remove_id);
                         cx.notify();
