@@ -2,7 +2,7 @@
 //! and board-check loops. They render as a quiet collapsed row instead of a user bubble.
 
 use super::*;
-use gpui_kit::{Div, FontWeight, Stateful};
+use gpui_kit::{Div, FontWeight, Stateful, base::ObservedElement};
 
 const PREVIEW_MAX_CHARS: usize = 90;
 const ROUTING_FOOTER: &str = "[Multibot cross-session depth ";
@@ -141,7 +141,7 @@ impl MultibotView {
         incoming: IncomingMessage,
         highlighted: bool,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> ObservedElement<Stateful<Div>> {
         let key = self.incoming_key(msg, msg_idx);
         let expanded = self.chat_state.expanded_incoming_messages.contains(&key);
         let toggle = h_flex()
