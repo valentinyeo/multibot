@@ -454,7 +454,6 @@ pub(crate) fn populate_from_snapshot(
             let exe = executable(&argv);
             if session.agent == AgentKind::Antigravity
                 && exe == "agy"
-                && (!has_explicit_owner || pids.contains(&p.pid))
                 && (flag(&argv, "--input-format") == Some("stream-json")
                     || argv.iter().any(|arg| arg.starts_with("--print="))
                     || argv.get(1).copied() == Some("acp"))
