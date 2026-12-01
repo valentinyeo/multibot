@@ -80,7 +80,7 @@ impl MultibotView {
         }
     }
 
-    fn defer_list_resort(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn defer_list_resort(&mut self, cx: &mut Context<Self>) {
         let now_ms = now_unix_ms();
         let sidebar_changed = self
             .list_order
@@ -132,7 +132,7 @@ impl MultibotView {
                     {
                         view.inbox_state.select_row(index, &keys);
                     }
-                    cx.notify();
+                    view.notify_sidebar_after_typing(cx);
                 }
             });
         }));

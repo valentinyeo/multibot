@@ -486,6 +486,9 @@ impl MultibotView {
             self.chat_state.pending_harness_switch = None;
         }
         self.sync_busy_dots_timer(cx);
+        if sidebar_changed {
+            self.defer_list_resort(cx);
+        }
         if changed {
             self.cleanup_unmounted_surface_state();
             self.chat_state.sidebar_notify_timer = None;

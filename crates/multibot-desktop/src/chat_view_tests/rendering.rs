@@ -1084,15 +1084,9 @@ fn live_subworkers_expand_without_tools_and_stop_idle_animation(cx: &mut TestApp
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(5));
     cx.run_until_parked();
-    view.read_with(cx, |v, cx| {
+    view.read_with(cx, |v, _| {
         assert!(v.chat_state.busy_dots.is_none());
         assert!(v.chat_state.busy_timer_key.is_none());
-        assert!(
-            v.chat_state
-                .busy_dots
-                .as_ref()
-                .is_none_or(|dots| dots.read(cx).phase == 0)
-        );
     });
 }
 
@@ -1192,7 +1186,7 @@ fn markdown_tables_and_mermaid_reuse_parses_across_redraws_and_zoom(cx: &mut Tes
         view.update(cx, |v, cx| {
             v.history.messages[0]
                 .text
-                .push_str("\n\nStreaming **new text**.");
+                .push_str("\n\nStreaming **new text** and [Next](multibot-skill://next).");
             cx.notify();
         })
     });

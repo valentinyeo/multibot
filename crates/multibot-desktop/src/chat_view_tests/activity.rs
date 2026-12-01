@@ -423,12 +423,7 @@ fn live_activity_and_busy_timer_follow_active_session_and_surface(cx: &mut TestA
             let key = canonical_session_key(&host, session.agent, &session.id);
             v.select_session_on_host(host, session, cx);
             assert_eq!(v.chat_state.busy_timer_key.as_ref(), Some(&key));
-            assert!(
-                v.chat_state
-                    .busy_dots
-                    .as_ref()
-                    .is_none_or(|dots| dots.read(cx).phase == 0)
-            );
+            assert_eq!(v.chat_state.busy_dots.as_ref().unwrap().read(cx).phase, 0);
             v.set_main_surface(MainSurface::Inbox);
             assert!(v.chat_state.busy_dots.is_none());
             cx.notify();
@@ -453,15 +448,9 @@ fn live_activity_and_busy_timer_follow_active_session_and_surface(cx: &mut TestA
     .unwrap();
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
-    view.read_with(cx, |v, cx| {
+    view.read_with(cx, |v, _| {
         assert!(v.chat_state.busy_dots.is_none());
         assert!(v.chat_state.busy_timer_key.is_none());
-        assert!(
-            v.chat_state
-                .busy_dots
-                .as_ref()
-                .is_none_or(|dots| dots.read(cx).phase == 0)
-        );
     });
 }
 

@@ -26,27 +26,38 @@ impl MultibotView {
         next: &[(String, SessionSummary)],
         fallback: &[SessionSummary],
     ) -> (bool, bool) {
+        if self.connection.host_sessions == next && self.connection.sessions == fallback {
+            return (false, false);
+        }
         if self.main_surface != MainSurface::Chat {
             return (
                 self.connection.host_sessions != next || self.connection.sessions != fallback,
                 false,
             );
         }
-        let snapshot = |host_sessions: &[(String, SessionSummary)], sessions: &[SessionSummary]| {
+        fn snapshot<'a>(
+            host_sessions: &'a [(String, SessionSummary)],
+            sessions: &'a [SessionSummary],
+            fallback_host: &str,
+        ) -> HashMap<String, &'a SessionSummary> {
             if host_sessions.is_empty() {
                 sessions
                     .iter()
-                    .map(|s| (self.session_key_for(s), s.clone()))
-                    .collect::<HashMap<_, _>>()
+                    .map(|s| (canonical_session_key(fallback_host, s.agent, &s.id), s))
+                    .collect()
             } else {
                 host_sessions
                     .iter()
-                    .map(|(h, s)| (canonical_session_key(h, s.agent, &s.id), s.clone()))
+                    .map(|(h, s)| (canonical_session_key(h, s.agent, &s.id), s))
                     .collect()
             }
-        };
-        let previous = snapshot(&self.connection.host_sessions, &self.connection.sessions);
-        let next = snapshot(next, fallback);
+        }
+        let previous = snapshot(
+            &self.connection.host_sessions,
+            &self.connection.sessions,
+            self.active_session_host(),
+        );
+        let next = snapshot(next, fallback, self.active_session_host());
         let active = self
             .selection
             .selected_session
@@ -108,6 +119,8 @@ impl MultibotView {
         if outgoing == incoming && incoming.is_some() {
             return;
         }
+        self.chat_state.sidebar_notify_timer = None;
+        self.chat_state.last_composer_keystroke_at = None;
         self.chat_state.markdown_cache.borrow_mut().clear();
         self.clear_chat_images = true;
         self.chat_state.image_fetch_state = HashMap::new();
@@ -692,6 +705,41 @@ impl MultibotView {
                 .selected_session
                 .as_ref()
                 .map(|s| self.session_key_for(s))
+        }
+    }
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_comparison_tracks_every_visible_indicator_not_context_ticks() {
+        let before = SessionSummary::default();
+        let mut tick = before.clone();
+        tick.updated_at_ms += 1;
+        tick.context_tokens = Some(42);
+        tick.context_limit = Some(1000);
+        assert!(session_sidebar_eq(&before, &tick));
+        let changes: &[fn(&mut SessionSummary)] = &[
+            |s| s.title = "New title".into(),
+            |s| s.working = true,
+            |s| s.subworkers.push(Default::default()),
+            |s| s.archived = true,
+            |s| s.waiting_for_permission = true,
+            |s| s.blocked_reason = Some("Needs input".into()),
+            |s| s.needs_attention = true,
+            |s| s.escalation = Some(multibot_proto::EscalationSignal::Notify),
+            |s| s.last_assistant_id = Some("reply".into()),
+            |s| s.last_assistant_ms = Some(123),
+            |s| s.repo_favicon_hash = Some("favicon".into()),
+            |s| s.workspace = Some("Workspace".into()),
+            |s| s.shell_attached = Some(true),
+        ];
+        for change in changes {
+            let mut after = before.clone();
+            change(&mut after);
+            assert!(!session_sidebar_eq(&before, &after), "missed {after:?}");
         }
     }
 }
