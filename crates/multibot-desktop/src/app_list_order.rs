@@ -161,9 +161,7 @@ impl MultibotView {
     pub(crate) fn sidebar_layout(&self, now: i64) -> SidebarLayout {
         let mut layout = self.live_sidebar_layout(now);
         let mut snapshot = self.list_order.sidebar_order.borrow_mut();
-        if self.list_order.pending_list_resort
-            && let Some(order) = snapshot.as_ref()
-        {
+        if let Some(order) = snapshot.as_ref() {
             let positions: HashMap<&str, usize> = order
                 .iter()
                 .enumerate()
