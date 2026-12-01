@@ -343,11 +343,6 @@ impl ProcessManager {
             }
         }
 
-        if !working && agent == AgentKind::Claude && self.remote_control.enabled() {
-            let binary = self.resolve_agent_binary("claude");
-            self.attach_claude_remote_control(&session_id, &binary, Some(&cwd), None);
-        }
-
         let mut summary = SessionSummary {
             id: session_id.clone(),
             agent,
@@ -463,7 +458,7 @@ impl ProcessManager {
         };
 
         crate::providers::repo_favicon::populate(&self.home, std::slice::from_mut(&mut session));
-        let _ = reply.send(ServerEvent::SessionUpdated { session });
+        self.send_session_updated(reply, session);
     }
 
     pub async fn archive_session(

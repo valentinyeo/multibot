@@ -692,7 +692,8 @@ pub enum InboxSplit {
 }
 
 pub fn session_needs_you(summary: &SessionSummary, unread: bool) -> bool {
-    summary.waiting_for_permission
+    summary.blocked_reason.is_some()
+        || summary.waiting_for_permission
         || summary.escalation == Some(EscalationSignal::Notify)
         || summary.needs_attention
         || (unread
@@ -2925,7 +2926,7 @@ impl WorkspaceStore {
     }
 
     pub fn is_session_unread(&self, session_key: &str, summary: &SessionSummary) -> bool {
-        if summary.waiting_for_permission {
+        if summary.blocked_reason.is_some() || summary.waiting_for_permission {
             return true;
         }
         if summary.escalation == Some(EscalationSignal::Silent) {
@@ -3158,14 +3159,14 @@ impl WorkspaceStore {
                     !summary.needs_attention,
                     summary.waiting_for_permission,
                 );
-                if summary.waiting_for_permission {
+                if summary.blocked_reason.is_some() || summary.waiting_for_permission {
                     self.move_to_inbox(session_key);
                     return true;
                 }
             }
             return false;
         };
-        let needs_approval = summary.waiting_for_permission;
+        let needs_approval = summary.blocked_reason.is_some() || summary.waiting_for_permission;
         let newer_assistant = summary.last_assistant_id.is_some()
             && summary.last_assistant_id != entry.last_assistant_id;
         let newer_reply = summary

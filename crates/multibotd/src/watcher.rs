@@ -578,7 +578,7 @@ impl WatchManager {
                             crate::subworkers::populate(&mut summaries, &metadata, ctx.active_session_pids);
                             crate::providers::repo_favicon::populate(&home_c, &mut summaries);
                             for session in summaries {
-                                let _ = out_c.send(ServerEvent::SessionUpdated { session });
+                                pm_c.send_session_updated(&out_c, session);
                             }
                         })
                         .await

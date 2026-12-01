@@ -251,3 +251,6 @@ mod permissions;
 #[cfg(unix)]
 #[path = "process/tests/interrupt.rs"]
 mod interrupt;
+
+#[path = "process/tests/watchdog.rs"]
+mod watchdog;

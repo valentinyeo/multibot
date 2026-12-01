@@ -91,7 +91,11 @@ impl ProcessManager {
                         mgr.read_claude_output(&sid, pid, stdout),
                         stream::read_codex_stderr(stderr)
                     );
-                    mgr.report_child_failure(&sid, pid, status, stdout.or(stderr));
+                    let detail = match (stdout, stderr) {
+                        (Some(stdout), Some(stderr)) => Some(format!("{stdout}\n{stderr}")),
+                        (stdout, stderr) => stdout.or(stderr),
+                    };
+                    mgr.report_child_failure(&sid, pid, status, detail);
                     mgr.on_process_exit(&sid, pid);
                 });
                 Ok(format!("dispatched claude (pid {pid})"))
@@ -215,6 +219,17 @@ impl ProcessManager {
                                 &json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "id":format!("codex-err-{pid}"), "content":[{"type":"output_text", "text":format!("Codex error: {detail}")}]}}),
                             );
                         }
+                        mgr.record_turn_outcome(
+                            &sid,
+                            pid,
+                            summary.last_error.is_none()
+                                && status.as_ref().is_ok_and(|s| s.success()),
+                            &format!(
+                                "{}\n{}",
+                                summary.last_error.as_deref().unwrap_or(""),
+                                stderr_error.as_deref().unwrap_or("")
+                            ),
+                        );
                         mgr.report_child_failure(
                             &sid,
                             pid,
@@ -513,7 +528,24 @@ impl ProcessManager {
                         let outputs = acc.feed_value(&val, Some(now_ms()), None);
                         for out in outputs {
                             mgr_stdout.room_agy_output(&sid_stdout, pid, &out);
-                            if let AgyStreamOutput::TurnEnded { status, .. } = &out {
+                            if let AgyStreamOutput::TurnEnded {
+                                status,
+                                fallback_message,
+                            } = &out
+                            {
+                                mgr_stdout.record_turn_outcome(
+                                    &sid_stdout,
+                                    pid,
+                                    status == "completed",
+                                    &format!(
+                                        "{}\n{}",
+                                        last_error.take().unwrap_or_default(),
+                                        fallback_message
+                                            .as_ref()
+                                            .map(|m| m.text.as_str())
+                                            .unwrap_or("")
+                                    ),
+                                );
                                 mgr_stdout.finish_room_turn(
                                     &sid_stdout,
                                     pid,
@@ -577,7 +609,10 @@ impl ProcessManager {
                         &sid_reaper,
                         pid,
                         status,
-                        stdout.ok().flatten().or(stderr),
+                        match (stdout.ok().flatten(), stderr) {
+                            (Some(stdout), Some(stderr)) => Some(format!("{stdout}\n{stderr}")),
+                            (stdout, stderr) => stdout.or(stderr),
+                        },
                     );
                     mgr_reaper.on_process_exit(&sid_reaper, pid);
                 });

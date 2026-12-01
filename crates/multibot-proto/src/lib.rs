@@ -491,6 +491,8 @@ pub struct SessionSummary {
     pub escalation: Option<EscalationSignal>,
     #[serde(default)]
     pub waiting_for_permission: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
     #[serde(default)]
     pub archived: bool,
     /// False for legacy server archives that hid a still-running agent (now Done).
@@ -534,6 +536,7 @@ impl Default for SessionSummary {
             last_turn_origin: TurnOrigin::Human,
             escalation: None,
             waiting_for_permission: false,
+            blocked_reason: None,
             archived: false,
             archive_kill_process: false,
             model: None,
@@ -1058,6 +1061,34 @@ pub fn decode_line<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T, serde_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_reason_roundtrip_and_legacy_default_omission() {
+        let summary = SessionSummary::default();
+        let legacy = serde_json::to_value(&summary).unwrap();
+        assert!(legacy.get("blocked_reason").is_none());
+        assert_eq!(
+            serde_json::from_value::<SessionSummary>(legacy)
+                .unwrap()
+                .blocked_reason,
+            None
+        );
+        let blocked = SessionSummary {
+            blocked_reason: Some(
+                "Paused after 2 auth/quota failures: login expired or invalid".into(),
+            ),
+            ..summary
+        };
+        let wire = serde_json::to_value(&blocked).unwrap();
+        assert_eq!(
+            wire["blocked_reason"],
+            blocked.blocked_reason.as_deref().unwrap()
+        );
+        assert_eq!(
+            serde_json::from_value::<SessionSummary>(wire).unwrap(),
+            blocked
+        );
+    }
 
     #[test]
     fn deep_work_signals_roundtrip_and_legacy_defaults() {
@@ -1697,6 +1728,7 @@ mod tests {
             last_turn_origin: TurnOrigin::CrossSession,
             escalation: Some(EscalationSignal::Notify),
             waiting_for_permission: false,
+            blocked_reason: None,
             archived: false,
             archive_kill_process: false,
             model: Some("claude-opus".into()),
