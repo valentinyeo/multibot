@@ -18,6 +18,7 @@ const MAX_REQUEST_BYTES: u64 = MAX_WIRE_BYTES;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Request {
+    Owned,
     List,
     UserSend {
         session_id: String,
@@ -59,6 +60,9 @@ pub(crate) enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub(crate) enum Reply {
+    Owned {
+        owned: HashSet<String>,
+    },
     List {
         sessions: Vec<SessionSummary>,
         owned: HashSet<String>,
@@ -112,6 +116,17 @@ fn paths(home: &Path) -> Vec<PathBuf> {
 }
 
 async fn connect(path: &Path) -> std::io::Result<UnixStream> {
+    if let Some(pid) = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse::<libc::pid_t>().ok())
+        .filter(|pid| *pid > 0)
+        && unsafe { libc::kill(pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        let _ = std::fs::remove_file(path);
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    }
     let result = UnixStream::connect(path).await;
     if let Err(error) = &result
         && matches!(
@@ -134,7 +149,11 @@ impl std::fmt::Display for StaleSocket {
 impl std::error::Error for StaleSocket {}
 
 async fn rpc(path: &Path, request: &Request) -> Result<Reply> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let timeout = match request {
+        Request::List => Duration::from_secs(10),
+        _ => Duration::from_secs(5),
+    };
+    tokio::time::timeout(timeout, async {
         let mut stream = connect(path).await.map_err(|e| {
             if matches!(
                 e.kind(),
@@ -206,6 +225,9 @@ impl Sessions {
                         ensure!(line.len() as u64 <= MAX_REQUEST_BYTES, "Request too large");
                         let result: Result<Reply> = async {
                             match serde_json::from_slice::<Request>(&line)? {
+                                Request::Owned => Ok(Reply::Owned {
+                                    owned: router.manager.connected_session_ids(),
+                                }),
                                 Request::List => Ok(Reply::List {
                                     sessions: router.list().await?,
                                     owned: router.manager.connected_session_ids(),
@@ -353,11 +375,18 @@ impl Sessions {
         let own = root(&self.home).join(format!("{}.sock", std::process::id()));
         let mut failure = None;
         for path in paths(&self.home).into_iter().filter(|p| p != &own) {
-            match rpc(&path, &Request::List).await {
-                Ok(Reply::List { owned, .. }) if owned.contains(session_id) => {
-                    return Ok(Some(path));
+            let reply = match rpc(&path, &Request::Owned).await {
+                // Older daemons reject the new operation; only they need discovery.
+                Ok(Reply::Error { .. }) => rpc(&path, &Request::List).await,
+                Err(e) if e.is::<serde_json::Error>() => rpc(&path, &Request::List).await,
+                reply => reply,
+            };
+            match reply {
+                Ok(Reply::Owned { owned } | Reply::List { owned, .. }) => {
+                    if owned.contains(session_id) {
+                        return Ok(Some(path));
+                    }
                 }
-                Ok(Reply::List { .. }) => {}
                 Err(e) if e.is::<StaleSocket>() => {}
                 Err(e) => {
                     failure = Some(e.context(format!(
@@ -545,6 +574,135 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn owned_reply_matches_connected_sessions_without_discovery() {
+        let home =
+            std::env::temp_dir().join(format!("multibot-socket-owned-{}", std::process::id()));
+        let queues = home.join(".multibot/queues");
+        std::fs::create_dir_all(&queues).unwrap();
+        for session_id in ["first", "second"] {
+            std::fs::write(
+                queues.join(format!("{session_id}.json")),
+                serde_json::to_vec(&serde_json::json!({
+                    "session_id": session_id,
+                    "prompts": [{
+                        "message_id": "queued",
+                        "agent": "claude",
+                        "cwd": null,
+                        "text": "waiting",
+                        "options": null
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let (out, _) = tokio::sync::mpsc::unbounded_channel();
+        let (disk, jobs) = std::sync::mpsc::channel();
+        let manager = ProcessManager::new(home.clone(), out);
+        let expected = HashSet::from(["first".to_owned(), "second".to_owned()]);
+        assert_eq!(manager.connected_session_ids(), expected);
+        let router = Sessions::new(home.clone(), manager, disk);
+        let guard = router.listen().await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(1), rpc(&guard.0, &Request::Owned))
+            .await
+            .expect("ownership must not wait for the disk worker")
+            .unwrap();
+        let Reply::Owned { owned } = reply else {
+            panic!("expected an ownership reply");
+        };
+        assert_eq!(owned, expected);
+        assert!(matches!(
+            jobs.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        drop(guard);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_socket_probes_owned_first_and_falls_back_for_legacy_peers() {
+        for mode in ["modern", "not-owner", "legacy-error", "legacy-invalid"] {
+            let home =
+                std::env::temp_dir().join(format!("multibot-owner-{mode}-{}", std::process::id()));
+            std::fs::create_dir_all(root(&home)).unwrap();
+            let path = root(&home).join("peer.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let peer = tokio::spawn(async move {
+                let legacy = mode.starts_with("legacy");
+                for op in if legacy {
+                    vec!["owned", "list"]
+                } else {
+                    vec!["owned"]
+                } {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&mut stream)
+                        .read_line(&mut line)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["op"], op);
+                    let reply = match (mode, op) {
+                        ("legacy-error", "owned") => {
+                            serde_json::json!({"result": "error", "message": "unknown variant `owned`"})
+                        }
+                        ("legacy-invalid", "owned") => {
+                            serde_json::json!({"result": "unsupported"})
+                        }
+                        (_, "list") => {
+                            serde_json::json!({"result": "list", "sessions": [], "owned": ["target"]})
+                        }
+                        ("not-owner", _) => {
+                            serde_json::json!({"result": "owned", "owned": ["other"]})
+                        }
+                        _ => serde_json::json!({"result": "owned", "owned": ["target"]}),
+                    };
+                    stream
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            });
+            let (out, _) = tokio::sync::mpsc::unbounded_channel();
+            let (disk, _) = std::sync::mpsc::channel();
+            let router = Sessions::new(home.clone(), ProcessManager::new(home.clone(), out), disk);
+            let owner = tokio::time::timeout(Duration::from_secs(2), router.owner_socket("target"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner, (mode != "not-owner").then_some(path));
+            peer.await.unwrap();
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_socket_skips_dead_pid_without_waiting_for_socket() {
+        let home = std::env::temp_dir().join(format!("multibot-owner-dead-{}", std::process::id()));
+        std::fs::create_dir_all(root(&home)).unwrap();
+        let pid = i32::MAX;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        let path = root(&home).join(format!("{pid}.sock"));
+        // Even a connectable leftover must not wait for a reply from a dead owner.
+        let listener = UnixListener::bind(&path).unwrap();
+        let (out, _) = tokio::sync::mpsc::unbounded_channel();
+        let (disk, _) = std::sync::mpsc::channel();
+        let router = Sessions::new(home.clone(), ProcessManager::new(home.clone(), out), disk);
+        let owner = tokio::time::timeout(Duration::from_secs(1), router.owner_socket("unknown"))
+            .await
+            .expect("dead PID sockets must be skipped before connecting")
+            .unwrap();
+        assert!(owner.is_none());
+        assert!(!path.exists());
+        drop(listener);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
     async fn ownership_probe_fails_closed_on_live_eof_but_skips_stale_sockets() {
         let home = std::env::temp_dir().join(format!(
             "multibot-socket-fail-closed-{}",
@@ -554,8 +712,13 @@ mod tests {
         let path = root(&home).join("peer.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let peer = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (stream, _) = listener.accept().await.unwrap();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
                 drop(stream);
             }
         });
