@@ -426,17 +426,28 @@ impl MultibotView {
     }
 
     pub(crate) fn sync_mention_picker(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.mention_picker_state.is_open();
         if self.main_surface != crate::state::MainSurface::Chat
             || self.chat_state.find_open
             || self.active_modal != crate::state::ActiveModal::None
             || self.slash_picker_state.browse_mode
         {
             self.mention_picker_state.close();
+            if was_open {
+                cx.notify();
+            }
             return;
         }
         let input = self.inputs.prompt_input.read(cx);
         let text = input.value().to_string();
         let caret = input.cursor();
+        if !text[..caret].contains('@') {
+            self.mention_picker_state.sync(&text, caret, Vec::new());
+            if was_open {
+                cx.notify();
+            }
+            return;
+        }
         // Completed atomic mentions must not reopen autocomplete on a caret move.
         if input
             .tokens()
@@ -444,6 +455,9 @@ impl MultibotView {
             .any(|s| s.range().start < caret && caret <= s.range().end)
         {
             self.mention_picker_state.close();
+            if was_open {
+                cx.notify();
+            }
             return;
         }
         let tokens: Vec<Range<usize>> = input
@@ -467,7 +481,9 @@ impl MultibotView {
         if self.mention_picker_state.is_open() {
             self.slash_picker_state.close();
         }
-        cx.notify();
+        if was_open || self.mention_picker_state.is_open() {
+            cx.notify();
+        }
     }
 
     pub(crate) fn accept_mention(

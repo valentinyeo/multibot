@@ -338,7 +338,7 @@ impl MultibotView {
                                 .map(|(host, summary)| (host.as_str(), summary)),
                         );
                         if store.persist_to_disk {
-                            let _ = store.workspace_store.save();
+                            let _ = crate::workspace_persistence::save(&store.workspace_store);
                         }
                         store.bump_revision();
                     }
@@ -382,7 +382,7 @@ impl MultibotView {
                             .workspace_store
                             .reconcile_session(host_label, &session);
                         if store.persist_to_disk {
-                            let _ = store.workspace_store.save();
+                            let _ = crate::workspace_persistence::save(&store.workspace_store);
                         }
                         store.bump_revision();
                     }
@@ -413,7 +413,7 @@ impl MultibotView {
                             .workspace_store
                             .reconcile_session(host_label, &session);
                         if moved > 0 && store.persist_to_disk {
-                            let _ = store.workspace_store.save();
+                            let _ = crate::workspace_persistence::save(&store.workspace_store);
                         }
                         store.daemon_notice = Some(format!(
                             "Started {} session: {}",
