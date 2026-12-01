@@ -107,6 +107,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig1-dev libwayland-dev pkg-config libssl-dev tmux
 
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: taiki-e/install-action@nextest
@@ -117,6 +121,10 @@ jobs:
         env:
           MULTIBOT_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
         run: ./scripts/verify.sh
+
+      - name: Verify standalone account sync Worker contract
+        if: ${{ !cancelled() }}
+        run: node --test docs/sync-worker.test.mjs
 
       - name: Stage and verify multibotd binary
         env:

@@ -12,6 +12,39 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 pub const DEFAULT_ACCOUNT_ORIGIN: &str = "https://account.multiprompt.dev";
+/// Wire snapshot limit, shared with the Worker and Android contract in docs/sync-api.md.
+pub const MAX_SYNC_BYTES: u64 = 4 * 1024 * 1024;
+
+pub fn validate_sidebar(state: &crate::sync_store::SyncedSidebarState) -> Result<()> {
+    crate::sync_store::apply_sidebar_state(
+        state,
+        &mut crate::workspaces::WorkspaceStore::default(),
+        &mut Vec::new(),
+    )
+}
+
+fn decode_sidebar(bytes: &[u8]) -> Result<crate::sync_store::SyncedSidebarState> {
+    let state = serde_json::from_slice(bytes)
+        .map_err(|_| anyhow!("Account returned invalid sidebar JSON."))?;
+    validate_sidebar(&state)?;
+    Ok(state)
+}
+
+/// Local clock/tombstone journal. Never substitute an empty baseline for a corrupt one.
+pub fn load_sidebar_baseline(path: &Path) -> Result<crate::sync_store::SyncedSidebarState> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_SYNC_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_SYNC_BYTES,
+        "Sidebar baseline exceeds 4 MiB."
+    );
+    decode_sidebar(&bytes)
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AccountSession {
@@ -105,6 +138,7 @@ impl AccountSession {
 
 pub struct AccountClient {
     origin: String,
+    sync_origin: String,
     path: PathBuf,
     pub session: Option<AccountSession>,
     agent: ureq::Agent,
@@ -140,8 +174,23 @@ impl AccountClient {
         {
             bail!("Account service requires HTTPS.");
         }
+        let sync_origin =
+            std::env::var("MULTIBOT_SYNC_ORIGIN").unwrap_or_else(|_| origin.to_owned());
+        let sync_url =
+            Url::parse(&sync_origin).map_err(|_| anyhow!("Invalid sync service address."))?;
+        if (sync_url.scheme() != "https"
+            && !(sync_url.scheme() == "http" && sync_url.host_str() == Some("127.0.0.1")))
+            || !sync_url.username().is_empty()
+            || sync_url.password().is_some()
+            || sync_url.query().is_some()
+            || sync_url.fragment().is_some()
+            || sync_url.path() != "/"
+        {
+            bail!("Sync service requires an HTTPS origin (or loopback HTTP).");
+        }
         Ok(Self {
             origin: origin.trim_end_matches('/').to_owned(),
+            sync_origin: sync_origin.trim_end_matches('/').to_owned(),
             session: None,
             path,
             agent: ureq::Agent::new_with_config(
@@ -309,6 +358,180 @@ impl AccountClient {
         validate_key(key)?;
         let (status, _) = self.secret_request("PUT", Some(serde_json::json!({ "key": key })))?;
         require_ok(status)
+    }
+
+    /// Authenticated bounded transport. A rejected access token is refreshed once;
+    /// redirects and response bodies from failed requests are never exposed.
+    fn sync_request(
+        &mut self,
+        path: &str,
+        body: Option<&[u8]>,
+        icon: bool,
+    ) -> Result<(u16, Vec<u8>)> {
+        self.refresh_if_needed()?;
+        for attempt in 0..2 {
+            let token = &self.session.as_ref().unwrap().access_token;
+            let url = format!("{}{path}", self.sync_origin);
+            let auth = format!("Bearer {token}");
+            let mime = if icon {
+                "image/png"
+            } else {
+                "application/json"
+            };
+            let response = if let Some(body) = body {
+                self.agent
+                    .put(&url)
+                    .header("Authorization", &auth)
+                    .header("Content-Type", mime)
+                    .header("Accept", mime)
+                    .send(body)
+            } else {
+                self.agent
+                    .get(&url)
+                    .header("Authorization", &auth)
+                    .header("Accept", mime)
+                    .call()
+            };
+            let mut response = response
+                .map_err(|_| anyhow!("Cannot reach account sync. Local data is unchanged."))?;
+            let status = response.status().as_u16();
+            if status == 401 && attempt == 0 {
+                self.refresh()?;
+                continue;
+            }
+            let bytes = if status == 200 {
+                response
+                    .body_mut()
+                    .with_config()
+                    .limit(if icon { 64 * 1024 } else { MAX_SYNC_BYTES })
+                    .read_to_vec()
+                    .map_err(|_| anyhow!("Invalid or oversized sync response."))?
+            } else {
+                Vec::new()
+            };
+            return Ok((status, bytes));
+        }
+        unreachable!("at most one account refresh")
+    }
+
+    /// Fetch schema v1. A 404 is an unavailable endpoint, NOT an empty catalog.
+    pub fn fetch_sidebar(&mut self) -> Result<crate::sync_store::SyncedSidebarState> {
+        let (status, bytes) = self.sync_request("/v1/multibot/sync", None, false)?;
+        require_ok(status)?;
+        decode_sidebar(&bytes)
+    }
+
+    /// PUT is a server-side per-entity merge, never replacement. Returns the merged state.
+    pub fn push_sidebar(
+        &mut self,
+        state: &crate::sync_store::SyncedSidebarState,
+    ) -> Result<crate::sync_store::SyncedSidebarState> {
+        validate_sidebar(state)?;
+        let bytes = serde_json::to_vec(state)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_SYNC_BYTES,
+            "Sidebar sync exceeds 4 MiB."
+        );
+        let (status, bytes) = self.sync_request("/v1/multibot/sync", Some(&bytes), false)?;
+        require_ok(status)?;
+        decode_sidebar(&bytes)
+    }
+
+    /// None means this blob is missing. Outages are errors and can be retried unchanged.
+    pub fn fetch_favicon(&mut self, hash: &str) -> Result<Option<Vec<u8>>> {
+        anyhow::ensure!(
+            crate::favicons::repo_favicon_filename(hash).is_some(),
+            "Invalid favicon hash."
+        );
+        let (status, bytes) =
+            self.sync_request(&format!("/v1/multibot/favicons/{hash}"), None, true)?;
+        if status == 404 {
+            return Ok(None);
+        }
+        require_ok(status)?;
+        crate::favicons::validate_synced_favicon(hash, &bytes)?;
+        Ok(Some(bytes))
+    }
+
+    pub fn push_favicon(&mut self, hash: &str, bytes: &[u8]) -> Result<()> {
+        crate::favicons::validate_synced_favicon(hash, bytes)?;
+        let (status, _) =
+            self.sync_request(&format!("/v1/multibot/favicons/{hash}"), Some(bytes), true)?;
+        match status {
+            200 | 201 | 204 => Ok(()),
+            _ => require_ok(status),
+        }
+    }
+
+    /// Pull, merge and publish a snapshot. Caller owns local persistence and applying the
+    /// result; on ANY error it keeps its current sidebar. Safe to retry after a lost reply.
+    pub fn sync_sidebar(
+        &mut self,
+        local: &crate::sync_store::SyncedSidebarState,
+        icons: &Path,
+    ) -> Result<crate::sync_store::SyncedSidebarState> {
+        use crate::sync_store::merge_sidebar_state;
+        validate_sidebar(local)?;
+        let remote = self.fetch_sidebar()?;
+        let merged = merge_sidebar_state(local, &remote);
+        self.sync_favicon_blobs(&merged, &remote, icons)?;
+        let hashes = merged.favicon_hashes.clone();
+        let result = if merged != remote {
+            self.push_sidebar(&merged)?
+        } else {
+            merged
+        };
+        // A simultaneous PUT may have contributed additional icon references.
+        if result.favicon_hashes != hashes {
+            self.sync_favicon_blobs(&result, &result, icons)?;
+        }
+        Ok(merge_sidebar_state(local, &result))
+    }
+
+    fn sync_favicon_blobs(
+        &mut self,
+        state: &crate::sync_store::SyncedSidebarState,
+        remote: &crate::sync_store::SyncedSidebarState,
+        icons: &Path,
+    ) -> Result<()> {
+        use crate::favicons::{import_synced_favicon_to_dir, validate_synced_favicon};
+        let remote_hashes: std::collections::BTreeSet<_> =
+            remote.favicon_hashes.values().cloned().collect();
+        let mut blobs = std::collections::BTreeMap::new();
+        for (name, hash) in &state.favicon_hashes {
+            if !blobs.contains_key(hash) {
+                let path = icons.join(name);
+                let local = (|| -> Result<Vec<u8>> {
+                    anyhow::ensure!(
+                        fs::symlink_metadata(&path)?.file_type().is_file(),
+                        "Invalid local favicon."
+                    );
+                    let mut bytes = Vec::new();
+                    fs::File::open(&path)?
+                        .take(64 * 1024 + 1)
+                        .read_to_end(&mut bytes)?;
+                    validate_synced_favicon(hash, &bytes)?;
+                    Ok(bytes)
+                })()
+                .ok();
+                let bytes = if remote_hashes.contains(hash) && local.is_some() {
+                    local.unwrap()
+                } else {
+                    match self.fetch_favicon(hash)? {
+                        Some(bytes) => bytes,
+                        None => {
+                            let bytes = local
+                                .ok_or_else(|| anyhow!("Synced favicon is not available yet."))?;
+                            self.push_favicon(hash, &bytes)?;
+                            bytes
+                        }
+                    }
+                };
+                blobs.insert(hash.clone(), bytes);
+            }
+            import_synced_favicon_to_dir(name, hash, &blobs[hash], icons)?;
+        }
+        Ok(())
     }
 
     pub fn sign_out(&mut self) -> Result<()> {
@@ -860,6 +1083,39 @@ mod tests {
         callback_worker.unwrap().join().unwrap();
         assert!(error.contains("declined"));
         assert!(!temp.path().exists());
+    }
+
+    #[test]
+    fn sidebar_refreshes_rejected_token_once_and_uses_configured_origin() {
+        let temp = Temp::new();
+        session(now_ms() + 600_000).save_to(&temp.path()).unwrap();
+        let snapshot =
+            serde_json::to_string(&crate::sync_store::SyncedSidebarState::default()).unwrap();
+        let (origin, worker) = server(
+            vec![
+                (401, String::new()),
+                (
+                    200,
+                    r#"{"access_token":"renewed","expires_in":600}"#.to_owned(),
+                ),
+                (200, snapshot),
+            ],
+            |index, headers, _| {
+                if index == 1 {
+                    assert!(headers.starts_with("post /oauth/token "));
+                } else {
+                    assert!(headers.starts_with("get /v1/multibot/sync "));
+                    assert!(headers.contains(if index == 0 {
+                        "authorization: bearer test-access"
+                    } else {
+                        "authorization: bearer renewed"
+                    }));
+                }
+            },
+        );
+        let mut client = AccountClient::new(&origin, temp.path()).unwrap();
+        assert_eq!(client.fetch_sidebar().unwrap(), Default::default());
+        worker.join().unwrap();
     }
 
     #[test]

@@ -306,6 +306,13 @@ impl MultibotView {
                             .text_xs()
                             .text_color(theme::text_secondary())
                             .child(account.status.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("account-sidebar-status")
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(account.sidebar_status.clone()),
                     );
                 if let Some(email) = &account.email {
                     card = card
@@ -318,7 +325,7 @@ impl MultibotView {
                         )
                         .child(
                             Button::new("account-sync")
-                                .label("Sync Deepgram Key Now")
+                                .label("Sync Now")
                                 .disabled(account.busy)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.start_account_job(crate::account::AccountJob::Sync, cx);
