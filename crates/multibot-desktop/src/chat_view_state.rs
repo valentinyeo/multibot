@@ -390,6 +390,8 @@ pub(crate) struct ChatViewState {
     pub expanded_tools: HashSet<String>,
     pub show_all_tools: HashSet<String>,
     pub tool_cluster_overrides: HashMap<(String, String), bool>,
+    /// Automated incoming messages the user opened, keyed by chat and message.
+    pub expanded_incoming_messages: HashSet<String>,
     pub expanded_diffs: HashSet<String>,
     /// Mermaid blocks switched to their source, keyed by chat, view and source hash.
     pub mermaid_source_blocks: HashSet<String>,
@@ -472,6 +474,7 @@ impl Default for ChatViewState {
             expanded_tools: HashSet::new(),
             show_all_tools: HashSet::new(),
             tool_cluster_overrides: HashMap::new(),
+            expanded_incoming_messages: HashSet::new(),
             expanded_diffs: HashSet::new(),
             mermaid_source_blocks: HashSet::new(),
             todo_drawer_open: HashMap::new(),
