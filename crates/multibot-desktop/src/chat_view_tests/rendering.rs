@@ -984,7 +984,7 @@ fn live_subworkers_expand_without_tools_and_stop_idle_animation(cx: &mut TestApp
         window.render_frame(cx);
         assert!(window.find("chat-live-activity").visible());
         assert!(window.try_find("chat-busy-dots").is_none());
-        assert!(window.try_find("stop-agent").is_none());
+        assert!(window.find("stop-agent").visible());
         assert!(window.find("chat-live-activity-chevron").visible());
         assert!(window.try_find("chat-live-subworkers").is_none());
         assert!(
