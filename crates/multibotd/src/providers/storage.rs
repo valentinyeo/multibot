@@ -15,6 +15,8 @@ pub struct SessionMetaEntry {
     pub native_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
     #[serde(default)]
     pub updated_at_ms: i64,
 }

@@ -134,3 +134,5 @@ mod messages;
 mod scrubbing;
 #[path = "tests/summary.rs"]
 mod summary;
+#[path = "tests/superseded.rs"]
+mod superseded;

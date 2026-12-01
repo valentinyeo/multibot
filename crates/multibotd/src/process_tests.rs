@@ -226,6 +226,8 @@ fn live_work_excludes_idle_hosts_but_includes_turns_dispatches_and_queues() {
 mod acp;
 #[path = "process/tests/antigravity.rs"]
 mod antigravity;
+#[path = "process/tests/archive.rs"]
+mod archive;
 #[path = "process/tests/harness.rs"]
 mod harness;
 #[path = "process/tests/lifecycle.rs"]

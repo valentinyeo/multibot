@@ -81,6 +81,8 @@ impl ProcessManager {
             agent: target.agent,
             source_path: source_path.to_string_lossy().into_owned(),
             working: false,
+            archived: false,
+            archive_kill_process: false,
             model: target.model.clone(),
             effort: None,
             context_tokens: None,
@@ -95,7 +97,13 @@ impl ProcessManager {
             started: false,
         };
         crate::continuity::save(&self.home, &id, &handover)?;
-        if let Err(err) = MetadataStore::update(&self.home, |metadata| {
+        let previous_meta = match MetadataStore::update(&self.home, |metadata| {
+            let previous_meta = metadata.get(&previous.id).cloned();
+            metadata
+                .sessions
+                .entry(previous.id.clone())
+                .or_default()
+                .archived = Some(true);
             metadata.sessions.insert(
                 id.clone(),
                 SessionMetaEntry {
@@ -105,18 +113,23 @@ impl ProcessManager {
                     source_path: Some(session.source_path.clone()),
                     native_session_id: None,
                     workspace: session.workspace.clone(),
+                    archived: None,
                     updated_at_ms: now_ms(),
                 },
             );
+            previous_meta
         }) {
-            crate::continuity::remove(&self.home, &id)?;
-            return Err(err);
-        }
+            Ok(previous_meta) => previous_meta,
+            Err(err) => {
+                crate::continuity::remove(&self.home, &id)?;
+                return Err(err);
+            }
+        };
         if let Err(err) = ArchiveStore::update(&self.home, |archive| {
             archive.archived.insert(
                 previous.id.clone(),
                 ArchivedEntry {
-                    kill_process: false,
+                    kill_process: true,
                     archived_at_ms: now_ms(),
                     agent: Some(previous.agent),
                     source_path: Some(previous.source_path.clone()),
@@ -125,13 +138,26 @@ impl ProcessManager {
         }) {
             let rollback = MetadataStore::update(&self.home, |metadata| {
                 metadata.sessions.remove(&id);
+                if let Some(meta) = previous_meta {
+                    metadata.sessions.insert(previous.id.clone(), meta);
+                } else {
+                    metadata.sessions.remove(&previous.id);
+                }
             });
             crate::continuity::remove(&self.home, &id)?;
             rollback?;
             return Err(err);
         }
         self.stop_session(&previous.id).await;
+        if previous.agent == AgentKind::Claude {
+            self.stop_external_claude_processes(&previous.id).await;
+        }
+        let previous_id = previous.id.clone();
         let _ = reply.send(ServerEvent::HarnessSwitched { previous, session });
+        let _ = reply.send(ServerEvent::SessionArchived {
+            session_id: previous_id,
+            archived: true,
+        });
         Ok(())
     }
 
@@ -260,6 +286,7 @@ impl ProcessManager {
                     source_path: Some(source_path.to_string_lossy().to_string()),
                     native_session_id: None,
                     workspace: None,
+                    archived: None,
                     updated_at_ms: ts,
                 },
             );
@@ -483,13 +510,6 @@ impl ProcessManager {
                 return;
             }
         }
-        if kill_process {
-            self.stop_session(&session_id).await;
-            if agent == AgentKind::Claude {
-                self.stop_external_claude_processes(&session_id).await;
-            }
-        }
-
         // HARD RULE: NEVER delete or modify the underlying `.jsonl` transcript file!
         if let Err(err) = ArchiveStore::update(&self.home, |archive| {
             archive.archived.insert(
@@ -512,27 +532,47 @@ impl ProcessManager {
             });
             return;
         }
+        if let Err(err) = MetadataStore::update(&self.home, |metadata| {
+            metadata
+                .sessions
+                .entry(session_id.clone())
+                .or_default()
+                .archived = Some(true);
+        })
+        .and_then(|_| self.clear_session_queue(&session_id))
+        {
+            let _ = reply.send(ServerEvent::Error {
+                code: "archive_failed".into(),
+                message: format!("Failed to persist archive state or clear queue: {err}"),
+            });
+            return;
+        }
+        if kill_process {
+            self.stop_session(&session_id).await;
+            if agent == AgentKind::Claude {
+                self.stop_external_claude_processes(&session_id).await;
+            }
+        }
         let _ = reply.send(ServerEvent::SessionArchived {
             session_id,
             archived: true,
         });
     }
 
-    pub(crate) async fn stop_session(&self, session_id: &str) {
-        let (pid_opt, cancelled_ids) = {
+    fn clear_session_queue(&self, session_id: &str) -> Result<()> {
+        let cancelled_ids = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.clear_permissions(&mut guard, session_id);
-            let pid = guard
-                .active
-                .remove(session_id)
-                .and_then(|slot| slot.running().map(|p| p.pid));
             let cancelled: Vec<String> = guard
                 .queues
                 .remove(session_id)
-                .map(|q| q.into_iter().map(|p| p.message_id).collect())
-                .unwrap_or_default();
+                .into_iter()
+                .flatten()
+                .chain(guard.dispatching.remove(session_id))
+                .map(|p| p.message_id)
+                .collect();
+            queue_store::save(&self.home, session_id, &VecDeque::new())?;
             self.publish_queue_snapshot(&guard, session_id);
-            (pid, cancelled)
+            cancelled
         };
 
         for mid in cancelled_ids {
@@ -545,6 +585,21 @@ impl ProcessManager {
             });
         }
 
+        Ok(())
+    }
+
+    pub(crate) async fn stop_session(&self, session_id: &str) {
+        if let Err(err) = self.clear_session_queue(session_id) {
+            eprintln!("failed to clear prompt queue for {session_id}: {err:#}");
+        }
+        let pid_opt = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.clear_permissions(&mut guard, session_id);
+            guard
+                .active
+                .remove(session_id)
+                .and_then(|slot| slot.running().map(|p| p.pid))
+        };
         if let Some(pid) = pid_opt
             && pid > 0
         {
@@ -582,8 +637,17 @@ impl ProcessManager {
         reply: &mpsc::UnboundedSender<ServerEvent>,
         session_id: String,
     ) {
-        if let Err(err) = ArchiveStore::update(&self.home, |archive| {
-            archive.archived.remove(&session_id);
+        if let Err(err) = MetadataStore::update(&self.home, |metadata| {
+            metadata
+                .sessions
+                .entry(session_id.clone())
+                .or_default()
+                .archived = Some(false);
+        })
+        .and_then(|_| {
+            ArchiveStore::update(&self.home, |archive| {
+                archive.archived.remove(&session_id);
+            })
         }) {
             let _ = reply.send(ServerEvent::Error {
                 code: "unarchive_failed".to_string(),
