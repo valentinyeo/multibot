@@ -181,6 +181,7 @@ impl ProcessManager {
             if let Some(error) = stream::output_error(&value) {
                 last_error = Some(error);
             }
+            self.room_output(session_id, pid, &value);
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !state
                 .active

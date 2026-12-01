@@ -1,4 +1,7 @@
 use super::*;
+use crate::providers::{
+    activity::is_oneshot_or_worker_claude_process, claude::is_subagent_transcript_path,
+};
 use serde_json::Value;
 
 /// Upper bound on the live Claude records this daemon remembers across batches.
@@ -63,10 +66,13 @@ pub(super) fn changed_live_claude_transcripts(
                 known.insert(path.clone(), transcript.clone());
                 out.push(transcript);
             }
-            None => match known.get(path) {
-                Some(transcript) if !path.exists() => out.push(transcript.clone()),
-                _ => {}
-            },
+            None => {
+                if !path.exists() {
+                    if let Some(transcript) = known.remove(path) {
+                        out.push(transcript);
+                    }
+                }
+            }
         }
     }
     if known.len() > MAX_TRACKED_LIVE_CLAUDE_SESSIONS {
@@ -80,7 +86,19 @@ fn live_claude_record(path: &Path) -> Option<Value> {
     if !meta.is_file() || meta.len() > MAX_CLAUDE_SESSION_RECORD_BYTES {
         return None;
     }
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    let record: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    if record
+        .get("pid")
+        .and_then(Value::as_i64)
+        .is_some_and(is_oneshot_or_worker_claude_process)
+        || record
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind != "interactive")
+    {
+        return None;
+    }
+    Some(record)
 }
 
 /// The transcript a live Claude record is writing, derived from the record's `cwd` exactly as
@@ -101,7 +119,7 @@ fn claude_transcript(home: &Path, record: &Value) -> Option<PathBuf> {
     crate::providers::claude::claude_discovery_roots(home)
         .into_iter()
         .map(|root| root.join(&project_dir).join(&file_name))
-        .find(|path| path.is_file())
+        .find(|path| path.is_file() && !is_subagent_transcript_path(path))
 }
 
 pub(super) fn session_watch_targets(
@@ -282,6 +300,9 @@ pub(super) fn emit_session_updated(
     process_mgr: &Arc<ProcessManager>,
     out_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
+    if agent == AgentKind::Claude && is_subagent_transcript_path(path) {
+        return;
+    }
     let metadata = MetadataStore::load(home);
     let archive = ArchiveStore::load(home);
     let live = LiveActivity::cached(home);
@@ -337,7 +358,9 @@ pub(super) fn sync_dir_watches(
                 if scan_new_roots {
                     for entry in WalkDir::new(&canon).max_depth(5).into_iter().flatten() {
                         let ep = entry.path();
-                        if ep.is_file() && ep.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                        if ep.is_file()
+                            && ep.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                            && (*agent != AgentKind::Claude || !is_subagent_transcript_path(ep))
                         {
                             discovered_jsonl.push(ep.to_path_buf());
                         }

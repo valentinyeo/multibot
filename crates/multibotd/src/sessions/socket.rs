@@ -223,6 +223,7 @@ impl Sessions {
                                             cwd.as_deref(),
                                             &text,
                                             options,
+                                            None,
                                         )
                                         .await?;
                                     Ok(Reply::PromptAccepted { detail, queue_id })

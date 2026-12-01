@@ -93,7 +93,10 @@ done
 }
 
 #[cfg(unix)]
-fn acp_manager(home: &Path, bin: &Path) -> (Arc<ProcessManager>, mpsc::UnboundedReceiver<ServerEvent>) {
+fn acp_manager(
+    home: &Path,
+    bin: &Path,
+) -> (Arc<ProcessManager>, mpsc::UnboundedReceiver<ServerEvent>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.to_path_buf(), tx);
     mgr.set_test_bin_override(Some(bin.to_path_buf()));
@@ -105,7 +108,10 @@ fn acp_manager(home: &Path, bin: &Path) -> (Arc<ProcessManager>, mpsc::Unbounded
 async fn wait_for_history(path: &Path, needle: &str) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if fs::read_to_string(path).unwrap_or_default().contains(needle) {
+            if fs::read_to_string(path)
+                .unwrap_or_default()
+                .contains(needle)
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -161,7 +167,14 @@ async fn acp_handshake_creates_a_session_and_streams_the_reply() {
     let hosted = hosted_history_path(&home, sid);
 
     let (detail, queued) = mgr
-        .send_prompt(sid, AgentKind::Antigravity, home.to_str(), "first message", None)
+        .send_prompt(
+            sid,
+            AgentKind::Antigravity,
+            home.to_str(),
+            "first message",
+            None,
+            None,
+        )
         .await
         .unwrap();
     assert!(queued.is_none());
@@ -178,7 +191,10 @@ async fn acp_handshake_creates_a_session_and_streams_the_reply() {
         .filter_map(|rest| rest.split('"').next())
         .collect();
     assert_eq!(methods, ["initialize", "session/new", "session/prompt"]);
-    assert!(log.contains(&format!("\"cwd\":\"{}\"", home.display())), "{log}");
+    assert!(
+        log.contains(&format!("\"cwd\":\"{}\"", home.display())),
+        "{log}"
+    );
     let page = read_history_page(AgentKind::Antigravity, &hosted, None, None, None, None).unwrap();
     let texts: Vec<_> = page.messages.iter().map(|m| m.text.as_str()).collect();
     assert_eq!(
@@ -208,13 +224,17 @@ async fn acp_handshake_creates_a_session_and_streams_the_reply() {
         home.to_str(),
         "with a new model",
         Some(options),
+        None,
     )
     .await
     .unwrap();
     let resume = wait_for_log_line(&fake.log, "session/resume").await;
     assert!(resume.contains(ACP_CONV), "{resume}");
     let model = wait_for_log_line(&fake.log, "session/set_model").await;
-    assert!(model.contains("\"modelId\":\"gemini-4-neon-high\""), "{model}");
+    assert!(
+        model.contains("\"modelId\":\"gemini-4-neon-high\""),
+        "{model}"
+    );
     wait_for_log_line(&fake.log, "with a new model").await;
     assert_ne!(acp_pid(&mgr, sid), first_pid);
     assert_eq!(spawn_count(&fake.log), 2);
@@ -239,6 +259,7 @@ async fn acp_follow_up_is_answered_live_while_a_background_task_runs() {
         home.to_str(),
         "start a background job",
         None,
+        None,
     )
     .await
     .unwrap();
@@ -248,7 +269,10 @@ async fn acp_follow_up_is_answered_live_while_a_background_task_runs() {
     {
         let state = mgr.state.lock().unwrap();
         let process = state.active[sid].running().unwrap();
-        assert!(!process.awaiting_result, "ACP never holds stdin for background work");
+        assert!(
+            !process.awaiting_result,
+            "ACP never holds stdin for background work"
+        );
     }
 
     let (detail, queued) = mgr
@@ -257,6 +281,7 @@ async fn acp_follow_up_is_answered_live_while_a_background_task_runs() {
             AgentKind::Antigravity,
             home.to_str(),
             "second while the job runs",
+            None,
             None,
         )
         .await
@@ -274,6 +299,7 @@ async fn acp_follow_up_is_answered_live_while_a_background_task_runs() {
             AgentKind::Antigravity,
             home.to_str(),
             "third while the job runs",
+            None,
             None,
         )
         .await
@@ -297,7 +323,11 @@ async fn acp_follow_up_is_answered_live_while_a_background_task_runs() {
         "the background task finished before the follow-ups were answered"
     );
     assert!(!fake.release.exists());
-    assert_eq!(acp_pid(&mgr, sid), pid, "the follow-ups must reuse the live host");
+    assert_eq!(
+        acp_pid(&mgr, sid),
+        pid,
+        "the follow-ups must reuse the live host"
+    );
 
     fs::write(&fake.release, "").unwrap();
     wait_for_history(&hosted, "background finished").await;
@@ -324,6 +354,7 @@ async fn acp_interrupt_stops_the_host_and_relaunches_queued_prompts() {
         home.to_str(),
         "please hold",
         None,
+        None,
     )
     .await
     .unwrap();
@@ -340,6 +371,7 @@ async fn acp_interrupt_stops_the_host_and_relaunches_queued_prompts() {
         AgentKind::Antigravity,
         home.to_str(),
         "after cancel",
+        None,
         None,
     )
     .await
@@ -382,9 +414,16 @@ done
     let sid = "acp-fallback";
     let hosted = hosted_history_path(&home, sid);
 
-    mgr.send_prompt(sid, AgentKind::Antigravity, home.to_str(), "first message", None)
-        .await
-        .unwrap();
+    mgr.send_prompt(
+        sid,
+        AgentKind::Antigravity,
+        home.to_str(),
+        "first message",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let stdin = wait_for_log_line(&log, "STDIN ").await;
     assert!(stdin.contains("first message"), "{stdin}");
     wait_for_history(&hosted, "reply").await;
@@ -454,7 +493,14 @@ async fn stream_json_background_wait_explains_why_prompts_queue() {
         }),
     );
     let (detail, queued) = mgr
-        .send_prompt("agy-bg", AgentKind::Antigravity, None, "follow-up", None)
+        .send_prompt(
+            "agy-bg",
+            AgentKind::Antigravity,
+            None,
+            "follow-up",
+            None,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(detail, AGY_BACKGROUND_WAIT);
@@ -496,4 +542,68 @@ async fn stream_json_background_wait_explains_why_prompts_queue() {
         ServerEvent::PromptStatus { detail, .. } if detail == "queued behind active turn"
     ));
     fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn room_acp_turn_waits_for_completion_before_private_queue_drains() {
+    let home = temp_home("room-acp");
+    let fake = fake_acp_agy(&home);
+    let (mgr, mut rx) = acp_manager(&home, &fake.bin);
+    let store = crate::rooms::RoomStore::new(&home);
+    let session = SessionSummary {
+        id: "room-acp".into(),
+        agent: AgentKind::Antigravity,
+        title: "Agy".into(),
+        ..Default::default()
+    };
+    let room = store
+        .edit(
+            None,
+            Some("Planning"),
+            &[session.id.clone()],
+            std::slice::from_ref(&session),
+        )
+        .unwrap();
+    let (_, mut turns) = store.post(&room.id, "background", &[session]).unwrap();
+    let (turn, prompt) = turns.remove(0);
+    mgr.send_room_prompt(turn, home.to_str(), &prompt)
+        .await
+        .unwrap();
+    wait_for_history(&hosted_history_path(&home, "room-acp"), "started").await;
+    assert_eq!(store.history(&room.id, None).unwrap().len(), 1);
+    assert!(
+        mgr.send_prompt(
+            "room-acp",
+            AgentKind::Antigravity,
+            home.to_str(),
+            "private",
+            None,
+            None
+        )
+        .await
+        .unwrap()
+        .1
+        .is_some()
+    );
+    fs::write(&fake.release, "done").unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(event) = rx.recv().await {
+            if let ServerEvent::RoomMessageAppend { message, .. } = event {
+                return message;
+            }
+        }
+        panic!("missing room reply");
+    })
+    .await
+    .unwrap();
+    assert!(
+        message.text.contains("background finished"),
+        "{}",
+        message.text
+    );
+    wait_until_idle(&mgr, "room-acp").await;
+    assert_eq!(store.history(&room.id, None).unwrap().len(), 2);
+    mgr.shutdown_idle_hosts();
+    let _ = fs::remove_dir_all(home);
 }

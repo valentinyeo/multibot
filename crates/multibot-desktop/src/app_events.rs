@@ -83,6 +83,12 @@ impl MultibotView {
             }
             ServerEvent::CrashRecorded { .. }
             | ServerEvent::RepoFavicon { .. }
+            | ServerEvent::Rooms { .. }
+            | ServerEvent::RoomCreated { .. }
+            | ServerEvent::RoomUpdated { .. }
+            | ServerEvent::RoomDeleted { .. }
+            | ServerEvent::RoomHistory { .. }
+            | ServerEvent::RoomMessageAppend { .. }
             | ServerEvent::Unknown => {}
             ServerEvent::BrowserCommand {
                 request_id,

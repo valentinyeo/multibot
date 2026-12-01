@@ -9,6 +9,7 @@ mod hub;
 mod process;
 mod project_dirs;
 mod providers;
+mod rooms;
 mod search;
 mod server_workspaces;
 mod sessions;
@@ -192,6 +193,7 @@ struct Daemon {
     hostname: String,
     process_mgr: Arc<ProcessManager>,
     sessions: sessions::Sessions,
+    rooms: rooms::Rooms,
     watch_mgr: WatchManager,
     disk_tx: std::sync::mpsc::Sender<DiskJob>,
     #[cfg(unix)]
@@ -223,6 +225,12 @@ impl Daemon {
         let process_mgr = ProcessManager::new(home.clone(), events.clone());
         let sessions =
             sessions::Sessions::new(home.clone(), Arc::clone(&process_mgr), disk_tx.clone());
+        let rooms = rooms::Rooms::new(
+            home.clone(),
+            sessions.clone(),
+            process_mgr.clone(),
+            events.clone(),
+        );
         #[cfg(unix)]
         let session_socket = sessions
             .listen()
@@ -247,6 +255,7 @@ impl Daemon {
             hostname,
             process_mgr,
             sessions,
+            rooms,
             watch_mgr,
             disk_tx,
             #[cfg(unix)]
@@ -272,6 +281,12 @@ impl Daemon {
         #[cfg(unix)]
         let browser_bridge = &self.browser_bridge;
         match req {
+            request @ (ClientRequest::ListRooms
+            | ClientRequest::CreateRoom { .. }
+            | ClientRequest::UpdateRoomMembers { .. }
+            | ClientRequest::DeleteRoom { .. }
+            | ClientRequest::GetRoomHistory { .. }
+            | ClientRequest::SendRoomMessage { .. }) => self.rooms.handle(request, out_tx).await,
             ClientRequest::ReportCrash {
                 report_id,
                 payload_json,
@@ -487,7 +502,14 @@ impl Daemon {
                         Some(_) => anyhow::bail!("Unexpected owner response"),
                         None => {
                             process_mgr
-                                .send_prompt(&session_id, agent, cwd.as_deref(), &text, options)
+                                .send_prompt(
+                                    &session_id,
+                                    agent,
+                                    cwd.as_deref(),
+                                    &text,
+                                    options,
+                                    None,
+                                )
                                 .await
                         }
                     }

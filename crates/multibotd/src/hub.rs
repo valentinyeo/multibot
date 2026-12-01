@@ -267,6 +267,10 @@ fn deliver(clients: &Clients, origin: Option<ClientId>, event: ServerEvent) {
             continue;
         }
         let subscribed = match &event {
+            ServerEvent::RoomCreated { .. }
+            | ServerEvent::RoomUpdated { .. }
+            | ServerEvent::RoomDeleted { .. }
+            | ServerEvent::RoomMessageAppend { .. } => true,
             ServerEvent::Sessions { .. } if origin.is_none() => client.watching_directory,
             ServerEvent::History { session_id, .. } if origin.is_none() => {
                 client.watched_sessions.contains(session_id)
@@ -519,5 +523,65 @@ fn disconnect(clients: &Clients, id: ClientId, daemon: &mut Daemon) {
             session_id,
             binding_id,
         });
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn room_appends_reach_all_clients_without_session_subscriptions() {
+        let clients: Clients = Arc::new(Mutex::new(HashMap::new()));
+        let mut receivers = Vec::new();
+        for id in [1, 2, 3] {
+            let (tx, rx) = mpsc::channel(8);
+            let (disconnect, _) = mpsc::unbounded_channel();
+            clients.lock().unwrap().insert(
+                id,
+                ClientConn {
+                    tx,
+                    disconnect,
+                    watching_directory: false,
+                    watched_sessions: HashSet::new(),
+                    browser_bindings: HashSet::new(),
+                },
+            );
+            receivers.push(rx);
+        }
+        let event = ServerEvent::RoomMessageAppend {
+            room_id: "room".into(),
+            message: multibot_proto::RoomMessage {
+                id: "message".into(),
+                room_id: "room".into(),
+                seq: 1,
+                sender_kind: multibot_proto::RoomSenderKind::Agent,
+                sender_session_id: Some("agent".into()),
+                sender_name: "Agent".into(),
+                sender_agent: Some(multibot_proto::AgentKind::Pi),
+                text: "Ready".into(),
+                targets: Vec::new(),
+                timestamp_ms: 42,
+            },
+        };
+        deliver(&clients, None, event.clone());
+        for receiver in &mut receivers {
+            assert_eq!(
+                multibot_proto::decode_line::<ServerEvent>(&receiver.try_recv().unwrap()).unwrap(),
+                event
+            );
+            assert!(receiver.try_recv().is_err());
+        }
+        let history = ServerEvent::RoomHistory {
+            room_id: "room".into(),
+            messages: Vec::new(),
+        };
+        deliver(&clients, Some(1), history.clone());
+        assert_eq!(
+            multibot_proto::decode_line::<ServerEvent>(&receivers[0].try_recv().unwrap()).unwrap(),
+            history
+        );
+        assert!(receivers[1].try_recv().is_err());
+        assert!(receivers[2].try_recv().is_err());
     }
 }

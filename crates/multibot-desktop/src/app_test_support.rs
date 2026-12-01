@@ -56,6 +56,12 @@ impl MultibotView {
                 }
                 ServerEvent::CrashRecorded { .. }
                 | ServerEvent::RepoFavicon { .. }
+                | ServerEvent::Rooms { .. }
+                | ServerEvent::RoomCreated { .. }
+                | ServerEvent::RoomUpdated { .. }
+                | ServerEvent::RoomDeleted { .. }
+                | ServerEvent::RoomHistory { .. }
+                | ServerEvent::RoomMessageAppend { .. }
                 | ServerEvent::Unknown => {}
                 ServerEvent::PromptQueueSnapshot { session_id, items } => {
                     self.apply_queue_snapshot(&event_host, &session_id, items);

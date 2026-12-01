@@ -569,8 +569,68 @@ pub fn valid_shell_session_id(id: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMember {
+    pub session_id: String,
+    pub alias: String,
+    pub display_name: String,
+    pub agent: AgentKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSummary {
+    pub id: String,
+    pub name: String,
+    pub members: Vec<RoomMember>,
+    pub updated_at_ms: u64,
+    pub last_preview: Option<String>,
+    pub message_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomSenderKind {
+    Human,
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMessage {
+    pub id: String,
+    pub room_id: String,
+    pub seq: u64,
+    pub sender_kind: RoomSenderKind,
+    pub sender_session_id: Option<String>,
+    pub sender_name: String,
+    pub sender_agent: Option<AgentKind>,
+    pub text: String,
+    pub targets: Vec<String>,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientRequest {
+    ListRooms,
+    CreateRoom {
+        name: String,
+        member_session_ids: Vec<String>,
+    },
+    UpdateRoomMembers {
+        room_id: String,
+        name: Option<String>,
+        member_session_ids: Vec<String>,
+    },
+    DeleteRoom {
+        room_id: String,
+    },
+    GetRoomHistory {
+        room_id: String,
+        limit: Option<usize>,
+    },
+    SendRoomMessage {
+        room_id: String,
+        text: String,
+    },
     RespondPermission {
         session_id: String,
         request_id: String,
@@ -732,6 +792,26 @@ pub enum ClientRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ServerEvent {
+    Rooms {
+        rooms: Vec<RoomSummary>,
+    },
+    RoomCreated {
+        room: RoomSummary,
+    },
+    RoomUpdated {
+        room: RoomSummary,
+    },
+    RoomDeleted {
+        room_id: String,
+    },
+    RoomHistory {
+        room_id: String,
+        messages: Vec<RoomMessage>,
+    },
+    RoomMessageAppend {
+        room_id: String,
+        message: RoomMessage,
+    },
     PermissionRequest {
         prompt: PermissionPrompt,
     },
@@ -2093,5 +2173,102 @@ mod permission_tests {
                 .unwrap()
                 .waiting_for_permission
         );
+    }
+}
+
+#[cfg(test)]
+mod room_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn additive_room_requests_and_events_roundtrip() {
+        let room = RoomSummary {
+            id: "room-1".into(),
+            name: "Planning".into(),
+            members: vec![RoomMember {
+                session_id: "session".into(),
+                alias: "bot".into(),
+                display_name: "Bot".into(),
+                agent: AgentKind::Cursor,
+            }],
+            updated_at_ms: 42,
+            last_preview: None,
+            message_count: 0,
+        };
+        let message = RoomMessage {
+            id: "message".into(),
+            room_id: room.id.clone(),
+            seq: 1,
+            sender_kind: RoomSenderKind::Human,
+            sender_session_id: None,
+            sender_name: "You".into(),
+            sender_agent: None,
+            text: "Hello @bot".into(),
+            targets: vec!["session".into()],
+            timestamp_ms: 42,
+        };
+        for request in [
+            ClientRequest::ListRooms,
+            ClientRequest::CreateRoom {
+                name: room.name.clone(),
+                member_session_ids: vec!["session".into()],
+            },
+            ClientRequest::UpdateRoomMembers {
+                room_id: room.id.clone(),
+                name: None,
+                member_session_ids: Vec::new(),
+            },
+            ClientRequest::DeleteRoom {
+                room_id: room.id.clone(),
+            },
+            ClientRequest::GetRoomHistory {
+                room_id: room.id.clone(),
+                limit: None,
+            },
+            ClientRequest::SendRoomMessage {
+                room_id: room.id.clone(),
+                text: message.text.clone(),
+            },
+        ] {
+            assert_eq!(
+                decode_line::<ClientRequest>(&encode_line(&request).unwrap()).unwrap(),
+                request
+            );
+        }
+        for event in [
+            ServerEvent::Rooms {
+                rooms: vec![room.clone()],
+            },
+            ServerEvent::RoomCreated { room: room.clone() },
+            ServerEvent::RoomUpdated { room: room.clone() },
+            ServerEvent::RoomDeleted {
+                room_id: room.id.clone(),
+            },
+            ServerEvent::RoomHistory {
+                room_id: room.id.clone(),
+                messages: vec![message.clone()],
+            },
+            ServerEvent::RoomMessageAppend {
+                room_id: room.id.clone(),
+                message,
+            },
+        ] {
+            assert_eq!(
+                decode_line::<ServerEvent>(&encode_line(&event).unwrap()).unwrap(),
+                event
+            );
+        }
+        assert_eq!(
+            encode_line(&ClientRequest::ListRooms).unwrap(),
+            "{\"op\":\"list_rooms\"}\n"
+        );
+        assert_eq!(
+            decode_line::<ClientRequest>(r#"{"op":"get_room_history","room_id":"room"}"#).unwrap(),
+            ClientRequest::GetRoomHistory {
+                room_id: "room".into(),
+                limit: None
+            }
+        );
+        assert_eq!(PROTOCOL_VERSION, 1);
     }
 }

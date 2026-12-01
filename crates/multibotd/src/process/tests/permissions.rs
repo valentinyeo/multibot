@@ -86,7 +86,7 @@ async fn permission_bridge_case(decision: PermissionDecision, expected: serde_js
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.set_test_bin_override(Some(bin.clone()));
-    mgr.send_prompt("s", AgentKind::Claude, None, "confirm me", None)
+    mgr.send_prompt("s", AgentKind::Claude, None, "confirm me", None, None)
         .await
         .unwrap();
     let prompt = next_permission(&mut rx).await;
@@ -191,7 +191,7 @@ async fn claude_permission_stop_and_interrupt_clear_pending() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mgr = ProcessManager::new(home.clone(), tx);
         mgr.set_test_bin_override(Some(bin));
-        mgr.send_prompt("s", AgentKind::Claude, None, "confirm me", None)
+        mgr.send_prompt("s", AgentKind::Claude, None, "confirm me", None, None)
             .await
             .unwrap();
         let prompt = next_permission(&mut rx).await;
@@ -231,7 +231,7 @@ async fn claude_permission_process_exit_clears_pending() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.set_test_bin_override(Some(bin));
-    mgr.send_prompt("s", AgentKind::Claude, None, "confirm me", None)
+    mgr.send_prompt("s", AgentKind::Claude, None, "confirm me", None, None)
         .await
         .unwrap();
     let prompt = next_permission(&mut rx).await;
@@ -259,12 +259,12 @@ async fn claude_permission_result_exits_and_drains_queued_turn() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.set_test_bin_override(Some(bin.clone()));
-    mgr.send_prompt("s", AgentKind::Claude, None, "confirm me", None)
+    mgr.send_prompt("s", AgentKind::Claude, None, "confirm me", None, None)
         .await
         .unwrap();
     let first = next_permission(&mut rx).await;
     assert!(
-        mgr.send_prompt("s", AgentKind::Claude, None, "confirm me", None)
+        mgr.send_prompt("s", AgentKind::Claude, None, "confirm me", None, None)
             .await
             .unwrap()
             .1
