@@ -47,7 +47,7 @@ use gpui_kit::{
     InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
     MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, TestSupportExt, Window,
-    base::{ElementExt, TextSelection, text::CodeBlock},
+    base::{ElementExt, TestTextExt, TextSelection, text::CodeBlock},
     component::{
         Disableable, Selectable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
@@ -103,6 +103,7 @@ impl MultibotView {
             .as_ref()?
             .blocked_reason
             .as_ref()?;
+        let resume_note = "Fix login or quota, then send a new message to resume retries.";
         Some(
             v_flex()
                 .id("auth-quota-blocked-banner")
@@ -120,11 +121,12 @@ impl MultibotView {
                 .border_color(theme::border_subtle())
                 .text_xs()
                 .text_color(theme::accent_amber())
-                .child(reason.clone())
+                .child(div().child(reason.clone()).test_text(reason.clone()))
                 .child(
                     div()
                         .text_color(theme::text_secondary())
-                        .child("Fix login or quota, then send a new message to resume retries."),
+                        .child(resume_note)
+                        .test_text(resume_note),
                 )
                 .into_any_element(),
         )
