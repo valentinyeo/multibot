@@ -393,9 +393,14 @@ impl MultibotView {
                     _ => None,
                 }
             });
+            let screencast2 = if draft.agent == AgentKind::Shell {
+                None
+            } else {
+                screencast2_config_for(&self.chat_state.pending_attachments)
+            };
             if draft.agent != AgentKind::Shell
                 && !self.chat_state.pending_attachments.is_empty()
-                && let Some(ssh_host) = remote_ssh_host
+                && (remote_ssh_host.is_some() || screencast2.is_some())
             {
                 let staged = self.chat_state.pending_attachments.clone();
                 let options = self.chat_state.draft_options.clone();
@@ -404,13 +409,14 @@ impl MultibotView {
                 self.chat_state.draft_upload_task = Some(cx.spawn_in(window, async move |this, cx| {
                     let staged_upload = staged.clone();
                     let upload_result = rt.spawn(async move {
-                        let mut replacements = Vec::new();
-                        for att in &staged_upload {
-                            let command = prepare_attachment_upload_command(&upload_dir, att).await?;
-                            let path = multibot_core::daemon_deploy::upload_file_over_ssh(&ssh_host, &att.path, &command).await?;
-                            replacements.push((att.inserted_token.clone(), path));
-                        }
-                        anyhow::Ok(replacements)
+                        resolve_staged_attachments(
+                            &staged_upload,
+                            remote_ssh_host.as_ref(),
+                            &upload_dir,
+                            screencast2.as_ref(),
+                            &MultibotSettings::image_cache_dir(),
+                        )
+                        .await
                     }).await;
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.chat_state.draft_upload_task = None;
@@ -543,28 +549,22 @@ impl MultibotView {
             }
         });
 
-        if !staged.is_empty()
-            && let Some(ssh_host) = remote_ssh_host
-        {
+        let screencast2 = screencast2_config_for(&staged);
+        if !staged.is_empty() && (remote_ssh_host.is_some() || screencast2.is_some()) {
             let rt = self.runtime.clone();
             let staged_for_upload = staged.clone();
             let target_session_dir = session.id.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let upload_result = rt
                     .spawn(async move {
-                        let mut replacements = Vec::with_capacity(staged_for_upload.len());
-                        for att in &staged_for_upload {
-                            let upload_cmd =
-                                prepare_attachment_upload_command(&target_session_dir, att).await?;
-                            let remote_path = multibot_core::daemon_deploy::upload_file_over_ssh(
-                                &ssh_host,
-                                &att.path,
-                                &upload_cmd,
-                            )
-                            .await?;
-                            replacements.push((att.inserted_token.clone(), remote_path));
-                        }
-                        anyhow::Ok(replacements)
+                        resolve_staged_attachments(
+                            &staged_for_upload,
+                            remote_ssh_host.as_ref(),
+                            &target_session_dir,
+                            screencast2.as_ref(),
+                            &MultibotSettings::image_cache_dir(),
+                        )
+                        .await
                     })
                     .await;
 

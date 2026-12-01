@@ -310,8 +310,10 @@ pub(crate) fn classify_and_validate_attachments_with_existing(
     out
 }
 
-/// Replaces staged local filename placeholders in `payload` with their uploaded remote
-/// `~/.multibot/uploads/<session>/<file>` paths in order, appending any unreferenced uploaded path.
+/// Replaces staged local filename placeholders in `payload` with their uploaded location (a
+/// screencast2 URL or a `~/.multibot/uploads/<session>/<file>` path) in order, appending any
+/// unreferenced one on its own line. Only whitespace-delimited tokens match, so `shot.pngn`
+/// is never rewritten into a URL with trailing text glued on.
 pub(crate) fn substitute_uploaded_attachment_paths(
     payload: &str,
     replacements: &[(String, String)],
@@ -687,7 +689,7 @@ pub(crate) enum ImageFetchState {
     Failed,
 }
 
-fn remote_image_url_allowed(value: &str) -> bool {
+pub(crate) fn remote_image_url_allowed(value: &str) -> bool {
     url::Url::parse(value).is_ok_and(|url| {
         url.username().is_empty()
             && url.password().is_none()
@@ -733,7 +735,7 @@ pub(crate) fn message_image_urls(message: &ChatMessage) -> Vec<String> {
     urls
 }
 
-fn has_image_magic(bytes: &[u8]) -> bool {
+pub(crate) fn has_image_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(b"\xff\xd8\xff")
         || bytes.starts_with(b"GIF87a")
@@ -741,11 +743,41 @@ fn has_image_magic(bytes: &[u8]) -> bool {
         || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
 }
 
-pub(crate) fn fetch_remote_image(url: &str, cache_path: &Path) -> anyhow::Result<()> {
-    use std::io::{Read, Write};
+/// Writes `bytes` to `cache_path` through a unique `.part` file and a rename, so readers never
+/// see a half-written image.
+pub(crate) fn write_image_cache_atomically(cache_path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
     static PART_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let parent = cache_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing image cache directory"))?;
+    std::fs::create_dir_all(parent)?;
+    // Windows cannot replace an open file; distinct parts also isolate sibling windows.
+    let part = cache_path.with_extension(format!(
+        "{}.{}.part",
+        std::process::id(),
+        PART_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| -> anyhow::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)?;
+        file.write_all(bytes)?;
+        drop(file);
+        std::fs::rename(&part, cache_path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
+pub(crate) fn fetch_remote_image(url: &str, cache_path: &Path) -> anyhow::Result<()> {
+    use std::io::Read;
+    use std::time::Duration;
 
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -798,30 +830,7 @@ pub(crate) fn fetch_remote_image(url: &str, cache_path: &Path) -> anyhow::Result
         "Image exceeds 10 MB"
     );
     anyhow::ensure!(has_image_magic(&bytes), "Response is not an image");
-    let parent = cache_path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Missing image cache directory"))?;
-    std::fs::create_dir_all(parent)?;
-    // Windows cannot replace an open file; distinct parts also isolate sibling windows.
-    let part = cache_path.with_extension(format!(
-        "{}.{}.part",
-        std::process::id(),
-        PART_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| -> anyhow::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part)?;
-        file.write_all(&bytes)?;
-        drop(file);
-        std::fs::rename(&part, cache_path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-    result
+    write_image_cache_atomically(cache_path, &bytes)
 }
 
 impl MultibotView {
