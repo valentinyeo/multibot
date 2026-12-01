@@ -1036,6 +1036,104 @@ fn has_text(window: &Window, text: &str) -> bool {
 }
 
 #[gpui_kit::test]
+fn inbox_filter_action_sorts_both_lists_immediately_and_restarts_the_cooldown(
+    cx: &mut TestAppContext,
+) {
+    use crate::state::UiBridgeEvent;
+    use multibot_proto::ServerEvent;
+    use std::time::Duration;
+
+    let (handle, view) = super::layout::render_inbox_rows(
+        cx,
+        &[
+            ("top", "Top", 0),
+            ("mid", "Mid", 1000),
+            ("low", "Low", 2000),
+        ],
+        |v| {
+            for session in &mut v.connection.sessions {
+                session.last_assistant_ms = Some(session.updated_at_ms);
+                session.needs_attention = true;
+            }
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let mut session = v.connection.sessions[1].clone();
+            session.last_assistant_ms = Some(now_unix_ms() + 60_000);
+            v.handle_bridge_event(
+                UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(inbox_row_ids(&view, cx), ["top", "mid", "low"]);
+        assert!(view.read(cx).list_order.pending_list_resort);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(20));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-shift-u", cx);
+        window.render_frame(cx);
+        assert_eq!(inbox_row_ids(&view, cx), ["mid", "top", "low"]);
+        assert_eq!(
+            view.read(cx).inbox_row_keys(),
+            view.read(cx).active_ctrl_digit_order()
+        );
+        assert!(view.read(cx).list_order.timer.is_none());
+        view.update(cx, |v, cx| {
+            let mut session = v.connection.sessions[2].clone();
+            session.last_assistant_ms = Some(now_unix_ms() + 120_000);
+            v.handle_bridge_event(
+                UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }),
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(inbox_row_ids(&view, cx), ["mid", "top", "low"]);
+        assert_eq!(
+            view.read(cx).inbox_row_keys(),
+            view.read(cx).active_ctrl_digit_order()
+        );
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(20));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(inbox_row_ids(&view, cx), ["low", "mid", "top"]);
+        assert_eq!(
+            view.read(cx).inbox_row_keys(),
+            view.read(cx).active_ctrl_digit_order()
+        );
+        view.update(cx, |v, cx| {
+            let mut session = v.connection.sessions[2].clone();
+            session.archived = true;
+            v.handle_bridge_event(
+                UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(inbox_row_ids(&view, cx), ["mid", "top"]);
+        assert_eq!(
+            view.read(cx).inbox_row_keys(),
+            view.read(cx).active_ctrl_digit_order()
+        );
+        assert!(window.try_find("inbox-refresh-pill").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn done_working_pill_shows_live_done_jobs_and_opens_done(cx: &mut TestAppContext) {
     let (handle, view) = super::layout::render_inbox_rows(
         cx,
