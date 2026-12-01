@@ -16,6 +16,7 @@ mod external_url;
 mod icons;
 mod inbox;
 mod mention_picker;
+mod mermaid;
 mod palette;
 mod provider_switch;
 mod settings;

@@ -1,3 +1,4 @@
+use super::mermaid_block::MermaidPlugin;
 use super::*;
 use gpui_kit::base::TestTextExt;
 use gpui_kit::component::{
@@ -225,9 +226,17 @@ impl MultibotView {
                     .px(px(3.0))
                     .font_family("monospace"),
             )
-            .markdown_extensions(MarkdownExtensions::default().plugin(ChatTokenPlugin {
-                view: cx.entity().downgrade(),
-            }))
+            .markdown_extensions(
+                MarkdownExtensions::default()
+                    .plugin(ChatTokenPlugin {
+                        view: cx.entity().downgrade(),
+                    })
+                    .plugin(MermaidPlugin {
+                        view: cx.entity().downgrade(),
+                        scope: format!("{}:{id}", self.tool_chat_key()),
+                        msg_idx,
+                    }),
+            )
             .link(|link, _| {
                 (crate::external_url::is_http_url(&link.url)
                     || link.url.starts_with("multibot-session://"))
