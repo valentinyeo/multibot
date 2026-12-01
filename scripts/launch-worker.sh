@@ -4,8 +4,8 @@
 #   scripts/launch-worker.sh [--label NAME] [plan-pick flags...]
 #
 # Runs from a feature-branch worktree that holds brief.txt. Checks that the VPS can take a
-# worker, refuses `main`, then runs `plan-pick [flags] --run` in its own session (setsid) so
-# it survives the calling chat. When the worker exits, the chat in $SESSION_ID (default
+# worker, refuses `main`, then runs `plan-pick [flags] --run` via systemd-run (setsid
+# fallback) so it survives the calling chat. When it exits, the chat in $SESSION_ID (default
 # $MULTIBOT_SESSION_ID) gets one message. A worker that failed, or left no new PR head for
 # its branch, sends a loud [WORKER ALERT — FAILED/NO PR] with the last 3 log lines.
 set -euo pipefail
@@ -14,8 +14,9 @@ self=$(readlink -f "${BASH_SOURCE[0]}")
 
 notify() {
     local target=$1 msg=$2 bin=${MULTIBOT_BIN:-$HOME/.multibot/multibotd}
+    [[ -x $HOME/.multibot/multibotd ]] && bin=$HOME/.multibot/multibotd
     for _ in 1 2 3; do
-        "$bin" sessions send "$target" "$msg" >/dev/null 2>&1 && return 0
+        env -u MULTIBOT_SESSION_ID "$bin" sessions send "$target" "$msg" >/dev/null 2>&1 && return 0
         sleep 5
     done
     echo "launch-worker: could not reach chat $target: $msg" >&2
@@ -87,6 +88,12 @@ mkdir -p "$log_dir"
 log="$log_dir/$label-$(date +%Y%m%d-%H%M%S).log"
 start_head=$(git rev-parse HEAD)
 
-MULTIBOT_SESSION_ID=$target setsid "$self" --supervise "$label" "$target" "$branch" "$start_head" "$log" "$@" \
-    </dev/null >/dev/null 2>&1 &
-echo "launched worker '$label' pid=$! branch=$branch log=$log (reports to chat $target)"
+if command -v systemd-run >/dev/null; then
+    systemd-run --user --no-block --unit="mb-worker-${label}-$(date +%H%M%S)" \
+        --setenv="MULTIBOT_SESSION_ID=$target" --working-directory="$(pwd)" \
+        "$self" --supervise "$label" "$target" "$branch" "$start_head" "$log" "$@"
+else
+    MULTIBOT_SESSION_ID=$target setsid "$self" --supervise "$label" "$target" "$branch" "$start_head" "$log" "$@" \
+        </dev/null >/dev/null 2>&1 &
+fi
+echo "launched worker '$label' branch=$branch log=$log (reports to chat $target)"
