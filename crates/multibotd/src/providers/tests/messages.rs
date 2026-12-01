@@ -66,6 +66,26 @@ fn explicit_escalation_is_stripped_before_preview_formatting_and_capping() {
 }
 
 #[test]
+fn explicit_signal_survives_when_the_final_reply_has_no_preview_prose() {
+    for text in [
+        "[silent]",
+        "Ran tests. [silent]",
+        "<!-- status only --> [silent]",
+        "```sh\necho done\n``` [silent]",
+    ] {
+        let payload = format!(
+            "{}\n{}\n",
+            json!({"type":"assistant", "uuid":"old", "message":{"content":"[notify] Previous notification."}}),
+            json!({"type":"assistant", "uuid":"final", "message":{"content":text}})
+        );
+        let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+        assert_eq!(parsed.last_assistant_id.as_deref(), Some("final"));
+        assert_eq!(parsed.escalation, Some(EscalationSignal::Silent));
+        assert_eq!(parsed.last_assistant_preview.as_deref(), Some(""));
+    }
+}
+
+#[test]
 fn escalation_tracks_latest_final_reply_not_tools_or_previous_replies() {
     let payload = format!(
         "{}\n{}\n",

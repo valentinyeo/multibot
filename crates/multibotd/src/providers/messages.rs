@@ -97,7 +97,7 @@ fn assistant_verdict_preview(msg: &ChatMessage) -> Option<(String, Option<Escala
         || start.starts_with('<')
         || start.starts_with("[Message from ")
     {
-        return None;
+        return escalation.map(|signal| (String::new(), Some(signal)));
     }
     let mut in_code = false;
     for line in text.lines() {
@@ -157,7 +157,7 @@ fn assistant_verdict_preview(msg: &ChatMessage) -> Option<(String, Option<Escala
         }
         return Some((cap_chars(&plain, MAX_PREVIEW_CHARS), escalation));
     }
-    None
+    escalation.map(|signal| (String::new(), Some(signal)))
 }
 
 pub fn cap_chars(s: &str, max_chars: usize) -> String {
