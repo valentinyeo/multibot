@@ -1,41 +1,118 @@
 use super::*;
 
-/// Helper to finalize `ParsedSlice` assistant preview metadata from `messages`.
+/// Preview identity and time belong to a completed prose reply, never tool activity.
 pub fn populate_last_assistant_fields(parsed: &mut ParsedSlice) {
+    parsed.last_assistant_id = None;
+    parsed.last_assistant_ms = None;
+    parsed.last_assistant_preview = None;
     for msg in parsed.messages.iter().rev() {
-        // Native Antigravity activity is inspectable, but is not an assistant reply.
-        if msg.id.starts_with("agy-native-") && msg.text.trim().is_empty() {
+        if parsed.non_final_assistant_ids.contains(&msg.id) {
             continue;
         }
-        if msg.role == MessageRole::Assistant {
+        if let Some(preview) = assistant_verdict_preview(msg) {
             parsed.last_assistant_id = Some(msg.id.clone());
             parsed.last_assistant_ms = msg.timestamp_ms;
-            let preview_src = msg
-                .text
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .or_else(|| {
-                    msg.blocks.iter().rev().find_map(|b| match b {
-                        MessageBlock::ToolUse { summary, .. } if !summary.trim().is_empty() => {
-                            Some(summary.as_str())
-                        }
-                        _ => None,
-                    })
-                });
-            parsed.last_assistant_preview = preview_src.map(|s| {
-                let scrubbed = strip_base64_cow(s);
-                let preview: String = scrubbed
-                    .split_whitespace()
-                    .enumerate()
-                    .flat_map(|(i, word)| (i > 0).then_some(' ').into_iter().chain(word.chars()))
-                    .take(MAX_PREVIEW_CHARS + 1)
-                    .collect();
-                cap_chars(&preview, MAX_PREVIEW_CHARS)
-            });
+            parsed.last_assistant_preview = Some(preview);
             break;
         }
     }
+}
+
+pub(super) fn assistant_verdict_preview(msg: &ChatMessage) -> Option<String> {
+    if msg.role != MessageRole::Assistant
+        || msg.blocks.iter().any(|block| {
+            matches!(block, MessageBlock::ToolUse { name, .. } if name != "Thinking")
+                || matches!(block, MessageBlock::QuestionPrompt { .. })
+        })
+    {
+        return None;
+    }
+    let text = if msg.text.trim().is_empty() {
+        msg.blocks
+            .iter()
+            .filter_map(|block| match block {
+                MessageBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into()
+    } else {
+        Cow::Borrowed(msg.text.as_str())
+    };
+    let scrubbed = strip_base64_cow(&text);
+    let text = if scrubbed.contains("<system-reminder>") {
+        Cow::Owned(strip_system_reminders(&scrubbed))
+    } else {
+        scrubbed
+    };
+    let start = text.trim_start();
+    if start.starts_with("Ran ")
+        || start.starts_with("Message queued")
+        || start.starts_with('<')
+        || start.starts_with("[Message from ")
+    {
+        return None;
+    }
+    let mut in_code = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || line.starts_with('<') || line.starts_with("[Message from ") {
+            continue;
+        }
+        let line = line.trim_start_matches(['#', '>', '-', '+']).trim();
+        let linked = if line.contains("](") {
+            static LINK_RE: OnceLock<Regex> = OnceLock::new();
+            LINK_RE
+                .get_or_init(|| {
+                    Regex::new(r"!?\[([^\]]*)\]\((?:[^()\s]|\([^()\s]*\))*\)")
+                        .expect("valid preview link regex")
+                })
+                .replace_all(line, "$1")
+        } else {
+            Cow::Borrowed(line)
+        };
+        let mut plain = String::with_capacity(MAX_PREVIEW_CHARS + 1);
+        let mut chars = linked.chars().peekable();
+        let mut count = 0;
+        let mut space = false;
+        while let Some(ch) = chars.next() {
+            if matches!(ch, '`' | '*') {
+                continue;
+            }
+            if ch == '_' && chars.peek() == Some(&'_') {
+                chars.next();
+                continue;
+            }
+            if ch.is_whitespace() {
+                space = !plain.is_empty();
+                continue;
+            }
+            if space {
+                plain.push(' ');
+                count += 1;
+                space = false;
+            }
+            plain.push(ch);
+            count += 1;
+            if count > MAX_PREVIEW_CHARS {
+                break;
+            }
+        }
+        if plain.is_empty()
+            || plain.starts_with("Ran ")
+            || plain.starts_with("Message queued")
+            || plain == "[image omitted]"
+        {
+            continue;
+        }
+        return Some(cap_chars(&plain, MAX_PREVIEW_CHARS));
+    }
+    None
 }
 
 pub fn cap_chars(s: &str, max_chars: usize) -> String {

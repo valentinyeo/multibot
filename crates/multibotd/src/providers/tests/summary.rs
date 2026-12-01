@@ -490,3 +490,217 @@ fn summarize_session_handles_2mib_base64_followed_by_trailing_non_message_record
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn completed_verdicts_and_turn_origin_survive_tools_across_providers() {
+    let dir = unique_temp_dir("verdict-signals");
+    let ids = HashSet::new();
+    let metadata = MetadataStore::default();
+    let archive = ArchiveStore::default();
+    let live = LiveActivity::default();
+    let workspaces = ServerWorkspaceIndex::default();
+    let ctx = DiscoveryContext {
+        active_session_ids: &ids,
+        active_session_pids: &HashMap::new(),
+        connected_session_ids: &ids,
+        metadata: &metadata,
+        archive: &archive,
+        live: &live,
+        include_archived: true,
+        server_workspaces: &workspaces,
+    };
+    for agent in [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Antigravity,
+        AgentKind::Pi,
+        AgentKind::Cursor,
+    ] {
+        for (prompt, origin) in [
+            ("Please finish the fix", TurnOrigin::Human),
+            (
+                "[Message from Design Lead]: Please finish the fix",
+                TurnOrigin::CrossSession,
+            ),
+            (
+                "[Message from CLI]: Please finish the fix",
+                TurnOrigin::CrossSession,
+            ),
+        ] {
+            let (user, reply, tool) = match agent {
+                AgentKind::Codex => (
+                    json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":prompt}]}}),
+                    json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "phase":"final_answer", "content":[{"type":"output_text", "text":"# **Shipped** [the fix](https://example.com).\nChecks passed."}]}}),
+                    json!({"type":"response_item", "payload":{"type":"function_call", "call_id":"tool", "name":"exec_command", "arguments":"{\"command\":\"mkdir -p handoffs && cat > handoffs/result\"}"}}),
+                ),
+                AgentKind::Antigravity => (
+                    json!({"type":"USER_INPUT", "source":"USER_EXPLICIT", "content":prompt}),
+                    json!({"type":"PLANNER_RESPONSE", "status":"DONE", "content":"# **Shipped** [the fix](https://example.com).\nChecks passed."}),
+                    json!({"type":"PLANNER_RESPONSE", "status":"DONE", "tool_calls":[{"name":"run_command", "args":{"command":"mkdir -p handoffs && cat > handoffs/result"}}]}),
+                ),
+                AgentKind::Pi => (
+                    json!({"type":"message", "id":"user", "message":{"role":"user", "content":[{"type":"text", "text":prompt}]}}),
+                    json!({"type":"message", "id":"reply", "message":{"role":"assistant", "content":[{"type":"text", "text":"# **Shipped** [the fix](https://example.com).\nChecks passed."}]}}),
+                    json!({"type":"message", "id":"tool", "message":{"role":"assistant", "content":[{"type":"toolCall", "id":"call", "name":"bash", "arguments":{"command":"mkdir -p handoffs && cat > handoffs/result"}}]}}),
+                ),
+                _ => (
+                    json!({"type":"user", "uuid":"user", "message":{"content":prompt}}),
+                    json!({"type":"assistant", "uuid":"reply", "message":{"stop_reason":"end_turn", "content":[{"type":"text", "text":"# **Shipped** [the fix](https://example.com).\nChecks passed."}]}}),
+                    json!({"type":"assistant", "uuid":"tool", "message":{"stop_reason":"tool_use", "content":[{"type":"tool_use", "id":"call", "name":"bash", "input":{"command":"mkdir -p handoffs && cat > handoffs/result"}}]}}),
+                ),
+            };
+            let path = dir.join(format!("{agent:?}.jsonl"));
+            let completed = format!("{user}\n{reply}\n");
+            fs::write(&path, &completed).unwrap();
+            let summary = summarize_session_by_agent(agent, &path, now_ms(), &ctx);
+            assert_eq!(
+                summary.last_assistant_preview.as_deref(),
+                Some("Shipped the fix."),
+                "{agent:?}"
+            );
+            assert_eq!(summary.last_turn_origin, origin, "{agent:?}");
+            assert_eq!(
+                summary.needs_attention,
+                origin == TurnOrigin::Human,
+                "{agent:?}"
+            );
+            fs::write(&path, format!("{completed}{tool}\n")).unwrap();
+            // A stale tool is still not a completed reply, even after the working timeout.
+            for mtime in [now_ms(), now_ms() - WORKING_STALENESS_MS - 1] {
+                let running = summarize_session_by_agent(agent, &path, mtime, &ctx);
+                assert_eq!(
+                    running.last_assistant_preview, summary.last_assistant_preview,
+                    "{agent:?}"
+                );
+                assert_eq!(
+                    running.last_assistant_id, summary.last_assistant_id,
+                    "{agent:?}"
+                );
+                assert_eq!(running.last_turn_origin, origin, "{agent:?}");
+                assert!(!running.needs_attention, "{agent:?}");
+            }
+        }
+    }
+    let empty = dir.join("empty.jsonl");
+    fs::write(&empty, "").unwrap();
+    let fresh = summarize_session(&ClaudeProvider, &empty, now_ms(), &ctx);
+    assert_eq!(fresh.last_assistant_preview.as_deref(), Some("New chat"));
+    assert!(fresh.last_assistant_id.is_none());
+    assert!(!fresh.needs_attention);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn attention_requires_a_completed_current_reply_or_an_explicit_request() {
+    for (text, escalates) in [
+        ("Done. No follow-up needed.", false),
+        ("See https://example.com/?q=done", false),
+        ("See https://example.com/?", false),
+        ("Use `echo Ready?` to check.", false),
+        ("The marker is `[notify]` in the log.", false),
+        ("Done.\n```sh\necho 'Ready?'\n```", false),
+        ("Done.\nShould we deploy?", true),
+        ("**Should we deploy?**", true),
+        ("[question] Please confirm the result.", true),
+        ("[decision] Choose before release.", true),
+        ("Done.\n[notify] Please check the result.", true),
+        ("Done.\nDecision needed before publishing.", true),
+        ("Done.\nWaiting on you to approve.", true),
+    ] {
+        let payload = format!(
+            "{}\n{}\n",
+            json!({"type":"user", "message":{"content":"[Message from CLI]: Check this"}}),
+            json!({"type":"assistant", "uuid":"reply", "message":{"content":text}})
+        );
+        let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+        assert_eq!(
+            super::super::summary::turn_attention(AgentKind::Claude, false, false, &parsed),
+            (TurnOrigin::CrossSession, escalates),
+            "{text}"
+        );
+        assert_eq!(
+            super::super::summary::turn_attention(AgentKind::Claude, true, false, &parsed),
+            (TurnOrigin::CrossSession, false)
+        );
+        assert_eq!(
+            super::super::summary::turn_attention(AgentKind::Claude, true, true, &parsed),
+            (TurnOrigin::CrossSession, true)
+        );
+        assert_eq!(
+            super::super::summary::turn_attention(AgentKind::Shell, false, true, &parsed),
+            (TurnOrigin::System, false)
+        );
+        let next_prompt = format!(
+            "{payload}{}\n",
+            json!({"type":"user", "message":{"content":"New human prompt"}})
+        );
+        let newer = ClaudeProvider.parse_slice(next_prompt.as_bytes(), 0);
+        assert_eq!(
+            super::super::summary::turn_attention(AgentKind::Claude, false, false, &newer),
+            (TurnOrigin::Human, false)
+        );
+    }
+    let shells = tmux::parse_tmux_sessions_output("BTOP\t123\tbtop\t/repo\t1\tBTOP");
+    assert_eq!(shells[0].last_turn_origin, TurnOrigin::System);
+    assert!(!shells[0].needs_attention);
+}
+
+#[test]
+fn verdict_and_cross_session_origin_survive_more_than_one_tail_of_tools() {
+    let dir = unique_temp_dir("verdict-before-tools");
+    let path = dir.join("session.jsonl");
+    let mut payload = format!(
+        "{}\n{}\n",
+        json!({"type":"user", "message":{"content":"[Message from CLI]: Run the checks"}}),
+        json!({"type":"assistant", "uuid":"verdict", "message":{"content":"The fix is ready."}})
+    );
+    for i in 0..1000 {
+        payload.push_str(&format!("{}\n", json!({"type":"assistant", "uuid":format!("tool-{i}"), "message":{"content":[{"type":"tool_use", "id":format!("call-{i}"), "name":"bash", "input":{"command":"mkdir -p handoffs && cat > handoffs/result"}}]}})));
+    }
+    assert!(payload.len() > 2 * SUMMARY_TAIL_SCAN_BYTES);
+    fs::write(&path, payload).unwrap();
+    let parsed = super::super::summary::read_tail_slice_for_summary(&ClaudeProvider, &path);
+    assert_eq!(
+        parsed.last_assistant_preview.as_deref(),
+        Some("The fix is ready.")
+    );
+    assert_eq!(
+        super::super::summary::turn_attention(AgentKind::Claude, false, false, &parsed),
+        (TurnOrigin::CrossSession, false)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn verdict_recovery_handles_metadata_only_tails_and_large_prose_records() {
+    let dir = unique_temp_dir("verdict-long-tail");
+    let path = dir.join("session.jsonl");
+    let verdict = "A bounded prose verdict. ".repeat(9000);
+    let mut payload = format!(
+        "{}\n{}\n",
+        json!({"type":"user", "message":{"content":"[Message from CLI]: Check this"}}),
+        json!({"type":"assistant", "uuid":"verdict", "message":{"content":verdict}})
+    );
+    for i in 0..2500 {
+        payload.push_str(&format!(
+            "{}\n",
+            json!({"type":"progress", "data":{"step":i}})
+        ));
+    }
+    fs::write(&path, payload).unwrap();
+    let parsed = super::super::summary::read_tail_slice_for_summary(&ClaudeProvider, &path);
+    assert_eq!(parsed.last_assistant_id.as_deref(), Some("verdict"));
+    assert!(
+        parsed
+            .last_assistant_preview
+            .as_deref()
+            .unwrap()
+            .starts_with("A bounded prose verdict.")
+    );
+    assert_eq!(parsed.tail_activity, TailActivity::Idle);
+    assert_eq!(
+        super::super::summary::turn_attention(AgentKind::Claude, false, false, &parsed),
+        (TurnOrigin::CrossSession, false)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
