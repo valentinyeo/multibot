@@ -170,7 +170,7 @@ impl MultibotView {
     /// Clears transient surface- or sidebar-local inline edit states whose UI subtree or
     /// target row is no longer visibly mounted.
     pub(crate) fn cleanup_unmounted_surface_state(&mut self) {
-        self.reconcile_sidebar_order();
+        self.reconcile_sidebar_order(false);
         if self.main_surface != MainSurface::Inbox {
             self.inbox_state.lifecycle_menu_open = false;
             self.inbox_state.filter_focused = false;

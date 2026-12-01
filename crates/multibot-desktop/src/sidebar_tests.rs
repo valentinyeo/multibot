@@ -1732,6 +1732,7 @@ fn every_sidebar_agent_reveals_cli_and_directory_only_on_hover(cx: &mut TestAppC
             ] {
                 let key = view.update(cx, |v, cx| {
                     v.sidebar_state.workspace_store = WorkspaceStore::new();
+                    v.sidebar_state.reset_order();
                     v.connection.sessions = vec![SessionSummary {
                         id: "subtitle".into(),
                         agent,
@@ -2553,6 +2554,29 @@ fn switching_workspaces_restores_the_remembered_session_and_prefers_the_top_one_
 }
 
 #[gpui_kit::test]
+fn sidebar_waits_for_first_render_before_freezing_loaded_sessions(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![sample_sessions()[0].clone()];
+            v.select_session(v.connection.sessions[0].clone(), cx);
+            assert!(v.sidebar_state.frozen_sidebar_order.is_none());
+            v.connection.sessions = sample_sessions();
+            assert_eq!(v.active_ctrl_digit_order().len(), 3);
+        });
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.sidebar_state.frozen_sidebar_order,
+                Some(v.active_ctrl_digit_order())
+            );
+            assert_eq!(v.sidebar_state.sidebar_pending_updates, 0);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn sidebar_background_updates_keep_rows_and_digits_stable_until_refresh(cx: &mut TestAppContext) {
     use crate::state::UiBridgeEvent;
     use multibot_core::workspaces::{ALL_WORKSPACES_ID, WorkspaceView};
@@ -2720,7 +2744,7 @@ fn sidebar_scope_switches_and_user_edits_refresh_but_done_preserves_survivors(
         });
         window.render_frame(cx);
         assert_eq!(view.read(cx).sidebar_state.sidebar_pending_updates, 0);
-        window.press("ctrl-n", cx);
+        window.press("ctrl-t", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).sidebar_state.sidebar_pending_updates, 0);
         assert!(view.read(cx).chat_state.draft_session.is_some());

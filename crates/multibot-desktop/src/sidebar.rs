@@ -699,7 +699,10 @@ impl MultibotView {
         }
     }
 
-    pub(crate) fn reconcile_sidebar_order(&mut self) {
+    pub(crate) fn reconcile_sidebar_order(&mut self, capture: bool) {
+        if !capture && self.sidebar_state.frozen_sidebar_order.is_none() {
+            return;
+        }
         let inputs = self.session_inputs();
         let active_key = self
             .selection
@@ -751,7 +754,7 @@ impl MultibotView {
 
     pub(crate) fn refresh_sidebar_order(&mut self, cx: &mut Context<Self>) {
         self.sidebar_state.reset_order();
-        self.reconcile_sidebar_order();
+        self.reconcile_sidebar_order(true);
         cx.notify();
     }
 
@@ -798,7 +801,7 @@ impl MultibotView {
     }
 
     pub(crate) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.reconcile_sidebar_order();
+        self.reconcile_sidebar_order(true);
         let now = now_unix_ms();
         let inputs = self.session_inputs();
         let active_key = self

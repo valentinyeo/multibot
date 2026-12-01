@@ -363,7 +363,7 @@ impl MultibotView {
     pub(crate) fn toggle_unread_only(&mut self, cx: &mut Context<Self>) {
         self.sidebar_state.unread_only = !self.sidebar_state.unread_only;
         self.sidebar_state.reset_order();
-        self.reconcile_sidebar_order();
+        self.reconcile_sidebar_order(true);
         self.sidebar_state.rename = None;
         self.inbox_state.rename = None;
         self.sync_workspace_to_shared(cx);
@@ -401,7 +401,7 @@ impl MultibotView {
         self.sidebar_state.rename = None;
         self.sidebar_state.new_workspace_draft = None;
         self.sidebar_state.reset_order();
-        self.reconcile_sidebar_order();
+        self.reconcile_sidebar_order(true);
         self.cleanup_unmounted_surface_state();
         self.restore_workspace_session(&ws_id, cx);
         cx.notify();
@@ -484,7 +484,7 @@ impl MultibotView {
         self.sidebar_state.active_workspace_view = view;
         self.sidebar_state.rename = None;
         self.sidebar_state.reset_order();
-        self.reconcile_sidebar_order();
+        self.reconcile_sidebar_order(true);
         self.cleanup_unmounted_surface_state();
         cx.notify();
     }
@@ -519,7 +519,7 @@ impl MultibotView {
             .reorder_session(&ws_id, &key, direction, &inputs, now);
         if moved {
             self.sidebar_state.reset_order();
-            self.reconcile_sidebar_order();
+            self.reconcile_sidebar_order(true);
             self.persist_workspace_store_if_enabled();
             self.sync_workspace_to_shared(cx);
             cx.notify();
