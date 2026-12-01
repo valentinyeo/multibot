@@ -144,6 +144,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         dismissed_update_version: a_dis,
         last_update_etag: _,
         auto_check_updates: a_auto,
+        theme: a_theme,
     } = a;
     let MultibotSettings {
         browser_split_ratio: b_split,
@@ -159,6 +160,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         dismissed_update_version: b_dis,
         last_update_etag: _,
         auto_check_updates: b_auto,
+        theme: b_theme,
     } = b;
     a_split == b_split
         && a_voice == b_voice
@@ -172,6 +174,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         && a_scale == b_scale
         && a_dis == b_dis
         && a_auto == b_auto
+        && a_theme == b_theme
 }
 
 /// Shared multi-window GPUI `Global` store synchronized across all OS windows (`Ctrl+N`).
@@ -571,6 +574,7 @@ impl SharedAppStore {
     }
 
     pub(crate) fn bump_revision(&mut self) -> u64 {
+        self.queue_sidebar_sync();
         self.revision = self.revision.wrapping_add(1);
         self.revision
     }

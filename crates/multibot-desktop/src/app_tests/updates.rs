@@ -236,6 +236,7 @@ fn server_events_update_sessions_commands_search_and_interrupt(cx: &mut TestAppC
                     message_id: "local-9".into(),
                     status: "failed".into(),
                     detail: "pipe closed".into(),
+                    preview: None,
                 }),
                 cx,
             );

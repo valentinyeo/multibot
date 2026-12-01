@@ -992,6 +992,7 @@ fn activity_failure_after_acceptance_preserves_credit_error(cx: &mut TestAppCont
                     message_id: String::new(),
                     status: "failed".into(),
                     detail: detail.into(),
+                    preview: None,
                 },
                 cx,
             );

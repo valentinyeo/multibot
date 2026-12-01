@@ -28,6 +28,17 @@ impl SidebarMode {
     }
 }
 
+/// Look chosen from `Ctrl+K`: obsidian `Night` (default), Alabaster Paper `Day`, or `System`,
+/// which follows the OS light/dark appearance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    Night,
+    Day,
+    System,
+}
+
 pub const MAX_IDENTITY_FILE_LEN: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +142,8 @@ pub struct MultibotSettings {
     pub last_update_etag: Option<String>,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub theme: ThemePreference,
 }
 
 impl Default for MultibotSettings {
@@ -149,6 +162,7 @@ impl Default for MultibotSettings {
             dismissed_update_version: None,
             last_update_etag: None,
             auto_check_updates: true,
+            theme: ThemePreference::Night,
         }
     }
 }
@@ -340,6 +354,27 @@ mod tests {
         assert_eq!(def.dismissed_update_version, None);
         assert_eq!(def.last_update_etag, None);
         assert!(def.auto_check_updates);
+        assert_eq!(def.theme, ThemePreference::Night);
+    }
+
+    #[test]
+    fn theme_preference_defaults_to_night_and_roundtrips_every_choice() {
+        let legacy: MultibotSettings = serde_json::from_str(r#"{"sidebar_mode":"open"}"#).unwrap();
+        assert_eq!(legacy.theme, ThemePreference::Night);
+        let dir = std::env::temp_dir().join(format!("multibot-theme-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let mut settings = MultibotSettings::default();
+        for (pref, json) in [
+            (ThemePreference::Day, "\"day\""),
+            (ThemePreference::System, "\"system\""),
+            (ThemePreference::Night, "\"night\""),
+        ] {
+            settings.theme = pref;
+            settings.save_to(&path).unwrap();
+            assert!(std::fs::read_to_string(&path).unwrap().contains(json));
+            assert_eq!(MultibotSettings::load_from(&path).unwrap().theme, pref);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

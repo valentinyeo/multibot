@@ -601,7 +601,7 @@ impl MultibotView {
         if let Some(session) = &self.selection.selected_session {
             let key = self.session_key_for(session);
             if let Some(queue) = self.chat_state.queued_prompts.get(&key) {
-                queued_previews.extend(queue.iter().map(|(_, text)| text.clone()));
+                queued_previews.extend(queue.iter().cloned());
             }
             let outbox_key = multibot_core::outbox::ChatOutbox::session_key(
                 self.active_session_host(),
@@ -643,12 +643,36 @@ impl MultibotView {
                     .text_color(theme::text_muted()),
                 ),
             );
-        for (index, preview) in queued_previews.iter().enumerate() {
+        for (index, (message_id, preview)) in queued_previews.iter().enumerate() {
             let display = format_queued_message_display(preview);
-            queue_bar = queue_bar.child(render_queued_message_body(
-                &display,
-                &format!("queue-preview-{index}"),
-            ));
+            let cancel_id = message_id.clone();
+            queue_bar = queue_bar.child(
+                h_flex()
+                    .id(SharedString::from(format!("queue-preview-row-{index}")))
+                    .test_support()
+                    .gap_2p5()
+                    .items_start()
+                    .text_xs()
+                    .child(render_queued_message_body(
+                        &display,
+                        &format!("queue-preview-{index}"),
+                    ))
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new(format!("queue-preview-cancel-{index}"))
+                                .ghost()
+                                .size(px(24.0))
+                                .rounded(RADIUS_CHIP)
+                                .icon(lucide_icon(icons::X, 14.0))
+                                .accessibility_label("Cancel queued message")
+                                .tooltip("Cancel queued message")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_server_queued_prompt(&cancel_id);
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            );
         }
         for (index, entry) in queued_entries.iter().enumerate() {
             let force_id = entry.id.clone();
@@ -950,12 +974,12 @@ impl MultibotView {
                         .when(can_stop, |el| el.child(
                             Button::new("stop-agent")
                                 .small()
-                                .custom(ButtonCustomVariant::new(cx).foreground(rgb(0xD4D4D4).into())
-                                    .hover(rgb(0x333333).into()).active(rgb(0x333333).into()))
+                                .custom(ButtonCustomVariant::new(cx).foreground(theme::control_fg())
+                                    .hover(theme::control_hover()).active(theme::control_hover()))
                                 .size(px(32.0))
                                 .rounded(RADIUS_CHIP)
-                                .bg(rgb(0x262626))
-                                .text_color(rgb(0xD4D4D4))
+                                .bg(theme::control_bg())
+                                .text_color(theme::control_fg())
                                 .icon(lucide_icon(icons::SQUARE_FILLED, 16.0))
                                 .accessibility_label("Stop response")
                                 .tooltip("Stop response")
@@ -964,12 +988,12 @@ impl MultibotView {
                         .child(
                             Button::new("send-prompt")
                                 .small()
-                                .custom(ButtonCustomVariant::new(cx).foreground(rgb(0xD4D4D4).into())
-                                    .hover(rgb(0x333333).into()).active(rgb(0x333333).into()))
+                                .custom(ButtonCustomVariant::new(cx).foreground(theme::control_fg())
+                                    .hover(theme::control_hover()).active(theme::control_hover()))
                                 .size(px(32.0))
                                 .rounded(RADIUS_CHIP)
-                                .bg(rgb(0x262626))
-                                .text_color(rgb(0xD4D4D4))
+                                .bg(theme::control_bg())
+                                .text_color(theme::control_fg())
                                 .icon(lucide_icon(icons::ARROW_UP, 16.0))
                                 .accessibility_label(if is_working { "Queue" } else { "Send" })
                                 .tooltip(if is_working { format!("{} ({} to force send)", crate::icons::shortcut_tooltip("Queue message", "chat.send"), multibot_keys::by_id("chat.force_send").unwrap().display) } else { crate::icons::shortcut_tooltip("Send message", "chat.send") })

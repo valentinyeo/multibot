@@ -11,7 +11,7 @@ use gpui_kit::{
         label::Label,
         tooltip::Tooltip,
     },
-    div, px, rgb, rgba,
+    div, px, rgba,
 };
 use multibot_core::voice::{
     DictationPhase, VoiceSettings, WAVEFORM_BARS, append_transcript, waveform_bar_heights,
@@ -86,8 +86,8 @@ impl MultibotView {
                     .h(px(32.0))
                     .px(px(12.0))
                     .rounded(RADIUS_CHIP)
-                    .bg(rgb(0x282828))
-                    .hover(|s| s.bg(rgb(0x333333)))
+                    .bg(theme::dictation_bg())
+                    .hover(|s| s.bg(theme::control_hover()))
                     .cursor_pointer()
                     .items_center()
                     .flex_shrink_0()
@@ -103,14 +103,14 @@ impl MultibotView {
                             .gap(px(8.0))
                             .items_center()
                             .text_xs()
-                            .text_color(rgb(0xF5F5F5))
+                            .text_color(theme::dictation_fg())
                             .child(
                                 div()
                                     .id("dictation-stop")
                                     .test_support()
                                     .size(px(10.0))
                                     .rounded(px(2.0))
-                                    .bg(rgb(0xF5F5F5)),
+                                    .bg(theme::dictation_fg()),
                             )
                             .child(
                                 div()
@@ -119,7 +119,7 @@ impl MultibotView {
                                     .font_family("monospace")
                                     .child(
                                         Label::new(self.voice.elapsed_label())
-                                            .text_color(rgb(0xF5F5F5)),
+                                            .text_color(theme::dictation_fg()),
                                     ),
                             )
                             .child(
@@ -140,13 +140,13 @@ impl MultibotView {
                                                 .w(px(2.5))
                                                 .h(px(height))
                                                 .rounded(RADIUS_CHIP)
-                                                .bg(rgb(if level >= 0.35 {
-                                                    0xF5F5F5
+                                                .bg(if level >= 0.35 {
+                                                    theme::by_look(0xF5F5F5, 0x18181B)
                                                 } else if level > 0.01 {
-                                                    0xBDBDBD
+                                                    theme::by_look(0xBDBDBD, 0x52525B)
                                                 } else {
-                                                    0x8D8D8D
-                                                }))
+                                                    theme::by_look(0x8D8D8D, 0xA1A1AA)
+                                                })
                                         },
                                     )),
                             ),
@@ -158,14 +158,14 @@ impl MultibotView {
                     .small()
                     .custom(
                         ButtonCustomVariant::new(cx)
-                            .foreground(rgb(0xA3A3A3).into())
-                            .hover(rgb(0x333333).into())
-                            .active(rgb(0x333333).into()),
+                            .foreground(theme::control_fg_muted())
+                            .hover(theme::control_hover())
+                            .active(theme::control_hover()),
                     )
                     .h(px(32.0))
                     .rounded(RADIUS_CHIP)
-                    .bg(rgb(0x262626))
-                    .text_color(rgb(0xA3A3A3))
+                    .bg(theme::control_bg())
+                    .text_color(theme::control_fg_muted())
                     .accessibility_label("Voice dictation")
                     .tooltip(format!(
                         "{} / {}",

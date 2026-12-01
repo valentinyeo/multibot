@@ -321,6 +321,7 @@ impl ProcessManager {
                     message_id: prompt.message_id.clone(),
                     status: "queued".into(),
                     detail: detail.into(),
+                    preview: Some(multibot_proto::queued_prompt_preview(&prompt.text)),
                 });
             }
         }
@@ -329,20 +330,31 @@ impl ProcessManager {
     /// Tells the desktop once per turn why queued prompts wait: the stream-json `agy` answered,
     /// but background work keeps its turn open and its stdin unread.
     fn announce_background_wait(&self, session_id: &str) {
-        let waiting: Vec<String> = {
+        let waiting: Vec<(String, String)> = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state
                 .queues
                 .get(session_id)
-                .map(|queue| queue.iter().map(|p| p.message_id.clone()).collect())
+                .map(|queue| {
+                    queue
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.message_id.clone(),
+                                multibot_proto::queued_prompt_preview(&p.text),
+                            )
+                        })
+                        .collect()
+                })
                 .unwrap_or_default()
         };
-        for message_id in waiting {
+        for (message_id, preview) in waiting {
             let _ = self.out_tx.send(ServerEvent::PromptStatus {
                 session_id: session_id.into(),
                 message_id,
                 status: "queued".into(),
                 detail: AGY_BACKGROUND_WAIT.into(),
+                preview: Some(preview),
             });
         }
     }
@@ -852,6 +864,7 @@ impl ProcessManager {
                     "Agent exited with {status}{}",
                     stderr.map(|s| format!(": {s}")).unwrap_or_default()
                 ),
+                preview: None,
             });
         }
     }
@@ -933,6 +946,7 @@ impl ProcessManager {
                         message_id: qp.message_id,
                         status: "sent".to_string(),
                         detail,
+                        preview: None,
                     });
                 }
                 Err(err) => {
@@ -941,6 +955,7 @@ impl ProcessManager {
                         message_id: qp.message_id,
                         status: "failed".to_string(),
                         detail: format!("{err:#}"),
+                        preview: None,
                     });
                 }
             }
@@ -971,6 +986,7 @@ impl ProcessManager {
                 message_id: String::new(),
                 status: "failed".to_string(),
                 detail: "prompt text is empty".to_string(),
+                preview: None,
             });
         }
 
@@ -991,11 +1007,13 @@ impl ProcessManager {
             ),
             Err(err) => (message_id, "failed", format!("{err:#}")),
         };
+        let preview = (status == "queued").then(|| multibot_proto::queued_prompt_preview(&text));
         self.emit_prompt_event(ServerEvent::PromptStatus {
             session_id,
             message_id,
             status: status.into(),
             detail,
+            preview,
         })
     }
 
@@ -1024,6 +1042,7 @@ impl ProcessManager {
                 message_id,
                 status: "cancelled".to_string(),
                 detail: "removed from queue".to_string(),
+                preview: None,
             })
         } else {
             self.emit_prompt_event(ServerEvent::PromptStatus {
@@ -1031,6 +1050,7 @@ impl ProcessManager {
                 message_id,
                 status: "not_found".to_string(),
                 detail: "prompt not queued or already dispatched".to_string(),
+                preview: None,
             })
         }
     }

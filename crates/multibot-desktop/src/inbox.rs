@@ -1,6 +1,6 @@
 use crate::app::{CloseOverlay, InboxNextSplit, InboxPrevSplit, MultibotView};
 use crate::icons::{self, lucide_icon};
-use crate::sidebar::{InlineRenameState, RenameKeyOutcome};
+use crate::sidebar::{InlineRenameState, RenameKeyOutcome, session_subtitle};
 use crate::state::{ActiveModal, MainSurface};
 use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_ROW};
 use gpui_kit::{
@@ -22,12 +22,29 @@ const DOUBLE_G_WINDOW_MS: i64 = 600;
 const INBOX_LEAD_PADDING: f32 = 20.0;
 const INBOX_ROW_HEIGHT: f32 = 38.0;
 const INBOX_TIMESTAMP_COLUMN: f32 = 40.0;
+const INBOX_HIBERNATED_TIMESTAMP_COLUMN: f32 = 160.0;
+// Every title takes the same width, so every inline preview starts on one gridline.
+const INBOX_TITLE_COLUMN: f32 = 180.0;
+const INBOX_BOOKMARK_COLUMN: f32 = 14.0;
+const INBOX_DOT_COLUMN: f32 = 7.0;
 
-// Keep the floating scope control outside the horizontally scrolling splits.
+// The rows column is centered at `INBOX_CONTENT_MAX_WIDTH` with `INBOX_CONTENT_PADDING`
+// on each side.
+const INBOX_CONTENT_MAX_WIDTH: f32 = 1240.0;
+const INBOX_CONTENT_PADDING: f32 = 20.0;
+
+// The scope dropdown floats in the panel's top-right corner, outside the split bar.
 const INBOX_SCOPE_WIDTH: f32 = 160.0;
-const INBOX_SCOPE_CLEARANCE: f32 = INBOX_SCOPE_WIDTH + 12.0;
+const INBOX_SCOPE_GAP: f32 = 12.0;
+const INBOX_SCOPE_MARGIN: f32 = 20.0;
+const INBOX_SCOPE_SLOT: f32 = INBOX_SCOPE_GAP + INBOX_SCOPE_WIDTH + INBOX_SCOPE_MARGIN;
+// Header flex basis that keeps the splits on the rows' leading edge: a zero-basis spacer
+// and this holder share the free space equally, so the spacer always equals the centered
+// rows gutter, and the holder ends where the scope slot begins.
+const INBOX_SPLITS_BASIS: f32 = INBOX_CONTENT_MAX_WIDTH - INBOX_CONTENT_PADDING - INBOX_SCOPE_SLOT;
 
 pub(crate) use multibot_core::inbox::{clean_inbox_preview, format_relative_age};
+use multibot_core::inbox::{inbox_preview_text, path_leaf};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InboxState {

@@ -114,6 +114,49 @@ pub fn import_repo_favicon_to_dir(
     Ok(filename)
 }
 
+/// Validate a content-addressed sync blob without changing its bytes.
+pub fn validate_synced_favicon(hash: &str, png: &[u8]) -> Result<()> {
+    ensure!(
+        repo_favicon_filename(hash).is_some(),
+        "invalid favicon hash"
+    );
+    ensure!(png.len() <= 64 * 1024, "favicon exceeds 64 KiB");
+    ensure!(favicon_sha256_hex(png) == hash, "favicon hash mismatch");
+    ensure!(
+        image::guess_format(png).ok() == Some(image::ImageFormat::Png),
+        "sync favicon must be PNG"
+    );
+    ensure!(
+        normalized_favicon_png(png)? == png,
+        "sync favicon must be a square PNG at most 128px"
+    );
+    Ok(())
+}
+
+/// Cache only a verified PNG, using a safe manifest name and an atomic write.
+pub fn import_synced_favicon_to_dir(
+    filename: &str,
+    hash: &str,
+    png: &[u8],
+    dir: &Path,
+) -> Result<()> {
+    ensure!(valid_favicon_basename(filename), "invalid favicon filename");
+    validate_synced_favicon(hash, png)?;
+    let target = dir.join(filename);
+    if let Ok(metadata) = std::fs::symlink_metadata(&target) {
+        ensure!(
+            metadata.file_type().is_file(),
+            "favicon cache entry is not a regular file"
+        );
+        if read_source_bytes(&target).is_ok_and(|bytes| bytes == png) {
+            return Ok(());
+        }
+        // A corrupt cache entry must not prevent a verified download from repairing it.
+        std::fs::remove_file(&target)?;
+    }
+    store_favicon_png(png, dir, filename)
+}
+
 fn store_favicon_png(png: &[u8], dir: &Path, filename: &str) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let target = dir.join(filename);
@@ -139,6 +182,55 @@ fn store_favicon_png(png: &[u8], dir: &Path, filename: &str) -> Result<()> {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+/// True when a cached favicon is light ink on a transparent or near-white canvas, so it would
+/// vanish on the Alabaster Paper day theme without a darker backing tile.
+pub fn favicon_needs_dark_backing(path: &Path) -> bool {
+    let Ok(bytes) = read_source_bytes(path) else {
+        return false;
+    };
+    let Ok(mut reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+    else {
+        return false;
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    reader
+        .decode()
+        .is_ok_and(|image| is_light_on_light_surface(&image.to_rgba8()))
+}
+
+/// Alpha-weighted Rec. 709 luminance of the visible ink, plus how much of the icon is see-through.
+fn is_light_on_light_surface(image: &image::RgbaImage) -> bool {
+    let total = u64::from(image.width()) * u64::from(image.height());
+    if total == 0 {
+        return false;
+    }
+    let mut transparent = 0u64;
+    let mut ink_weight = 0.0f64;
+    let mut ink_luma = 0.0f64;
+    for pixel in image.pixels() {
+        let [r, g, b, a] = pixel.0;
+        if a < 16 {
+            transparent += 1;
+            continue;
+        }
+        let weight = f64::from(a) / 255.0;
+        let luma =
+            (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)) / 255.0;
+        ink_weight += weight;
+        ink_luma += luma * weight;
+    }
+    if ink_weight == 0.0 {
+        return false;
+    }
+    let mean_luma = ink_luma / ink_weight;
+    let see_through = transparent as f64 / total as f64;
+    (see_through >= 0.15 && mean_luma >= 0.75) || mean_luma >= 0.92
 }
 
 fn read_source_bytes(source: &Path) -> Result<Vec<u8>> {
@@ -262,4 +354,42 @@ fn svg_png(bytes: &[u8]) -> Result<Vec<u8>> {
     );
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     pixmap.encode_png().context("encode SVG favicon")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn icon(ink: [u8; 4], background: [u8; 4]) -> image::RgbaImage {
+        image::RgbaImage::from_fn(16, 16, |x, y| {
+            let on_glyph = (4..12).contains(&x) && (4..12).contains(&y);
+            image::Rgba(if on_glyph { ink } else { background })
+        })
+    }
+
+    #[test]
+    fn light_favicons_get_a_dark_backing_and_colorful_or_dark_ones_do_not() {
+        let clear = [0, 0, 0, 0];
+        assert!(is_light_on_light_surface(&icon([255, 255, 255, 255], clear)));
+        assert!(is_light_on_light_surface(&icon([226, 232, 240, 255], clear)));
+        assert!(is_light_on_light_surface(&icon([250, 250, 250, 255], [255, 255, 255, 255])));
+        assert!(!is_light_on_light_surface(&icon([24, 24, 27, 255], clear)));
+        assert!(!is_light_on_light_surface(&icon([217, 119, 87, 255], clear)));
+        assert!(!is_light_on_light_surface(&icon([24, 24, 27, 255], [255, 255, 255, 255])));
+        assert!(!is_light_on_light_surface(&image::RgbaImage::new(16, 16)));
+    }
+
+    #[test]
+    fn favicon_backing_check_reads_cached_png_files() {
+        let dir = std::env::temp_dir().join(format!("multibot-favicon-luma-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let light = dir.join("light.png");
+        let dark = dir.join("dark.png");
+        icon([255, 255, 255, 255], [0, 0, 0, 0]).save(&light).unwrap();
+        icon([24, 24, 27, 255], [0, 0, 0, 0]).save(&dark).unwrap();
+        assert!(favicon_needs_dark_backing(&light));
+        assert!(!favicon_needs_dark_backing(&dark));
+        assert!(!favicon_needs_dark_backing(&dir.join("missing.png")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

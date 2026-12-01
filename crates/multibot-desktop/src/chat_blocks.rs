@@ -11,8 +11,12 @@ use gpui_kit::{App, ClickEvent, FontWeight, HighlightStyle, StyleRefinement, Wea
 
 pub(super) fn chat_markdown_style() -> TextViewStyle {
     TextViewStyle {
-        highlight_theme: HighlightTheme::default_dark(),
-        is_dark: true,
+        highlight_theme: if theme::is_day() {
+            HighlightTheme::default_light()
+        } else {
+            HighlightTheme::default_dark()
+        },
+        is_dark: !theme::is_day(),
         ..Default::default()
     }
     .inline_code(HighlightStyle {
@@ -22,7 +26,7 @@ pub(super) fn chat_markdown_style() -> TextViewStyle {
     })
     .code_block(
         StyleRefinement::default()
-            .bg(rgb(0x111111))
+            .bg(theme::code_block_bg())
             .border_1()
             .border_color(theme::border_subtle())
             .rounded(RADIUS_ROW)
@@ -162,9 +166,9 @@ impl MultibotView {
             .px_2()
             .py_1()
             .rounded(RADIUS_CHIP)
-            .bg(rgb(0x161616))
+            .bg(theme::chip_bg())
             .border_1()
-            .border_color(rgb(0x2A2A2A))
+            .border_color(theme::border_subtle())
             .text_xs()
             .text_color(theme::text_muted())
             .cursor_pointer()
@@ -341,7 +345,7 @@ impl MultibotView {
         let dot_color = match status {
             ToolStatus::Running => theme::accent_amber(),
             ToolStatus::Completed => theme::accent_green(),
-            ToolStatus::Error => accent_red(),
+            ToolStatus::Error => theme::accent_red(),
         };
         let label = format!("{} · {}", name, tool_activity_label(name, summary, detail));
         let diff_counts = diff.map(|d| (d.added, d.removed));
@@ -423,7 +427,7 @@ impl MultibotView {
                                         )
                                         .child(
                                             div()
-                                                .text_color(accent_red())
+                                                .text_color(theme::accent_red())
                                                 .child(format!("-{removed}")),
                                         ),
                                 )
@@ -457,7 +461,7 @@ impl MultibotView {
                         .px_2p5()
                         .py_1p5()
                         .rounded(RADIUS_ROW)
-                        .bg(code_bg())
+                        .bg(theme::code_bg())
                         .text_xs()
                         .text_color(theme::text_secondary())
                         .child(
@@ -476,7 +480,7 @@ impl MultibotView {
                 let mut diff_box = v_flex()
                     .w_full()
                     .rounded(RADIUS_ROW)
-                    .bg(code_bg())
+                    .bg(theme::code_bg())
                     .border_1()
                     .border_color(theme::border_subtle())
                     .overflow_hidden();
@@ -496,8 +500,8 @@ impl MultibotView {
 
                 for line in visible_lines {
                     let (row_bg, row_fg) = match classify_diff_line(line) {
-                        DiffLineKind::Added => (Some(diff_added_bg()), diff_added_fg()),
-                        DiffLineKind::Removed => (Some(diff_removed_bg()), diff_removed_fg()),
+                        DiffLineKind::Added => (Some(theme::diff_added_bg()), theme::diff_added_fg()),
+                        DiffLineKind::Removed => (Some(theme::diff_removed_bg()), theme::diff_removed_fg()),
                         DiffLineKind::Context => (None, theme::text_secondary()),
                     };
                     let mut line_el = div()
@@ -564,7 +568,7 @@ impl MultibotView {
                         .px_2p5()
                         .py_1p5()
                         .rounded(RADIUS_ROW)
-                        .bg(code_bg())
+                        .bg(theme::code_bg())
                         .text_xs()
                         .text_color(theme::text_muted())
                         .child(

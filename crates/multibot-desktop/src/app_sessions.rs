@@ -578,12 +578,12 @@ impl MultibotView {
 
     pub(crate) fn agent_color(agent: AgentKind) -> gpui_kit::Hsla {
         match agent {
-            AgentKind::Claude => gpui_kit::rgb(0xD97757).into(),
-            AgentKind::Antigravity => gpui_kit::rgb(0x60A5FA).into(),
-            AgentKind::Codex => gpui_kit::rgb(0x34D399).into(),
-            AgentKind::Shell => gpui_kit::rgb(0xE2E8F0).into(),
-            AgentKind::Pi => gpui_kit::rgb(0xC084FC).into(),
-            AgentKind::Cursor => gpui_kit::rgb(0xFACC15).into(),
+            AgentKind::Claude => crate::theme::by_look(0xD97757, 0xC2410C),
+            AgentKind::Antigravity => crate::theme::by_look(0x60A5FA, 0x1D4ED8),
+            AgentKind::Codex => crate::theme::by_look(0x34D399, 0x047857),
+            AgentKind::Shell => crate::theme::by_look(0xE2E8F0, 0x475569),
+            AgentKind::Pi => crate::theme::by_look(0xC084FC, 0x7E22CE),
+            AgentKind::Cursor => crate::theme::by_look(0xFACC15, 0x854D0E),
         }
     }
 

@@ -67,32 +67,58 @@ fn inbox_text_lead(window: &gpui_kit::Window, needle: &str) -> gpui_kit::Pixels 
         .x
 }
 
-/// Left edge of the Inbox element `id`, registered with `.test_support()`.
-fn inbox_element_left(window: &gpui_kit::Window, id: &'static str) -> gpui_kit::Pixels {
-    window.find(id).bounds().origin.x
+/// Opens `count` sessions so the rows overflow the Inbox scroll area.
+fn many_sessions(count: usize) -> Vec<(String, String, i64)> {
+    (0..count)
+        .map(|idx| {
+            (
+                format!("many-{idx}"),
+                format!("Session {idx}"),
+                idx as i64 * 60_000,
+            )
+        })
+        .collect()
 }
 
-/// Workspace split labels and session cards share one leading edge.
+/// Workspace split labels and session cards share one leading edge at every width,
+/// even though the splits live in the fixed header and the rows in the scroll area.
 #[gpui_kit::test]
 fn inbox_split_chip_and_card_show_one_leading_edge(cx: &mut TestAppContext) {
-    let (handle, _view) = render_inbox_rows(cx, &[("lead-s1", "Leading Session", 2_000)], |v| {
+    let owned = many_sessions(24);
+    let sessions: Vec<(&str, &str, i64)> = owned
+        .iter()
+        .map(|(id, title, age)| (id.as_str(), title.as_str(), *age))
+        .collect();
+    let (handle, view) = render_inbox_rows(cx, &sessions, |v| {
+        v.sidebar_state.mode = multibot_core::SidebarMode::Hidden;
         let key = v.session_key_for(&v.connection.sessions[0]);
         v.sidebar_state.workspace_store.toggle_favorite(&key);
         v.sidebar_state
             .workspace_store
             .record_session_input(&key, now_unix_ms());
     });
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let status_lead = inbox_element_left(window, "inbox-row-unread-0");
-        // `Frequent` opens the split row and carries no leading star icon.
-        assert_eq!(
-            inbox_text_lead(window, "Frequent  1"),
-            status_lead,
-            "the Frequent chip label must start on the session row leading line"
-        );
-    })
-    .unwrap();
+    for width in [360.0, 720.0, 960.0, 1238.0, 1240.0, 1242.0, 1280.0, 1600.0, 1920.0] {
+        cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(700.0)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let key = view.read(cx).compute_inbox_rows(now_unix_ms())[0]
+                .session_key
+                .clone();
+            let icon_lead = window.find(format!("inbox-icon-{key}")).bounds().origin.x;
+            // `Frequent` opens the split row and carries no leading bookmark icon.
+            assert_eq!(
+                inbox_text_lead(window, "Frequent  1"),
+                icon_lead,
+                "the Frequent chip label must start on the session row leading line at {width}px"
+            );
+            assert_eq!(
+                window.find("inbox-splits-scroll").bounds().left(),
+                window.find("inbox-row-0").bounds().left(),
+                "the split bar must start on the rows' leading edge at {width}px"
+            );
+        })
+        .unwrap();
+    }
 }
 
 /// Every Inbox card right-aligns its age in one fixed column. A favorite star,
@@ -154,14 +180,15 @@ fn inbox_row_timestamps_share_one_fixed_right_aligned_column(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn inbox_content_reaches_960px_on_wide_windows(cx: &mut TestAppContext) {
+fn inbox_content_reaches_1240px_on_wide_windows(cx: &mut TestAppContext) {
     let (handle, _view) = render_inbox_rows(cx, &[("wide", "Wide Inbox", 0)], |_| {});
-    for width in [1280.0, 1600.0] {
+    // The default 280px sidebar stays open, so both panels are wider than 1240px.
+    for width in [1600.0, 1920.0] {
         cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(900.0)));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let content = window.find("inbox-content").bounds();
-            assert_eq!(content.size.width, px(960.0));
+            assert_eq!(content.size.width, px(1240.0));
             let scroll = window.find("inbox-scroll").bounds();
             assert_eq!(
                 content.origin.x - scroll.origin.x,
@@ -172,9 +199,12 @@ fn inbox_content_reaches_960px_on_wide_windows(cx: &mut TestAppContext) {
     }
 }
 
+/// Hovering a row shows its `agent · repo` pill in every split, with the short repo
+/// name instead of the session's full working directory.
 #[gpui_kit::test]
-fn inbox_workspace_badges_only_render_across_workspaces(cx: &mut TestAppContext) {
-    let (handle, view) = render_inbox_rows(cx, &[("badge", "Workspace Badge", 0)], |v| {
+fn inbox_hover_pill_shows_agent_and_repo_in_every_split(cx: &mut TestAppContext) {
+    let (handle, view) = render_inbox_rows(cx, &[("badge", "Agent Repo Pill", 0)], |v| {
+        v.connection.sessions[0].cwd = Some("/home/valentin/projects/multibot".into());
         let key = v.session_key_for(&v.connection.sessions[0]);
         v.sidebar_state.workspace_store.toggle_favorite(&key);
         v.sidebar_state
@@ -185,23 +215,38 @@ fn inbox_workspace_badges_only_render_across_workspaces(cx: &mut TestAppContext)
         let workspace_id = view.read(cx).compute_inbox_rows(now_unix_ms())[0]
             .workspace_id
             .clone();
+        let meta_id = gpui_kit::ElementId::from("inbox-row-meta-0");
         for split in [
             InboxSplit::All,
             InboxSplit::Frequent,
             InboxSplit::Favorites,
             InboxSplit::Workspace(workspace_id),
-            InboxSplit::All,
         ] {
-            let show_badge = !matches!(split, InboxSplit::Workspace(_));
             view.update(cx, |v, cx| {
-                v.inbox_state.active_split = split;
+                v.inbox_state.active_split = split.clone();
                 cx.notify();
             });
             window.render_frame(cx);
-            assert!(window.try_find("inbox-row-0").is_some());
-            assert_eq!(
-                window.try_find("inbox-row-workspace-0").is_some(),
-                show_badge
+            window.hover("inbox-row-0", cx);
+            window.render_frame(cx);
+            assert!(
+                window.find("inbox-row-meta-0").visible(),
+                "{split:?} must show the hover pill"
+            );
+            let texts = gpui_kit::base::test_support::texts(window);
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.text() == "cld · multibot" && text.path().contains(&meta_id)),
+                "{split:?} hover pill must read agent · repo"
+            );
+            let root = gpui_kit::ElementId::from("inbox-root");
+            assert!(
+                texts
+                    .iter()
+                    .filter(|text| text.path().contains(&root))
+                    .all(|text| !text.text().contains("/home/")),
+                "{split:?} must never show a raw filesystem path"
             );
         }
     })
@@ -219,12 +264,22 @@ fn inbox_renders_clean_preview_and_falls_back_when_empty(cx: &mut TestAppContext
                 "Ready Use code and docs",
             ),
             (
-                Some("```rust\n```\n**__** ` `"),
+                Some(
+                    "Shipped [v0.1.250](https://github.com/org/multibot/releases/tag/v0.1.250) \
+                     and [Remove client data](https://github.com/org/i…",
+                ),
                 Some("/srv/app"),
-                "/srv/app",
+                "Shipped v0.1.250 and Remove client data…",
             ),
+            (
+                Some("Edited /home/inne/projects/inne-cro/src/app.rs today"),
+                Some("/home/inne/projects/inne-cro"),
+                "Edited app.rs today",
+            ),
+            (Some("```rust\n```\n**__** ` `"), Some("/srv/app"), "app"),
             (Some("  \n\t"), None, AgentKind::Claude.label()),
-            (None, Some("/srv/app"), "/srv/app"),
+            (None, Some("/srv/app"), "app"),
+            (None, Some("/home/valentin/projects/multibot/"), "multibot"),
         ] {
             view.update(cx, |v, cx| {
                 v.connection.sessions[0].last_assistant_preview = preview.map(str::to_string);
@@ -241,6 +296,8 @@ fn inbox_renders_clean_preview_and_falls_back_when_empty(cx: &mut TestAppContext
             assert_eq!(text.text(), expected);
             assert!(!text.text().contains("**"));
             assert!(!text.text().contains('`'));
+            assert!(!text.text().contains("]("), "link syntax leaked: {}", text.text());
+            assert!(!text.text().contains('/'), "path leaked: {}", text.text());
         }
     })
     .unwrap();
@@ -338,8 +395,8 @@ fn inbox_single_line_splits_reserve_scope_clearance_at_narrow_widths(cx: &mut Te
             assert_eq!(toolbar.size.height, px(32.0));
             assert_eq!(splits.size.height, px(32.0));
             assert!(viewport.size.width > px(0.0));
-            assert!(viewport.right() + px(12.0) <= scope.left());
-            assert_eq!(scope.right(), toolbar.right());
+            assert!(viewport.right() + px(INBOX_SCOPE_GAP) <= scope.left());
+            assert_eq!(scope.right(), toolbar.right() - px(INBOX_SCOPE_MARGIN));
             assert_eq!(scope.top(), toolbar.top());
             for id in [
                 "inbox-split-frequent",
@@ -442,4 +499,229 @@ fn inbox_uses_shared_favicon_overrides_repo_icon_and_missing_file_fallback(
     })
     .unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The scope dropdown floats in the panel's top-right corner, outside the split bar.
+/// At every width the splits start on the rows' leading edge and run all the way to
+/// the dropdown, never underneath it.
+#[gpui_kit::test]
+fn inbox_scope_floats_top_right_outside_full_width_splits(cx: &mut TestAppContext) {
+    let owned = many_sessions(24);
+    let sessions: Vec<(&str, &str, i64)> = owned
+        .iter()
+        .map(|(id, title, age)| (id.as_str(), title.as_str(), *age))
+        .collect();
+    let (handle, _view) = render_inbox_rows(cx, &sessions, |v| {
+        v.sidebar_state.mode = multibot_core::SidebarMode::Hidden;
+    });
+    for width in [360.0, 720.0, 960.0, 1280.0, 1400.0, 1600.0, 1920.0, 2560.0] {
+        cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(700.0)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // `inbox-scroll` spans the whole Inbox panel, edge to edge.
+            let root = window.find("inbox-scroll").bounds();
+            let content = window.find("inbox-content").bounds();
+            let viewport = window.find("inbox-splits-scroll").bounds();
+            let row = window.find("inbox-row-0").bounds();
+            let scope = window.find("inbox-lifecycle-pill").bounds();
+            assert_eq!(scope.right(), root.right() - px(INBOX_SCOPE_MARGIN));
+            assert_eq!(scope.top(), viewport.top(), "dropdown shares the split row");
+            assert_eq!(viewport.left(), row.left());
+            assert_eq!(
+                viewport.right(),
+                scope.left() - px(INBOX_SCOPE_GAP),
+                "splits run all the way to the dropdown at {width}px"
+            );
+            let gutter = (f32::from(root.size.width) - INBOX_CONTENT_MAX_WIDTH) / 2.0;
+            if gutter >= INBOX_SCOPE_SLOT {
+                assert!(
+                    viewport.right() > row.right(),
+                    "splits are not capped at the rows width at {width}px"
+                );
+                assert!(
+                    scope.left() >= content.right(),
+                    "the dropdown floats outside the rows column at {width}px"
+                );
+            }
+        })
+        .unwrap();
+    }
+}
+
+/// On a 1920px display the rows sit in a centered 1240px column, and the split bar
+/// starts on the rows' leading edge but runs past the rows' right edge all the way to
+/// the scope dropdown, so a long workspace pill like "Multiprompt" is never clipped
+/// while empty space sits beside it.
+#[gpui_kit::test]
+fn inbox_wide_splits_run_to_scope_slot_and_rows_center_at_1240px(cx: &mut TestAppContext) {
+    let names = ["Multiprompt", "Hypertask", "Multibot", "Inne"];
+    let owned = many_sessions(names.len());
+    let sessions: Vec<(&str, &str, i64)> = owned
+        .iter()
+        .map(|(id, title, age)| (id.as_str(), title.as_str(), *age))
+        .collect();
+    let (handle, _view) = render_inbox_rows(cx, &sessions, |v| {
+        v.sidebar_state.mode = multibot_core::SidebarMode::Hidden;
+        for (idx, session) in v.connection.sessions.clone().iter().enumerate() {
+            let key = v.session_key_for(session);
+            let store = &mut v.sidebar_state.workspace_store;
+            let workspace = store.create_workspace(names[idx], None).unwrap();
+            store.assign_session_workspace(&key, &workspace.id);
+            store.record_session_input(&key, now_unix_ms());
+        }
+    });
+    cx.simulate_window_resize(handle, gpui_kit::size(px(1920.0), px(900.0)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let root = window.find("inbox-scroll").bounds();
+        let content = window.find("inbox-content").bounds();
+        let viewport = window.find("inbox-splits-scroll").bounds();
+        let row = window.find("inbox-row-0").bounds();
+        let scope = window.find("inbox-lifecycle-pill").bounds();
+
+        // Rows: one centered 1240px column with 20px padding on each side.
+        assert_eq!(content.size.width, px(INBOX_CONTENT_MAX_WIDTH));
+        assert_eq!(
+            content.left() - root.left(),
+            root.right() - content.right(),
+            "the rows column is centered"
+        );
+        assert_eq!(row.left(), content.left() + px(INBOX_CONTENT_PADDING));
+        assert_eq!(row.right(), content.right() - px(INBOX_CONTENT_PADDING));
+
+        // Splits: rows' leading edge to the scope slot, wider than the rows themselves.
+        assert_eq!(viewport.left(), row.left());
+        assert_eq!(viewport.right(), scope.left() - px(INBOX_SCOPE_GAP));
+        assert_eq!(scope.right(), root.right() - px(INBOX_SCOPE_MARGIN));
+        assert!(
+            viewport.size.width > row.size.width,
+            "splits must not be capped at the rows width: {:?} vs {:?}",
+            viewport.size.width,
+            row.size.width
+        );
+
+        // Every workspace pill, "Multiprompt" included, renders whole inside the bar.
+        for idx in 0..names.len() {
+            let pill = window.find(format!("inbox-split-ws-{idx}")).bounds();
+            assert!(
+                pill.left() >= viewport.left() && pill.right() <= viewport.right(),
+                "workspace pill {idx} must fit inside the split bar: {pill:?} vs {viewport:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+/// Every title takes one fixed column so every inline preview starts on one straight
+/// gridline, and bookmarks, status dots and ages sit in fixed right-edge columns no
+/// matter which chips (Dismiss, Approval, worker count) a row carries.
+#[gpui_kit::test]
+fn inbox_titles_previews_and_right_columns_share_gridlines(cx: &mut TestAppContext) {
+    let (handle, view) = render_inbox_rows(
+        cx,
+        &[
+            ("grid-a", "A", 0),
+            (
+                "grid-b",
+                "A very long session title that has to truncate before the preview",
+                60_000,
+            ),
+            ("grid-c", "Medium title", 2 * 60_000),
+            ("grid-d", "Due", 3 * 60_000),
+            ("grid-e", "Plain", 4 * 60_000),
+        ],
+        |v| {
+            v.sidebar_state.mode = multibot_core::SidebarMode::Hidden;
+            for session in &mut v.connection.sessions {
+                session.last_assistant_preview = Some("Shipped the fix and pushed it.".into());
+            }
+            v.connection.sessions[0].subworkers = vec![
+                multibot_proto::SubworkerInfo {
+                    pid: 1,
+                    label: "worker one".into(),
+                    ..Default::default()
+                },
+                multibot_proto::SubworkerInfo {
+                    pid: 2,
+                    label: "worker two".into(),
+                    ..Default::default()
+                },
+            ];
+            v.connection.sessions[1].waiting_for_permission = true;
+            let fav = v.session_key_for(&v.connection.sessions[1]);
+            v.sidebar_state.workspace_store.toggle_favorite(&fav);
+            let unread_session = v.connection.sessions[2].clone();
+            let unread = v.session_key_for(&unread_session);
+            v.sidebar_state
+                .workspace_store
+                .toggle_session_unread(&unread, &unread_session);
+            let due = v.session_key_for(&v.connection.sessions[3]);
+            v.sidebar_state.workspace_store.set_reminder(
+                &due,
+                Some(now_unix_ms() - 1_000),
+                Some("Check the build"),
+            );
+        },
+    );
+    for width in [720.0, 1280.0] {
+        cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(700.0)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let rows = view.read(cx).compute_inbox_rows(now_unix_ms());
+            assert_eq!(rows.len(), 5);
+            assert!(window.try_find("inbox-row-unread-0").is_none(), "no left gray dot");
+            let edges = |prefix: &str| -> Vec<(gpui_kit::Pixels, gpui_kit::Pixels)> {
+                (0..rows.len())
+                    .map(|idx| {
+                        let bounds = window.find(format!("{prefix}-{idx}")).bounds();
+                        (bounds.left(), bounds.right())
+                    })
+                    .collect()
+            };
+            for prefix in [
+                "inbox-row-title",
+                "inbox-row-bookmark",
+                "inbox-row-dot",
+                "inbox-row-age",
+            ] {
+                let columns = edges(prefix);
+                assert!(
+                    columns.windows(2).all(|pair| pair[0] == pair[1]),
+                    "{prefix} must sit in one fixed column at {width}px: {columns:?}"
+                );
+            }
+            let title_width = window.find("inbox-row-title-0").bounds().size.width;
+            assert_eq!(title_width, px(INBOX_TITLE_COLUMN));
+            let previews: Vec<_> = edges("inbox-row-preview")
+                .into_iter()
+                .map(|(left, _)| left)
+                .collect();
+            assert!(
+                previews.windows(2).all(|pair| pair[0] == pair[1]),
+                "every preview must start on one gridline at {width}px: {previews:?}"
+            );
+            for (idx, row) in rows.iter().enumerate() {
+                let preview = window.find(format!("inbox-row-preview-{idx}")).bounds();
+                let title = window.find(format!("inbox-row-title-{idx}")).bounds();
+                assert!(title.right() <= preview.left());
+                assert!(preview.size.width > px(0.0), "row {idx} keeps a visible preview");
+                let workers = window.try_find(format!("inbox-row-workers-{idx}"));
+                assert_eq!(workers.is_some(), row.subworker_count > 0);
+                if row.subworker_count > 0 {
+                    let workers_id = gpui_kit::ElementId::from(format!("inbox-row-workers-{idx}"));
+                    assert!(
+                        gpui_kit::base::test_support::texts(window)
+                            .iter()
+                            .any(|text| text.text() == "2" && text.path().contains(&workers_id)),
+                        "row {idx} shows the bare worker count"
+                    );
+                    assert!(
+                        workers.unwrap().bounds().right()
+                            <= window.find(format!("inbox-row-bookmark-{idx}")).bounds().left()
+                    );
+                }
+            }
+        })
+        .unwrap();
+    }
 }

@@ -1,0 +1,267 @@
+use super::*;
+use multibot_core::{
+    MultibotSettings,
+    settings::SshHostConfig,
+    workspaces::{SessionGroup, SessionMeta, SessionTitleOverride, Workspace},
+};
+
+#[path = "../../multibot-core/tests/support/mod.rs"]
+mod support;
+use support::{ICON, MockSync};
+
+fn device() -> (SharedAppStore, watch::Receiver<SyncedSidebarState>) {
+    let mut store = SharedAppStore::new(MultibotSettings::default());
+    let initial = export_sidebar_metadata(&store.workspace_store, &[], &Default::default(), 100);
+    let (tx, rx) = watch::channel(initial.clone());
+    store.account.sync_state = Some(initial);
+    store.account.sync_tx = Some(tx);
+    (store, rx)
+}
+
+#[test]
+fn desktop_devices_sync_the_same_sidebar_and_icon_using_background_round() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockSync::new();
+    let (mut a, mut a_changes) = device();
+    let (mut b, _) = device();
+    let icons_a = temp.path().join("a-icons");
+    let icons_b = temp.path().join("b-icons");
+    let source = temp.path().join("icon.png");
+    std::fs::write(&source, ICON).unwrap();
+    let filename = multibot_core::favicons::import_favicon_to_dir(&source, &icons_a).unwrap();
+    a.settings.ssh_hosts.push(SshHostConfig {
+        name: "vps".into(),
+        hostname: "vps.example.com".into(),
+        user: "dev".into(),
+        port: 22,
+        identity_file: Some("PRIVATE KEY secret-passphrase".into()),
+    });
+    a.workspace_store.workspaces.push(Workspace {
+        id: "synced".into(),
+        name: "Synced".into(),
+        favicon: Some(filename.clone()),
+        ..Default::default()
+    });
+    a.workspace_store.groups.push(SessionGroup {
+        id: "g".into(),
+        name: "Group".into(),
+        color: None,
+        collapsed: true,
+        workspace_id: "synced".into(),
+        position: 1,
+    });
+    a.workspace_store.session_meta.insert(
+        "vps:claude:a".into(),
+        SessionMeta {
+            workspace_id: Some("synced".into()),
+            group_id: Some("g".into()),
+            pinned: true,
+            ..Default::default()
+        },
+    );
+    a.workspace_store.favorites.insert("vps:claude:a".into());
+    a.workspace_store.session_titles.insert(
+        "vps:claude:a".into(),
+        SessionTitleOverride {
+            title: "CHAT CONTENT transcript".into(),
+            manual: true,
+        },
+    );
+    a.bump_revision();
+    assert!(a_changes.has_changed().unwrap());
+    let pending = a_changes.borrow_and_update().clone();
+    let mut client = server.client(&temp.path().join("a-account"));
+    let remote = sync_round(
+        &mut client,
+        pending,
+        &icons_a,
+        &temp.path().join("a-journal"),
+    )
+    .unwrap();
+    apply_sync_result(&mut a, &remote).unwrap();
+    let mut client = server.client(&temp.path().join("b-account"));
+    let remote = sync_round(
+        &mut client,
+        b.account.sync_state.clone().unwrap(),
+        &icons_b,
+        &temp.path().join("b-journal"),
+    )
+    .unwrap();
+    assert!(apply_sync_result(&mut b, &remote).unwrap());
+    assert_eq!(b.workspace_store.workspaces, a.workspace_store.workspaces);
+    assert_eq!(b.workspace_store.groups, a.workspace_store.groups);
+    assert_eq!(
+        b.workspace_store.session_meta,
+        a.workspace_store.session_meta
+    );
+    assert_eq!(b.workspace_store.favorites, a.workspace_store.favorites);
+    assert!(b.workspace_store.session_titles.is_empty());
+    assert!(b.settings.ssh_hosts[0].identity_file.is_none());
+    assert_eq!(std::fs::read(icons_b.join(filename)).unwrap(), ICON);
+    assert_eq!(server.blobs.lock().unwrap().len(), 1);
+    assert_eq!(server.state.lock().unwrap().hosts.len(), 1);
+    assert!(!server.requests.lock().unwrap().is_empty());
+    assert_eq!(server.status.load(std::sync::atomic::Ordering::SeqCst), 200);
+    // Acknowledged, unchanged revisions (including new chat messages) do not queue sync.
+    a_changes.borrow_and_update();
+    a.bump_revision();
+    assert!(!a_changes.has_changed().unwrap());
+}
+
+#[test]
+fn desktop_rebases_inflight_edits_and_keeps_authentication_local() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockSync::new();
+    let (mut a, _) = device();
+    let (mut b, _) = device();
+    let icons = temp.path().join("icons");
+    let mut client_a = server.client(&temp.path().join("a"));
+    let mut client_b = server.client(&temp.path().join("b"));
+    a.settings.ssh_hosts.push(SshHostConfig {
+        name: "vps".into(),
+        hostname: "vps.example.com".into(),
+        user: "dev".into(),
+        port: 22,
+        identity_file: Some("PRIVATE KEY".into()),
+    });
+    a.bump_revision();
+    let response = sync_round(
+        &mut client_a,
+        a.account.sync_state.clone().unwrap(),
+        &icons,
+        &temp.path().join("a-journal"),
+    )
+    .unwrap();
+    // Edit A after its HTTP snapshot was taken but before the response is applied.
+    a.workspace_store.workspaces.push(Workspace {
+        id: "a-offline".into(),
+        name: "A".into(),
+        ..Default::default()
+    });
+    a.bump_revision();
+    b.workspace_store.workspaces.push(Workspace {
+        id: "b-offline".into(),
+        name: "B".into(),
+        ..Default::default()
+    });
+    b.bump_revision();
+    let b_response = sync_round(
+        &mut client_b,
+        b.account.sync_state.clone().unwrap(),
+        &icons,
+        &temp.path().join("b-journal"),
+    )
+    .unwrap();
+    apply_sync_result(&mut a, &response).unwrap();
+    assert!(
+        a.workspace_store
+            .workspaces
+            .iter()
+            .any(|w| w.id == "a-offline")
+    );
+    apply_sync_result(&mut b, &b_response).unwrap();
+    let response = sync_round(
+        &mut client_a,
+        a.account.sync_state.clone().unwrap(),
+        &icons,
+        &temp.path().join("a-journal"),
+    )
+    .unwrap();
+    apply_sync_result(&mut a, &response).unwrap();
+    let response = sync_round(
+        &mut client_b,
+        b.account.sync_state.clone().unwrap(),
+        &icons,
+        &temp.path().join("b-journal"),
+    )
+    .unwrap();
+    apply_sync_result(&mut b, &response).unwrap();
+    assert_eq!(a.workspace_store, b.workspace_store);
+    assert!(
+        a.workspace_store
+            .workspaces
+            .iter()
+            .any(|w| w.id == "a-offline")
+    );
+    assert!(
+        a.workspace_store
+            .workspaces
+            .iter()
+            .any(|w| w.id == "b-offline")
+    );
+    assert_eq!(
+        a.settings.ssh_hosts[0].identity_file.as_deref(),
+        Some("PRIVATE KEY")
+    );
+    assert!(b.settings.ssh_hosts[0].identity_file.is_none());
+}
+
+#[test]
+fn desktop_outage_keeps_sidebar_usable_and_journals_offline_tombstones() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = MockSync::new();
+    let (mut store, _) = device();
+    let journal = temp.path().join("journal");
+    let icons = temp.path().join("icons");
+    let mut client = server.client(&temp.path().join("account"));
+    store.workspace_store.workspaces.push(Workspace {
+        id: "delete-me".into(),
+        name: "Delete me".into(),
+        ..Default::default()
+    });
+    store.bump_revision();
+    let remote = sync_round(
+        &mut client,
+        store.account.sync_state.clone().unwrap(),
+        &icons,
+        &journal,
+    )
+    .unwrap();
+    apply_sync_result(&mut store, &remote).unwrap();
+    store
+        .workspace_store
+        .workspaces
+        .retain(|w| w.id != "delete-me");
+    store.bump_revision();
+    let before = store.workspace_store.clone();
+    for status in [404, 503] {
+        server
+            .status
+            .store(status, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            sync_round(
+                &mut client,
+                store.account.sync_state.clone().unwrap(),
+                &icons,
+                &journal
+            )
+            .is_err()
+        );
+        assert_eq!(store.workspace_store, before);
+        let journal = load_sidebar_baseline(&journal).unwrap();
+        assert!(journal.workspaces["delete-me"].deleted_at_ms.is_some());
+    }
+    server
+        .status
+        .store(200, std::sync::atomic::Ordering::SeqCst);
+    let remote = sync_round(
+        &mut client,
+        store.account.sync_state.clone().unwrap(),
+        &icons,
+        &journal,
+    )
+    .unwrap();
+    apply_sync_result(&mut store, &remote).unwrap();
+    assert_eq!(store.workspace_store, before);
+    drop(server);
+    assert!(
+        sync_round(
+            &mut client,
+            store.account.sync_state.clone().unwrap(),
+            &icons,
+            &journal
+        )
+        .is_err()
+    );
+    assert_eq!(store.workspace_store, before);
+}

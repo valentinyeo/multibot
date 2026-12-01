@@ -283,7 +283,8 @@ fn main() {
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
-        theme::apply_multibot_dark_theme(cx);
+        let system_appearance = cx.window_appearance();
+        theme::apply_theme_preference(settings.theme, system_appearance, cx);
         bind_multibot_keys(cx);
         if smoke_test {
             state::SharedAppStore::init(cx, settings.clone());

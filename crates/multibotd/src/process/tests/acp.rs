@@ -515,11 +515,13 @@ async fn stream_json_background_wait_explains_why_prompts_queue() {
                 message_id,
                 status,
                 detail,
+                preview,
                 ..
             } => {
                 assert_eq!(message_id, queued);
                 assert_eq!(status, "queued");
                 assert_eq!(detail, AGY_BACKGROUND_WAIT);
+                assert_eq!(preview.as_deref(), Some("follow-up"));
             }
             other => panic!("expected a queued status, got {other:?}"),
         }

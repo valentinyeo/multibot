@@ -595,6 +595,46 @@ impl MultibotView {
                 tab_context: false,
                 global: true,
             },
+            // Themes live only here: no toggle button anywhere in the window chrome.
+            PaletteCommandSpec {
+                id: "pal-cmd-theme-day".into(),
+                label: "Theme: Day (Alabaster Paper)".into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: ["theme", "light mode", "light theme", "alabaster", "paper"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-theme-night".into(),
+                label: "Theme: Night (Obsidian OLED)".into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: ["theme", "dark mode", "dark theme", "obsidian", "oled"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-theme-system".into(),
+                label: "Theme: System".into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: ["theme", "follow os", "auto theme", "appearance"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                tab_context: false,
+                global: true,
+            },
             PaletteCommandSpec {
                 id: "pal-cmd-import".into(),
                 label: "Import SSH Hosts from ZigShell (read-only)".into(),

@@ -17,7 +17,7 @@ use gpui_kit::{
     px,
 };
 use multibot_core::zigshel_import::{import_zigshel_bundle_readonly, merge_zigshel_bundle};
-use multibot_core::{MultibotSettings, SshHostConfig};
+use multibot_core::{MultibotSettings, SshHostConfig, ThemePreference};
 use multibot_gpu::GpuPreference;
 use multibot_proto::SessionSummary;
 
@@ -126,6 +126,27 @@ impl MultibotView {
             }
         } else {
             self.notice = Some("Updated GPU policy — restart Multibot to apply.".into());
+        }
+        cx.notify();
+    }
+
+    /// `Ctrl+K → Theme: …`: repaints every window now and remembers the choice.
+    pub(crate) fn set_theme_preference(
+        &mut self,
+        preference: ThemePreference,
+        system: gpui_kit::WindowAppearance,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.theme = preference;
+        theme::apply_theme_preference(preference, system, cx);
+        self.sync_settings_to_shared(cx);
+        let saved = match self.update_ui.settings_path_override.as_deref() {
+            Some(path) => self.settings.save_to(path),
+            None if self.is_disk_persistence_enabled(cx) => self.settings.save(),
+            None => Ok(()),
+        };
+        if let Err(err) = saved {
+            self.notice = Some(format!("Failed to save settings: {err}"));
         }
         cx.notify();
     }
@@ -306,6 +327,13 @@ impl MultibotView {
                             .text_xs()
                             .text_color(theme::text_secondary())
                             .child(account.status.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("account-sidebar-status")
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(account.sidebar_status.clone()),
                     );
                 if let Some(email) = &account.email {
                     card = card
@@ -318,7 +346,7 @@ impl MultibotView {
                         )
                         .child(
                             Button::new("account-sync")
-                                .label("Sync Deepgram Key Now")
+                                .label("Sync Now")
                                 .disabled(account.busy)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.start_account_job(crate::account::AccountJob::Sync, cx);

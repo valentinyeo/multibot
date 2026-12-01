@@ -54,7 +54,11 @@ pub(crate) fn compute_sidebar_focus_scroll_y(
     ((target - current_scroll_y).abs() > 0.5).then_some(target)
 }
 
-fn session_subtitle(agent: AgentKind, cwd: Option<&str>, shell_preview: Option<&str>) -> String {
+pub(crate) fn session_subtitle(
+    agent: AgentKind,
+    cwd: Option<&str>,
+    shell_preview: Option<&str>,
+) -> String {
     let cli = match agent {
         AgentKind::Claude => "cld",
         AgentKind::Codex => "cdx",
@@ -70,14 +74,7 @@ fn session_subtitle(agent: AgentKind, cwd: Option<&str>, shell_preview: Option<&
     let directory = cwd
         .map(str::trim)
         .filter(|path| !path.is_empty())
-        .map(|path| {
-            let trimmed = path.trim_end_matches(['/', '\\']);
-            if trimmed.is_empty() {
-                path
-            } else {
-                trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
-            }
-        });
+        .map(multibot_core::inbox::path_leaf);
     match directory {
         Some(directory) => format!("{cli} · {directory}"),
         None => cli.to_string(),
@@ -229,6 +226,8 @@ pub(crate) struct GroupRenameState {
 pub(crate) struct SidebarState {
     pub hovered_session_key: Option<String>,
     pub favicon_paths: std::collections::HashMap<String, std::path::PathBuf>,
+    /// Favicon file name -> light ink that needs a dark tile on the Day theme.
+    pub favicon_needs_backing: std::collections::HashMap<String, bool>,
     pub favicon_dir_override: Option<std::path::PathBuf>,
     pub mode: SidebarMode,
     pub scroll_handle: gpui_kit::ScrollHandle,
@@ -262,6 +261,7 @@ impl Default for SidebarState {
         Self {
             hovered_session_key: None,
             favicon_paths: Default::default(),
+            favicon_needs_backing: Default::default(),
             favicon_dir_override: None,
             mode: SidebarMode::Open,
             scroll_handle: gpui_kit::ScrollHandle::new(),

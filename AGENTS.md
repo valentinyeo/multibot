@@ -27,6 +27,7 @@
   - `#0D0D0D` canvas, `#111111` sidebar, `#1A1A1A` cards/modals, `#2B2B2B` user bubbles, `#2A2A2A` hairlines.
   - Generous soft radii: **`18px`** chat bubbles & modals (`RADIUS_BUBBLE`, `RADIUS_MODAL`), **`12px`** sidebar/list rows (`RADIUS_ROW`), **full-pill** (`9999px`) floating header, composer bar, filter tabs, and shortcut chips (`RADIUS_CHIP`).
   - Prefer ready-made **`gpui-kit` / `gpui-component`** widgets over hand-drawn UI.
+- **Alabaster Paper Day theme** (opt-in, `Ctrl+K → Theme: Day / Night / System`, saved as `theme` in settings): every color goes through a `theme.rs` token with a Night and a Day value. Night stays the default and byte-for-byte obsidian. Never hardcode an opaque `rgb(...)` in a view, and never add a theme toggle button to the chrome.
 
 ## Verification & Workflow
 - **Verification recipes:** Follow `.claude/skills/verify-multibot/SKILL.md` for GitHub Actions verification after pushing small commits.

@@ -127,6 +127,9 @@ pub struct MultibotView {
     pub(crate) slash_picker_state: SlashPickerState,
     pub(crate) mention_picker_state: crate::mention_picker::MentionPickerState,
     pub(crate) table_modal_state: TableModalState,
+    /// Dark-mode flag last applied to the native Windows title bar (gpui seeds it from the OS).
+    #[cfg(target_os = "windows")]
+    pub(crate) native_title_bar_dark: Option<bool>,
     /// Built-in native GPU terminal pane (`Alt+C`). Owns no PTY while closed.
     pub(crate) terminal: TerminalPaneState,
     #[cfg(any(windows, test))]
@@ -303,6 +306,24 @@ impl MultibotView {
                 cx.notify();
             }
         });
+        // `System` follows the OS live; the observer only fires on an OS light/dark switch.
+        let _appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            // gpui just repainted the title bar from the OS look; re-sync it on the next frame.
+            #[cfg(target_os = "windows")]
+            {
+                this.native_title_bar_dark = Some(
+                    gpui_kit::component::ThemeMode::from(window.appearance()).is_dark(),
+                );
+                cx.notify();
+            }
+            if this.settings.theme == multibot_core::ThemePreference::System {
+                crate::theme::apply_theme_preference(
+                    multibot_core::ThemePreference::System,
+                    window.appearance(),
+                    cx,
+                );
+            }
+        });
         let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.chat_state.stop_drag_selection();
@@ -439,7 +460,13 @@ impl MultibotView {
         #[cfg(any(windows, test))]
         let browser =
             crate::browser_pane::DesktopBrowserPane::with_split_ratio(settings.browser_split_ratio);
+        #[cfg(target_os = "windows")]
+        let native_title_bar_dark = Some(
+            gpui_kit::component::ThemeMode::from(window.appearance()).is_dark(),
+        );
         let mut view = Self {
+            #[cfg(target_os = "windows")]
+            native_title_bar_dark,
             runtime,
             focus: ViewFocusState {
                 root_focus_handle,
@@ -528,6 +555,7 @@ impl MultibotView {
                 _prompt_focus_sub,
                 _prompt_change_sub,
                 _window_activation_sub,
+                _appearance_sub,
                 _host_focus_sub,
                 _daemon_event_task,
                 _shortcuts_search_sub: shortcuts_search_sub,
@@ -741,6 +769,8 @@ impl MultibotView {
 
 impl Render for MultibotView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "windows")]
+        crate::theme::sync_native_title_bar(window, &mut self.native_title_bar_dark);
         // Transitions may lack a Window; clear here so drop_image includes this window's atlas.
         if std::mem::take(&mut self.clear_chat_images) {
             self.chat_image_cache

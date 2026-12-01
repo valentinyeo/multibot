@@ -554,6 +554,7 @@ impl MultibotView {
         else {
             return (false, false);
         };
+        self.clear_echoed_queued_prompts(session_id, messages);
 
         let is_active = self
             .selection

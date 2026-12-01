@@ -487,12 +487,14 @@ mod tests {
                 message_id: String::new(),
                 status: "failed".into(),
                 detail: String::new(),
+                preview: None,
             },
             ServerEvent::PromptStatus {
                 session_id: "sid|:1".into(),
                 message_id: String::new(),
                 status: "cancelled".into(),
                 detail: String::new(),
+                preview: None,
             },
             ServerEvent::SessionInterrupted {
                 session_id: "sid|:1".into(),
