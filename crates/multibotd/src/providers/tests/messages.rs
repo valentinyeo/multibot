@@ -303,3 +303,23 @@ fn codex_commentary_and_antigravity_streaming_text_do_not_replace_a_verdict() {
     let parsed = AntigravityProvider.parse_slice(agy.as_bytes(), 0);
     assert_eq!(parsed.last_assistant_preview.as_deref(), Some("Shipped."));
 }
+
+#[test]
+fn antigravity_history_and_stream_tools_cannot_mutate_a_completed_verdict() {
+    for rows in [
+        vec![
+            json!({"type":"multibot_history", "row":{"role":"assistant", "text":"Shipped."}}),
+            json!({"type":"multibot_history", "row":{"role":"tool", "call_id":"tool", "name":"bash", "input":{"command":"mkdir -p handoffs"}, "status":"completed"}}),
+        ],
+        vec![
+            json!({"event":"step_update", "step_update":{"step_type":"agent_response", "step_index":1, "state":"DONE", "text_delta":"Shipped."}}),
+            json!({"event":"result", "result":{"status":"SUCCESS"}}),
+            json!({"event":"step_update", "step_update":{"step_type":"tool", "step_index":2, "state":"RUNNING", "tool_name":"bash", "tool_info":{"parameters":{"command":"mkdir -p handoffs"}}}}),
+        ],
+    ] {
+        let payload: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        let parsed = AntigravityProvider.parse_slice(payload.as_bytes(), 0);
+        assert_eq!(parsed.last_assistant_preview.as_deref(), Some("Shipped."));
+        assert_eq!(parsed.tail_activity, TailActivity::Working);
+    }
+}

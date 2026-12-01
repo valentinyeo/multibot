@@ -648,7 +648,7 @@ fn verdict_and_cross_session_origin_survive_more_than_one_tail_of_tools() {
         json!({"type":"user", "message":{"content":"[Message from CLI]: Run the checks"}}),
         json!({"type":"assistant", "uuid":"verdict", "message":{"content":"The fix is ready."}})
     );
-    for i in 0..600 {
+    for i in 0..1000 {
         payload.push_str(&format!("{}\n", json!({"type":"assistant", "uuid":format!("tool-{i}"), "message":{"content":[{"type":"tool_use", "id":format!("call-{i}"), "name":"bash", "input":{"command":"mkdir -p handoffs && cat > handoffs/result"}}]}})));
     }
     assert!(payload.len() > 2 * SUMMARY_TAIL_SCAN_BYTES);

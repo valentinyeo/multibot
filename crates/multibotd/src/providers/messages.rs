@@ -51,7 +51,7 @@ pub(super) fn assistant_verdict_preview(msg: &ChatMessage) -> Option<String> {
     }
     static LINK_RE: OnceLock<Regex> = OnceLock::new();
     let links = LINK_RE.get_or_init(|| {
-        Regex::new(r"!?\[([^\]]*)\]\([^\s]*(?:\([^)]*\)[^\s]*)?\)")
+        Regex::new(r"!?\[([^\]]*)\]\((?:[^()\s]|\([^()\s]*\))*\)")
             .expect("valid preview link regex")
     });
     let mut in_code = false;
@@ -75,7 +75,6 @@ pub(super) fn assistant_verdict_preview(msg: &ChatMessage) -> Option<String> {
             || plain.starts_with("Ran ")
             || plain.starts_with("Message queued")
             || plain == "[image omitted]"
-            || msg.blocks.iter().any(|block| matches!(block, MessageBlock::ToolUse { summary, .. } if summary.trim() == plain))
         {
             continue;
         }

@@ -298,11 +298,11 @@ impl AntigravityProvider {
                             diff,
                             output,
                         };
-                        let (msg_idx, blk_idx) = if parsed
-                            .messages
-                            .last()
-                            .is_some_and(|m| m.role == MessageRole::Assistant)
-                        {
+                        let (msg_idx, blk_idx) = if parsed.messages.last().is_some_and(|m| {
+                            m.role == MessageRole::Assistant
+                                && (m.text.is_empty()
+                                    || parsed.non_final_assistant_ids.contains(&m.id))
+                        }) {
                             let idx = parsed.messages.len() - 1;
                             let b_idx = parsed.messages[idx].blocks.len();
                             parsed.messages[idx].blocks.push(block);
@@ -326,8 +326,8 @@ impl AntigravityProvider {
                         };
                         if status == ToolStatus::Running {
                             open_tools.insert(call_id, (msg_idx, blk_idx, raw_detail));
-                            parsed.tail_activity = TailActivity::Working;
                         }
+                        parsed.tail_activity = TailActivity::Working;
                     }
                     "tool_result" => {
                         let call_id = row
@@ -458,11 +458,11 @@ impl AntigravityProvider {
                                 diff,
                                 output: None,
                             };
-                            let (msg_idx, blk_idx) = if parsed
-                                .messages
-                                .last()
-                                .is_some_and(|m| m.role == MessageRole::Assistant)
-                            {
+                            let (msg_idx, blk_idx) = if parsed.messages.last().is_some_and(|m| {
+                                m.role == MessageRole::Assistant
+                                    && (m.text.is_empty()
+                                        || parsed.non_final_assistant_ids.contains(&m.id))
+                            }) {
                                 let idx = parsed.messages.len() - 1;
                                 let b_idx = parsed.messages[idx].blocks.len();
                                 parsed.messages[idx].blocks.push(block);
