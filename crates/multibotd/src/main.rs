@@ -643,7 +643,7 @@ impl Daemon {
                     .await
                 {
                     Ok(Some(sessions::OwnerReply::PromptStatus { id, status, detail })) => {
-                        let preview = (status == "queued")
+                        let preview = matches!(status.as_str(), "queued" | "forcing")
                             .then(|| multibot_proto::queued_prompt_preview(&text));
                         let _ = out_tx.send(ServerEvent::PromptStatus {
                             session_id,

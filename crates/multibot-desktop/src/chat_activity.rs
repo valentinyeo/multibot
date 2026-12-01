@@ -335,6 +335,29 @@ impl MultibotView {
         }
     }
 
+    pub(crate) fn clear_stopped_notice(&mut self, key: &str) {
+        if self
+            .selection
+            .selected_session
+            .as_ref()
+            .is_some_and(|session| self.session_key_for(session) == key)
+            && self
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.starts_with("Stopped chat"))
+        {
+            self.notice = None;
+        }
+        if self
+            .chat_state
+            .turn_notices
+            .get(key)
+            .is_some_and(|notice| notice.starts_with("Stopped"))
+        {
+            self.chat_state.turn_notices.remove(key);
+        }
+    }
+
     pub(crate) fn finish_turn_without_reply(&mut self, key: &str, notice: &str) {
         self.clear_awaiting_reply(key);
         self.chat_state

@@ -87,6 +87,7 @@ impl MultibotView {
         text: String,
     ) {
         let key = canonical_session_key(host, session.agent, &session.id);
+        self.clear_stopped_notice(&key);
         let selected = self.selection.selected_session.as_ref().is_some_and(|s| {
             self.active_session_host() == host && s.id == session.id && s.agent == session.agent
         });

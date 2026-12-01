@@ -1042,7 +1042,7 @@ fn session_mentions_route_to_each_target_host_and_keep_same_host_sender_id(
             assert_eq!(targets.len(), 4);
             assert!(targets.iter().any(|t| t.name == "Inne" && t.detail.contains("inne@contabo")));
             let text = "@Inne @Inne @Local @Remote Local\n> @Valentin\n`@Valentin`";
-            v.dispatch_text_prompt_for_session("valentin@contabo", source, text.into(), None, cx);
+            v.dispatch_text_prompt_for_session("valentin@contabo", source, text.into(), None, false, cx);
             let mut deliveries_a = Vec::new();
             while let Ok(request) = rx_a.try_recv() {
                 if let ClientRequest::SendCrossSession { from_session_id, target_session_id, text: body } = request {
@@ -1064,7 +1064,7 @@ fn session_mentions_route_to_each_target_host_and_keep_same_host_sender_id(
             ]);
             v.selection.selected_session = Some(remote.clone());
             v.selection.selected_session_host = Some("inne@contabo".into());
-            v.dispatch_text_prompt_for_session("inne@contabo", remote, "@Valentin hello".into(), None, cx);
+            v.dispatch_text_prompt_for_session("inne@contabo", remote, "@Valentin hello".into(), None, false, cx);
             assert!(matches!(rx_a.try_recv(), Ok(ClientRequest::SendCrossSession { from_session_id, target_session_id, .. })
                 if from_session_id == "inne@contabo:shared-id" && target_session_id == "shared-id"));
             assert!(!std::iter::from_fn(|| rx_b.try_recv().ok()).any(|r| matches!(r, ClientRequest::SendCrossSession { .. })));
@@ -1085,7 +1085,7 @@ fn session_mentions_show_delivery_feedback_without_normal_send_notices(cx: &mut 
             v.connection.host_txs.insert("host-b".into(), tx);
             v.selection.selected_session = Some(source.clone());
             v.selection.selected_session_host = Some("host-a".into());
-            v.dispatch_text_prompt_for_session("host-a", source, "@Postbox hello".into(), None, cx);
+            v.dispatch_text_prompt_for_session("host-a", source, "@Postbox hello".into(), None, false, cx);
             assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendCrossSession { target_session_id, .. }) if target_session_id == "postbox"));
             v.notice = None;
             v.handle_daemon_server_event_with_hint("host-b", ServerEvent::SendAccepted {

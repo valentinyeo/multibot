@@ -25,6 +25,7 @@ async fn replayed_queued_prompts_carry_clean_single_line_previews() {
             ),
         ] {
             q.push_back(QueuedPrompt {
+                forcing: false,
                 room: None,
                 message_id: id.into(),
                 agent: AgentKind::Claude,
@@ -98,6 +99,7 @@ async fn assert_force_interrupts_and_dispatches_first(existing_id: Option<&str>)
                 .entry(sid.into())
                 .or_default()
                 .push_back(QueuedPrompt {
+                    forcing: false,
                     room: None,
                     message_id: id.into(),
                     agent: AgentKind::Claude,
@@ -130,7 +132,7 @@ async fn assert_force_interrupts_and_dispatches_first(existing_id: Option<&str>)
     else {
         panic!("expected prompt status");
     };
-    assert_eq!(status, "queued");
+    assert_eq!(status, "forcing");
     if let Some(id) = existing_id {
         assert_eq!(message_id, id, "promotion keeps the existing ID");
     } else {
@@ -144,9 +146,9 @@ async fn assert_force_interrupts_and_dispatches_first(existing_id: Option<&str>)
                 ServerEvent::PromptQueueSnapshot { items, .. }
                     if !items.is_empty() && !saw_front =>
                 {
-                    assert_eq!(items[0].message_id, message_id);
-                    assert_eq!(items[1].message_id, "q-old");
-                    assert_eq!(items.len(), if existing_id.is_some() { 3 } else { 4 });
+                    assert!(items.iter().all(|item| item.message_id != message_id));
+                    assert_eq!(items[0].message_id, "q-old");
+                    assert_eq!(items.len(), if existing_id.is_some() { 2 } else { 3 });
                     saw_front = true;
                 }
                 ServerEvent::PromptStatus {
@@ -160,6 +162,7 @@ async fn assert_force_interrupts_and_dispatches_first(existing_id: Option<&str>)
                 ServerEvent::PromptStatus { status, detail, .. } if status == "failed" => {
                     panic!("dispatch failed: {detail}");
                 }
+                ServerEvent::SessionInterrupted { .. } => panic!("Force Send must not announce Stop"),
                 _ => {}
             }
         }
@@ -208,6 +211,7 @@ async fn drain_next_queued_continues_past_failed_prompt() {
         let mut guard = mgr.state.lock().unwrap();
         let q = guard.queues.entry("sess-drain".to_string()).or_default();
         q.push_back(QueuedPrompt {
+            forcing: false,
             room: None,
             message_id: "q-bad".into(),
             agent: AgentKind::Claude,
@@ -216,6 +220,7 @@ async fn drain_next_queued_continues_past_failed_prompt() {
             options: None,
         });
         q.push_back(QueuedPrompt {
+            forcing: false,
             room: None,
             message_id: "q-good".into(),
             agent: AgentKind::Claude,
@@ -742,6 +747,7 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
         .entry("broken".into())
         .or_default()
         .push_back(QueuedPrompt {
+            forcing: false,
             room: None,
             message_id: "after-stdin-failure".into(),
             agent: AgentKind::Claude,
@@ -859,6 +865,7 @@ fn connected_sessions_include_nonempty_queues_without_active_child() {
             .entry("queued".into())
             .or_default()
             .push_back(QueuedPrompt {
+                forcing: false,
                 room: None,
                 message_id: "q1".into(),
                 agent: AgentKind::Claude,
@@ -885,6 +892,7 @@ async fn new_prompt_waits_behind_persisted_queue_on_idle_session() {
         .into_iter()
         .enumerate()
         .map(|(i, text)| QueuedPrompt {
+            forcing: false,
             room: None,
             message_id: format!("q-older-{i}"),
             agent: AgentKind::Antigravity,
@@ -961,6 +969,7 @@ fn in_flight_prompt_stays_persisted_until_dispatch_finishes() {
     let (tx, _rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     let prompt = |id: &str| QueuedPrompt {
+        forcing: false,
         room: None,
         message_id: id.into(),
         agent: AgentKind::Claude,
@@ -1037,6 +1046,7 @@ async fn opted_in_clients_get_authoritative_queue_snapshots() {
                 .entry("sess-snap".to_string())
                 .or_default()
                 .push_back(QueuedPrompt {
+                    forcing: false,
                     room: None,
                     message_id: id.into(),
                     agent: AgentKind::Claude,
@@ -1087,6 +1097,7 @@ async fn force_send_dispatches_idle_queue_and_cancelled_starting_slot_immediatel
                     .entry("force".into())
                     .or_default()
                     .push_back(QueuedPrompt {
+                        forcing: false,
                         message_id: id.into(),
                         agent: AgentKind::Claude,
                         cwd: None,
@@ -1100,7 +1111,7 @@ async fn force_send_dispatches_idle_queue_and_cancelled_starting_slot_immediatel
             .force_send_queued_prompt("force".into(), "promoted".into())
             .await;
         assert!(matches!(event, ServerEvent::PromptStatus { status, .. }
-            if status == if starting { "queued" } else { "sent" }));
+            if status == if starting { "forcing" } else { "sent" }));
         let first_sent = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(event) = rx.recv().await {
                 if let ServerEvent::PromptStatus {
@@ -1128,7 +1139,7 @@ async fn force_send_dispatches_idle_queue_and_cancelled_starting_slot_immediatel
 #[tokio::test]
 async fn force_interrupt_never_cancels_a_replacement_turn() {
     let home = temp_home("force-stale-interrupt");
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::unbounded_channel();
     let mgr = ProcessManager::new(home.clone(), tx);
     mgr.state
         .lock()
@@ -1140,6 +1151,7 @@ async fn force_interrupt_never_cancels_a_replacement_turn() {
             "race".into(),
             AgentKind::Claude,
             Some(ActiveTurn::Starting(1)),
+            false,
         )
         .await;
     assert!(matches!(
@@ -1150,5 +1162,129 @@ async fn force_interrupt_never_cancels_a_replacement_turn() {
         mgr.state.lock().unwrap().active.get("race"),
         Some(ActiveSlot::Starting { token: 2 })
     ));
+    assert!(rx.try_recv().is_err(), "a stale internal interrupt must stay silent");
     let _ = fs::remove_dir_all(home);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn busy_force_send_is_not_queued_or_stopped_and_drains_after_pending_interrupt() {
+    for already_interrupted in [false, true] {
+        let home = temp_home("force-instant");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.enable_queue_snapshots();
+        mgr.set_test_bin_override(Some("/bin/true".into()));
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id().unwrap();
+        {
+            let mut state = mgr.state.lock().unwrap();
+            state.active.insert(
+                "force".into(),
+                ActiveSlot::Running(ActiveProcess {
+                    options: SessionOptions::default(),
+                    pid,
+                    cwd: None,
+                    source_path: hosted_history_path(&home, "force"),
+                    stdin_tx: None,
+                    busy: true,
+                    awaiting_result: false,
+                    interrupted: already_interrupted,
+                    acp: false,
+                }),
+            );
+            for id in ["older", "urgent"] {
+                state
+                    .queues
+                    .entry("force".into())
+                    .or_default()
+                    .push_back(QueuedPrompt {
+                        forcing: false,
+                        message_id: id.into(),
+                        agent: AgentKind::Claude,
+                        cwd: None,
+                        text: id.into(),
+                        options: None,
+                        room: None,
+                    });
+            }
+        }
+        let event = mgr
+            .force_send_queued_prompt("force".into(), "urgent".into())
+            .await;
+        assert!(
+            matches!(event, ServerEvent::PromptStatus { status, detail, .. }
+            if status == "forcing" && detail == "interrupting active turn")
+        );
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(events.iter().any(|event| matches!(event,
+            ServerEvent::PromptQueueSnapshot { items, .. } if items.len() == 1 && items[0].message_id == "older")));
+        if already_interrupted {
+            assert!(!events.iter().any(|event| matches!(event,
+                ServerEvent::PromptStatus { status, .. } if status == "sent")));
+            // Replays during a pending interrupt must not put the forcing prompt back in a tray.
+            mgr.replay_queued_prompts("force");
+            let saved = queue_store::load_all(&home);
+            assert!(
+                saved["force"][0].forcing,
+                "force-send state survives persistence"
+            );
+            child.kill().await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        mgr.on_process_exit("force", pid);
+        let already_sent = events.iter().find_map(|event| match event {
+            ServerEvent::PromptStatus {
+                message_id, status, ..
+            } if status == "sent" => Some(message_id.clone()),
+            _ => None,
+        });
+        let first_sent = if let Some(id) = already_sent {
+            id
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = rx.recv().await.expect("forced prompt dispatch");
+                    let sent = match &event {
+                        ServerEvent::PromptStatus {
+                            message_id, status, ..
+                        } if status == "sent" => Some(message_id.clone()),
+                        _ => None,
+                    };
+                    events.push(event);
+                    if let Some(id) = sent {
+                        return id;
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(first_sent, "urgent");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ServerEvent::SessionInterrupted { .. })),
+            "internal force-send interrupts must never announce Stop"
+        );
+        assert!(!events.iter().any(|event| matches!(event,
+            ServerEvent::PromptStatus { message_id, status, .. } if message_id == "urgent" && status == "queued")));
+        assert!(
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    ServerEvent::PromptQueueSnapshot { items, .. } => Some(items),
+                    _ => None,
+                })
+                .all(|items| items.iter().all(|item| item.message_id != "urgent"))
+        );
+        mgr.stop_session("force").await;
+        let _ = fs::remove_dir_all(home);
+    }
 }
