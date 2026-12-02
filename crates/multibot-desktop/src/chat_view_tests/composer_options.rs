@@ -675,7 +675,7 @@ fn draft_claude_permission_policy_is_scoped_to_its_host_and_provider(cx: &mut Te
                     ..Default::default()
                 },
             )];
-            v.chat_state.draft_session = Some(crate::chat_view_state::DraftSession {
+            v.chat_state.draft_session = Some(crate::chat_view::DraftSession {
                 agent: AgentKind::Claude,
                 cwd: None,
                 host: "restricted".into(),
