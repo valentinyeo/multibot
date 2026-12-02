@@ -704,6 +704,14 @@ fn ctrl_slash_in_a_room_browses_the_member_harness_commands(cx: &mut TestAppCont
         let names = picker_names(&view, cx);
         assert!(names.contains(&"poteto-mode".to_string()));
         assert!(names.contains(&"valentin-mode".to_string()));
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).slash_picker_state.selected, 1);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert!(!v.slash_picker_state.is_open());
+        assert!(v.rooms.open.is_some(), "Esc closes only the picker");
     })
     .unwrap();
 }
