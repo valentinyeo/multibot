@@ -87,8 +87,7 @@ impl SlashPickerState {
         self.scroll_top = 0;
     }
 
-    /// Updates cached daemon commands from `ServerEvent::Commands` (wired in M6).
-    #[allow(dead_code)]
+    /// Caches daemon commands from `ServerEvent::Commands`, re-filtering an open picker.
     pub(crate) fn set_daemon_commands(&mut self, agent: AgentKind, items: Vec<SlashCommandItem>) {
         self.daemon_agent = Some(agent);
         self.daemon_commands = items;
@@ -737,12 +736,7 @@ impl MultibotView {
     /// Opens the full command browser (`Ctrl+/`) anchored above the composer.
     pub(crate) fn open_slash_browser(&mut self, cx: &mut Context<Self>) {
         self.mention_picker_state.close();
-        let agent = self
-            .selection
-            .selected_session
-            .as_ref()
-            .map(|s| s.agent)
-            .unwrap_or(AgentKind::Claude);
+        let agent = self.active_composer_agent();
         let current = self.inputs.prompt_input.read(cx).value().to_string();
         let caret = current.len();
         self.slash_picker_state.open_browser(agent, &current, caret);

@@ -170,9 +170,7 @@ impl MultibotView {
                     draft.cwd = cwd;
                     draft.open_picker = None;
                     self.selection.selected_session_host = Some(host);
-                    let agent = draft.agent;
-                    let cwd = draft.cwd.clone();
-                    self.request_daemon_commands(agent, cwd);
+                    self.request_draft_commands();
 
                     if let Some(window) = window {
                         self.inputs

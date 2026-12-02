@@ -441,6 +441,7 @@ impl MultibotView {
             return_session,
             open_picker: None,
         });
+        self.request_draft_commands();
         self.inputs.prompt_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
@@ -596,6 +597,15 @@ impl MultibotView {
     pub(crate) fn request_daemon_commands(&self, agent: AgentKind, cwd: Option<String>) {
         if let Some(tx) = self.active_session_tx() {
             let _ = tx.send(ClientRequest::ListCommands { agent, cwd });
+        }
+    }
+
+    /// Loads the draft harness's slash commands and skills from the draft's host.
+    pub(crate) fn request_draft_commands(&self) {
+        if let Some(draft) = &self.chat_state.draft_session
+            && draft.agent != AgentKind::Shell
+        {
+            self.request_daemon_commands(draft.agent, draft.cwd.clone());
         }
     }
 

@@ -1142,6 +1142,7 @@ impl MultibotView {
             self.chat_state.pending_attachments.clear();
             self.chat_state.draft_options = SessionOptions::default();
             self.chat_state.composer_menu_open = false;
+            self.slash_picker_state.close();
             self.inputs
                 .prompt_input
                 .update(cx, |input, cx| input.set_value("", window, cx));

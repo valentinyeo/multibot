@@ -24,6 +24,14 @@ fn seed_draft_sessions(v: &mut MultibotView, agent: AgentKind) {
     v.selection.selected_session = Some(v.connection.sessions[0].clone());
 }
 
+/// Next request other than the slash-command refresh a draft sends on open or harness switch.
+fn next_non_command_request(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientRequest>,
+) -> Option<ClientRequest> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .find(|request| !matches!(request, ClientRequest::ListCommands { .. }))
+}
+
 fn assert_no_spawn(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientRequest>) {
     while let Ok(request) = rx.try_recv() {
         assert!(!matches!(request, ClientRequest::SpawnSession { .. }));
@@ -101,7 +109,7 @@ fn draft_session_opens_locally_with_focus_and_inherited_defaults(cx: &mut TestAp
                 .iter()
                 .any(|text| text.text() == "New chat")
         );
-        assert!(rx.try_recv().is_err());
+        assert!(next_non_command_request(&mut rx).is_none());
     })
     .unwrap();
 }
@@ -184,7 +192,7 @@ fn draft_session_pickers_and_options_are_sent_atomically(cx: &mut TestAppContext
             AgentKind::Codex
         );
         assert_draft_subtitle(window, "cdx · a");
-        assert!(rx.try_recv().is_err());
+        assert!(next_non_command_request(&mut rx).is_none());
         window.click("attach-file-btn", cx);
         window.render_frame(cx);
         window.click("composer-model-1", cx);
@@ -232,7 +240,7 @@ fn draft_session_pickers_and_options_are_sent_atomically(cx: &mut TestAppContext
         window.input("Build it", cx);
         window.press("enter", cx);
         window.render_frame(cx);
-        match rx.try_recv().unwrap() {
+        match next_non_command_request(&mut rx).unwrap() {
             ClientRequest::SpawnSession {
                 agent,
                 cwd,
@@ -251,7 +259,7 @@ fn draft_session_pickers_and_options_are_sent_atomically(cx: &mut TestAppContext
         }
         assert!(view.read(cx).chat_state.draft_session.is_none());
         assert!(window.try_find("sidebar-draft-row").is_none());
-        assert!(rx.try_recv().is_err());
+        assert!(next_non_command_request(&mut rx).is_none());
     })
     .unwrap();
 }
@@ -311,7 +319,7 @@ fn draft_session_failed_spawn_preserves_input_and_shell_can_submit_empty(cx: &mu
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
-        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SpawnSession { agent: AgentKind::Shell, initial_prompt: None, cwd, .. }) if cwd == "."));
+        assert!(matches!(next_non_command_request(&mut rx), Some(ClientRequest::SpawnSession { agent: AgentKind::Shell, initial_prompt: None, cwd, .. }) if cwd == "."));
         assert!(view.read(cx).chat_state.draft_session.is_none());
     }).unwrap();
 }
@@ -392,7 +400,7 @@ fn draft_session_all_supported_harness_options_and_resets(cx: &mut TestAppContex
             window.press("escape", cx);
             window.render_frame(cx);
         }
-        assert!(rx.try_recv().is_err());
+        assert!(next_non_command_request(&mut rx).is_none());
     })
     .unwrap();
 }
@@ -408,7 +416,7 @@ fn draft_session_empty_ai_is_local_and_attachment_only_spawns_once(cx: &mut Test
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
-        assert!(rx.try_recv().is_err());
+        assert!(next_non_command_request(&mut rx).is_none());
         assert!(view.read(cx).chat_state.draft_session.is_some());
         view.update(cx, |v, _| {
             v.chat_state.pending_attachments.push(StagedAttachment {
@@ -420,12 +428,12 @@ fn draft_session_empty_ai_is_local_and_attachment_only_spawns_once(cx: &mut Test
         });
         window.press("enter", cx);
         window.render_frame(cx);
-        assert!(matches!(rx.try_recv(), Ok(ClientRequest::SpawnSession {
+        assert!(matches!(next_non_command_request(&mut rx), Some(ClientRequest::SpawnSession {
             agent: AgentKind::Antigravity, initial_prompt: Some(prompt), ..
         }) if prompt == "/tmp/draft-image.png"));
         assert!(view.read(cx).chat_state.pending_attachments.is_empty());
         window.press("enter", cx);
-        assert!(rx.try_recv().is_err());
+        assert!(next_non_command_request(&mut rx).is_none());
         window.press("ctrl-t", cx);
         window.render_frame(cx);
         assert_eq!(
@@ -525,7 +533,7 @@ fn draft_session_sidebar_returns_to_top_in_both_modes(cx: &mut TestAppContext) {
                     .focus_handle(cx)
                     .is_focused(window)
             );
-            assert!(rx.try_recv().is_err());
+            assert!(next_non_command_request(&mut rx).is_none());
             window.press("escape", cx);
             window.render_frame(cx);
             assert!(window.try_find(draft_id).is_none());
@@ -620,8 +628,8 @@ fn draft_session_project_palette_searches_all_hosts_and_routes_spawn(cx: &mut Te
         window.render_frame(cx);
         assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
         assert!(window.try_find("draft-project-menu").is_none());
-        assert!(matches!(rx_a.try_recv(), Ok(ClientRequest::ListProjectDirs)));
-        assert!(matches!(rx_b.try_recv(), Ok(ClientRequest::ListProjectDirs)));
+        assert!(matches!(next_non_command_request(&mut rx_a), Some(ClientRequest::ListProjectDirs)));
+        assert!(matches!(next_non_command_request(&mut rx_b), Some(ClientRequest::ListProjectDirs)));
         let rows = view.read(cx).build_palette_rows("", now_unix_ms());
         assert_eq!(rows.len(), 5);
         assert_eq!(view.read(cx).build_palette_rows("vps-b", now_unix_ms()).len(), 3);
@@ -675,6 +683,229 @@ fn draft_session_project_palette_escape_preserves_draft_and_focus(cx: &mut TestA
                 .focus_handle(cx)
                 .is_focused(window)
         );
+    })
+    .unwrap();
+}
+
+fn valentin_mode_command() -> multibot_proto::SlashCommandItem {
+    multibot_proto::SlashCommandItem {
+        name: "valentin-mode".into(),
+        description: "Work in Valentin's style".into(),
+        trigger: "/".into(),
+        source: "user_skill".into(),
+        opens_in_terminal: false,
+    }
+}
+
+fn deliver_commands(
+    view: &gpui_kit::Entity<MultibotView>,
+    agent: AgentKind,
+    cx: &mut gpui_kit::App,
+) {
+    view.update(cx, |v, cx| {
+        let host = v.active_session_host().to_string();
+        v.handle_daemon_server_event_with_hint(
+            &host,
+            ServerEvent::Commands {
+                agent,
+                cwd: None,
+                items: vec![valentin_mode_command()],
+            },
+            false,
+            cx,
+        );
+    });
+}
+
+/// The picker header badge renders `slash_picker_state.agent`.
+fn assert_slash_badge(
+    window: &Window,
+    view: &gpui_kit::Entity<MultibotView>,
+    cx: &gpui_kit::App,
+    agent: AgentKind,
+) {
+    assert!(window.find("slash-picker").visible());
+    assert_eq!(view.read(cx).slash_picker_state.agent, agent);
+}
+
+fn picker_names(view: &gpui_kit::Entity<MultibotView>, cx: &gpui_kit::App) -> Vec<String> {
+    view.read(cx)
+        .slash_picker_state
+        .filtered
+        .iter()
+        .map(|item| item.name.clone())
+        .collect()
+}
+
+#[gpui_kit::test]
+fn draft_session_loads_draft_harness_skills_for_first_slash_command(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.connection.daemon_tx = Some(tx);
+            seed_draft_sessions(v, AgentKind::Antigravity);
+        });
+        window.render_frame(cx);
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::ListCommands { agent: AgentKind::Antigravity, cwd: Some(cwd) })
+                if cwd == "/projects/a"
+        ));
+        // The skills arrive while the user is already typing the command.
+        for key in ["/", "v", "a", "l"] {
+            window.press(key, cx);
+        }
+        window.render_frame(cx);
+        assert!(view.read(cx).slash_picker_state.is_open());
+        assert_eq!(view.read(cx).slash_picker_state.agent, AgentKind::Antigravity);
+        assert!(!picker_names(&view, cx).contains(&"valentin-mode".to_string()));
+        deliver_commands(&view, AgentKind::Antigravity, cx);
+        window.render_frame(cx);
+        assert_eq!(picker_names(&view, cx).first().map(String::as_str), Some("valentin-mode"));
+        assert_slash_badge(window, &view, cx, AgentKind::Antigravity);
+        assert!(window.find("slash-item-0").visible());
+        window.press("tab", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            "/valentin-mode "
+        );
+        assert!(!view.read(cx).slash_picker_state.is_open());
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            next_non_command_request(&mut rx),
+            Some(ClientRequest::SpawnSession {
+                agent: AgentKind::Antigravity,
+                initial_prompt: Some(prompt),
+                ..
+            }) if prompt == "/valentin-mode"
+        ));
+        let v = view.read(cx);
+        assert!(v.chat_state.draft_session.is_none());
+        assert!(!v.slash_picker_state.is_open());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_session_slash_command_with_text_uses_cached_harness_skills(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.connection.daemon_tx = Some(tx);
+            seed_draft_sessions(v, AgentKind::Antigravity);
+        });
+        window.render_frame(cx);
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        // The skills arrive before the user types.
+        deliver_commands(&view, AgentKind::Antigravity, cx);
+        for key in ["/", "v", "a", "l"] {
+            window.press(key, cx);
+        }
+        window.render_frame(cx);
+        assert_slash_badge(window, &view, cx, AgentKind::Antigravity);
+        assert_eq!(picker_names(&view, cx).first().map(String::as_str), Some("valentin-mode"));
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            "/valentin-mode "
+        );
+        assert!(next_non_command_request(&mut rx).is_none());
+        window.input("check this", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            next_non_command_request(&mut rx),
+            Some(ClientRequest::SpawnSession {
+                agent: AgentKind::Antigravity,
+                initial_prompt: Some(prompt),
+                ..
+            }) if prompt == "/valentin-mode check this"
+        ));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_session_harness_switch_reloads_slash_commands(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.connection.daemon_tx = Some(tx);
+            seed_draft_sessions(v, AgentKind::Antigravity);
+        });
+        window.render_frame(cx);
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::ListCommands { agent: AgentKind::Antigravity, .. })
+        ));
+        window.click("draft-harness-pill", cx);
+        window.render_frame(cx);
+        window.click("draft-harness-option-1", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::ListCommands { agent: AgentKind::Codex, cwd: Some(cwd) })
+                if cwd == "/projects/a"
+        ));
+        window.press("/", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).slash_picker_state.agent, AgentKind::Codex);
+        assert_slash_badge(window, &view, cx, AgentKind::Codex);
+        // Switching while the picker is open updates it live.
+        view.update(cx, |v, cx| v.set_draft_agent(AgentKind::Claude, window, cx));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::ListCommands { agent: AgentKind::Claude, .. })
+        ));
+        deliver_commands(&view, AgentKind::Claude, cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).slash_picker_state.is_open());
+        assert_eq!(view.read(cx).slash_picker_state.agent, AgentKind::Claude);
+        assert_slash_badge(window, &view, cx, AgentKind::Claude);
+        assert!(picker_names(&view, cx).contains(&"valentin-mode".to_string()));
+        // Re-picking the same harness sends nothing.
+        view.update(cx, |v, cx| v.set_draft_agent(AgentKind::Claude, window, cx));
+        assert!(rx.try_recv().is_err());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_session_command_browser_shows_draft_harness_commands(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.connection.daemon_tx = Some(tx);
+            seed_draft_sessions(v, AgentKind::Antigravity);
+        });
+        window.render_frame(cx);
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        deliver_commands(&view, AgentKind::Antigravity, cx);
+        while rx.try_recv().is_ok() {}
+        window.press("ctrl-/", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::ListCommands { agent: AgentKind::Antigravity, .. })
+        ));
+        let state = &view.read(cx).slash_picker_state;
+        assert!(state.is_open() && state.browse_mode);
+        assert_eq!(state.agent, AgentKind::Antigravity);
+        assert!(picker_names(&view, cx).contains(&"valentin-mode".to_string()));
+        assert_slash_badge(window, &view, cx, AgentKind::Antigravity);
     })
     .unwrap();
 }
