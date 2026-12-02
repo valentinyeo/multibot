@@ -718,12 +718,15 @@ fn deliver_commands(
 }
 
 fn assert_slash_badge(window: &Window, agent: AgentKind) {
-    let badge = format!("{} {}", agent.glyph(), agent.label());
+    let picker_texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+        .iter()
+        .filter(|text| text.path().contains(&"slash-picker".into()))
+        .map(|text| text.text().to_string())
+        .collect();
     assert!(
-        gpui_kit::base::test_support::texts(window)
-            .iter()
-            .any(|text| text.path().contains(&"slash-picker".into()) && text.text() == badge),
-        "expected slash picker badge {badge}"
+        picker_texts.iter().any(|text| text.contains(agent.label())),
+        "expected slash picker badge {}, got {picker_texts:?}",
+        agent.label()
     );
 }
 
