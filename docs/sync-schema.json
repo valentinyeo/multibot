@@ -233,6 +233,10 @@
             }
           ],
           "default": null
+        },
+        "own_browser_profile": {
+          "type": "boolean",
+          "default": false
         }
       },
       "required": [

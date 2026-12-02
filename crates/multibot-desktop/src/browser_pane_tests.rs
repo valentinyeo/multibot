@@ -7,6 +7,145 @@ use gpui_kit::{
 use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
 use multibot_core::{browser_pane::DEFAULT_SPLIT_RATIO, settings::MultibotSettings};
 
+#[gpui_kit::test]
+fn ctrl_k_workspace_browser_profile_persists_and_isolates_only_its_sessions(
+    cx: &mut TestAppContext,
+) {
+    use multibot_core::workspaces::{ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, WorkspaceStore};
+    use multibot_proto::{AgentKind, SessionSummary};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspaces.json");
+    let (handle, view) = crate::app::tests::open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (workspace_id, inne_key, other_key) = view.update(cx, |v, cx| {
+            let inne = SessionSummary {
+                id: "inne-chat".into(),
+                title: "inne chat".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            let other = SessionSummary {
+                id: "other-chat".into(),
+                title: "other chat".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            v.connection.sessions = vec![inne.clone(), other.clone()];
+            let workspace = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("inne", None)
+                .unwrap();
+            let other_workspace = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("work", None)
+                .unwrap();
+            let inne_key = v.session_key_for(&inne);
+            let other_key = v.session_key_for(&other);
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace(&inne_key, &workspace.id);
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace(&other_key, &other_workspace.id);
+            v.open_session_with_tracking(inne, false, cx);
+            v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
+            v.sidebar_state.persist_to_disk = true;
+            v.sidebar_state.workspace_path_override = Some(path.clone());
+            v.browser.model.toggle(&inne_key);
+            v.browser.model.toggle(&other_key);
+            assert_eq!(
+                v.browser_profile_for_session(&inne_key),
+                BrowserProfileSpec::Shared
+            );
+            (workspace.id, inne_key, other_key)
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Workspace: Use own browser profile", cx);
+        window.render_frame(cx);
+        assert!(window.find("pal-cmd-ws-browser-profile").visible());
+        window.click("pal-cmd-ws-browser-profile", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert!(
+            v.sidebar_state
+                .workspace_store
+                .workspace_by_id(&workspace_id)
+                .unwrap()
+                .own_browser_profile
+        );
+        assert!(
+            WorkspaceStore::load_from(&path)
+                .unwrap()
+                .workspace_by_id(&workspace_id)
+                .unwrap()
+                .own_browser_profile
+        );
+        assert_eq!(
+            v.browser_profile_for_session(&inne_key),
+            BrowserProfileSpec::Workspace("inne".into())
+        );
+        assert_eq!(
+            v.browser_profile_for_session(&other_key),
+            BrowserProfileSpec::Shared
+        );
+        assert!(!v.browser.model.is_open(&inne_key));
+        assert!(v.browser.model.is_open(&other_key));
+        assert!(
+            v.notice
+                .as_deref()
+                .unwrap()
+                .contains("inne now uses its own browser profile")
+        );
+
+        window.press("ctrl-k", cx);
+        window.input("Workspace: Use shared browser profile", cx);
+        window.render_frame(cx);
+        window.click("pal-cmd-ws-browser-profile", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).browser_profile_for_session(&inne_key),
+            BrowserProfileSpec::Shared
+        );
+        assert!(
+            !WorkspaceStore::load_from(&path)
+                .unwrap()
+                .workspace_by_id(&workspace_id)
+                .unwrap()
+                .own_browser_profile
+        );
+        view.update(cx, |v, _| {
+            v.sidebar_state
+                .workspace_store
+                .set_workspace_own_browser_profile(&workspace_id, true);
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace(&other_key, &workspace_id);
+            assert_eq!(
+                v.browser_profile_for_session(&other_key),
+                BrowserProfileSpec::Workspace("inne".into())
+            );
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace(&other_key, DEFAULT_WORKSPACE_ID);
+            assert_eq!(
+                v.browser_profile_for_session(&other_key),
+                BrowserProfileSpec::Shared
+            );
+            v.sidebar_state.active_workspace_id = DEFAULT_WORKSPACE_ID.into();
+            assert!(
+                !v.build_palette_command_catalog(100)
+                    .iter()
+                    .any(|command| command.id == "pal-cmd-ws-browser-profile")
+            );
+        });
+    })
+    .unwrap();
+}
+
 struct SplitWindow(Entity<MultibotView>);
 
 impl Render for SplitWindow {

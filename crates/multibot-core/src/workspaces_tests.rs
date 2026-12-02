@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn own_browser_profile_defaults_toggles_and_persists_only_for_real_workspaces() {
+    let old: Workspace = serde_json::from_str(r#"{"id":"inne","name":"inne"}"#).unwrap();
+    assert!(!old.own_browser_profile);
+    let mut store = WorkspaceStore::new();
+    let workspace = store.create_workspace("inne", None).unwrap();
+    assert!(!workspace.own_browser_profile);
+    for id in [
+        DEFAULT_WORKSPACE_ID,
+        ALL_WORKSPACES_ID,
+        STARRED_WORKSPACE_ID,
+        "missing",
+    ] {
+        assert_eq!(store.set_workspace_own_browser_profile(id, true), None);
+    }
+    assert_eq!(
+        store.set_workspace_own_browser_profile(&workspace.id, true),
+        Some(true)
+    );
+    let dir = unique_temp_dir("own-browser-profile");
+    let path = dir.join("workspaces.json");
+    store.save_to(&path).unwrap();
+    let mut loaded = WorkspaceStore::load_from(&path).unwrap();
+    assert!(
+        loaded
+            .workspace_by_id(&workspace.id)
+            .unwrap()
+            .own_browser_profile
+    );
+    assert_eq!(
+        loaded.set_workspace_own_browser_profile(&workspace.id, false),
+        Some(false)
+    );
+    loaded.save_to(&path).unwrap();
+    assert!(
+        !WorkspaceStore::load_from(&path)
+            .unwrap()
+            .workspace_by_id(&workspace.id)
+            .unwrap()
+            .own_browser_profile
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn list_recency_uses_assistant_activity_and_falls_back_only_when_absent() {
     let store = WorkspaceStore::new();
     let mut older = make_session("older", AgentKind::Claude, "Older", 100, false, false);

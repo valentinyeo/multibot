@@ -204,6 +204,38 @@ test("schema rejects credentials, transcripts, unsafe paths and future versions 
   assert.equal((await call(instance, undefined, "PUT", "x".repeat(4 * 1024 * 1024 + 1))).status, 413);
 });
 
+test("workspace browser profiles round-trip, default older snapshots to shared and reject non-booleans", async () => {
+  const instance = object();
+  const snapshot = empty();
+  snapshot.workspaces.inne = entity("inne", { id: "inne", name: "inne", own_browser_profile: true });
+  snapshot.workspaces.shared = entity("shared", { id: "shared", name: "shared" });
+  const response = await call(instance, undefined, "PUT", snapshot);
+  assert.equal(response.status, 200);
+  const state = await response.json();
+  assert.equal(state.workspaces.inne.value.own_browser_profile, true);
+  assert.equal(state.workspaces.shared.value.own_browser_profile, false);
+  assert.deepEqual(Object.keys(state.workspaces.inne.value), [
+    "favicon", "id", "name", "color", "archived", "snoozed", "snoozed_until_ms", "position", "last_active_session", "own_browser_profile",
+  ]);
+  const restarted = new SidebarSync({ storage: instance.storage });
+  assert.deepEqual(await (await call(restarted)).json(), state);
+  for (const value of ["true", 1, null, {}, []]) {
+    snapshot.workspaces.inne.value.own_browser_profile = value;
+    assert.equal((await call(restarted, undefined, "PUT", snapshot)).status, 400);
+    assert.deepEqual(await (await call(restarted)).json(), state);
+  }
+  snapshot.workspaces.inne.value.own_browser_profile = false;
+  snapshot.workspaces.inne.updated_at_ms++;
+  const toggled = await (await call(restarted, undefined, "PUT", snapshot)).json();
+  assert.equal(toggled.workspaces.inne.value.own_browser_profile, false);
+
+  const old = empty();
+  old.workspaces.inne = entity("inne", { id: "inne", name: "inne" });
+  const stored = object();
+  await stored.storage.put({ "snapshot-count": 1, "snapshot:0": new TextEncoder().encode(JSON.stringify(old)) });
+  assert.equal((await (await call(stored)).json()).workspaces.inne.value.own_browser_profile, false);
+});
+
 test("canonical ties normalize defaults, compare UTF-8 and safely handle prototype-like IDs", async () => {
   const instance = object();
   const a = empty(), b = empty();

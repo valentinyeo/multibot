@@ -1,5 +1,60 @@
 use crate::app::MultibotView;
 use gpui_kit::{Context, Window};
+use multibot_core::browser_pane::BrowserProfileSpec;
+
+impl MultibotView {
+    pub(crate) fn browser_profile_for_session(&self, key: &str) -> BrowserProfileSpec {
+        let store = &self.sidebar_state.workspace_store;
+        let id = store.effective_workspace_id(key);
+        store
+            .workspace_by_id(&id)
+            .filter(|workspace| workspace.own_browser_profile && store.is_real_workspace_id(&id))
+            .map_or(BrowserProfileSpec::Shared, |workspace| {
+                BrowserProfileSpec::Workspace(workspace.name.clone())
+            })
+    }
+
+    pub(crate) fn browser_profile_workspace(
+        &self,
+    ) -> Option<&multibot_core::workspaces::Workspace> {
+        let store = &self.sidebar_state.workspace_store;
+        let id = if self.sidebar_state.active_workspace_id
+            == multibot_core::workspaces::ALL_WORKSPACES_ID
+        {
+            let session = self.selection.selected_session.as_ref()?;
+            store.effective_workspace_id(&self.session_key_for(session))
+        } else {
+            self.sidebar_state.active_workspace_id.clone()
+        };
+        store
+            .workspace_by_id(&id)
+            .filter(|workspace| !workspace.archived && store.is_real_workspace_id(&id))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn close_workspace_browsers(&mut self, workspace_id: &str) {
+        let keys: Vec<_> = self
+            .browser
+            .model
+            .open_sessions()
+            .filter(|key| {
+                self.sidebar_state
+                    .workspace_store
+                    .effective_workspace_id(key)
+                    == workspace_id
+            })
+            .map(str::to_owned)
+            .collect();
+        for key in keys {
+            self.browser.model.toggle(&key);
+            #[cfg(windows)]
+            {
+                self.browser.place(&key, None);
+                self.browser.stop_tab(&key);
+            }
+        }
+    }
+}
 
 impl MultibotView {
     #[cfg(any(windows, test))]
@@ -29,7 +84,7 @@ impl MultibotView {
             if let Some(key) = key {
                 self.browser.model.set_url(&key, url.to_string());
                 #[cfg(windows)]
-                if let Some(windows::Tab::Ready(_, browser)) = self.browser.tabs.get(&key) {
+                if let Some(windows::Tab::Ready(_, browser, _)) = self.browser.tabs.get(&key) {
                     let cdp = browser.cdp.clone();
                     let url = url.to_string();
                     self.runtime.spawn(async move {
@@ -70,7 +125,9 @@ mod windows {
         AnyElement, InteractiveElement, IntoElement, Keystroke, ParentElement, Styled, Task,
         component::{Sizable, button::Button, v_flex},
     };
-    use multibot_core::browser_pane::{BrowserPaneRect, BrowserPaneState, DEFAULT_URL};
+    use multibot_core::browser_pane::{
+        BrowserPaneRect, BrowserPaneState, BrowserProfileSpec, DEFAULT_URL,
+    };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{
         collections::HashMap,
@@ -80,8 +137,8 @@ mod windows {
     use tokio::sync::{mpsc, oneshot};
 
     pub(super) enum Tab {
-        Starting(u64, native::Browser),
-        Ready(u64, native::Browser),
+        Starting(u64, native::Browser, BrowserProfileSpec),
+        Ready(u64, native::Browser, BrowserProfileSpec),
         Stopping(u64),
         Failed(String),
     }
@@ -89,7 +146,7 @@ mod windows {
     impl Tab {
         fn generation(&self) -> Option<u64> {
             match self {
-                Self::Starting(id, _) | Self::Ready(id, _) | Self::Stopping(id) => Some(*id),
+                Self::Starting(id, _, _) | Self::Ready(id, _, _) | Self::Stopping(id) => Some(*id),
                 Self::Failed(_) => None,
             }
         }
@@ -130,8 +187,8 @@ mod windows {
                 .map_or(0, |clock| clock.elapsed().as_millis() as u64)
         }
 
-        fn place(&mut self, key: &str, rect: Option<BrowserPaneRect>) {
-            if let Some(Tab::Ready(_, browser)) = self.tabs.get_mut(key) {
+        pub(super) fn place(&mut self, key: &str, rect: Option<BrowserPaneRect>) {
+            if let Some(Tab::Ready(_, browser, _)) = self.tabs.get_mut(key) {
                 browser.place(rect);
                 if let Some(shortcuts) = &self.shortcuts {
                     shortcuts.set_visible(browser.visible_window());
@@ -144,12 +201,12 @@ mod windows {
                 return None;
             }
             match self.tabs.get(key) {
-                Some(Tab::Ready(_, browser)) => browser.visible_window(),
+                Some(Tab::Ready(_, browser, _)) => browser.visible_window(),
                 _ => None,
             }
         }
 
-        fn stop_tab(&mut self, key: &str) {
+        pub(super) fn stop_tab(&mut self, key: &str) {
             if let Some(tab) = self.tabs.get_mut(key) {
                 if let Some(id) = tab.generation() {
                     *tab = Tab::Stopping(id);
@@ -177,7 +234,7 @@ mod windows {
             command: multibot_proto::BrowserCommand,
         ) {
             for tab in self.browser.tabs.values() {
-                let (Tab::Starting(_, browser) | Tab::Ready(_, browser)) = tab else {
+                let (Tab::Starting(_, browser, _) | Tab::Ready(_, browser, _)) = tab else {
                     continue;
                 };
                 let Some((bound_host, bound_session, tx)) = &browser.bridge else {
@@ -209,7 +266,7 @@ mod windows {
                 return;
             };
             for tab in self.browser.tabs.values_mut() {
-                let (Tab::Starting(_, browser) | Tab::Ready(_, browser)) = tab else {
+                let (Tab::Starting(_, browser, _) | Tab::Ready(_, browser, _)) = tab else {
                     continue;
                 };
                 let Some((bound_host, session, _)) = &browser.bridge else {
@@ -227,6 +284,18 @@ mod windows {
             cx: &mut Context<Self>,
         ) {
             multibot_core::crash::record_breadcrumb("action:StartBrowserGoogleSignin");
+            let profile_spec = self
+                .selection
+                .selected_session
+                .as_ref()
+                .map(|session| self.browser_profile_for_session(&self.session_key_for(session)))
+                .unwrap_or_else(|| {
+                    self.browser_profile_workspace()
+                        .filter(|workspace| workspace.own_browser_profile)
+                        .map_or(BrowserProfileSpec::Shared, |workspace| {
+                            BrowserProfileSpec::Workspace(workspace.name.clone())
+                        })
+                });
             let session = match self.browser.start_google_signin() {
                 Ok(session) => session,
                 Err(error) => {
@@ -236,12 +305,15 @@ mod windows {
                 }
             };
             self.focus_browser_composer(window, cx);
-            self.notice = Some("Opening Google sign-in. Finish signing in, then close the Chrome window to return to docked browsing.".into());
+            self.notice = Some(format!(
+                "Opening Google sign-in for the {} browser profile. Finish signing in, then close the Chrome window to return to docked browsing.",
+                profile_spec.label()
+            ));
             let (tx, rx) = oneshot::channel();
             let spawn = std::thread::Builder::new()
                 .name("browser-google-signin".into())
                 .spawn(move || {
-                    let _ = tx.send(native::launch_google_signin(session));
+                    let _ = tx.send(native::launch_google_signin(session, &profile_spec));
                 });
             if let Err(error) = spawn {
                 self.notice = Some(format!("Could not open Google sign-in: {error}"));
@@ -440,11 +512,12 @@ mod windows {
         }
 
         fn start_browser(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+            let profile_spec = self.browser_profile_for_session(&key);
             let result = (|| {
                 let parent = parent_handle(window)
                     .ok_or_else(|| anyhow::anyhow!("No Windows window handle"))?;
                 self.install_browser_shortcuts(parent, window, cx)?;
-                native::Browser::launch(parent, self.browser.pane_rect)
+                native::Browser::launch(parent, self.browser.pane_rect, &profile_spec)
             })();
             let (mut browser, process) = match result {
                 Ok(result) => result,
@@ -461,9 +534,10 @@ mod windows {
             }
             self.browser.generation += 1;
             let generation = self.browser.generation;
-            self.browser
-                .tabs
-                .insert(key.clone(), Tab::Starting(generation, browser));
+            self.browser.tabs.insert(
+                key.clone(),
+                Tab::Starting(generation, browser, profile_spec),
+            );
             let (ready_tx, ready_rx) = oneshot::channel();
             let (exit_tx, exit_rx) = oneshot::channel();
             let spawn = std::thread::Builder::new()
@@ -479,10 +553,10 @@ mod windows {
             cx.spawn(async move |this, cx| {
                 if let Ok(result) = ready_rx.await {
                     let _ = this.update(cx, |view, cx| {
-                        if !matches!(view.browser.tabs.get(&key), Some(Tab::Starting(id, _)) if *id == generation) {
+                        if !matches!(view.browser.tabs.get(&key), Some(Tab::Starting(id, _, _)) if *id == generation) {
                             return;
                         }
-                        let Some(Tab::Starting(_, mut browser)) = view.browser.tabs.remove(&key) else { return };
+                        let Some(Tab::Starting(_, mut browser, profile_spec)) = view.browser.tabs.remove(&key) else { return };
                         let tab = match result.and_then(|hwnd| browser.attach(hwnd)) {
                             Ok(()) => {
                                 let cdp = browser.cdp.clone();
@@ -494,7 +568,7 @@ mod windows {
                                         eprintln!("Could not bind docked browser: {error}");
                                     }
                                 });
-                                Tab::Ready(generation, browser)
+                                Tab::Ready(generation, browser, profile_spec)
                             },
                             Err(err) => Tab::Failed(err.to_string()),
                         };
@@ -509,7 +583,7 @@ mod windows {
                                 timer.await;
                                 let _ = this.update(cx, |view, _| {
                                     if view.browser.shown.as_deref() == Some(key.as_str())
-                                        && matches!(view.browser.tabs.get(&key), Some(Tab::Ready(id, _)) if *id == generation)
+                                        && matches!(view.browser.tabs.get(&key), Some(Tab::Ready(id, _, _)) if *id == generation)
                                     {
                                         view.browser.place(&key, view.browser.pane_rect);
                                     }
@@ -526,7 +600,7 @@ mod windows {
                             Some(Tab::Stopping(id)) if *id == generation => {
                                 view.browser.tabs.remove(&key);
                             }
-                            Some(Tab::Ready(id, _)) if *id == generation => {
+                            Some(Tab::Ready(id, _, _)) if *id == generation => {
                                 view.browser.place(&key, None);
                                 view.browser.tabs.insert(key, Tab::Failed("Chrome closed.".into()));
                             }
@@ -588,6 +662,21 @@ mod windows {
         pub(crate) fn sync_browser_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
             if self.browser.clock.is_none() {
                 return;
+            }
+            let changed: Vec<_> = self
+                .browser
+                .tabs
+                .iter()
+                .filter_map(|(key, tab)| {
+                    let (Tab::Starting(_, _, profile) | Tab::Ready(_, _, profile)) = tab else {
+                        return None;
+                    };
+                    (*profile != self.browser_profile_for_session(key)).then(|| key.clone())
+                })
+                .collect();
+            for key in changed {
+                self.browser.place(&key, None);
+                self.browser.stop_tab(&key);
             }
             let active = self
                 .browser_session()

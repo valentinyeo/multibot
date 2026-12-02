@@ -1013,6 +1013,33 @@ impl MultibotView {
             });
         }
 
+        if let Some(workspace) = self.browser_profile_workspace() {
+            cmds.push(PaletteCommandSpec {
+                id: "pal-cmd-ws-browser-profile".into(),
+                label: if workspace.own_browser_profile {
+                    "Workspace: Use shared browser profile"
+                } else {
+                    "Workspace: Use own browser profile"
+                }
+                .into(),
+                chord: String::new(),
+                category: PaletteCategory::WorkspacesAndWindows,
+                destructive: false,
+                aliases: [
+                    "browser profile",
+                    "own profile",
+                    "bookmarks",
+                    "chrome profile",
+                    "inne profile",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                tab_context: false,
+                global: true,
+            });
+        }
+
         cmds.extend(self.room_palette_commands());
 
         // Pluggable updater commands contributed by `update_ui.rs` (M2)

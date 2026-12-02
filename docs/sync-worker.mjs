@@ -31,7 +31,8 @@ async function boundedBody(request, limit) {
   return bytes;
 }
 
-// Schema property order deliberately matches Rust serde, including skipped empty folders.
+// Schema property order and defaults match Rust serde, including own_browser_profile=false
+// for older workspaces and skipped empty folders.
 function normalize(value, rule) {
   if (rule.$ref) return normalize(value, schema.$defs[rule.$ref.split("/").at(-1)]);
   if (rule.anyOf) {
