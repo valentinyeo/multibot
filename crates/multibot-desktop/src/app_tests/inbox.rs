@@ -1364,8 +1364,8 @@ fn every_inbox_entry_lands_on_first_visible_split_in_user_order(cx: &mut TestApp
         window.render_frame(cx);
         assert_first_split(&view, cx, "Alt+I from a later split");
 
-        // 3. From the Done view, Alt+I returns to Active Inbox on Alpha
-        window.press("alt-shift-d", cx);
+        // 3. From the Done view (Alt+Shift+E), Alt+I returns to Active Inbox on Alpha
+        window.press("alt-shift-e", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).inbox_state.lifecycle, SessionLifecycle::Done);
         window.press("alt-i", cx);
