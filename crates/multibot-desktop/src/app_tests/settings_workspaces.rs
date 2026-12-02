@@ -347,8 +347,10 @@ fn settings_confirm_delete_moves_imported_chats_to_general_and_keeps_them_on_ref
                 v.sync_workspace_to_shared(cx);
                 id
             });
-            open_settings_workspaces(window, cx);
             window.render_frame(cx);
+            if view.read(cx).main_surface != MainSurface::Settings {
+                open_settings_workspaces(window, cx);
+            }
             window.click(format!("settings-ws-row-{workspace_id}"), cx);
             window.render_frame(cx);
             window.click("settings-ws-delete", cx);
