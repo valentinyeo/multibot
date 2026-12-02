@@ -835,15 +835,13 @@ impl WorkspaceStore {
             || view != WorkspaceView::All
     }
 
-    /// True only for a user-created workspace. `All`, `Starred` and the `General`
+    /// True for a stored workspace, including imported ones. `All`, `Starred` and the `General`
     /// catch-all bucket are never real workspaces.
     pub fn is_real_workspace_id(&self, workspace_id: &str) -> bool {
         workspace_id != ALL_WORKSPACES_ID
             && workspace_id != STARRED_WORKSPACE_ID
             && workspace_id != DEFAULT_WORKSPACE_ID
-            && self
-                .workspace_by_id(workspace_id)
-                .is_some_and(|w| !w.name.trim().eq_ignore_ascii_case(RESERVED_OTHER_NAME))
+            && self.workspace_by_id(workspace_id).is_some()
     }
 
     pub fn real_workspaces(&self) -> Vec<&Workspace> {
@@ -1209,7 +1207,7 @@ impl WorkspaceStore {
                 .get(session_key)
                 .filter(|m| m.workspace_source != WorkspaceAssignmentSource::ServerHint)
                 .and_then(|m| m.workspace_id.as_deref())
-                .is_some_and(|id| self.is_real_workspace_id(id));
+                .is_some_and(|id| id == DEFAULT_WORKSPACE_ID || self.is_real_workspace_id(id));
             if explicit {
                 continue;
             }
@@ -1436,15 +1434,21 @@ impl WorkspaceStore {
         if self.workspaces.iter().any(|w| !w.archived && !w.snoozed) {
             return false;
         }
+        self.ensure_general_workspace()
+    }
+
+    /// Ensures the General move target is available even when other workspaces are active.
+    pub fn ensure_general_workspace(&mut self) -> bool {
         if let Some(ws) = self
             .workspaces
             .iter_mut()
             .find(|w| w.id == DEFAULT_WORKSPACE_ID)
         {
+            let changed = ws.archived || ws.snoozed || ws.snoozed_until_ms.is_some();
             ws.archived = false;
             ws.snoozed = false;
             ws.snoozed_until_ms = None;
-            return true;
+            return changed;
         }
         let next_pos = self.workspaces.len();
         self.workspaces.push(Workspace {
@@ -1930,6 +1934,8 @@ impl WorkspaceStore {
             .position(|w| w.id == id)
             .ok_or_else(|| WorkspaceError::NotFound(id.to_string()))?;
 
+        let ensured_general =
+            move_sessions_to == Some(DEFAULT_WORKSPACE_ID) && self.ensure_general_workspace();
         let session_count = self
             .session_meta
             .values()
@@ -1973,6 +1979,7 @@ impl WorkspaceStore {
             for meta in self.session_meta.values_mut() {
                 if meta.workspace_id.as_deref() == Some(id) {
                     meta.workspace_id = Some(target_id.to_string());
+                    meta.workspace_source = WorkspaceAssignmentSource::Manual;
                 }
             }
             for group in &mut self.groups {
@@ -1984,7 +1991,7 @@ impl WorkspaceStore {
         };
 
         self.workspaces.remove(ws_idx);
-        let created_default_general = self.ensure_default_workspace();
+        let created_default_general = self.ensure_default_workspace() || ensured_general;
         self.normalize_workspace_positions();
 
         Ok(DeleteWorkspaceOutcome {
