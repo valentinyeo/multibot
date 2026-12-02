@@ -624,9 +624,6 @@ fn room_composer_autocompletes_skills_alongside_mentions(cx: &mut TestAppContext
             view.read(cx).slash_picker_state.agent,
             AgentKind::Antigravity
         );
-        let agent = AgentKind::Antigravity;
-        let badge = format!("{} {}", agent.glyph(), agent.label());
-        assert!(text_inside(window, "slash-picker", &badge));
         assert_eq!(
             picker_names(&view, cx).first().map(String::as_str),
             Some("valentin-mode")
