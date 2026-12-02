@@ -940,3 +940,101 @@ fn ctrl_slash_in_a_room_browses_the_member_harness_commands(cx: &mut TestAppCont
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn rooms_show_the_group_icon_by_default_and_take_a_custom_icon(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let red = dir.path().join("red.png");
+    let blue = dir.path().join("blue.png");
+    std::fs::write(&red, include_bytes!("../test_fixtures/favicon-red.png")).unwrap();
+    std::fs::write(&blue, include_bytes!("../test_fixtures/favicon-blue.png")).unwrap();
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    view.update(cx, |v, _| {
+        v.sidebar_state.favicon_dir_override = Some(dir.path().join("cache"));
+    });
+    push(
+        cx,
+        &rt,
+        ServerEvent::Sessions {
+            sessions: hypertask_sessions(),
+        },
+    );
+    open_sample_room(cx, handle, &rt, &mut rx);
+    let key = room_session_key(HOST, ROOM);
+    let bot_key = canonical_session_key(HOST, AgentKind::Claude, "bot-a");
+    let hypertask = cx.update(|cx| workspace_id_named(&view, "Hypertask", cx));
+    view.update(cx, |v, cx| {
+        v.sidebar_state.active_workspace_id = hypertask.clone();
+        v.apply_workspace_favicon_file(&hypertask, &red, cx).unwrap();
+        assert!(v.selection.selected_session.is_none(), "a Room is open");
+        let store = &v.sidebar_state.workspace_store;
+        assert_eq!(store.effective_workspace_id(&key), hypertask);
+        assert!(store.resolve_session_favicon(&bot_key).is_some());
+        assert_eq!(store.resolve_session_favicon(&key), None);
+    });
+    let id = |prefix: &str, part: &str| {
+        gpui_kit::ElementId::Name(format!("{prefix}-{part}-{key}").into())
+    };
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for prefix in ["sidebar", "room-header"] {
+            assert!(window.find(id(prefix, "icon")).visible(), "{prefix} group icon");
+            assert!(window.try_find(id(prefix, "favicon")).is_none(), "{prefix} favicon");
+        }
+    })
+    .unwrap();
+
+    let command = |view: &Entity<MultibotView>, cx: &mut TestAppContext, cmd: &str| {
+        view.read_with(cx, |v, _| {
+            v.build_palette_command_catalog(now_unix_ms())
+                .into_iter()
+                .find(|c| c.id == cmd)
+                .map(|c| c.label)
+        })
+    };
+    assert_eq!(
+        command(&view, cx, "pal-cmd-set-session-favicon").as_deref(),
+        Some("Set room icon...")
+    );
+    assert_eq!(command(&view, cx, "pal-cmd-clear-session-favicon"), None);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Set room icon", cx);
+        window.render_frame(cx);
+        window.click(
+            gpui_kit::ElementId::Name("pal-cmd-set-session-favicon".into()),
+            cx,
+        );
+    })
+    .unwrap();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![blue.clone()]));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        let meta = &v.sidebar_state.workspace_store.session_meta[&key];
+        assert!(meta.favicon.is_some());
+    });
+    assert_eq!(
+        command(&view, cx, "pal-cmd-clear-session-favicon").as_deref(),
+        Some("Clear room icon")
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for prefix in ["sidebar", "room-header"] {
+            assert!(window.find(id(prefix, "favicon")).visible(), "{prefix} custom icon");
+        }
+    })
+    .unwrap();
+
+    view.update(cx, |v, cx| v.clear_session_favicon(&key, cx));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for prefix in ["sidebar", "room-header"] {
+            assert!(window.try_find(id(prefix, "favicon")).is_none(), "{prefix} cleared");
+            assert!(window.find(id(prefix, "icon")).visible(), "{prefix} group icon back");
+        }
+    })
+    .unwrap();
+}

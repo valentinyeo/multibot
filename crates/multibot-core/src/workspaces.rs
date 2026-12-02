@@ -1065,6 +1065,10 @@ impl WorkspaceStore {
         {
             return Some(favicon);
         }
+        // Rooms keep their group icon unless given one of their own.
+        if is_room_session_key(session_key) {
+            return None;
+        }
         // Unassigned sessions in `General` never inherit a workspace favicon.
         let workspace_id = self.effective_workspace_id(session_key);
         if workspace_id == DEFAULT_WORKSPACE_ID {

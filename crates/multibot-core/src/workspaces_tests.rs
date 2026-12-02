@@ -5212,3 +5212,23 @@ fn rooms_follow_their_members_workspace_until_moved_by_hand() {
     assert!(!store.reconcile_room_workspace(&room, &members));
     assert_eq!(store.effective_workspace_id(&room), DEFAULT_WORKSPACE_ID);
 }
+
+#[test]
+fn rooms_never_inherit_the_workspace_favicon_but_keep_their_own() {
+    let mut store = WorkspaceStore::new();
+    let hypertask = store.create_workspace("Hypertask", None).unwrap().id;
+    store.set_workspace_favicon(&hypertask, Some("workspace.png".into()));
+    let bot = canonical_session_key("vps", AgentKind::Claude, "bot-a");
+    let room = room_session_key("vps", "ht-bugs");
+    store.assign_session_workspace(&bot, &hypertask);
+    store.assign_session_workspace(&room, &hypertask);
+    assert_eq!(store.effective_workspace_id(&room), hypertask);
+
+    assert_eq!(store.resolve_session_favicon(&bot), Some("workspace.png"));
+    assert_eq!(store.resolve_session_favicon(&room), None);
+    store.set_session_favicon(&room, Some("room.png".into()));
+    assert_eq!(store.resolve_session_favicon(&room), Some("room.png"));
+    assert_eq!(store.resolve_session_favicon(&bot), Some("workspace.png"));
+    store.set_session_favicon(&room, None);
+    assert_eq!(store.resolve_session_favicon(&room), None);
+}

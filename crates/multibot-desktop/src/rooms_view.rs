@@ -210,9 +210,18 @@ impl MultibotView {
                                 .bg(theme::bg_surface())
                                 .border_1()
                                 .border_color(theme::border_subtle())
-                                .child(
-                                    lucide_icon(icons::USERS, 16.0).text_color(theme::text_muted()),
-                                )
+                                .child(match room {
+                                    Some(r) => self
+                                        .render_session_favicon(
+                                            &room_session_key(host, &r.id),
+                                            AgentKind::Antigravity,
+                                            "room-header",
+                                        )
+                                        .into_any_element(),
+                                    None => lucide_icon(icons::USERS, 16.0)
+                                        .text_color(theme::text_muted())
+                                        .into_any_element(),
+                                })
                                 .child(
                                     div()
                                         .id("room-header-title")
