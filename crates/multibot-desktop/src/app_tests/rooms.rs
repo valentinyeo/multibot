@@ -372,7 +372,7 @@ fn rooms_drag_into_sections_pin_star_and_move_like_chats(cx: &mut TestAppContext
         // A room is never offered as a member of another room.
         view.update(cx, |v, cx| {
             v.open_room_editor(None, window, cx);
-            let candidates = v.room_editor_candidates(cx);
+            let candidates = v.room_editor_candidates();
             assert!(candidates.iter().all(|c| c.session_id != ROOM));
             assert!(candidates.iter().all(|c| c.session_key != key));
         });
@@ -684,6 +684,87 @@ fn new_room_from_palette_sends_create_and_opens_the_created_room(cx: &mut TestAp
         r,
         ClientRequest::GetRoomHistory { room_id, .. } if room_id == ROOM
     )));
+}
+
+fn session_at(id: &str, updated_at_ms: i64) -> SessionSummary {
+    SessionSummary {
+        updated_at_ms,
+        ..make_session(id, AgentKind::Claude, id, false)
+    }
+}
+
+fn editor_ids(view: &Entity<MultibotView>, cx: &gpui_kit::App) -> Vec<String> {
+    view.read(cx)
+        .room_editor_candidates()
+        .iter()
+        .map(|c| c.session_id.clone())
+        .collect()
+}
+
+#[gpui_kit::test]
+fn room_editor_rows_stay_put_while_open_and_refresh_on_reopen(cx: &mut TestAppContext) {
+    let (handle, view, rt, _rx, _shutdown) = setup(cx);
+    push(
+        cx,
+        &rt,
+        ServerEvent::Sessions {
+            sessions: vec![
+                session_at("bot-a", 3_000),
+                session_at("bot-b", 2_000),
+                session_at("bot-c", 1_000),
+            ],
+        },
+    );
+    let row_tops = |window: &gpui_kit::Window| {
+        ["bot-a", "bot-b", "bot-c"].map(|id| {
+            window
+                .find(format!("room-editor-member-{id}"))
+                .bounds()
+                .top()
+        })
+    };
+    let opened_tops = cx
+        .update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| v.open_room_editor(None, window, cx));
+            window.render_frame(cx);
+            assert_eq!(editor_ids(&view, cx), ["bot-a", "bot-b", "bot-c"]);
+            let tops = row_tops(window);
+            assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
+            tops
+        })
+        .unwrap();
+
+    // bot-c gets busy and a new bot appears while the user is ticking rows.
+    push(
+        cx,
+        &rt,
+        ServerEvent::Sessions {
+            sessions: vec![
+                session_at("bot-c", 9_000),
+                session_at("bot-d", 8_000),
+                session_at("bot-a", 3_000),
+                session_at("bot-b", 2_000),
+            ],
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::RoomEditor);
+        assert_eq!(editor_ids(&view, cx), ["bot-a", "bot-b", "bot-c"]);
+        assert_eq!(row_tops(window), opened_tops);
+        assert!(window.try_find("room-editor-member-bot-d").is_none());
+
+        view.update(cx, |v, cx| {
+            v.close_room_editor(window, cx);
+            v.open_room_editor(None, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(editor_ids(&view, cx), ["bot-c", "bot-d", "bot-a", "bot-b"]);
+        let c = window.find("room-editor-member-bot-c").bounds().top();
+        let a = window.find("room-editor-member-bot-a").bounds().top();
+        assert!(c < a, "most recent bot is listed first after reopening");
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

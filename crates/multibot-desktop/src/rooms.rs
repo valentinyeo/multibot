@@ -14,6 +14,7 @@ mod view;
 use crate::app::MultibotView;
 use crate::mention_picker::MentionTarget;
 use crate::state::{MainSurface, SharedAppStore};
+use editor::RoomCandidate;
 use gpui_kit::{Context, Entity, ScrollHandle, Window, component::input::InputState};
 use multibot_core::workspaces::{
     PaletteCategory, PaletteCommandSpec, WorkspaceStore, canonical_session_key, room_session_key,
@@ -47,6 +48,8 @@ pub(crate) struct RoomEditor {
     pub host: String,
     pub room_id: Option<String>,
     pub selected: Vec<String>,
+    /// Checklist rows, snapshotted on open so live session updates never reorder them.
+    pub candidates: Vec<RoomCandidate>,
 }
 
 /// A room projected into a sidebar chat row.
