@@ -5047,3 +5047,159 @@ fn indefinite_session_hibernation_stays_hidden_until_moved_back() {
     store.move_to_inbox(&key);
     assert_eq!(store.session_lifecycle(&key, &session, 0), SessionLifecycle::Active);
 }
+fn room_with(id: &str, members: &[(&str, AgentKind)]) -> RoomSummary {
+    RoomSummary {
+        id: id.into(),
+        name: id.into(),
+        members: members
+            .iter()
+            .map(|(session_id, agent)| multibot_proto::RoomMember {
+                session_id: (*session_id).into(),
+                alias: (*session_id).into(),
+                display_name: (*session_id).into(),
+                agent: *agent,
+            })
+            .collect(),
+        updated_at_ms: 0,
+        last_preview: None,
+        message_count: 0,
+    }
+}
+
+/// `Hypertask`, `Multi Bot` and `inne` plus an `HT Bugs` room whose bots all live in `Hypertask`.
+fn rooms_fixture() -> (WorkspaceStore, [String; 3], RoomSummary) {
+    let mut store = WorkspaceStore::new();
+    store.ensure_general_workspace();
+    let ht = store.create_workspace("Hypertask", None).unwrap().id;
+    let mb = store.create_workspace("Multi Bot", None).unwrap().id;
+    let inne = store.create_workspace("inne", None).unwrap().id;
+    let members = [("ht-1", AgentKind::Claude), ("ht-2", AgentKind::Codex)];
+    for (session_id, agent) in members {
+        store.assign_session_workspace(&canonical_session_key("vps", agent, session_id), &ht);
+    }
+    (store, [ht, mb, inne], room_with("ht-bugs", &members))
+}
+
+#[test]
+fn room_follows_its_members_workspace_and_shows_in_all() {
+    let (mut store, [ht, mb, inne], room) = rooms_fixture();
+    let shows = |store: &WorkspaceStore, ws: &str, view| {
+        store.room_matches_workspace_scope("vps", &room, ws, view)
+    };
+    assert!(shows(&store, ht.as_str(), WorkspaceView::All));
+    assert!(shows(&store, ALL_WORKSPACES_ID, WorkspaceView::All));
+    assert!(shows(&store, ALL_WORKSPACES_ID, WorkspaceView::Frequent));
+    for ws in [mb.as_str(), inne.as_str(), DEFAULT_WORKSPACE_ID] {
+        assert!(!shows(&store, ws, WorkspaceView::All), "{ws}");
+    }
+    assert!(!shows(&store, STARRED_WORKSPACE_ID, WorkspaceView::All));
+    assert!(!shows(&store, ALL_WORKSPACES_ID, WorkspaceView::Favorites));
+    store.toggle_favorite(&canonical_session_key("vps", AgentKind::Codex, "ht-2"));
+    assert!(shows(&store, STARRED_WORKSPACE_ID, WorkspaceView::All));
+    assert!(shows(&store, ALL_WORKSPACES_ID, WorkspaceView::Favorites));
+
+    let empty = room_with("empty", &[]);
+    assert!(store.room_matches_workspace_scope(
+        "vps",
+        &empty,
+        DEFAULT_WORKSPACE_ID,
+        WorkspaceView::All
+    ));
+    assert!(!store.room_matches_workspace_scope("vps", &empty, &ht, WorkspaceView::All));
+}
+
+#[test]
+fn explicit_room_workspace_overrides_members_until_cleared() {
+    let (mut store, [ht, mb, inne], room) = rooms_fixture();
+    assert!(!store.assign_room_workspace("vps", "ht-bugs", Some("missing")));
+    assert!(!store.assign_room_workspace("vps", "ht-bugs", Some(ALL_WORKSPACES_ID)));
+    assert!(store.assign_room_workspace("vps", "ht-bugs", Some(&mb)));
+    assert!(!store.assign_room_workspace("vps", "ht-bugs", Some(&mb)));
+    assert_eq!(
+        store
+            .room_workspaces
+            .get(&WorkspaceStore::room_key("vps", "ht-bugs")),
+        Some(&mb)
+    );
+    assert!(store.room_matches_workspace_scope("vps", &room, &mb, WorkspaceView::All));
+    assert!(store.room_matches_workspace_scope(
+        "vps",
+        &room,
+        ALL_WORKSPACES_ID,
+        WorkspaceView::All
+    ));
+    for ws in [ht.as_str(), inne.as_str(), DEFAULT_WORKSPACE_ID] {
+        assert!(
+            !store.room_matches_workspace_scope("vps", &room, ws, WorkspaceView::All),
+            "{ws}"
+        );
+    }
+    assert!(!store.room_matches_workspace_scope("other", &room, &mb, WorkspaceView::All));
+
+    assert!(store.assign_room_workspace("vps", "ht-bugs", Some(DEFAULT_WORKSPACE_ID)));
+    assert!(store.room_matches_workspace_scope(
+        "vps",
+        &room,
+        DEFAULT_WORKSPACE_ID,
+        WorkspaceView::All
+    ));
+    assert!(!store.room_matches_workspace_scope("vps", &room, &ht, WorkspaceView::All));
+
+    assert!(store.assign_room_workspace("vps", "ht-bugs", None));
+    assert!(!store.assign_room_workspace("vps", "ht-bugs", None));
+    assert!(store.room_matches_workspace_scope("vps", &room, &ht, WorkspaceView::All));
+
+    let json = serde_json::to_string(&store).unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+    legacy.as_object_mut().unwrap().remove("room_workspaces");
+    let old: WorkspaceStore = serde_json::from_value(legacy).unwrap();
+    assert!(old.room_workspaces.is_empty());
+}
+
+#[test]
+fn deleting_a_room_workspace_moves_or_clears_its_room_pins() {
+    let (mut store, [ht, mb, inne], room) = rooms_fixture();
+    store.assign_session_workspace(
+        &canonical_session_key("vps", AgentKind::Claude, "mb-1"),
+        &mb,
+    );
+    store.assign_room_workspace("vps", "ht-bugs", Some(&mb));
+    store.assign_room_workspace("vps", "other", Some(&ht));
+    store.delete_workspace(&mb, Some(&inne)).unwrap();
+    assert_eq!(
+        store
+            .room_workspaces
+            .get(&WorkspaceStore::room_key("vps", "ht-bugs")),
+        Some(&inne)
+    );
+    assert!(store.room_matches_workspace_scope("vps", &room, &inne, WorkspaceView::All));
+
+    store.assign_session_workspace(
+        &canonical_session_key("vps", AgentKind::Claude, "inne-1"),
+        &inne,
+    );
+    store
+        .delete_workspace(&inne, Some(DEFAULT_WORKSPACE_ID))
+        .unwrap();
+    assert!(
+        !store
+            .room_workspaces
+            .contains_key(&WorkspaceStore::room_key("vps", "ht-bugs"))
+    );
+    assert!(store.room_matches_workspace_scope("vps", &room, &ht, WorkspaceView::All));
+
+    let empty = store.create_workspace("Empty", None).unwrap().id;
+    store.assign_room_workspace("vps", "ht-bugs", Some(&empty));
+    store.delete_workspace(&empty, None).unwrap();
+    assert!(
+        !store
+            .room_workspaces
+            .contains_key(&WorkspaceStore::room_key("vps", "ht-bugs"))
+    );
+    assert_eq!(
+        store
+            .room_workspaces
+            .get(&WorkspaceStore::room_key("vps", "other")),
+        Some(&ht)
+    );
+}

@@ -1,6 +1,6 @@
 use crate::settings::MultibotSettings;
 use anyhow::{Context, Result};
-use multibot_proto::{AgentKind, EscalationSignal, SessionSummary, TurnOrigin};
+use multibot_proto::{AgentKind, EscalationSignal, RoomSummary, SessionSummary, TurnOrigin};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -622,6 +622,9 @@ pub struct WorkspaceStore {
     pub inbox_settings: InboxSplitSettings,
     #[serde(default)]
     pub reactions: HashMap<String, Vec<StoredReaction>>,
+    /// Explicit workspace override per room (`"{host}:{room_id}"` -> `workspace_id`).
+    #[serde(default)]
+    pub room_workspaces: HashMap<String, String>,
 }
 
 impl Default for WorkspaceStore {
@@ -643,6 +646,7 @@ impl Default for WorkspaceStore {
             recent_views: Vec::new(),
             inbox_settings: InboxSplitSettings::default(),
             reactions: HashMap::new(),
+            room_workspaces: HashMap::new(),
         }
     }
 }
@@ -2378,6 +2382,23 @@ impl WorkspaceStore {
             (session_count, Some(target_id.to_string()))
         };
 
+        let room_target = moved_to
+            .as_deref()
+            .filter(|t| *t != DEFAULT_WORKSPACE_ID)
+            .map(str::to_string);
+        self.room_workspaces.retain(|_, ws_id| {
+            if ws_id.as_str() != id {
+                return true;
+            }
+            match &room_target {
+                Some(target) => {
+                    *ws_id = target.clone();
+                    true
+                }
+                None => false,
+            }
+        });
+
         self.workspaces.remove(ws_idx);
         let created_default_general = self.ensure_default_workspace() || ensured_general;
         self.normalize_workspace_positions();
@@ -2425,6 +2446,64 @@ impl WorkspaceStore {
             meta.group_id = None;
             self.prune_empty_groups();
         }
+    }
+
+    pub fn room_key(host: &str, room_id: &str) -> String {
+        format!("{host}:{room_id}")
+    }
+
+    /// Pins a room to `workspace_id` (`General` or a real workspace), or clears the pin with
+    /// `None` so the room follows its members again. Returns whether anything changed.
+    pub fn assign_room_workspace(
+        &mut self,
+        host: &str,
+        room_id: &str,
+        workspace_id: Option<&str>,
+    ) -> bool {
+        let key = Self::room_key(host, room_id);
+        match workspace_id {
+            None => self.room_workspaces.remove(&key).is_some(),
+            Some(id) if id == DEFAULT_WORKSPACE_ID || self.is_real_workspace_id(id) => {
+                self.room_workspaces.insert(key, id.to_string()).as_deref() != Some(id)
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// Whether a room belongs in the sidebar for this workspace and view. A pinned room shows
+    /// only in its workspace; otherwise it shows in every workspace one of its members is in,
+    /// and a room without members falls back to `General`. `All` shows every room and
+    /// `Starred` the rooms with a starred member.
+    pub fn room_matches_workspace_scope(
+        &self,
+        host: &str,
+        room: &RoomSummary,
+        active_workspace_id: &str,
+        active_view: WorkspaceView,
+    ) -> bool {
+        let member_keys = || {
+            room.members
+                .iter()
+                .map(|m| canonical_session_key(host, m.agent, &m.session_id))
+        };
+        let any_starred = || member_keys().any(|key| self.is_favorite(&key));
+        if active_workspace_id == ALL_WORKSPACES_ID {
+            return active_view != WorkspaceView::Favorites || any_starred();
+        }
+        if active_workspace_id == STARRED_WORKSPACE_ID {
+            return any_starred();
+        }
+        if let Some(assigned) = self
+            .room_workspaces
+            .get(&Self::room_key(host, &room.id))
+            .filter(|id| *id == DEFAULT_WORKSPACE_ID || self.is_real_workspace_id(id))
+        {
+            return assigned == active_workspace_id;
+        }
+        if room.members.is_empty() {
+            return active_workspace_id == DEFAULT_WORKSPACE_ID;
+        }
+        member_keys().any(|key| self.effective_workspace_id(&key) == active_workspace_id)
     }
 
     pub fn is_favorite(&self, session_key: &str) -> bool {
