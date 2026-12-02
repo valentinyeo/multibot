@@ -763,7 +763,7 @@ fn open_antigravity_room(
     drain(rx);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click("sidebar-room-room-1", cx);
+        window.click(ROOM_ROW, cx);
         window.render_frame(cx);
         view.update(cx, |v, cx| {
             v.inputs
