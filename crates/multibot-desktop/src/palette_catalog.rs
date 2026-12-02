@@ -913,16 +913,36 @@ impl MultibotView {
         let target_workspace = workspace_target
             .as_deref()
             .and_then(|id| store.workspace_by_id(id));
+        // Same target the command runs on: an open Room has no selected session.
+        let favicon_session_target = self
+            .palette_state
+            .mode
+            .target_session_key()
+            .map(str::to_string)
+            .or_else(|| self.active_sidebar_item_key());
+        let room_target = favicon_session_target
+            .as_deref()
+            .is_some_and(multibot_core::workspaces::is_room_session_key);
         for (id, label, available) in [
             (
                 "pal-cmd-set-session-favicon",
-                "Set session favicon...".to_string(),
-                session_target.is_some(),
+                if room_target {
+                    "Set room icon..."
+                } else {
+                    "Set session favicon..."
+                }
+                .to_string(),
+                favicon_session_target.is_some(),
             ),
             (
                 "pal-cmd-clear-session-favicon",
-                "Clear session favicon".to_string(),
-                session_target
+                if room_target {
+                    "Clear room icon"
+                } else {
+                    "Clear session favicon"
+                }
+                .to_string(),
+                favicon_session_target
                     .as_ref()
                     .and_then(|k| store.session_meta.get(k))
                     .is_some_and(|m| m.favicon.is_some()),
