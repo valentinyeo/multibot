@@ -1265,11 +1265,9 @@ impl ProcessManager {
                 prompt.forcing = true;
                 let preview = multibot_proto::queued_prompt_preview(&prompt.text);
                 let agent = prompt.agent;
-                guard
-                    .queues
-                    .entry(session_id.clone())
-                    .or_default()
-                    .push_front(prompt);
+                let queue = guard.queues.entry(session_id.clone()).or_default();
+                let insert_at = queue.iter().take_while(|p| p.forcing).count();
+                queue.insert(insert_at, prompt);
                 self.persist_queue(&guard, &session_id);
                 // Publish before interrupting: the reaper can dispatch and emit `sent` immediately.
                 let queued = self.emit_prompt_event(status(

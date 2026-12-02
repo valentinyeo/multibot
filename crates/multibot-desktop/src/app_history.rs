@@ -162,6 +162,44 @@ impl MultibotView {
             .filter(|p| self.is_server_queued_message(session_key, &p.message))
             .map(|p| p.message.id.clone())
             .collect();
+        let protected_ids: HashSet<_> = {
+            let shared = self.outbox.shared_chat_outbox.lock().ok();
+            let outbox = shared
+                .as_ref()
+                .map(|shared| &shared.outbox)
+                .unwrap_or(&self.outbox.chat_outbox);
+            self.history
+                .pending_sent_messages
+                .get(session_key)
+                .into_iter()
+                .flatten()
+                .filter(|p| {
+                    queued_ids.contains(&p.message.id)
+                        || self.outbox.outbox_msg_map.contains_key(&p.message.id)
+                        || outbox.entries.iter().any(|entry| {
+                            parse_outbox_session_key(&entry.session_key).is_some_and(
+                                |(host, agent, sid)| {
+                                    canonical_session_key(host, agent, sid) == session_key
+                                        && entry.text == p.message.text
+                                },
+                            )
+                        })
+                        || self
+                            .chat_state
+                            .forcing_prompts
+                            .get(session_key)
+                            .is_some_and(|rows| {
+                                rows.iter().any(|(id, preview)| {
+                                    multibot_proto::queued_prompt_matches_message(
+                                        id, preview, &p.message, true,
+                                    )
+                                })
+                            })
+                })
+                .map(|p| p.message.id.clone())
+                .collect()
+        };
+        let mut echoed_forcing_ids = HashSet::new();
         if let Some(pending) = self.history.pending_sent_messages.get_mut(session_key) {
             let users: Vec<_> = out.iter().filter(|m| m.role == MessageRole::User).collect();
             let mut consumed_user_ids = HashSet::new();
@@ -177,13 +215,24 @@ impl MultibotView {
                         )
                 }) {
                     consumed_user_ids.insert(message.id.clone());
+                    if let Some(rows) = self.chat_state.forcing_prompts.get(session_key) {
+                        echoed_forcing_ids.extend(rows.iter().filter_map(|(id, preview)| {
+                            multibot_proto::queued_prompt_matches_message(
+                                id,
+                                preview,
+                                &sent.message,
+                                true,
+                            )
+                            .then(|| id.clone())
+                        }));
+                    }
                     false
                 } else {
                     true
                 }
             });
             pending.retain(|sent| {
-                if queued_ids.contains(&sent.message.id) {
+                if protected_ids.contains(&sent.message.id) {
                     return true;
                 }
                 match overtaking_user_message(&out, sent, &consumed_user_ids) {
@@ -202,6 +251,12 @@ impl MultibotView {
             );
             if pending.is_empty() {
                 self.history.pending_sent_messages.remove(session_key);
+            }
+        }
+        if let Some(rows) = self.chat_state.forcing_prompts.get_mut(session_key) {
+            rows.retain(|id, _| !echoed_forcing_ids.contains(id));
+            if rows.is_empty() {
+                self.chat_state.forcing_prompts.remove(session_key);
             }
         }
         for (message, before_message_id) in newly_skipped {
@@ -736,8 +791,7 @@ impl MultibotView {
                 sel.working = is_working;
                 visible_changed = true;
             }
-            if is_working {
-            }
+            if is_working {}
         }
 
         // Keep sidebar/Inbox previews live when an assistant reply arrives

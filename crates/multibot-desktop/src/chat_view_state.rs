@@ -456,7 +456,7 @@ pub(crate) struct ChatViewState {
     pub draft_options: SessionOptions,
     pub pending_spawn_options: Option<SessionOptions>,
     pub queued_prompts: HashMap<String, Vec<(String, String)>>,
-    pub forcing_prompts: HashMap<String, HashSet<String>>,
+    pub forcing_prompts: HashMap<String, HashMap<String, String>>,
     pub pruned_queued_ids: HashSet<(String, String)>,
     pub matched_queued_message_ids: HashSet<(String, String)>,
     /// Hosts whose daemon sends `PromptQueueSnapshot`.

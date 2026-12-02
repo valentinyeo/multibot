@@ -286,7 +286,7 @@ impl MultibotView {
                         .chat_state
                         .forcing_prompts
                         .get(&key)
-                        .is_some_and(|ids| ids.contains(&item.message_id))
+                        .is_some_and(|ids| ids.contains_key(&item.message_id))
             })
             .take(MAX_QUEUED_TRAY_ROWS)
             .map(|item| {
@@ -401,11 +401,29 @@ impl MultibotView {
             return;
         };
         if status == "forcing" {
+            let preview = preview
+                .map(str::to_string)
+                .or_else(|| {
+                    self.chat_state
+                        .queued_prompts
+                        .get(&key)?
+                        .iter()
+                        .find(|(id, _)| id == message_id)
+                        .map(|(_, row)| row.clone())
+                })
+                .or_else(|| {
+                    self.chat_state
+                        .forcing_prompts
+                        .get(&key)?
+                        .get(message_id)
+                        .cloned()
+                })
+                .unwrap_or_else(|| NEUTRAL_QUEUED_LABEL.to_string());
             self.chat_state
                 .forcing_prompts
                 .entry(key.clone())
                 .or_default()
-                .insert(message_id.into());
+                .insert(message_id.into(), preview);
             self.remove_queued_prompt_rows(&key, |id, _| id == message_id);
             self.refresh_queued_message_visibility(&key);
             return;
@@ -419,7 +437,7 @@ impl MultibotView {
                     .chat_state
                     .forcing_prompts
                     .get(&key)
-                    .is_some_and(|ids| ids.contains(message_id)))
+                    .is_some_and(|ids| ids.contains_key(message_id)))
         {
             return;
         }
@@ -468,12 +486,12 @@ impl MultibotView {
                 .chat_state
                 .forcing_prompts
                 .get_mut(&key)
-                .is_some_and(|ids| ids.remove(message_id));
+                .is_some_and(|ids| ids.remove(message_id).is_some());
             if self
                 .chat_state
                 .forcing_prompts
                 .get(&key)
-                .is_some_and(HashSet::is_empty)
+                .is_some_and(HashMap::is_empty)
             {
                 self.chat_state.forcing_prompts.remove(&key);
             }
@@ -714,7 +732,7 @@ impl MultibotView {
                                 .chat_state
                                 .forcing_prompts
                                 .get(&key)
-                                .is_some_and(|ids| ids.contains(&sent.message.id))
+                                .is_some_and(|ids| ids.contains_key(&sent.message.id))
                                 && multibot_proto::queued_prompt_preview(&sent.message.text)
                                     == multibot_proto::queued_prompt_preview(&text)
                         })
@@ -744,7 +762,10 @@ impl MultibotView {
             .forcing_prompts
             .entry(key.clone())
             .or_default()
-            .insert(message_id.into());
+            .insert(
+                message_id.into(),
+                multibot_proto::queued_prompt_preview(&text),
+            );
         self.remove_queued_prompt_rows(&key, |id, _| id == message_id);
         // A locally queued send may already have a hidden pending bubble under a local ID.
         if let Some((pending_id, _)) = pending {
