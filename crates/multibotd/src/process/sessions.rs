@@ -5,7 +5,7 @@ impl ProcessManager {
         self: &Arc<Self>,
         reply: &mpsc::UnboundedSender<ServerEvent>,
         previous: SessionSummary,
-        target: multibot_proto::HarnessChoice,
+        mut target: multibot_proto::HarnessChoice,
         context: multibot_proto::HandoverContext,
     ) -> Result<()> {
         if previous.agent == AgentKind::Shell || target.agent == AgentKind::Shell {
@@ -39,6 +39,9 @@ impl ProcessManager {
                 > 16_000
         {
             return Err(anyhow!("handover context exceeds limit"));
+        }
+        if target.agent == AgentKind::Claude {
+            target.model = target.model.as_deref().and_then(normalize_claude_model_arg);
         }
         validate_options(
             target.agent,

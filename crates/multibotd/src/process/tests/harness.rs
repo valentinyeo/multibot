@@ -1201,6 +1201,52 @@ async fn codex_spawn_failure_rolls_back_managed_history_and_metadata() {
     fs::remove_dir_all(home).unwrap();
 }
 
+#[tokio::test]
+async fn switch_claude_harness_normalizes_legacy_display_models_before_storing() {
+    use multibot_proto::{HandoverContext, HarnessChoice};
+    for (raw, expected) in [
+        ("Opus 5.5", Some("opus")),
+        ("System default", None),
+        ("  ", None),
+        ("claude-opus-4-6", Some("claude-opus-4-6")),
+    ] {
+        let home = temp_home("restart-legacy-model");
+        let source = home.join("original.jsonl");
+        fs::write(&source, "").unwrap();
+        let previous = SessionSummary {
+            id: "restart-old".into(),
+            agent: AgentKind::Claude,
+            cwd: Some(home.to_string_lossy().into()),
+            source_path: source.to_string_lossy().into(),
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.set_test_bin_override(Some(std::env::current_exe().unwrap()));
+        mgr.switch_harness(
+            &mgr.out_tx,
+            previous,
+            HarnessChoice {
+                agent: AgentKind::Claude,
+                model: Some(raw.into()),
+                label: AgentKind::Claude.label().into(),
+            },
+            HandoverContext { turns: Vec::new() },
+        )
+        .await
+        .unwrap();
+        let ServerEvent::HarnessSwitched { session, .. } = rx.try_recv().unwrap() else {
+            panic!("missing switch acknowledgement")
+        };
+        assert_eq!(session.model.as_deref(), expected, "model {raw:?}");
+        let handover = crate::continuity::load(&home, &session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(handover.target.model.as_deref(), expected, "model {raw:?}");
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn switch_harness_to_the_same_agent_restarts_with_a_fresh_id_and_handover() {

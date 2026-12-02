@@ -62,6 +62,23 @@ pub(super) fn build_pi_cursor_args(
     Ok(args)
 }
 
+pub(super) fn normalize_claude_model_arg(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.chars().any(char::is_whitespace) {
+        return Some(trimmed.to_string());
+    }
+    match trimmed.split_whitespace().next()?.to_lowercase().as_str() {
+        "opus" => Some("opus".into()),
+        "sonnet" => Some("sonnet".into()),
+        "haiku" => Some("haiku".into()),
+        "fable" => Some("fable".into()),
+        _ => None,
+    }
+}
+
 pub(super) fn build_claude_args(
     session_id: &str,
     is_new_session: bool,
@@ -89,8 +106,12 @@ pub(super) fn build_claude_args(
         "stdio".into(),
     ];
     if let Some(options) = options {
-        if let Some(model) = &options.model {
-            args.extend(["--model".into(), model.clone()]);
+        if let Some(model) = options
+            .model
+            .as_deref()
+            .and_then(normalize_claude_model_arg)
+        {
+            args.extend(["--model".into(), model]);
         }
         if let Some(effort) = options.effort {
             args.extend(["--effort".into(), effort_value(effort, false).into()]);
