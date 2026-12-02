@@ -2639,6 +2639,44 @@ impl WorkspaceStore {
         Some(g.collapsed)
     }
 
+    /// Moves a named section (`group_id`) to the slot of `target_group_id` within the same
+    /// workspace scope, normalizing `position` for all groups in that workspace.
+    /// Returns whether the order changed.
+    pub fn move_session_group_to(&mut self, group_id: &str, target_group_id: &str) -> bool {
+        if group_id == target_group_id {
+            return false;
+        }
+        let (Some(source), Some(target)) = (
+            self.groups.iter().find(|g| g.id == group_id),
+            self.groups.iter().find(|g| g.id == target_group_id),
+        ) else {
+            return false;
+        };
+        if source.workspace_id != target.workspace_id {
+            return false;
+        }
+        let workspace_id = source.workspace_id.clone();
+        let mut order: Vec<(usize, usize)> = self
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.workspace_id == workspace_id)
+            .map(|(idx, g)| (g.position, idx))
+            .collect();
+        order.sort_unstable();
+        let mut order: Vec<usize> = order.into_iter().map(|(_, idx)| idx).collect();
+        let find = |id: &str| order.iter().position(|&idx| self.groups[idx].id == id);
+        let (Some(from), Some(to)) = (find(group_id), find(target_group_id)) else {
+            return false;
+        };
+        let moved = order.remove(from);
+        order.insert(to, moved);
+        for (position, idx) in order.into_iter().enumerate() {
+            self.groups[idx].position = position;
+        }
+        true
+    }
+
     /// `Ctrl+G`: collapses or expands the group containing `session_key` inside `workspace_id`.
     /// Returns `None` (no-op) when the session is ungrouped in that scope.
     pub fn toggle_session_group_collapsed(

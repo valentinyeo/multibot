@@ -5202,4 +5202,97 @@ fn deleting_a_room_workspace_moves_or_clears_its_room_pins() {
             .get(&WorkspaceStore::room_key("vps", "other")),
         Some(&ht)
     );
+
+
+#[test]
+fn move_session_group_to_reorders_sections_and_ctrl_digits_within_one_workspace() {
+    let mut store = WorkspaceStore::new();
+    let sessions: Vec<_> = (0..3)
+        .map(|i| {
+            make_session(
+                &format!("sec-{i}"),
+                AgentKind::Claude,
+                "Chat",
+                100,
+                false,
+                false,
+            )
+        })
+        .collect();
+    let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
+    let keys: Vec<_> = inputs.iter().map(|i| i.key.clone()).collect();
+    let ids: Vec<String> = ["Innovation", "Design", "Advisor"]
+        .iter()
+        .zip(&keys)
+        .map(|(name, key)| {
+            let id = store.create_group(DEFAULT_WORKSPACE_ID, name, None).id;
+            store.toggle_group_for_session(key, DEFAULT_WORKSPACE_ID, Some(&id), "");
+            id
+        })
+        .collect();
+    let other = store.create_workspace("Research", None).unwrap();
+    let other_group = store.create_group(&other.id, "Elsewhere", None);
+
+    let order = |store: &WorkspaceStore| {
+        let layout = store.compute_sidebar_layout(DEFAULT_WORKSPACE_ID, &inputs, false, 10_000);
+        let names: Vec<String> = layout.groups.iter().map(|g| g.group.name.clone()).collect();
+        (names, layout.ctrl_digit_order)
+    };
+    assert_eq!(
+        order(&store),
+        (
+            vec!["Innovation".into(), "Design".into(), "Advisor".into()],
+            keys.clone()
+        )
+    );
+
+    // Last -> first (up): lands before the target.
+    assert!(store.move_session_group_to(&ids[2], &ids[0]));
+    assert_eq!(
+        order(&store),
+        (
+            vec!["Advisor".into(), "Innovation".into(), "Design".into()],
+            vec![keys[2].clone(), keys[0].clone(), keys[1].clone()]
+        )
+    );
+
+    // First -> last (down): lands after the target.
+    assert!(store.move_session_group_to(&ids[2], &ids[1]));
+    assert_eq!(
+        order(&store),
+        (
+            vec!["Innovation".into(), "Design".into(), "Advisor".into()],
+            keys.clone()
+        )
+    );
+    assert!(store.move_session_group_to(&ids[0], &ids[2]));
+    let expected: (Vec<String>, Vec<String>) = (
+        vec!["Design".into(), "Advisor".into(), "Innovation".into()],
+        vec![keys[1].clone(), keys[2].clone(), keys[0].clone()],
+    );
+    assert_eq!(order(&store), expected);
+    let mut positions: Vec<usize> = store
+        .groups
+        .iter()
+        .filter(|g| g.workspace_id == DEFAULT_WORKSPACE_ID)
+        .map(|g| g.position)
+        .collect();
+    positions.sort_unstable();
+    assert_eq!(positions, [0, 1, 2]);
+
+    // Other workspaces, self-drops, unknown ids and cross-workspace drops stay untouched.
+    let before = store.clone();
+    assert!(!store.move_session_group_to(&ids[0], &ids[0]));
+    assert!(!store.move_session_group_to(&ids[0], "missing"));
+    assert!(!store.move_session_group_to("missing", &ids[0]));
+    assert!(!store.move_session_group_to(&ids[0], &other_group.id));
+    assert_eq!(store, before);
+    let elsewhere = store.groups.iter().find(|g| g.id == other_group.id).unwrap();
+    assert_eq!(elsewhere.position, other_group.position);
+
+    let dir = unique_temp_dir("move-session-group");
+    let path = dir.join("workspaces.json");
+    store.save_to(&path).unwrap();
+    let loaded = WorkspaceStore::load_from(&path).unwrap();
+    assert_eq!(order(&loaded), expected);
 }
