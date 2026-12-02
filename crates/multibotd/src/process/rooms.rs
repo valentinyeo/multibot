@@ -227,7 +227,9 @@ fn ensure_room_tail(bytes: &[u8]) -> Result<()> {
 
 pub(super) fn final_text(value: &serde_json::Value) -> Option<&str> {
     match value["type"].as_str() {
-        Some("result") if value["is_error"] != true => value["result"].as_str(),
+        Some("result") if value["is_error"] != true => value["result"]
+            .as_str()
+            .filter(|text| !text.trim().eq_ignore_ascii_case("No response requested.")),
         Some("item.completed")
             if value["item"]["type"] == "agent_message"
                 && value["item"]["phase"] != "commentary" =>

@@ -22,6 +22,10 @@ use walkdir::WalkDir;
 
 pub struct ClaudeProvider;
 
+fn is_synthetic_model(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case("<synthetic>")
+}
+
 /// Exact parity with Claude CLI sanitized project directory names.
 pub fn sanitize_claude_project_dir(cwd: &str) -> String {
     cwd.chars()
@@ -413,7 +417,7 @@ impl AgentProvider for ClaudeProvider {
                     .get("message")
                     .and_then(|m| m.get("model"))
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| !s.trim().is_empty() && !is_synthetic_model(s))
             {
                 meta.model = Some(format_claude_model(m));
             }

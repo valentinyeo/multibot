@@ -252,6 +252,16 @@ fn final_text_rejects_tool_thinking_and_commentary() {
     }
 }
 
+#[test]
+fn final_text_ignores_synthetic_no_response_result() {
+    for text in ["No response requested.", "  no RESPONSE requested.\n"] {
+        let value = json!({"type":"result", "is_error":false, "result":text});
+        assert!(final_text(&value).is_none());
+    }
+    let value = json!({"type":"result", "is_error":false, "result":"Actual reply"});
+    assert_eq!(final_text(&value), Some("Actual reply"));
+}
+
 #[tokio::test]
 async fn queued_room_turn_is_cancelled_if_room_was_deleted_before_dispatch() {
     let home = home();
