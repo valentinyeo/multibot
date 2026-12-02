@@ -378,11 +378,16 @@ impl MultibotView {
             },
             PaletteCommandSpec {
                 id: "pal-cmd-ws-snooze".into(),
-                label: "Snooze active workspace…".into(),
+                label: "Hibernate workspace…".into(),
                 chord: "Ctrl+Shift+Y".into(),
                 category: PaletteCategory::WorkspacesAndWindows,
                 destructive: false,
-                aliases: vec!["snooze".into()],
+                aliases: vec![
+                    "snooze".into(),
+                    "hibernate workspace".into(),
+                    "snooze workspace".into(),
+                    "sleep workspace".into(),
+                ],
                 tab_context: false,
                 global: true,
             },
@@ -977,7 +982,7 @@ impl MultibotView {
             global: !store.real_workspaces().is_empty(),
         });
 
-        // Dynamic "Wake <ws>" commands for snoozed workspaces
+        // Dynamic "Wake <ws>" commands for hibernated workspaces; each returns its chats.
         for ws in self
             .sidebar_state
             .workspace_store
@@ -989,7 +994,13 @@ impl MultibotView {
                 chord: String::new(),
                 category: PaletteCategory::WorkspacesAndWindows,
                 destructive: false,
-                aliases: vec!["unsnooze".into(), ws.name.clone()],
+                aliases: vec![
+                    "unsnooze".into(),
+                    "wake workspace".into(),
+                    "unhibernate workspace".into(),
+                    "return workspace".into(),
+                    ws.name.clone(),
+                ],
                 tab_context: false,
                 global: true,
             });

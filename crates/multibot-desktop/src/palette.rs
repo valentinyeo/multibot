@@ -5,7 +5,7 @@ mod commands;
 #[path = "hibernate_time.rs"]
 mod hibernate_time;
 
-use hibernate_time::{HIBERNATE_PRESETS, parse_hibernate_query};
+use hibernate_time::{HIBERNATE_INDEFINITE_ID, HIBERNATE_PRESETS, parse_hibernate_query};
 #[path = "shortcuts_modal.rs"]
 mod shortcuts_modal;
 
@@ -156,12 +156,7 @@ impl PaletteMode {
     }
 
     fn toggle_wake_on_reply(&mut self) {
-        if let Self::Reminder {
-            target: ReminderTarget::Session(_),
-            wake_on_reply,
-            ..
-        } = self
-        {
+        if let Self::Reminder { wake_on_reply, .. } = self {
             *wake_on_reply = !*wake_on_reply;
         }
     }
@@ -1051,7 +1046,16 @@ impl MultibotView {
             } => {
                 let clear = match target {
                     ReminderTarget::Session(_) => "Move to Inbox",
-                    ReminderTarget::Workspace(_) => "Unsnooze",
+                    ReminderTarget::Workspace(_) => "Wake workspace",
+                };
+                // General and the system views only take a timed snooze.
+                let indefinite = match target {
+                    ReminderTarget::Session(_) => Some(false),
+                    ReminderTarget::Workspace(id) => self
+                        .sidebar_state
+                        .workspace_store
+                        .is_real_workspace_id(id)
+                        .then_some(true),
                 };
                 let Some(now) = chrono::DateTime::from_timestamp_millis(now_ms)
                     .map(|now| now.with_timezone(&chrono::Local))
@@ -1067,18 +1071,27 @@ impl MultibotView {
                     match_rank: 0,
                     frecency: 0,
                 };
-                let presets: Vec<_> = HIBERNATE_PRESETS
-                    .iter()
-                    .filter_map(|(id, label)| {
-                        let resolved = parse_hibernate_query(label, now)?;
-                        Some(command((*id).into(), (*label).into(), resolved.preview))
-                    })
-                    .chain(std::iter::once(command(
-                        "pal-reminder-4".into(),
-                        clear.into(),
-                        String::new(),
-                    )))
-                    .collect();
+                let timed = HIBERNATE_PRESETS.iter().filter_map(|(id, label)| {
+                    let resolved = parse_hibernate_query(label, now)?;
+                    Some(command((*id).into(), (*label).into(), resolved.preview))
+                });
+                let until_woken = command(
+                    HIBERNATE_INDEFINITE_ID.into(),
+                    "Until I wake it".into(),
+                    String::new(),
+                );
+                let clear = command("pal-reminder-4".into(), clear.into(), String::new());
+                // A workspace leads with Until I wake it; a chat keeps Enter on 15 minutes.
+                let presets: Vec<_> = match indefinite {
+                    Some(true) => std::iter::once(until_woken)
+                        .chain(timed)
+                        .chain(std::iter::once(clear))
+                        .collect(),
+                    Some(false) => timed
+                        .chain([until_woken, clear])
+                        .collect(),
+                    None => timed.chain(std::iter::once(clear)).collect(),
+                };
                 // Anchor relative input to its edit, so Enter confirms the displayed timestamp.
                 let query_now = query_clock
                     .as_ref()
@@ -1352,15 +1365,7 @@ impl MultibotView {
             return;
         }
 
-        if key == "tab"
-            && matches!(
-                self.palette_state.mode,
-                PaletteMode::Reminder {
-                    target: ReminderTarget::Session(_),
-                    ..
-                }
-            )
-        {
+        if key == "tab" && matches!(self.palette_state.mode, PaletteMode::Reminder { .. }) {
             self.palette_state.mode.toggle_wake_on_reply();
             cx.stop_propagation();
             window.prevent_default();
@@ -1763,13 +1768,7 @@ impl MultibotView {
             }
         }
 
-        let hibernate = matches!(
-            self.palette_state.mode,
-            PaletteMode::Reminder {
-                target: ReminderTarget::Session(_),
-                ..
-            }
-        );
+        let hibernate = matches!(self.palette_state.mode, PaletteMode::Reminder { .. });
         let (title, hint): (String, &str) = match &self.palette_state.mode {
             PaletteMode::PermissionPicker => {
                 ("Permission mode".into(), "Up/Down · Enter · Backspace")
@@ -1871,7 +1870,7 @@ impl MultibotView {
             PaletteMode::Reminder {
                 target: ReminderTarget::Workspace(_),
                 ..
-            } => ("Snooze workspace".into(), "Up/Down · Enter · Backspace"),
+            } => ("Hibernate workspace".into(), "Tab toggles · Up/Down · Enter"),
             PaletteMode::PickWorkspaceForFavicon { clear } => (
                 if *clear {
                     "Clear workspace favicon".into()
@@ -1989,24 +1988,12 @@ impl MultibotView {
                         cx.stop_propagation();
                     }))
                     .when(
-                        matches!(
-                            self.palette_state.mode,
-                            PaletteMode::Reminder {
-                                target: ReminderTarget::Session(_),
-                                ..
-                            }
-                        ),
+                        matches!(self.palette_state.mode, PaletteMode::Reminder { .. }),
                         |el| el.key_context("HibernatePicker"),
                     )
                     .capture_action(cx.listener(
                         |this, _: &crate::app::ToggleHibernateMode, _, cx| {
-                            if matches!(
-                                this.palette_state.mode,
-                                PaletteMode::Reminder {
-                                    target: ReminderTarget::Session(_),
-                                    ..
-                                }
-                            ) {
+                            if matches!(this.palette_state.mode, PaletteMode::Reminder { .. }) {
                                 this.palette_state.mode.toggle_wake_on_reply();
                                 cx.stop_propagation();
                                 cx.notify();

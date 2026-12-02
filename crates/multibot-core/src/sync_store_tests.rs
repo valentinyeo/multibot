@@ -324,6 +324,7 @@ fn export_merge_apply_roundtrip_preserves_sidebar_and_existing_persistence() {
     meta.starred_pin_overridden = true;
     meta.manual_order = Some(7);
     meta.starred_manual_order = Some(3);
+    meta.hibernated_indefinitely = true;
     source.favorites.insert("VPS:claude:b".into());
     source.inbox_settings.frequent_first = false;
     source.session_titles.insert(

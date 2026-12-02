@@ -718,7 +718,7 @@ fn settings_workspace_row_menu_flips_up_near_the_window_bottom(cx: &mut TestAppC
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             gpui_kit::point(px(0.0), px(0.0)),
-            size(px(1200.0), px(600.0)),
+            size(px(1200.0), px(680.0)),
         ))),
         ..Default::default()
     };
@@ -804,6 +804,125 @@ fn settings_workspace_row_menu_flips_up_near_the_window_bottom(cx: &mut TestAppC
                 .workspace_by_id(&low)
                 .is_none()
         );
+    })
+    .unwrap();
+}
+
+fn lifecycle_of(
+    view: &Entity<MultibotView>,
+    index: usize,
+    cx: &gpui_kit::App,
+) -> multibot_core::workspaces::SessionLifecycle {
+    let v = view.read(cx);
+    let session = &v.connection.sessions[index];
+    v.sidebar_state
+        .workspace_store
+        .session_lifecycle(&v.session_key_for(session), session, now_unix_ms())
+}
+
+/// MBRU-349: Settings -> Workspaces hibernates a whole workspace until woken with Stay
+/// hidden by default. A reply keeps its chat hidden, and Wake returns every chat.
+#[gpui_kit::test]
+fn settings_hibernate_workspace_until_woken_and_wake_returns_all_chats(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::SessionLifecycle;
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let [sleepy, awake] = create_workspaces(&view, ["Sleepy", "Awake"], cx);
+        view.update(cx, |v, cx| {
+            v.connection.sessions = (0..3)
+                .map(|i| {
+                    let mut session =
+                        make_session(&format!("ws-hib-{i}"), AgentKind::Claude, "Chat", false);
+                    session.last_assistant_id = Some("a1".into());
+                    session
+                })
+                .collect();
+            let keys: Vec<String> = v
+                .connection
+                .sessions
+                .iter()
+                .map(|s| v.session_key_for(s))
+                .collect();
+            for (key, ws) in keys.iter().zip([&sleepy, &sleepy, &awake]) {
+                v.sidebar_state.workspace_store.assign_session_workspace(key, ws);
+            }
+            v.sidebar_state.active_workspace_id = sleepy.clone();
+            v.select_session(v.connection.sessions[0].clone(), cx);
+            v.sync_sessions_to_shared(cx);
+            v.sync_workspace_to_shared(cx);
+        });
+        let key0 = view.read(cx).session_key_for(&view.read(cx).connection.sessions[0]);
+        open_settings_workspaces(window, cx);
+        window.click(format!("settings-ws-more-{sleepy}"), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-ws-menu-wake").is_none());
+        window.click("settings-ws-menu-hibernate", cx);
+        window.render_frame(cx);
+        {
+            let v = view.read(cx);
+            assert_eq!(v.active_modal, ActiveModal::Palette);
+            assert!(!v.palette_state.mode.wake_on_reply());
+            let rows = v.build_palette_rows("", now_unix_ms());
+            assert!(matches!(
+                &rows[0],
+                PaletteRow::Command { id, label, .. }
+                    if id == "pal-reminder-indefinite" && label == "Until I wake it"
+            ));
+            assert!(matches!(
+                rows.last(),
+                Some(PaletteRow::Command { id, label, .. })
+                    if id == "pal-reminder-4" && label == "Wake workspace"
+            ));
+        }
+        let text = gpui_kit::base::test_support::texts(window);
+        assert!(text.iter().any(|t| t.text() == "Stay hidden"));
+        assert!(text.iter().any(|t| t.text() == "Hibernate workspace"));
+        window.click("pal-reminder-indefinite", cx);
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+        assert!(
+            view.read(cx)
+                .sidebar_state
+                .workspace_store
+                .is_workspace_hibernated_indefinitely(&sleepy)
+        );
+        assert_eq!(lifecycle_of(&view, 0, cx), SessionLifecycle::Hibernated);
+        assert_eq!(lifecycle_of(&view, 1, cx), SessionLifecycle::Hibernated);
+        assert_eq!(lifecycle_of(&view, 2, cx), SessionLifecycle::Active);
+        assert!(!view.read(cx).sidebar_state.workspace_store.session_meta[&key0].hibernate_wake_on_reply);
+        // Only a hibernated workspace's row carries a tag in the order list.
+        assert!(window.try_find(format!("settings-ws-tag-{sleepy}")).is_some());
+
+        // A new reply keeps a Stay hidden chat hibernated.
+        view.update(cx, |v, cx| {
+            let mut session = v.connection.sessions[0].clone();
+            session.last_assistant_id = Some("a2".into());
+            session.last_assistant_ms = Some(1_700_000_100_000);
+            v.handle_bridge_event(UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(lifecycle_of(&view, 0, cx), SessionLifecycle::Hibernated);
+
+        // Wake in the inspector brings the workspace and both chats back.
+        window.click(format!("settings-ws-row-{sleepy}"), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-ws-hibernate").is_none());
+        window.click("settings-ws-wake", cx);
+        window.render_frame(cx);
+        assert!(
+            !view
+                .read(cx)
+                .sidebar_state
+                .workspace_store
+                .workspace_by_id(&sleepy)
+                .unwrap()
+                .is_snoozed_at(now_unix_ms())
+        );
+        assert_eq!(lifecycle_of(&view, 0, cx), SessionLifecycle::Active);
+        assert_eq!(lifecycle_of(&view, 1, cx), SessionLifecycle::Active);
+        assert!(window.try_find(format!("settings-ws-tag-{sleepy}")).is_none());
+        assert!(window.try_find("settings-ws-hibernate").is_some());
     })
     .unwrap();
 }

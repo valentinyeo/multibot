@@ -701,15 +701,17 @@ fn hibernate_presets_preview_filter_fallback_and_next_week(cx: &mut TestAppConte
             v.open_reminder_picker(ReminderTarget::Session("test-session".into()), window, cx);
             let now = now_unix_ms();
             let presets = v.build_palette_rows("", now);
-            assert_eq!(presets.len(), 6);
+            assert_eq!(presets.len(), 7);
             for row in &presets[..5] {
                 assert!(matches!(row, PaletteRow::Command { chord, .. } if !chord.is_empty()));
             }
+            // A chat keeps Enter on 15 minutes; Until I wake it sits after the timed presets.
+            assert!(matches!(&presets[5], PaletteRow::Command { id, .. } if id == "pal-reminder-indefinite"));
             for query in ["inbox", "unsnooze"] {
                 let rows = v.build_palette_rows(query, now);
                 assert!(matches!(&rows[..], [PaletteRow::Command { id, .. }] if id == "pal-reminder-4"));
             }
-            assert_eq!(v.build_palette_rows("Follow up with Alex", now).len(), 6);
+            assert_eq!(v.build_palette_rows("Follow up with Alex", now).len(), 7);
             let rows = v.build_palette_rows("tom", now);
             assert!(matches!(&rows[0], PaletteRow::Command { id, .. } if id.starts_with("pal-reminder-custom:")));
             assert!(matches!(&rows[1], PaletteRow::Command { id, .. } if id == "pal-reminder-3"));
@@ -3695,4 +3697,172 @@ fn workspace_reorder_moves_slots_and_updates_alt_digit_order(cx: &mut TestAppCon
         );
     })
     .unwrap();
+}
+
+/// MBRU-349: Ctrl+Shift+Y opens Hibernate workspace on Until I wake it and Stay hidden.
+/// Enter hibernates every chat in it; a reply wakes one only after Tab picks Wake on reply;
+/// Ctrl+K "Wake <name>" returns them all.
+#[gpui_kit::test]
+fn hibernate_workspace_until_woken_stays_hidden_unless_wake_on_reply(cx: &mut TestAppContext) {
+    use crate::state::UiBridgeEvent;
+    use multibot_core::workspaces::{InboxSplit, SessionLifecycle};
+    use multibot_proto::ServerEvent;
+    for wake_on_reply in [false, true] {
+        let (handle, view) = open_view(cx);
+        cx.update_window(handle, |_, window, cx| {
+            let workspace = view.update(cx, |v, cx| {
+                let workspace = v
+                    .sidebar_state
+                    .workspace_store
+                    .create_workspace("Sleepy", None)
+                    .unwrap()
+                    .id;
+                v.connection.sessions = (0..3)
+                    .map(|i| SessionSummary {
+                        id: format!("ws-sleep-{i}"),
+                        agent: AgentKind::Claude,
+                        last_assistant_id: Some("a1".into()),
+                        ..Default::default()
+                    })
+                    .collect();
+                for session in &v.connection.sessions[..2] {
+                    let key = v.session_key_for(session);
+                    v.sidebar_state
+                        .workspace_store
+                        .assign_session_workspace(&key, &workspace);
+                }
+                v.sidebar_state.active_workspace_id = workspace.clone();
+                v.select_session(v.connection.sessions[0].clone(), cx);
+                v.sync_sessions_to_shared(cx);
+                let catalog = v.build_palette_command_catalog(now_unix_ms());
+                let command = catalog.iter().find(|c| c.id == "pal-cmd-ws-snooze").unwrap();
+                assert_eq!(command.label, "Hibernate workspace…");
+                assert!(command.aliases.iter().any(|a| a == "hibernate workspace"));
+                workspace
+            });
+            let lifecycle = |view: &Entity<MultibotView>, index: usize, cx: &mut gpui_kit::App| {
+                view.read_with(cx, |v, _| {
+                    let session = &v.connection.sessions[index];
+                    v.sidebar_state.workspace_store.session_lifecycle(
+                        &v.session_key_for(session),
+                        session,
+                        now_unix_ms(),
+                    )
+                })
+            };
+            window.render_frame(cx);
+            window.press("ctrl-shift-y", cx);
+            window.render_frame(cx);
+            assert!(!view.read(cx).palette_state.mode.wake_on_reply());
+            assert!(window.find("pal-reminder-indefinite").visible());
+            assert!(window.find("hibernate-wake-mode").visible());
+            if wake_on_reply {
+                window.press("tab", cx);
+                window.render_frame(cx);
+                assert!(view.read(cx).palette_state.mode.wake_on_reply());
+            }
+            window.press("enter", cx);
+            window.render_frame(cx);
+
+            view.read_with(cx, |v, _| {
+                assert_eq!(v.active_modal, ActiveModal::None);
+                let store = &v.sidebar_state.workspace_store;
+                assert!(store.is_workspace_hibernated_indefinitely(&workspace));
+                assert_ne!(v.sidebar_state.active_workspace_id, workspace);
+                assert_eq!(
+                    v.selection.selected_session.as_ref().map(|s| s.id.as_str()),
+                    Some("ws-sleep-2")
+                );
+                assert_eq!(v.active_ctrl_digit_order().len(), 1);
+                let hibernated = store.query_lifecycle(
+                    SessionLifecycle::Hibernated,
+                    &InboxSplit::All,
+                    &v.session_inputs(),
+                    false,
+                    "",
+                    now_unix_ms(),
+                );
+                assert_eq!(hibernated.len(), 2);
+            });
+            assert_eq!(lifecycle(&view, 0, cx), SessionLifecycle::Hibernated);
+            assert_eq!(lifecycle(&view, 1, cx), SessionLifecycle::Hibernated);
+
+            // View: Hibernated (Alt+Shift+H) lists both chats while the workspace sleeps.
+            window.press("alt-shift-h", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).inbox_state.lifecycle, SessionLifecycle::Hibernated);
+
+            view.update(cx, |v, cx| {
+                let mut session = v.connection.sessions[0].clone();
+                session.last_assistant_id = Some("a2".into());
+                session.last_assistant_ms = Some(now_unix_ms());
+                v.handle_bridge_event(
+                    UiBridgeEvent::Server(ServerEvent::SessionUpdated { session }),
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                lifecycle(&view, 0, cx),
+                if wake_on_reply {
+                    SessionLifecycle::Active
+                } else {
+                    SessionLifecycle::Hibernated
+                }
+            );
+            assert_eq!(lifecycle(&view, 1, cx), SessionLifecycle::Hibernated);
+            assert_eq!(
+                view.read(cx)
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(&workspace)
+                    .unwrap()
+                    .is_snoozed_at(now_unix_ms()),
+                !wake_on_reply
+            );
+
+            // Ctrl+K "Wake <name>" returns every chat still hibernated in the workspace.
+            view.update(cx, |v, cx| {
+                v.sidebar_state.workspace_store.hibernate_workspace(
+                    &workspace,
+                    &[],
+                    None,
+                    false,
+                    now_unix_ms(),
+                ).unwrap();
+                let wake_id = format!("pal-cmd-wake:{workspace}");
+                let catalog = v.build_palette_command_catalog(now_unix_ms());
+                let wake = catalog.iter().find(|c| c.id == wake_id).unwrap();
+                assert!(wake.aliases.iter().any(|a| a == "wake workspace"));
+                v.execute_palette_row(
+                    PaletteRow::Command {
+                        id: wake_id,
+                        label: wake.label.clone(),
+                        chord: String::new(),
+                        category: PaletteCategory::WorkspacesAndWindows,
+                        destructive: false,
+                        match_rank: 0,
+                        frecency: 0,
+                    },
+                    now_unix_ms(),
+                    Some(window),
+                    cx,
+                );
+                assert_eq!(v.sidebar_state.active_workspace_id, workspace);
+            });
+            window.render_frame(cx);
+            assert_eq!(lifecycle(&view, 0, cx), SessionLifecycle::Active);
+            assert_eq!(lifecycle(&view, 1, cx), SessionLifecycle::Active);
+            assert!(
+                !view
+                    .read(cx)
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(&workspace)
+                    .unwrap()
+                    .is_snoozed_at(now_unix_ms())
+            );
+        })
+        .unwrap();
+    }
 }

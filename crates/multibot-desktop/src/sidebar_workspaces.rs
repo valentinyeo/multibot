@@ -207,6 +207,14 @@ impl MultibotView {
             .sidebar_state
             .workspace_store
             .effective_workspace_id(session_key);
+        // Peeking at a chat must not wake a workspace hibernated until woken.
+        if self
+            .sidebar_state
+            .workspace_store
+            .is_workspace_hibernated_indefinitely(&target_ws)
+        {
+            return;
+        }
         let in_frequent = self
             .sidebar_state
             .frozen_frequent_order
@@ -627,34 +635,7 @@ impl MultibotView {
                 .workspace_store
                 .snooze_workspace(ws_id, until, now_unix_ms())
             {
-                Ok(next) => {
-                    if self.sidebar_state.active_workspace_id == ws_id {
-                        self.sidebar_state.active_workspace_id =
-                            next.unwrap_or_else(|| ALL_WORKSPACES_ID.into());
-                    }
-                    let advance = self.main_surface == MainSurface::Chat
-                        && self.selection.selected_session.as_ref().is_some_and(|s| {
-                            self.sidebar_state
-                                .workspace_store
-                                .effective_workspace_id(&self.session_key_for(s))
-                                == ws_id
-                        });
-                    if advance {
-                        let next = self.active_ctrl_digit_order().into_iter().find(|key| {
-                            self.sidebar_state
-                                .workspace_store
-                                .effective_workspace_id(key)
-                                != ws_id
-                        });
-                        if let Some((host, session)) =
-                            next.and_then(|key| self.host_for_session_key(&key))
-                        {
-                            self.select_session_on_host(host, session, cx);
-                        } else {
-                            self.clear_active_session_view(cx);
-                        }
-                    }
-                }
+                Ok(next) => self.leave_hidden_workspace(ws_id, next, cx),
                 Err(error) => {
                     self.notice = Some(error.to_string());
                     cx.notify();
@@ -664,6 +645,88 @@ impl MultibotView {
         } else {
             self.sidebar_state.workspace_store.wake_workspace(ws_id);
         }
+        self.workspace_visibility_changed(cx);
+    }
+
+    /// Hibernates a real workspace and every chat in it. `until_ms` `None` keeps them
+    /// hidden until the user wakes the workspace.
+    pub(crate) fn hibernate_workspace_by_id(
+        &mut self,
+        ws_id: &str,
+        until_ms: Option<i64>,
+        wake_on_reply: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // The store borrows mutably below, so the session list is copied out first.
+        let owned: Vec<_> = self
+            .session_inputs()
+            .into_iter()
+            .map(|input| (input.key, input.host.to_string(), input.summary.clone()))
+            .collect();
+        let inputs: Vec<_> = owned
+            .iter()
+            .map(|(key, host, summary)| SessionInput {
+                key: key.clone(),
+                host,
+                summary,
+            })
+            .collect();
+        match self.sidebar_state.workspace_store.hibernate_workspace(
+            ws_id,
+            &inputs,
+            until_ms,
+            wake_on_reply,
+            now_unix_ms(),
+        ) {
+            Ok(next) => self.leave_hidden_workspace(ws_id, next, cx),
+            Err(error) => {
+                self.notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        }
+        self.workspace_visibility_changed(cx);
+    }
+
+    /// Wakes a workspace and returns every hibernated chat in it to the Inbox.
+    pub(crate) fn wake_workspace_by_id(&mut self, ws_id: &str, cx: &mut Context<Self>) -> usize {
+        let woken = self
+            .sidebar_state
+            .workspace_store
+            .wake_hibernated_workspace(ws_id)
+            .unwrap_or(0);
+        self.workspace_visibility_changed(cx);
+        woken
+    }
+
+    /// Moves the sidebar and the open chat off a workspace that just went out of sight.
+    fn leave_hidden_workspace(&mut self, ws_id: &str, next: Option<String>, cx: &mut Context<Self>) {
+        if self.sidebar_state.active_workspace_id == ws_id {
+            self.sidebar_state.active_workspace_id = next.unwrap_or_else(|| ALL_WORKSPACES_ID.into());
+        }
+        let advance = self.main_surface == MainSurface::Chat
+            && self.selection.selected_session.as_ref().is_some_and(|s| {
+                self.sidebar_state
+                    .workspace_store
+                    .effective_workspace_id(&self.session_key_for(s))
+                    == ws_id
+            });
+        if advance {
+            let next = self.active_ctrl_digit_order().into_iter().find(|key| {
+                self.sidebar_state
+                    .workspace_store
+                    .effective_workspace_id(key)
+                    != ws_id
+            });
+            if let Some((host, session)) = next.and_then(|key| self.host_for_session_key(&key)) {
+                self.select_session_on_host(host, session, cx);
+            } else {
+                self.clear_active_session_view(cx);
+            }
+        }
+    }
+
+    fn workspace_visibility_changed(&mut self, cx: &mut Context<Self>) {
         self.sidebar_state.rename = None;
         self.cleanup_unmounted_surface_state();
         self.persist_workspace_store_if_enabled();

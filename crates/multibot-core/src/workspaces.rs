@@ -363,6 +363,10 @@ pub struct SessionMeta {
     pub hibernate_wake_on_reply: bool,
     #[serde(default)]
     pub hibernate_reply_boundary: Option<WaitingEntry>,
+    /// Hibernated with no wake time: stays hidden until the user wakes it (or a reply
+    /// wakes it when `hibernate_wake_on_reply` is set).
+    #[serde(default)]
+    pub hibernated_indefinitely: bool,
     #[serde(default)]
     pub dissolved_at_ms: Option<i64>,
     #[serde(default)]
@@ -411,6 +415,7 @@ impl Default for SessionMeta {
             full_width: false,
             hibernate_wake_on_reply: false,
             hibernate_reply_boundary: None,
+            hibernated_indefinitely: false,
             dissolved_at_ms: None,
             face: None,
             color: None,
@@ -889,6 +894,18 @@ pub fn frequent_order_key(visits: &[i64], last_input_ms: Option<i64>, now_ms: i6
 // WorkspaceStore Implementation
 // =============================================================================
 
+/// The reply snapshot a hibernated session compares new replies against for Wake on reply.
+fn hibernate_boundary(summary: &SessionSummary) -> WaitingEntry {
+    WaitingEntry {
+        archived_at_ms: now_unix_ms(),
+        last_activity_ms: summary.last_assistant_ms.unwrap_or(summary.updated_at_ms),
+        last_assistant_id: summary.last_assistant_id.clone(),
+        was_unread: summary.needs_attention,
+        quiet_at_archive: false,
+        approval_at_archive: summary.waiting_for_permission,
+    }
+}
+
 impl WorkspaceStore {
     pub fn is_smart_filter_scope(workspace_id: &str, view: WorkspaceView) -> bool {
         workspace_id == ALL_WORKSPACES_ID
@@ -1162,7 +1179,9 @@ impl WorkspaceStore {
             || meta.is_some_and(|m| m.dissolved_at_ms.is_some())
         {
             SessionLifecycle::Dissolved
-        } else if meta.is_some_and(|m| m.remind_at_ms.is_some_and(|at| at > now_ms)) {
+        } else if meta.is_some_and(|m| {
+            m.hibernated_indefinitely || m.remind_at_ms.is_some_and(|at| at > now_ms)
+        }) {
             SessionLifecycle::Hibernated
         } else if !self.reminder_due(key, now_ms)
             && (summary.archived || self.waiting_sessions.contains_key(key))
@@ -1178,6 +1197,8 @@ impl WorkspaceStore {
         self.set_reminder(key, None, None);
         if let Some(meta) = self.session_meta.get_mut(key) {
             meta.dissolved_at_ms = None;
+            meta.hibernated_indefinitely = false;
+            meta.hibernate_wake_on_reply = false;
         }
     }
 
@@ -1193,14 +1214,29 @@ impl WorkspaceStore {
         self.set_reminder(key, until, note);
         let meta = self.session_meta.get_mut(key).unwrap();
         meta.hibernate_wake_on_reply = wake_on_reply;
-        meta.hibernate_reply_boundary = until.map(|_| WaitingEntry {
-            archived_at_ms: now_unix_ms(),
-            last_activity_ms: summary.last_assistant_ms.unwrap_or(summary.updated_at_ms),
-            last_assistant_id: summary.last_assistant_id.clone(),
-            was_unread: summary.needs_attention,
-            quiet_at_archive: false,
-            approval_at_archive: summary.waiting_for_permission,
-        });
+        meta.hibernate_reply_boundary = until.map(|_| hibernate_boundary(summary));
+    }
+
+    /// Hibernates a session with no wake time. It stays hidden until the user wakes it,
+    /// or until a reply arrives when `wake_on_reply` is set.
+    pub fn hibernate_session_indefinite(
+        &mut self,
+        key: &str,
+        summary: &SessionSummary,
+        wake_on_reply: bool,
+    ) {
+        self.move_to_inbox(key);
+        let meta = self.session_meta.entry(key.to_string()).or_default();
+        meta.hibernated_indefinitely = true;
+        meta.hibernate_wake_on_reply = wake_on_reply;
+        meta.hibernate_reply_boundary = Some(hibernate_boundary(summary));
+    }
+
+    /// True while a session waits in hibernation, timed or indefinite.
+    fn is_hibernating(&self, key: &str) -> bool {
+        self.session_meta
+            .get(key)
+            .is_some_and(|m| m.hibernated_indefinitely || m.remind_at_ms.is_some())
     }
 
     pub fn dissolve_session(&mut self, key: &str, now_ms: i64) {
@@ -2184,6 +2220,77 @@ impl WorkspaceStore {
             return was;
         }
         false
+    }
+
+    /// Hibernates a real workspace and every chat in it that is not dissolved. `until`
+    /// `None` keeps them hidden until [`Self::wake_hibernated_workspace`]; a time wakes
+    /// them all then. Returns the next visible workspace ID.
+    pub fn hibernate_workspace(
+        &mut self,
+        id: &str,
+        sessions: &[SessionInput<'_>],
+        until: Option<i64>,
+        wake_on_reply: bool,
+        now_ms: i64,
+    ) -> std::result::Result<Option<String>, WorkspaceError> {
+        if !self.is_real_workspace_id(id) {
+            return Err(WorkspaceError::NotFound(id.to_string()));
+        }
+        for input in sessions {
+            if self.effective_workspace_id(&input.key) != id
+                || self.session_lifecycle(&input.key, input.summary, now_ms)
+                    == SessionLifecycle::Dissolved
+            {
+                continue;
+            }
+            self.assign_session_workspace(&input.key, id);
+            let (key, summary) = (&input.key, input.summary);
+            match until {
+                Some(at) => self.hibernate_session(key, summary, Some(at), None, wake_on_reply),
+                None => self.hibernate_session_indefinite(key, summary, wake_on_reply),
+            }
+        }
+        let ws = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == id)
+            .ok_or_else(|| WorkspaceError::NotFound(id.to_string()))?;
+        ws.snoozed = true;
+        ws.snoozed_until_ms = until;
+        Ok(self
+            .visible_workspaces(now_ms)
+            .into_iter()
+            .find(|w| w.id != id)
+            .map(|w| w.id.clone()))
+    }
+
+    /// Wakes a workspace and returns every hibernated chat in it to the Inbox.
+    /// Returns how many chats came back.
+    pub fn wake_hibernated_workspace(
+        &mut self,
+        id: &str,
+    ) -> std::result::Result<usize, WorkspaceError> {
+        if self.workspace_by_id(id).is_none() {
+            return Err(WorkspaceError::NotFound(id.to_string()));
+        }
+        self.wake_workspace(id);
+        let keys: Vec<String> = self
+            .session_meta
+            .iter()
+            .filter(|(_, m)| m.dissolved_at_ms.is_none())
+            .filter(|(key, _)| self.is_hibernating(key) && self.effective_workspace_id(key) == id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keys {
+            self.move_to_inbox(key);
+        }
+        Ok(keys.len())
+    }
+
+    /// True for a workspace hibernated with no wake time.
+    pub fn is_workspace_hibernated_indefinitely(&self, id: &str) -> bool {
+        self.workspace_by_id(id)
+            .is_some_and(|w| !w.archived && w.snoozed && w.snoozed_until_ms.is_none())
     }
 
     /// Wakes all snoozed workspaces whose `snoozed_until_ms <= now_ms` (inclusive boundary).
@@ -3434,10 +3541,7 @@ impl WorkspaceStore {
         {
             return false;
         }
-        let hibernating = self
-            .session_meta
-            .get(session_key)
-            .is_some_and(|m| m.remind_at_ms.is_some());
+        let hibernating = self.is_hibernating(session_key);
         let entry = if hibernating {
             let meta = &self.session_meta[session_key];
             if !meta.hibernate_wake_on_reply {
@@ -3450,16 +3554,7 @@ impl WorkspaceStore {
         let Some(entry) = entry else {
             if hibernating {
                 if let Some(meta) = self.session_meta.get_mut(session_key) {
-                    meta.hibernate_reply_boundary = Some(WaitingEntry {
-                        archived_at_ms: now_unix_ms(),
-                        last_activity_ms: summary
-                            .last_assistant_ms
-                            .unwrap_or(summary.updated_at_ms),
-                        last_assistant_id: summary.last_assistant_id.clone(),
-                        was_unread: summary.needs_attention,
-                        quiet_at_archive: false,
-                        approval_at_archive: summary.waiting_for_permission,
-                    });
+                    meta.hibernate_reply_boundary = Some(hibernate_boundary(summary));
                 }
             } else if summary.archived {
                 // Server-side archive: record the Done snapshot without touching read state.
@@ -3499,6 +3594,11 @@ impl WorkspaceStore {
         };
         if needs_approval || (reply_can_wake && (newer_reply || newer_assistant || became_unread)) {
             self.move_to_inbox(session_key);
+            if hibernating {
+                // A hibernated workspace would keep the woken chat out of sight.
+                let workspace_id = self.effective_workspace_id(session_key);
+                self.wake_workspace(&workspace_id);
+            }
             return true;
         }
         false
@@ -3627,9 +3727,10 @@ impl WorkspaceStore {
             let eff_ws_id = self.effective_workspace_id(&input.key);
             let (ws_pos, ws_name) = match ws_lookup.get(eff_ws_id.as_str()) {
                 Some((rank, ws)) => {
-                    if lifecycle != SessionLifecycle::Dissolved
-                        && (ws.archived || ws.is_snoozed_at(now_ms))
-                    {
+                    // Hibernated chats stay listed while their workspace hibernates too.
+                    let hidden = ws.archived
+                        || (lifecycle != SessionLifecycle::Hibernated && ws.is_snoozed_at(now_ms));
+                    if lifecycle != SessionLifecycle::Dissolved && hidden {
                         continue;
                     }
                     (*rank, ws.name.clone())

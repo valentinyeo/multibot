@@ -3,6 +3,7 @@
 use super::SettingsTab;
 use crate::app::MultibotView;
 use crate::icons::{self, lucide_icon};
+use crate::palette::ReminderTarget;
 use crate::state::MainSurface;
 use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_ROW};
 use gpui_kit::base::Disableable;
@@ -31,9 +32,9 @@ use std::collections::HashMap;
 
 const ROW_HEIGHT: f32 = 34.0;
 const GRIP_SIZE: f32 = 14.0;
-/// Tallest the row menu gets: six actions plus the Cancel row a pending confirm adds,
+/// Tallest the row menu gets: seven actions plus the Cancel row a pending confirm adds,
 /// with padding, border and a little room so it never touches the window edge.
-pub(crate) const WORKSPACE_MENU_MAX_HEIGHT: f32 = 280.0;
+pub(crate) const WORKSPACE_MENU_MAX_HEIGHT: f32 = 316.0;
 
 /// The row menu opens above its row when it would not fit below and there is more
 /// room above. `trigger_y` is the window y of the click that opened it.
@@ -400,6 +401,27 @@ impl MultibotView {
         cx.notify();
     }
 
+    /// Opens the Hibernate picker for the workspace: Until I wake it and Stay hidden first.
+    fn hibernate_settings_workspace(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_settings_workspace_name(window, cx);
+        self.settings_workspaces.menu_for = None;
+        self.settings_workspaces.confirm = None;
+        self.open_reminder_picker(ReminderTarget::Workspace(id), window, cx);
+    }
+
+    fn wake_settings_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.settings_workspaces.menu_for = None;
+        self.settings_workspaces.confirm = None;
+        self.wake_workspace_by_id(id, cx);
+    }
+
+    fn settings_workspace_hibernated(&self, id: &str) -> bool {
+        self.sidebar_state
+            .workspace_store
+            .workspace_by_id(id)
+            .is_some_and(|w| w.is_snoozed_at(now_unix_ms()))
+    }
+
     fn restore_settings_workspace(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.restore_workspace_by_id(&id, cx) {
             self.select_settings_workspace(id, window, cx);
@@ -686,7 +708,7 @@ impl MultibotView {
                 cx,
             ));
         }
-        // Snoozed workspaces sit outside the order until they wake.
+        // Hibernated workspaces sit outside the order until they wake.
         for ws in snoozed {
             let entry = OrderedWorkspaceEntry {
                 id: ws.id.clone(),
@@ -698,7 +720,7 @@ impl MultibotView {
                 None,
                 &entry,
                 Some(count_for(&ws.id)),
-                Some("Snoozed"),
+                Some("Hibernated"),
                 selection == Some(ws.id.as_str()),
                 cx,
             ));
@@ -923,8 +945,9 @@ impl MultibotView {
                 .child(label)
         };
         let id = id.to_string();
-        let (open_id, rename_id, icon_id, archive_id) =
-            (id.clone(), id.clone(), id.clone(), id.clone());
+        let (open_id, rename_id, icon_id, archive_id, sleep_id) =
+            (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+        let hibernated = self.settings_workspace_hibernated(&id);
         let mut menu = v_flex()
             .id("settings-ws-menu-popover")
             .test_support()
@@ -983,7 +1006,22 @@ impl MultibotView {
                         this.archive_settings_workspace(&archive_id, cx);
                     },
                 )),
-            );
+            )
+            .child(if hibernated {
+                item("wake", "Wake", icons::BELL, false).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.wake_settings_workspace(&sleep_id, cx);
+                    },
+                ))
+            } else {
+                item("hibernate", "Hibernate", icons::CLOCK, false).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.hibernate_settings_workspace(sleep_id.clone(), window, cx);
+                    },
+                ))
+            });
         for (action, suffix, label, confirm_label, icon) in [
             (
                 WorkspaceConfirm::Dissolve,
@@ -1398,6 +1436,24 @@ impl MultibotView {
                 .into_any_element()
         };
         let archive_id = id.to_string();
+        let sleep_id = id.to_string();
+        let sleep = if self.settings_workspace_hibernated(id) {
+            Button::new("settings-ws-wake")
+                .small()
+                .rounded(RADIUS_CHIP)
+                .label("Wake")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.wake_settings_workspace(&sleep_id, cx);
+                }))
+        } else {
+            Button::new("settings-ws-hibernate")
+                .small()
+                .rounded(RADIUS_CHIP)
+                .label("Hibernate")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.hibernate_settings_workspace(sleep_id.clone(), window, cx);
+                }))
+        };
         h_flex()
             .id("settings-ws-actions")
             .test_support()
@@ -1416,6 +1472,7 @@ impl MultibotView {
                         this.archive_settings_workspace(&archive_id, cx);
                     })),
             )
+            .child(sleep)
             .child(confirm_pair(
                 self,
                 WorkspaceConfirm::Dissolve,

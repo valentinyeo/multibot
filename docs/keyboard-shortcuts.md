@@ -121,8 +121,8 @@ Source of truth for the F1 overlay is `SHORTCUT_ROWS` in `src/shortcuts.zig`. Th
 - Ctrl+Plus / Ctrl+Minus / Ctrl+0: Console font bigger / smaller / reset (global override, all tabs, persisted; reset returns to the Windows console default; AltGr-safe). Also Ctrl+K "Font Size: Increase/Decrease/Reset". Fonts are PINNED across monitors (v0.28.238) — no DPI scaling, by user decision. While Chat View (Alt+C) is active, these same keys size Chat View's text instead (transcript + composer, code blocks scale with it; range 10..28pt, default 14, persisted separately from the console font)
 - Ctrl+Tab / Ctrl+Shift+Tab: Next/previous tab
 - Ctrl+1-9: Switch to tab 1-9. Pressing Ctrl shows the numbers 1 to 9 on the first nine session pictures in the sidebar, in the same order Ctrl+1-9 uses; releasing Ctrl, pressing any other key with it, or leaving the window hides them. Ctrl+Alt (AltGr) never shows them.
-- Ctrl+Shift+Y: Snooze the current workspace. Choose 15 minutes, 1 hour, 3 hours, Tomorrow 9am (local time), or Unsnooze. The workspace is hidden from the sidebar and its sessions stay quiet in the Inbox until it wakes automatically. Remote sessions keep running. From All or Starred, this targets the selected session’s workspace.
-- Ctrl+K "Wake <name>": wake a snoozed workspace early and switch to it. Snooze deadlines are saved atomically with workspace state in Multibot’s own data directory and survive restarts.
+- Ctrl+Shift+Y (Ctrl+K "Hibernate workspace"): hibernate the current workspace and every chat in it. Until I wake it is first and keeps them hidden until you wake the workspace; 15 minutes, 1 hour, 3 hours, Tomorrow or Next week wake them at that time. Tab toggles Stay hidden (default: new replies keep them hidden) and Wake on reply (a new reply brings that chat and its workspace back). Wake workspace returns everything. Hibernated chats are listed in View: Hibernated. Remote sessions keep running. From All or Starred, this targets the selected session’s workspace; General only takes a timed snooze.
+- Ctrl+K "Wake <name>" (or Settings -> Workspaces -> Wake): wake a hibernated workspace, return all its hibernated chats to the Inbox and switch to it. Snooze deadlines are saved atomically with workspace state in Multibot’s own data directory and survive restarts.
 - Ctrl+K "Workspace: Bring Back All Sessions": no dedicated shortcut. For the active workspace it reopens, as tabs in that workspace, every tmux session recorded for it (written when the workspace is snoozed, plus its snooze snapshot) that is still running on a VPS and not open as a tab anywhere. Sessions already open are never duplicated.
 - Alt+1..9: Switch in-process workspace (single-window mode): 1 is Starred, and 2-9 are the first eight stored workspaces. Held Alt chains — Alt+1, 2, 3 without re-pressing (focus defers until Alt release so the synthetic-Alt trick can't cancel the held key)
 - Alt+Left / Alt+Right: Cycle prev/next workspace (hold Alt, tap arrows; auto-repeat works). Both Alt shortcuts exit the inbox first if it's open. EXCEPTION (v0.28.286): while the docked browser pane is FOCUSED, Alt+Left/Right = browser back/forward instead (the Alt+Shift chord from .285 was dropped - too alien); shell focus always keeps workspace cycling
@@ -186,7 +186,7 @@ Opening multiprompt is locked until device login is validated and the initial se
 | Ctrl+K -&gt; Delete workspace | Delete a workspace; an empty one goes at once, one with chats asks where they go |
 | Right-click workspace pill -&gt; Archive workspace | Archive that workspace; Other stays available |
 | Delete in workspace menu | Delete the highlighted workspace from the workspace menu |
-| Ctrl+Shift+Y | Snooze this workspace until a chosen time |
+| Ctrl+Shift+Y | Hibernate this workspace until woken or a chosen time |
 | Ctrl+K -&gt; Wake &lt;name&gt; | Wake a snoozed workspace now and switch to it |
 | Ctrl+K -&gt; Workspace: Bring Back All Sessions | Reopen every recorded tmux session of this workspace |
 | Alt+Left / Alt+Right | Cycle prev / next workspace |
@@ -204,7 +204,7 @@ Inbox has four headline tabs above the same workspace splits. The sidebar lists 
 | Alt+Z | Undo last Done |
 | Ctrl+K | View: Inbox, View: Done, View: Hibernated, View: Dissolved, Done, Hibernate, Dissolve, Reactivate, Move to Inbox |
 
-Done keeps the agent alive and returns to Inbox on a new assistant reply. Hibernate keeps the agent alive until its wake time. Wake on reply returns early on a reply; Stay hidden does not. Sending a message or choosing Move to Inbox wakes either state. Opening any hidden chat only reads it and does not put it in the sidebar. Dissolve stops the agent and keeps the full history and workspace. Its Reactivate button, Ctrl+Shift+T, or a new prompt restores that same chat. No timer or reply wakes a dissolved chat.
+Done keeps the agent alive and returns to Inbox on a new assistant reply. Hibernate keeps the agent alive until its wake time, or until you wake it. Wake on reply returns early on a reply; Stay hidden does not. Sending a message or choosing Move to Inbox wakes either state. Opening any hidden chat only reads it and does not put it in the sidebar. Dissolve stops the agent and keeps the full history and workspace. Its Reactivate button, Ctrl+Shift+T, or a new prompt restores that same chat. No timer or reply wakes a dissolved chat.
 
 The Inbox is keyboard-first and minimal. While it is open, the sidebar and the floating header bar (title pill, Inbox and menu buttons) are hidden. Your sidebar preference is untouched and comes back when you leave the Inbox. The provider filter pills (Claude, Antigravity, Codex) and the Unread Only button are not shown; the unread-only filter still works through Ctrl+Shift+U.
 
@@ -294,7 +294,7 @@ The search bar stays hidden so the Inbox opens clean. Ctrl+F or / opens and focu
 | Ctrl+K -&gt; Dissolve workspace | Stop all live workspace agents after confirmation; keep chats grouped under the workspace in Dissolved. Reactivating a chat restores the workspace. |
 | Ctrl+K -&gt; Delete workspace | Remove the workspace folder and move chats to General without stopping agents. |
 | Ctrl+K Hibernate | Hibernate the selected chat until a chosen time |
-| Alt+H / bare H in Inbox (Ctrl+H fallback) | Hibernate: 15 minutes, 1 hour, 3 hours or Tomorrow 9am. Tab toggles Wake on reply (default) / Stay hidden. Type an optional note, then Up/Down and Enter |
+| Alt+H / bare H in Inbox (Ctrl+H fallback) | Hibernate: 15 minutes, 1 hour, 3 hours, Tomorrow 9am, Next week or Until I wake it. Tab toggles Stay hidden (default) / Wake on reply. Type an optional note, then Up/Down and Enter |
 | Inbox: Due reminder · Dismiss | Due reminders rise above other chats, including in Unread Only, until dismissed; snoozed workspaces remain quiet until wake |
 | Ctrl+V (in Ctrl+K) | Paste into the palette search |
 | Browser pane focused | Ctrl+C / Ctrl+V / Ctrl+K pass through to the page |

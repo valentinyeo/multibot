@@ -7,6 +7,9 @@ pub(super) struct HibernateMatch {
     pub preview: String,
 }
 
+/// Hibernates with no wake time; only the user (or Wake on reply) brings it back.
+pub(super) const HIBERNATE_INDEFINITE_ID: &str = "pal-reminder-indefinite";
+
 pub(super) const HIBERNATE_PRESETS: [(&str, &str); 5] = [
     ("pal-reminder-0", "In 15 minutes"),
     ("pal-reminder-1", "In 1 hour"),
