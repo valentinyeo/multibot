@@ -528,18 +528,23 @@ impl MultibotView {
         self.switch_to_workspace_and_select(scope, view, cx);
     }
 
-    fn settings_workspace_session_counts(&self) -> HashMap<String, usize> {
+    /// Counts the chats each workspace's sidebar shows: Active chats in an awake workspace.
+    pub(crate) fn settings_workspace_session_counts(&self) -> HashMap<String, usize> {
         let store = &self.sidebar_state.workspace_store;
         let now = now_unix_ms();
         let mut counts = HashMap::new();
         for input in self.session_inputs() {
-            if store.session_lifecycle(&input.key, input.summary, now) == SessionLifecycle::Dissolved
+            if store.session_lifecycle(&input.key, input.summary, now) != SessionLifecycle::Active {
+                continue;
+            }
+            let workspace_id = store.effective_workspace_id(&input.key);
+            if store
+                .workspace_by_id(&workspace_id)
+                .is_some_and(|ws| ws.is_snoozed_at(now))
             {
                 continue;
             }
-            *counts
-                .entry(store.effective_workspace_id(&input.key))
-                .or_insert(0) += 1;
+            *counts.entry(workspace_id).or_insert(0) += 1;
         }
         counts
     }

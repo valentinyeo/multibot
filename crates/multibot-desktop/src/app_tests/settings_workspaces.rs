@@ -634,6 +634,63 @@ fn settings_workspace_row_menu_archives_deletes_renames_and_opens(cx: &mut TestA
     .unwrap();
 }
 
+/// MBRU-347: row counts match the sidebar, so Done, Hibernated, Dissolved and
+/// snoozed-workspace chats count as zero.
+#[gpui_kit::test]
+fn settings_workspace_counts_only_active_chats_like_the_sidebar(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let [alpha, empty_live, sleepy] =
+            create_workspaces(&view, ["Alpha", "EmptyLive", "Sleepy"], cx);
+        view.update(cx, |v, cx| {
+            let now = now_unix_ms();
+            let seeds = [
+                (&alpha, "active"),
+                (&alpha, "done"),
+                (&alpha, "hibernated"),
+                (&alpha, "dissolved"),
+                (&empty_live, "done"),
+                (&empty_live, "hibernated"),
+                (&sleepy, "active"),
+            ];
+            for (i, (workspace_id, state)) in seeds.into_iter().enumerate() {
+                let mut session =
+                    make_session(&format!("count-{i}"), AgentKind::Claude, state, false);
+                let key = v.session_key_for(&session);
+                let store = &mut v.sidebar_state.workspace_store;
+                store.assign_session_workspace(&key, workspace_id);
+                match state {
+                    "done" => store.archive_to_waiting_session(&key, now, &session),
+                    "hibernated" => {
+                        store.hibernate_session(&key, &session, Some(now + 60_000), None, true)
+                    }
+                    "dissolved" => {
+                        store.dissolve_session(&key, now);
+                        session.archived = true;
+                        session.archive_kill_process = true;
+                    }
+                    _ => {}
+                }
+                v.connection.sessions.push(session);
+            }
+            v.sidebar_state
+                .workspace_store
+                .snooze_workspace(&sleepy, now + 3_600_000, now)
+                .unwrap();
+            v.sync_sessions_to_shared(cx);
+            v.sync_workspace_to_shared(cx);
+        });
+        open_settings_workspaces(window, cx);
+
+        let counts = view.read(cx).settings_workspace_session_counts();
+        let count = |id: &str| counts.get(id).copied().unwrap_or(0);
+        assert_eq!(count(alpha.as_str()), 1);
+        assert_eq!(count(empty_live.as_str()), 0);
+        assert_eq!(count(sleepy.as_str()), 0);
+    })
+    .unwrap();
+}
+
 #[test]
 fn workspace_menu_opens_upward_only_when_it_does_not_fit_below() {
     // A top row in a tall window has room below.
