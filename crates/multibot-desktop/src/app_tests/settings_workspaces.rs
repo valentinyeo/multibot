@@ -347,9 +347,7 @@ fn settings_confirm_delete_moves_imported_chats_to_general_and_keeps_them_on_ref
                 v.sync_workspace_to_shared(cx);
                 id
             });
-            if name == "Other" {
-                open_settings_workspaces(window, cx);
-            }
+            open_settings_workspaces(window, cx);
             window.render_frame(cx);
             window.click(format!("settings-ws-row-{workspace_id}"), cx);
             window.render_frame(cx);
@@ -369,7 +367,14 @@ fn settings_confirm_delete_moves_imported_chats_to_general_and_keeps_them_on_ref
                     .try_find(format!("settings-ws-row-{workspace_id}"))
                     .is_none()
             );
-            assert_eq!(view.read(cx).main_surface, MainSurface::Settings);
+            assert_eq!(
+                view.read(cx)
+                    .selection
+                    .selected_session
+                    .as_ref()
+                    .map(|s| s.id.as_str()),
+                Some(session.id.as_str())
+            );
             assert_eq!(
                 view.read(cx).sidebar_state.active_workspace_id,
                 DEFAULT_WORKSPACE_ID

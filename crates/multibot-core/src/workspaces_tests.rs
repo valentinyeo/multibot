@@ -1618,8 +1618,8 @@ fn workspace_delete_ensures_general_despite_other_active_workspaces() {
 fn deleting_empty_workspace_clears_references_to_its_removed_groups() {
     let mut store = WorkspaceStore::new();
     let empty = store.create_workspace("Empty", None).unwrap();
-    let group = store.create_group(&empty.id, "Stale group", None);
     store.assign_session_workspace("vps:claude:session", DEFAULT_WORKSPACE_ID);
+    let group = store.create_group(&empty.id, "Stale group", None);
     store
         .session_meta
         .get_mut("vps:claude:session")
