@@ -7,8 +7,8 @@ use multibot_core::{
     settings::SshHostConfig,
     sync_store::{SyncedSidebarState, apply_sidebar_state, export_sidebar_state},
     workspaces::{
-        SessionGroup, SessionMeta, SessionTitleOverride, StoredReaction, Workspace, WorkspaceStore,
-        atomic_write_json,
+        SessionGroup, SessionMeta, SessionTitleOverride, StoredReaction, UnreadBoundary,
+        WaitingEntry, Workspace, WorkspaceStore, atomic_write_json,
     },
 };
 use std::{
@@ -74,6 +74,29 @@ fn sidebar() -> WorkspaceStore {
         },
     );
     store.favorites.insert("vps:claude:session".into());
+    store.pinned_section_collapsed = true;
+    store.recents_section_collapsed = true;
+    store.rooms_section_collapsed = true;
+    store.unread_boundaries.insert(
+        "vps:claude:session".into(),
+        UnreadBoundary {
+            last_read_assistant_id: Some("message-1".into()),
+            last_read_ms: 90,
+            manual_unread: Some(false),
+        },
+    );
+    store.waiting_sessions.insert(
+        "vps:claude:session".into(),
+        WaitingEntry {
+            archived_at_ms: 95,
+            last_activity_ms: 90,
+            last_assistant_id: Some("message-1".into()),
+            was_unread: true,
+            quiet_at_archive: true,
+            approval_at_archive: true,
+        },
+    );
+    store.inbox_excluded.insert("vps:claude:session".into());
     store
 }
 
@@ -175,6 +198,21 @@ fn concurrent_offline_edits_and_deletes_survive_stale_device_puts_and_restart() 
     let mut b_store = base_store;
     a_store.groups.clear();
     a_store.favorites.clear();
+    a_store.pinned_section_collapsed = false;
+    a_store.recents_section_collapsed = false;
+    a_store.rooms_section_collapsed = false;
+    a_store.waiting_sessions.clear();
+    a_store.inbox_excluded.clear();
+    b_store
+        .unread_boundaries
+        .get_mut("vps:claude:session")
+        .unwrap()
+        .last_read_assistant_id = Some("message-2".into());
+    b_store
+        .unread_boundaries
+        .get_mut("vps:claude:session")
+        .unwrap()
+        .last_read_ms = 190;
     b_store.workspaces.push(Workspace {
         id: "offline-b".into(),
         name: "B's project".into(),
@@ -219,6 +257,31 @@ fn concurrent_offline_edits_and_deletes_survive_stale_device_puts_and_restart() 
     assert!(restored.session_meta["vps:codex:new"].pinned);
     assert_eq!(hosts.len(), 3);
     assert!(b_final.groups["group"].deleted_at_ms.is_some());
+    assert!(!restored.pinned_section_collapsed);
+    assert!(!restored.recents_section_collapsed);
+    assert!(!restored.rooms_section_collapsed);
+    assert_eq!(
+        restored.unread_boundaries["vps:claude:session"]
+            .last_read_assistant_id
+            .as_deref(),
+        Some("message-2")
+    );
+    assert_eq!(
+        restored.unread_boundaries["vps:claude:session"].last_read_ms,
+        190
+    );
+    assert!(restored.waiting_sessions.is_empty());
+    assert!(restored.inbox_excluded.is_empty());
+    assert_eq!(
+        b_final.waiting_sessions["vps:claude:session"].deleted_at_ms,
+        Some(200)
+    );
+    assert_eq!(
+        b_final.inbox_excluded["vps:claude:session"].deleted_at_ms,
+        Some(200)
+    );
+    atomic_write_json(&journal, &a_final).unwrap();
+    assert_eq!(load_sidebar_baseline(&journal).unwrap(), a_final);
     assert_eq!(a.sync_sidebar(&a_final, &icons).unwrap(), a_final);
 }
 

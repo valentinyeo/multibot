@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::favicons::{list_favicon_hashes, valid_favicon_basename};
 use crate::settings::SshHostConfig;
-use crate::workspaces::{InboxSplitSettings, SessionGroup, SessionMeta, Workspace, WorkspaceStore};
+use crate::workspaces::{
+    InboxSplitSettings, SessionGroup, SessionMeta, UnreadBoundary, WaitingEntry, Workspace,
+    WorkspaceStore,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +39,17 @@ pub struct SyncedHost {
     pub auto_deploy: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SidebarSectionCollapse {
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub recents: bool,
+    #[serde(default)]
+    pub rooms: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncedSidebarState {
@@ -46,6 +60,14 @@ pub struct SyncedSidebarState {
     pub session_meta: BTreeMap<String, SyncEntity<SessionMeta>>,
     pub favorites: BTreeMap<String, SyncEntity<bool>>,
     pub inbox_splits: Option<SyncEntity<InboxSplitSettings>>,
+    #[serde(default)]
+    pub section_collapse: Option<SyncEntity<SidebarSectionCollapse>>,
+    #[serde(default)]
+    pub unread_boundaries: BTreeMap<String, SyncEntity<UnreadBoundary>>,
+    #[serde(default)]
+    pub waiting_sessions: BTreeMap<String, SyncEntity<WaitingEntry>>,
+    #[serde(default)]
+    pub inbox_excluded: BTreeMap<String, SyncEntity<bool>>,
     pub favicon_hashes: BTreeMap<String, String>,
 }
 
@@ -59,6 +81,10 @@ impl Default for SyncedSidebarState {
             session_meta: BTreeMap::new(),
             favorites: BTreeMap::new(),
             inbox_splits: None,
+            section_collapse: None,
+            unread_boundaries: BTreeMap::new(),
+            waiting_sessions: BTreeMap::new(),
+            inbox_excluded: BTreeMap::new(),
             favicon_hashes: BTreeMap::new(),
         }
     }
@@ -128,6 +154,13 @@ pub fn merge_sidebar_state(
             (Some(local), Some(remote)) => Some(merge_entity(local, remote)),
             (local, remote) => local.as_ref().or(remote.as_ref()).cloned(),
         },
+        section_collapse: match (&local.section_collapse, &remote.section_collapse) {
+            (Some(local), Some(remote)) => Some(merge_entity(local, remote)),
+            (local, remote) => local.as_ref().or(remote.as_ref()).cloned(),
+        },
+        unread_boundaries: merge_entities(&local.unread_boundaries, &remote.unread_boundaries),
+        waiting_sessions: merge_entities(&local.waiting_sessions, &remote.waiting_sessions),
+        inbox_excluded: merge_entities(&local.inbox_excluded, &remote.inbox_excluded),
         favicon_hashes,
     }
 }
@@ -262,6 +295,50 @@ pub fn export_sidebar_metadata(
             now_ms,
         ),
         inbox_splits: inbox.get("inbox_splits").cloned(),
+        section_collapse: export_entities(
+            BTreeMap::from([(
+                "section_collapse".to_string(),
+                SidebarSectionCollapse {
+                    pinned: store.pinned_section_collapsed,
+                    recents: store.recents_section_collapsed,
+                    rooms: store.rooms_section_collapsed,
+                },
+            )]),
+            &previous
+                .section_collapse
+                .iter()
+                .map(|entity| (entity.id.clone(), entity.clone()))
+                .collect(),
+            now_ms,
+        )
+        .remove("section_collapse"),
+        unread_boundaries: export_entities(
+            store
+                .unread_boundaries
+                .iter()
+                .map(|(id, boundary)| (id.clone(), boundary.clone()))
+                .collect(),
+            &previous.unread_boundaries,
+            now_ms,
+        ),
+        waiting_sessions: export_entities(
+            store
+                .waiting_sessions
+                .iter()
+                .map(|(id, entry)| (id.clone(), entry.clone()))
+                .collect(),
+            &previous.waiting_sessions,
+            now_ms,
+        ),
+        inbox_excluded: export_entities(
+            store
+                .inbox_excluded
+                .iter()
+                .map(|id| (id.clone(), true))
+                .collect(),
+            &previous.inbox_excluded,
+            now_ms,
+        ),
         favicon_hashes: previous.favicon_hashes.clone(),
     }
 }
@@ -291,6 +368,19 @@ pub fn apply_sidebar_state(
     validate_entities(&state.groups)?;
     validate_entities(&state.session_meta)?;
     validate_entities(&state.favorites)?;
+    validate_entities(&state.unread_boundaries)?;
+    validate_entities(&state.waiting_sessions)?;
+    validate_entities(&state.inbox_excluded)?;
+    if let Some(entity) = &state.section_collapse {
+        ensure!(
+            entity.id == "section_collapse",
+            "invalid section collapse ID"
+        );
+        ensure!(
+            entity.deleted_at_ms.is_some() || entity.value.is_some(),
+            "live section collapse has no value"
+        );
+    }
     for (id, entity) in &state.hosts {
         if let Some(value) = &entity.value {
             ensure!(id == &value.label, "host label does not match sync ID");
@@ -355,6 +445,39 @@ pub fn apply_sidebar_state(
             store.favorites.insert(id.clone());
         } else {
             store.favorites.remove(id);
+        }
+    }
+    if let Some(entity) = &state.section_collapse {
+        let collapse = if entity.deleted_at_ms.is_some() {
+            SidebarSectionCollapse::default()
+        } else {
+            entity.value.clone().unwrap_or_default()
+        };
+        store.pinned_section_collapsed = collapse.pinned;
+        store.recents_section_collapsed = collapse.recents;
+        store.rooms_section_collapsed = collapse.rooms;
+    }
+    for (id, entity) in &state.unread_boundaries {
+        store.unread_boundaries.remove(id);
+        if entity.deleted_at_ms.is_none() {
+            store
+                .unread_boundaries
+                .extend(entity.value.clone().map(|value| (id.clone(), value)));
+        }
+    }
+    for (id, entity) in &state.waiting_sessions {
+        store.waiting_sessions.remove(id);
+        if entity.deleted_at_ms.is_none() {
+            store
+                .waiting_sessions
+                .extend(entity.value.clone().map(|value| (id.clone(), value)));
+        }
+    }
+    for (id, entity) in &state.inbox_excluded {
+        if entity.deleted_at_ms.is_none() && entity.value == Some(true) {
+            store.inbox_excluded.insert(id.clone());
+        } else {
+            store.inbox_excluded.remove(id);
         }
     }
     if let Some(entity) = &state.inbox_splits {

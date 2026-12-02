@@ -5,8 +5,8 @@ const MAX_SNAPSHOT = 4 * 1024 * 1024;
 const MAX_ICON = 64 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
-const collections = ["hosts", "workspaces", "groups", "session_meta", "favorites"];
-const empty = () => ({ schema_version: 1, hosts: {}, workspaces: {}, groups: {}, session_meta: {}, favorites: {}, inbox_splits: null, favicon_hashes: {} });
+const collections = ["hosts", "workspaces", "groups", "session_meta", "favorites", "unread_boundaries", "waiting_sessions", "inbox_excluded"];
+const empty = () => ({ schema_version: 1, hosts: {}, workspaces: {}, groups: {}, session_meta: {}, favorites: {}, inbox_splits: null, section_collapse: null, unread_boundaries: {}, waiting_sessions: {}, inbox_excluded: {}, favicon_hashes: {} });
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
 
 async function boundedBody(request, limit) {
@@ -87,7 +87,10 @@ function validate(input) {
       if (entity.value !== null && field && entity.value[field] !== key) throw new TypeError();
     }
   }
-  if (state.inbox_splits !== null && (state.inbox_splits.id !== "inbox_splits" || (state.inbox_splits.deleted_at_ms === null && state.inbox_splits.value === null))) throw new TypeError();
+  for (const singleton of ["inbox_splits", "section_collapse"]) {
+    const entity = state[singleton];
+    if (entity !== null && (entity.id !== singleton || (entity.deleted_at_ms === null && entity.value === null))) throw new TypeError();
+  }
   return state;
 }
 
@@ -108,9 +111,11 @@ export function merge(a, b) {
   const result = empty();
   for (const collection of collections) {
     result[collection] = Object.create(null);
-    for (const key of new Set([...Object.keys(a[collection]), ...Object.keys(b[collection])])) result[collection][key] = winner(Object.hasOwn(a[collection], key) ? a[collection][key] : null, Object.hasOwn(b[collection], key) ? b[collection][key] : null);
+    const local = a[collection] ?? {}, remote = b[collection] ?? {};
+    for (const key of new Set([...Object.keys(local), ...Object.keys(remote)])) result[collection][key] = winner(Object.hasOwn(local, key) ? local[key] : null, Object.hasOwn(remote, key) ? remote[key] : null);
   }
   result.inbox_splits = winner(a.inbox_splits, b.inbox_splits) ?? null;
+  result.section_collapse = winner(a.section_collapse, b.section_collapse) ?? null;
   result.favicon_hashes = Object.assign(Object.create(null), a.favicon_hashes);
   for (const [name, hash] of Object.entries(b.favicon_hashes)) result.favicon_hashes[name] = result.favicon_hashes[name] > hash ? result.favicon_hashes[name] : hash;
   return result;

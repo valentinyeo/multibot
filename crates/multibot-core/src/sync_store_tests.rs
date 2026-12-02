@@ -529,6 +529,244 @@ fn favicon_listing_does_not_follow_symlinks() {
 }
 
 #[test]
+fn section_collapse_and_inbox_edits_converge_without_reclocking() {
+    let mut one = fixture();
+    let base = export_sidebar_metadata(&one, &[], &Default::default(), 100);
+    let mut two = one.clone();
+    one.pinned_section_collapsed = true;
+    one.recents_section_collapsed = true;
+    one.rooms_section_collapsed = true;
+    one.unread_boundaries.insert(
+        "VPS:claude:a".into(),
+        UnreadBoundary {
+            last_read_assistant_id: Some("message-a".into()),
+            last_read_ms: 150,
+            manual_unread: Some(false),
+        },
+    );
+    two.unread_boundaries.insert(
+        "VPS:claude:b".into(),
+        UnreadBoundary {
+            manual_unread: Some(true),
+            ..Default::default()
+        },
+    );
+    two.waiting_sessions.insert(
+        "VPS:claude:b".into(),
+        WaitingEntry {
+            archived_at_ms: 160,
+            last_activity_ms: 155,
+            last_assistant_id: Some("message-b".into()),
+            was_unread: true,
+            quiet_at_archive: true,
+            approval_at_archive: true,
+        },
+    );
+    two.inbox_excluded.insert("VPS:claude:c".into());
+    let a = export_sidebar_metadata(&one, &[], &base, 200);
+    let b = export_sidebar_metadata(&two, &[], &base, 300);
+    assert_eq!(b.section_collapse, base.section_collapse);
+    let merged = roundtrip(&merge_sidebar_state(&a, &b));
+    assert_eq!(merged, merge_sidebar_state(&b, &a));
+    for device in [&mut one, &mut two] {
+        apply_sidebar_state(&merged, device, &mut Vec::new()).unwrap();
+        assert!(device.pinned_section_collapsed);
+        assert!(device.recents_section_collapsed);
+        assert!(device.rooms_section_collapsed);
+        assert_eq!(device.unread_boundaries.len(), 2);
+        assert_eq!(device.unread_boundaries["VPS:claude:a"].last_read_ms, 150);
+        assert_eq!(
+            device.unread_boundaries["VPS:claude:b"].manual_unread,
+            Some(true)
+        );
+        assert!(device.waiting_sessions["VPS:claude:b"].approval_at_archive);
+        assert!(device.inbox_excluded.contains("VPS:claude:c"));
+        assert_eq!(export_sidebar_metadata(device, &[], &merged, 400), merged);
+    }
+    assert_eq!(one, two);
+}
+
+#[test]
+fn equal_clock_inbox_winners_match_worker_canonical_field_order() {
+    let mut json = serde_json::to_value(SyncedSidebarState::default()).unwrap();
+    json["section_collapse"] =
+        serde_json::json!({"id":"section_collapse", "updated_at_ms":100, "value":{"recents":true}});
+    json["unread_boundaries"] = serde_json::json!({"a":{"id":"a", "updated_at_ms":100, "value":{"last_read_assistant_id":"message-1", "manual_unread":true}}});
+    json["waiting_sessions"] = serde_json::json!({"a":{"id":"a", "updated_at_ms":100, "value":{"archived_at_ms":100, "approval_at_archive":true}}});
+    json["inbox_excluded"] =
+        serde_json::json!({"a":{"id":"a", "updated_at_ms":100, "value":false}});
+    let a: SyncedSidebarState = serde_json::from_value(json.clone()).unwrap();
+    json["section_collapse"]["value"] = serde_json::json!({"pinned":true});
+    json["unread_boundaries"]["a"]["value"] =
+        serde_json::json!({"last_read_assistant_id":"message-2", "manual_unread":false});
+    json["waiting_sessions"]["a"]["value"] =
+        serde_json::json!({"archived_at_ms":100, "quiet_at_archive":true});
+    json["inbox_excluded"]["a"]["value"] = serde_json::json!(true);
+    let b: SyncedSidebarState = serde_json::from_value(json).unwrap();
+    let merged = merge_sidebar_state(&a, &b);
+    assert_eq!(merged, merge_sidebar_state(&b, &a));
+    assert_eq!(merged, b);
+    let mut deleted = merged.clone();
+    let section = deleted.section_collapse.as_mut().unwrap();
+    section.deleted_at_ms = Some(100);
+    section.value = None;
+    let unread = deleted.unread_boundaries.get_mut("a").unwrap();
+    unread.deleted_at_ms = Some(100);
+    unread.value = None;
+    let waiting = deleted.waiting_sessions.get_mut("a").unwrap();
+    waiting.deleted_at_ms = Some(100);
+    waiting.value = None;
+    let excluded = deleted.inbox_excluded.get_mut("a").unwrap();
+    excluded.deleted_at_ms = Some(100);
+    excluded.value = None;
+    assert_eq!(merge_sidebar_state(&merged, &deleted), deleted);
+    assert_eq!(merge_sidebar_state(&deleted, &merged), deleted);
+}
+
+#[test]
+fn inbox_removals_keep_tombstones_and_newer_recreation_wins() {
+    let key = "VPS:claude:b";
+    let mut store = fixture();
+    store
+        .unread_boundaries
+        .insert(key.into(), UnreadBoundary::default());
+    store
+        .waiting_sessions
+        .insert(key.into(), WaitingEntry::default());
+    store.inbox_excluded.insert(key.into());
+    let original = store.clone();
+    let base = export_sidebar_metadata(&store, &[], &Default::default(), 100);
+    store.unread_boundaries.clear();
+    store.waiting_sessions.clear();
+    store.inbox_excluded.clear();
+    let deleted = export_sidebar_metadata(&store, &[], &base, 50);
+    assert_eq!(deleted.unread_boundaries[key].deleted_at_ms, Some(101));
+    assert_eq!(deleted.waiting_sessions[key].deleted_at_ms, Some(101));
+    assert_eq!(deleted.inbox_excluded[key].deleted_at_ms, Some(101));
+    assert!(deleted.unread_boundaries[key].value.is_none());
+    assert!(deleted.waiting_sessions[key].value.is_none());
+    assert!(deleted.inbox_excluded[key].value.is_none());
+    for merged in [
+        merge_sidebar_state(&base, &deleted),
+        merge_sidebar_state(&deleted, &base),
+    ] {
+        let mut stale = original.clone();
+        apply_sidebar_state(&merged, &mut stale, &mut Vec::new()).unwrap();
+        assert_eq!(stale, store);
+        assert_eq!(export_sidebar_metadata(&stale, &[], &merged, 900), merged);
+    }
+    let recreated = export_sidebar_metadata(&original, &[], &deleted, 50);
+    assert_eq!(recreated.unread_boundaries[key].updated_at_ms, 102);
+    assert_eq!(recreated.waiting_sessions[key].updated_at_ms, 102);
+    assert_eq!(recreated.inbox_excluded[key].updated_at_ms, 102);
+    assert_eq!(merge_sidebar_state(&deleted, &recreated), recreated);
+    apply_sidebar_state(&recreated, &mut store, &mut Vec::new()).unwrap();
+    assert_eq!(store, original);
+}
+
+#[test]
+fn old_v1_snapshots_preserve_local_inbox_and_section_defaults() {
+    let mut store = fixture();
+    store.pinned_section_collapsed = true;
+    store.recents_section_collapsed = true;
+    store.rooms_section_collapsed = true;
+    store
+        .unread_boundaries
+        .insert("a".into(), UnreadBoundary::default());
+    store
+        .waiting_sessions
+        .insert("b".into(), WaitingEntry::default());
+    store.inbox_excluded.insert("c".into());
+    let original = store.clone();
+    let mut json = serde_json::to_value(SyncedSidebarState::default()).unwrap();
+    for field in [
+        "section_collapse",
+        "unread_boundaries",
+        "waiting_sessions",
+        "inbox_excluded",
+    ] {
+        json.as_object_mut().unwrap().remove(field);
+    }
+    let old: SyncedSidebarState = serde_json::from_value(json).unwrap();
+    assert_eq!(old, SyncedSidebarState::default());
+    apply_sidebar_state(&old, &mut store, &mut Vec::new()).unwrap();
+    assert_eq!(store, original);
+    let mut reset = export_sidebar_metadata(&store, &[], &old, 100);
+    let section = reset.section_collapse.as_mut().unwrap();
+    section.deleted_at_ms = Some(200);
+    // Tombstones reset all sections even when a stale value remains attached.
+    reset.inbox_excluded.get_mut("c").unwrap().value = Some(false);
+    apply_sidebar_state(&reset, &mut store, &mut Vec::new()).unwrap();
+    assert!(!store.pinned_section_collapsed);
+    assert!(!store.recents_section_collapsed);
+    assert!(!store.rooms_section_collapsed);
+    assert!(store.inbox_excluded.is_empty());
+    assert_eq!(
+        serde_json::from_str::<SidebarSectionCollapse>("{}").unwrap(),
+        SidebarSectionCollapse::default()
+    );
+    assert_eq!(
+        serde_json::from_str::<UnreadBoundary>("{}").unwrap(),
+        UnreadBoundary::default()
+    );
+    assert_eq!(
+        serde_json::from_str::<WaitingEntry>(r#"{"archived_at_ms":0}"#).unwrap(),
+        WaitingEntry::default()
+    );
+}
+
+#[test]
+fn invalid_inbox_entities_are_rejected_before_mutation() {
+    let store = fixture();
+    let base = export_sidebar_metadata(&store, &[], &Default::default(), 100);
+    let mut bad = base.clone();
+    bad.section_collapse.as_mut().unwrap().id = "wrong".into();
+    let mut missing = base.clone();
+    missing.section_collapse.as_mut().unwrap().value = None;
+    let mut unread = base.clone();
+    unread.unread_boundaries.insert(
+        "a".into(),
+        SyncEntity {
+            id: "wrong".into(),
+            updated_at_ms: 100,
+            deleted_at_ms: None,
+            value: Some(UnreadBoundary::default()),
+        },
+    );
+    let mut waiting = base.clone();
+    waiting.waiting_sessions.insert(
+        "a".into(),
+        SyncEntity {
+            id: "a".into(),
+            updated_at_ms: 100,
+            deleted_at_ms: None,
+            value: None,
+        },
+    );
+    let mut excluded = base;
+    excluded.inbox_excluded.insert(
+        "a".into(),
+        SyncEntity {
+            id: "wrong".into(),
+            updated_at_ms: 100,
+            deleted_at_ms: None,
+            value: Some(true),
+        },
+    );
+    for state in [bad, missing, unread, waiting, excluded] {
+        let mut actual = store.clone();
+        assert!(apply_sidebar_state(&state, &mut actual, &mut Vec::new()).is_err());
+        assert_eq!(actual, store);
+    }
+    assert!(serde_json::from_str::<SidebarSectionCollapse>(r#"{"title":"private"}"#).is_err());
+    assert!(serde_json::from_str::<UnreadBoundary>(r#"{"text":"private"}"#).is_err());
+    assert!(
+        serde_json::from_str::<WaitingEntry>(r#"{"archived_at_ms":0,"identity_file":"private"}"#)
+            .is_err()
+    );
+}
+
+#[test]
 fn favicon_manifests_union_and_conflicts_converge() {
     let mut one = SyncedSidebarState::default();
     one.favicon_hashes.insert("one.png".into(), "a".repeat(64));
