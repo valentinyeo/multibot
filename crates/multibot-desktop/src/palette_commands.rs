@@ -1072,15 +1072,13 @@ impl MultibotView {
                         }
                     }
                     "pal-cmd-inbox" => {
-                        self.sidebar_state.rename = None;
-                        self.sidebar_state.new_workspace_draft = None;
-                        // Opening the Inbox always lands on `All`, never on a hidden empty split
-                        self.inbox_state.select_all_split();
-                        self.inbox_state.lifecycle =
-                            multibot_core::workspaces::SessionLifecycle::Active;
-                        self.set_main_surface(MainSurface::Inbox);
                         if let Some(win) = window {
-                            self.focus_inbox(win, cx);
+                            self.open_inbox_first_split(win, cx);
+                        } else {
+                            self.inbox_state.lifecycle =
+                                multibot_core::workspaces::SessionLifecycle::Active;
+                            self.select_first_inbox_split();
+                            self.set_main_surface(MainSurface::Inbox);
                         }
                     }
                     "pal-cmd-chat-info" => {

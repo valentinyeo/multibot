@@ -82,6 +82,24 @@ impl MultibotView {
         }
     }
 
+    /// Every way into the Active Inbox (`Alt+I`, the Inbox button, `Ctrl+K -> Inbox`,
+    /// `Ctrl+Shift+I`) lands on the first visible split of the user's split order, row `0`,
+    /// even when the Inbox is already open on a later split or another lifecycle view.
+    pub(crate) fn open_inbox_first_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_lifecycle_view(SessionLifecycle::Active, window, cx);
+        self.select_first_inbox_split();
+    }
+
+    /// Call after setting `inbox_state.lifecycle`: the visible splits depend on it.
+    pub(crate) fn select_first_inbox_split(&mut self) {
+        let first = self
+            .inbox_visible_splits(now_unix_ms())
+            .into_iter()
+            .next()
+            .unwrap_or(InboxSplit::All);
+        self.inbox_state.select_split(first);
+    }
+
     pub(crate) fn ensure_inbox_focus_handle(&mut self, cx: &mut Context<Self>) -> FocusHandle {
         if let Some(ref fh) = self.inbox_state.focus_handle {
             return fh.clone();

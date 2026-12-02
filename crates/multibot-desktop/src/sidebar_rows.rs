@@ -788,13 +788,7 @@ impl MultibotView {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
-                                if this.table_modal_state.is_open() {
-                                    this.table_modal_state.close();
-                                }
-                                this.close_palette();
-                                this.set_main_surface(MainSurface::Inbox);
-                                this.focus_inbox(window, cx);
-                                cx.notify();
+                                this.open_inbox_first_split(window, cx);
                             }),
                         )
                         .child(if unread_count > 0 {
