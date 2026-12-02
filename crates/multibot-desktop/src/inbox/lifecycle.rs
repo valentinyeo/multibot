@@ -419,8 +419,7 @@ impl MultibotView {
         } else if self.active_modal != ActiveModal::None || self.table_modal_state.is_open() {
             return false;
         } else if m.alt && !m.shift && !m.control && !m.platform && key == "i" {
-            self.inbox_state.select_all_split();
-            self.open_lifecycle_view(SessionLifecycle::Active, window, cx);
+            self.open_inbox_first_split(window, cx);
         } else if (m.alt && !m.control && !m.shift && !m.platform && key == "e")
             || (m.control && m.shift && !m.alt && key == "e")
         {

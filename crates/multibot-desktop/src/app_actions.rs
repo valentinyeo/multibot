@@ -195,17 +195,7 @@ impl MultibotView {
             this.open_workspace_switcher(window, cx);
         }))
         .on_action(cx.listener(|this, _: &OpenInbox, window, cx| {
-            if this.table_modal_state.is_open() {
-                this.table_modal_state.close();
-            }
-            this.close_palette();
-            this.sidebar_state.rename = None;
-            this.sidebar_state.new_workspace_draft = None;
-            this.set_main_surface(MainSurface::Inbox);
-            this.inbox_state.select_all_split();
-            this.inbox_state.lifecycle = multibot_core::workspaces::SessionLifecycle::Active;
-            this.focus_inbox(window, cx);
-            cx.notify();
+            this.open_inbox_first_split(window, cx);
         }))
         .on_action(cx.listener(|this, _: &OpenDone, window, cx| {
             this.open_lifecycle_view(
@@ -237,8 +227,7 @@ impl MultibotView {
                 this.set_main_surface(MainSurface::Chat);
                 this.focus_active_surface_default(window, cx);
             } else {
-                this.set_main_surface(MainSurface::Inbox);
-                this.focus_inbox(window, cx);
+                this.open_inbox_first_split(window, cx);
             }
             cx.notify();
         }))

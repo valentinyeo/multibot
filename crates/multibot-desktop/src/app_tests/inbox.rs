@@ -1297,3 +1297,120 @@ fn palette_surface_switch_closes_and_resets_submode(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn every_inbox_entry_lands_on_first_visible_split_in_user_order(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::{InboxSplit, SessionLifecycle};
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        // User order: Empty Shelf (0 sessions, hidden), Alpha (2 sessions), then the system
+        // views. The first visible split is Alpha, not `All`.
+        let alpha = view.update(cx, |v, cx| {
+            let sessions = [
+                make_session("first-a1", AgentKind::Claude, "Alpha One", false),
+                make_session("first-a2", AgentKind::Codex, "Alpha Two", false),
+                make_session("first-g1", AgentKind::Claude, "General One", false),
+            ];
+            let keys: Vec<String> = sessions.iter().map(|s| v.session_key_for(s)).collect();
+            v.connection.sessions = sessions.to_vec();
+            let now = now_unix_ms();
+            let store = &mut v.sidebar_state.workspace_store;
+            let alpha = store.create_workspace("Alpha", None).unwrap().id;
+            let empty = store.create_workspace("Empty Shelf", None).unwrap().id;
+            store.assign_session_workspace(&keys[0], &alpha);
+            store.assign_session_workspace(&keys[1], &alpha);
+            store.move_ordered_workspace_to(&alpha, 0, now);
+            store.move_ordered_workspace_to(&empty, 0, now);
+            v.main_surface = MainSurface::Chat;
+            cx.notify();
+            alpha
+        });
+        window.render_frame(cx);
+        let alpha_split = InboxSplit::Workspace(alpha);
+        let assert_first_split = |view: &Entity<MultibotView>, cx: &mut App, step: &str| {
+            let v = view.read(cx);
+            assert_eq!(v.main_surface, MainSurface::Inbox, "{step}");
+            assert_eq!(v.inbox_state.lifecycle, SessionLifecycle::Active, "{step}");
+            assert_eq!(v.inbox_state.active_split, alpha_split, "{step}");
+            assert_eq!(v.inbox_state.selected_row, 0, "{step}");
+            assert_eq!(
+                v.inbox_visible_splits(now_unix_ms()).first(),
+                Some(&alpha_split),
+                "{step}: the empty first split stays hidden"
+            );
+        };
+
+        // 1. Alt+I from Chat lands on Alpha, skipping the hidden empty split
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        assert_first_split(&view, cx, "Alt+I from Chat");
+        assert!(
+            view.read(cx)
+                .inbox_state
+                .focus_handle
+                .as_ref()
+                .is_some_and(|fh| fh.is_focused(window)),
+            "Alt+I must focus inbox-root"
+        );
+
+        // 2. Tab to a later split, move down, Alt+I jumps back to Alpha row 0
+        window.press("tab", cx);
+        window.render_frame(cx);
+        assert_ne!(view.read(cx).inbox_state.active_split, alpha_split);
+        window.press("j", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).inbox_state.selected_row > 0);
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        assert_first_split(&view, cx, "Alt+I from a later split");
+
+        // 3. From the Done view, Alt+I returns to Active Inbox on Alpha
+        window.press("alt-shift-d", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).inbox_state.lifecycle, SessionLifecycle::Done);
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        assert_first_split(&view, cx, "Alt+I from Done");
+
+        // 4. Ctrl+Shift+I out and back in lands on Alpha again
+        window.press("tab", cx);
+        window.render_frame(cx);
+        window.press("ctrl-shift-i", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).main_surface, MainSurface::Chat);
+        window.press("ctrl-shift-i", cx);
+        window.render_frame(cx);
+        assert_first_split(&view, cx, "Ctrl+Shift+I from Chat");
+
+        // 5. Ctrl+K -> Inbox from a later split lands on Alpha
+        window.press("tab", cx);
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        window.click("pal-cmd-inbox", cx);
+        window.render_frame(cx);
+        assert_first_split(&view, cx, "Ctrl+K -> Inbox");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn alt_i_lands_on_all_when_all_is_first_visible_split(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::InboxSplit;
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        // Default order with an empty Frequent split: `All` is the first visible split
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![
+                make_session("all-1", AgentKind::Claude, "All One", false),
+                make_session("all-2", AgentKind::Codex, "All Two", false),
+            ];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).inbox_state.active_split, InboxSplit::All);
+    })
+    .unwrap();
+}
