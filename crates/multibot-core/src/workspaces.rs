@@ -447,6 +447,7 @@ pub struct SessionTitleOverride {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnreadBoundary {
     #[serde(default)]
     pub last_read_assistant_id: Option<String>,
@@ -457,6 +458,7 @@ pub struct UnreadBoundary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WaitingEntry {
     pub archived_at_ms: i64,
     #[serde(default)]

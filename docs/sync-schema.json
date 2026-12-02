@@ -48,6 +48,38 @@
       ],
       "default": null
     },
+    "section_collapse": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/section_collapse_entity"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "unread_boundaries": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/unread_boundary_entity"
+      },
+      "default": {}
+    },
+    "waiting_sessions": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/waiting_entity"
+      },
+      "default": {}
+    },
+    "inbox_excluded": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/favorite_entity"
+      },
+      "default": {}
+    },
     "favicon_hashes": {
       "type": "object",
       "propertyNames": {
@@ -276,6 +308,14 @@
           "default": null
         },
         "was_unread": {
+          "type": "boolean",
+          "default": false
+        },
+        "quiet_at_archive": {
+          "type": "boolean",
+          "default": false
+        },
+        "approval_at_archive": {
           "type": "boolean",
           "default": false
         }
@@ -761,6 +801,186 @@
           "anyOf": [
             {
               "$ref": "#/$defs/inbox"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "id",
+        "updated_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "section_collapse": {
+      "type": "object",
+      "properties": {
+        "pinned": {
+          "type": "boolean",
+          "default": false
+        },
+        "recents": {
+          "type": "boolean",
+          "default": false
+        },
+        "rooms": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "unread_boundary": {
+      "type": "object",
+      "properties": {
+        "last_read_assistant_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "last_read_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "default": 0
+        },
+        "manual_unread": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "section_collapse_entity": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "deleted_at_ms": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "value": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/section_collapse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "id",
+        "updated_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "unread_boundary_entity": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "deleted_at_ms": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "value": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/unread_boundary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "id",
+        "updated_at_ms"
+      ],
+      "additionalProperties": false
+    },
+    "waiting_entity": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "deleted_at_ms": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "value": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/waiting"
             },
             {
               "type": "null"

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import worker, { SidebarSync } from "./sync-worker.mjs";
 
-const empty = () => ({ schema_version: 1, hosts: {}, workspaces: {}, groups: {}, session_meta: {}, favorites: {}, inbox_splits: null, favicon_hashes: {} });
+const empty = () => ({ schema_version: 1, hosts: {}, workspaces: {}, groups: {}, session_meta: {}, favorites: {}, inbox_splits: null, section_collapse: null, unread_boundaries: {}, waiting_sessions: {}, inbox_excluded: {}, favicon_hashes: {} });
 const entity = (id, value, clock = 100) => ({ id, updated_at_ms: clock, deleted_at_ms: null, value });
 const host = label => ({ label, hostname: `${label}.example.com`, user: "dev", port: 22, auto_deploy: true });
 const call = (object, path = "/v1/multibot/sync", method = "GET", body) => object.fetch(new Request(`https://sync.example${path}`, { method, body: body === undefined ? undefined : typeof body === "string" || body instanceof Uint8Array ? body : JSON.stringify(body) }));
@@ -50,6 +50,121 @@ test("atomic stale PUTs retain independent edits and tombstones after restart", 
   state = await (await call(restarted)).json();
   assert.equal(state.hosts.a.deleted_at_ms, 101);
   assert.equal(state.hosts.b.value.hostname, "b.example.com");
+});
+
+test("section collapse and per-session Inbox edits converge across stale devices and restart", async () => {
+  const a = empty(), b = empty();
+  a.section_collapse = entity("section_collapse", { pinned: true, recents: true, rooms: true });
+  a.unread_boundaries.read = entity("read", { last_read_assistant_id: "message-1", last_read_ms: 90, manual_unread: false });
+  b.unread_boundaries.unread = entity("unread", { manual_unread: true });
+  b.waiting_sessions.wait = entity("wait", { archived_at_ms: 95, last_activity_ms: 90, last_assistant_id: "message-2", was_unread: true, quiet_at_archive: true, approval_at_archive: true });
+  b.inbox_excluded.done = entity("done", true);
+  const forward = object(), reverse = object();
+  for (const [instance, snapshots] of [[forward, [a, b]], [reverse, [b, a]]]) {
+    for (const snapshot of snapshots) assert.equal((await call(instance, undefined, "PUT", snapshot)).status, 200);
+  }
+  const state = await (await call(new SidebarSync({ storage: forward.storage }))).json();
+  assert.deepEqual(await (await call(reverse)).json(), state);
+  assert.deepEqual(state.section_collapse.value, { pinned: true, recents: true, rooms: true });
+  assert.deepEqual(state.unread_boundaries.read.value, a.unread_boundaries.read.value);
+  assert.deepEqual(state.unread_boundaries.unread.value, { last_read_assistant_id: null, last_read_ms: 0, manual_unread: true });
+  assert.deepEqual(state.waiting_sessions.wait.value, b.waiting_sessions.wait.value);
+  assert.equal(state.inbox_excluded.done.value, true);
+  const removed = empty();
+  for (const [collection, key] of [["unread_boundaries", "read"], ["waiting_sessions", "wait"], ["inbox_excluded", "done"]]) {
+    removed[collection][key] = { id: key, updated_at_ms: 100, deleted_at_ms: 101, value: null };
+  }
+  removed.section_collapse = entity("section_collapse", { pinned: false, recents: false, rooms: false }, 101);
+  assert.equal((await call(forward, undefined, "PUT", removed)).status, 200);
+  await call(forward, undefined, "PUT", a);
+  await call(forward, undefined, "PUT", b);
+  const final = await (await call(new SidebarSync({ storage: forward.storage }))).json();
+  assert.deepEqual(final.section_collapse.value, { pinned: false, recents: false, rooms: false });
+  for (const [collection, key] of [["unread_boundaries", "read"], ["waiting_sessions", "wait"], ["inbox_excluded", "done"]]) {
+    assert.deepEqual(final[collection][key], removed[collection][key]);
+  }
+  assert.deepEqual(final.unread_boundaries.unread, state.unread_boundaries.unread);
+  b.waiting_sessions.wait.updated_at_ms = 102;
+  b.inbox_excluded.done.updated_at_ms = 102;
+  const recreated = await (await call(forward, undefined, "PUT", b)).json();
+  assert.equal(recreated.waiting_sessions.wait.deleted_at_ms, null);
+  assert.equal(recreated.inbox_excluded.done.value, true);
+});
+
+test("older v1 clients and stored snapshots may omit all four new fields", async () => {
+  const old = empty();
+  for (const field of ["section_collapse", "unread_boundaries", "waiting_sessions", "inbox_excluded"]) delete old[field];
+  const instance = object();
+  const bytes = new TextEncoder().encode(JSON.stringify(old));
+  await instance.storage.put({ "snapshot-count": 1, "snapshot:0": bytes });
+  assert.deepEqual(await (await call(instance)).json(), empty());
+  const current = empty();
+  current.section_collapse = entity("section_collapse", { recents: true });
+  current.unread_boundaries.a = entity("a", {});
+  current.waiting_sessions.b = entity("b", { archived_at_ms: 100 });
+  current.inbox_excluded.c = entity("c", true);
+  assert.equal((await call(instance, undefined, "PUT", current)).status, 200);
+  const before = await (await call(instance)).json();
+  assert.deepEqual(before.section_collapse.value, { pinned: false, recents: true, rooms: false });
+  assert.deepEqual(before.unread_boundaries.a.value, { last_read_assistant_id: null, last_read_ms: 0, manual_unread: null });
+  assert.deepEqual(before.waiting_sessions.b.value, { archived_at_ms: 100, last_activity_ms: 0, last_assistant_id: null, was_unread: false, quiet_at_archive: false, approval_at_archive: false });
+  assert.deepEqual(await (await call(instance, undefined, "PUT", old)).json(), before);
+});
+
+test("Inbox and collapse validation rejects unknown fields, types, IDs and missing live values", async () => {
+  const instance = object();
+  for (const mutate of [
+    state => { state.section_collapse = entity("wrong", {}); },
+    state => { state.section_collapse = entity("section_collapse", null); },
+    state => { state.section_collapse = entity("section_collapse", { title: "CHAT CONTENT" }); },
+    state => { state.section_collapse = entity("section_collapse", { pinned: 1 }); },
+    state => { state.unread_boundaries.a = entity("wrong", {}); },
+    state => { state.unread_boundaries.a = entity("a", null); },
+    state => { state.unread_boundaries.a = entity("a", { text: "CHAT CONTENT" }); },
+    state => { state.unread_boundaries.a = entity("a", { manual_unread: "true" }); },
+    state => { state.unread_boundaries.a = entity("a", { last_read_ms: -1 }); },
+    state => { state.waiting_sessions.a = entity("wrong", { archived_at_ms: 0 }); },
+    state => { state.waiting_sessions.a = entity("a", null); },
+    state => { state.waiting_sessions.a = entity("a", {}); },
+    state => { state.waiting_sessions.a = entity("a", { archived_at_ms: 0, identity_file: "/private/key" }); },
+    state => { state.waiting_sessions.a = entity("a", { archived_at_ms: 0, quiet_at_archive: "true" }); },
+    state => { state.inbox_excluded.a = entity("wrong", true); },
+    state => { state.inbox_excluded.a = entity("a", null); },
+    state => { state.inbox_excluded.a = entity("a", "true"); },
+  ]) {
+    const state = empty(); mutate(state);
+    assert.equal((await call(instance, undefined, "PUT", state)).status, 400);
+    assert.deepEqual(await (await call(instance)).json(), empty());
+  }
+});
+
+test("equal-clock Inbox ties normalize to Rust field order and deletes win", async () => {
+  const a = empty(), b = empty();
+  a.section_collapse = entity("section_collapse", { recents: true });
+  b.section_collapse = entity("section_collapse", { pinned: true });
+  a.unread_boundaries.a = entity("a", { last_read_assistant_id: "message-1", manual_unread: true });
+  b.unread_boundaries.a = entity("a", { last_read_assistant_id: "message-2", manual_unread: false });
+  a.waiting_sessions.a = entity("a", { archived_at_ms: 100, approval_at_archive: true });
+  b.waiting_sessions.a = entity("a", { archived_at_ms: 100, quiet_at_archive: true });
+  a.inbox_excluded.a = entity("a", false);
+  b.inbox_excluded.a = entity("a", true);
+  const forward = object(), reverse = object();
+  for (const [instance, snapshots] of [[forward, [a, b]], [reverse, [b, a]]]) {
+    for (const snapshot of snapshots) assert.equal((await call(instance, undefined, "PUT", snapshot)).status, 200);
+  }
+  const state = await (await call(forward)).json();
+  assert.deepEqual(await (await call(reverse)).json(), state);
+  assert.deepEqual(state.section_collapse.value, { pinned: true, recents: false, rooms: false });
+  assert.equal(state.unread_boundaries.a.value.last_read_assistant_id, "message-2");
+  assert.equal(state.waiting_sessions.a.value.quiet_at_archive, true);
+  assert.equal(state.inbox_excluded.a.value, true);
+  const deletion = empty();
+  deletion.section_collapse = { ...state.section_collapse, deleted_at_ms: 100, value: null };
+  for (const collection of ["unread_boundaries", "waiting_sessions", "inbox_excluded"]) deletion[collection].a = { id: "a", updated_at_ms: 100, deleted_at_ms: 100, value: null };
+  assert.equal((await call(forward, undefined, "PUT", deletion)).status, 200);
+  const deleted = await (await call(forward, undefined, "PUT", state)).json();
+  assert.equal(deleted.section_collapse.value, null);
+  for (const collection of ["unread_boundaries", "waiting_sessions", "inbox_excluded"]) assert.equal(deleted[collection].a.value, null);
 });
 
 test("icons are bounded, hashed, scoped and uploaded before the manifest", async () => {

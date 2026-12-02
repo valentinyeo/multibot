@@ -2,7 +2,8 @@
 
 Sync shares the server catalog, sidebar organization and custom PNG icons between
 Multibot desktop and Android. It does not share SSH authentication or chat history.
-MBRU-251 uses the entity format shipped in MBRU-249.
+MBRU-251 uses the entity format shipped in MBRU-249. MBRU-337 adds fixed-section
+collapse and per-session read, Waiting and Done/Inbox-exclusion state.
 
 ## Origins and authentication
 
@@ -50,7 +51,7 @@ all tombstones; do not rebuild a snapshot from only currently displayed rows.
 Empty account:
 
 ```json
-{"schema_version":1,"hosts":{},"workspaces":{},"groups":{},"session_meta":{},"favorites":{},"inbox_splits":null,"favicon_hashes":{}}
+{"schema_version":1,"hosts":{},"workspaces":{},"groups":{},"session_meta":{},"favorites":{},"inbox_splits":null,"section_collapse":null,"unread_boundaries":{},"waiting_sessions":{},"inbox_excluded":{},"favicon_hashes":{}}
 ```
 
 Each map entry is an entity:
@@ -73,7 +74,18 @@ Deletion retains its ID and clock:
 | `session_meta` | Canonical `host:agent:session` key → workspace/group assignments, ordinary/starred pins and ordering, favicon, face/color, mute/reminder/lifecycle and activity metadata. `hibernate_reply_boundary` contains only IDs/clocks, never reply text. |
 | `favorites` | Canonical session key → `true`; removing a favorite produces a tombstone. |
 | `inbox_splits` | Optional singleton entity with ID `inbox_splits`, value containing `frequent`, `favorites`, `all`, `frequent_first` booleans. |
+| `section_collapse` | Optional singleton entity with ID `section_collapse`, value containing `pinned`, `recents`, `rooms` booleans (default `false`). A tombstone resets all three to expanded. |
+| `unread_boundaries` | Canonical session key → `last_read_assistant_id` (nullable message ID), `last_read_ms` (default `0`), `manual_unread` (nullable boolean). No message text. |
+| `waiting_sessions` | Canonical session key → `archived_at_ms`, `last_activity_ms` (default `0`), `last_assistant_id` (nullable message ID), `was_unread`, `quiet_at_archive`, `approval_at_archive` (booleans defaulting to `false`). Removing Waiting produces a tombstone. |
+| `inbox_excluded` | Canonical session key → `true` for Done/Inbox exclusion. Removing exclusion produces a tombstone; a live `false` also clears exclusion. |
 | `favicon_hashes` | Safe cache basename → full lowercase 64-digit SHA-256 of exact PNG bytes. This is a grow-only manifest, not icon data. Entity favicon fields select the current icon; clearing/replacing them is clocked on that entity. |
+
+The four MBRU-337 fields are optional additions to schema v1. Older snapshots
+normalize missing `section_collapse` to `null` and the three maps to `{}`; omissions
+never clear server or local state. New clients accept old snapshots without these
+fields. Older clients must tolerate these additions to read an expanded snapshot.
+The read/Waiting payloads reject unknown fields and contain only IDs, timestamps
+and booleans. Recent-view history and the local Waiting undo stack remain local.
 
 **Never serialize settings or WorkspaceStore wholesale.** Export only the explicit
 snapshot fields above. `identity_file` (even its path), private/public SSH key
@@ -92,8 +104,8 @@ workspace names/reminder notes are metadata, not automatically copied chat text.
    nested field order/defaults follow the schema's `properties` order. Omit empty
    workspace `folders` and null folder `host`. Do not alphabetically sort struct
    fields or compare UTF-16 strings. The Worker normalizes defaults before merging.
-5. Apply the same rules to `inbox_splits`. Merge manifest keys by lexical maximum
-   hash (basenames are immutable content addresses).
+5. Apply the same rules to `inbox_splits` and `section_collapse`. Merge manifest
+   keys by lexical maximum hash (basenames are immutable content addresses).
 6. Export changes against the last snapshot **applied on this device**. Preserve
    clocks for unchanged entities. Clock an edit/delete at
    `max(wall_clock_ms, previous_effective_clock + 1)`. Keep tombstones indefinitely;

@@ -1,8 +1,11 @@
 use super::*;
+use gpui_kit::AppContext;
 use multibot_core::{
     MultibotSettings,
     settings::SshHostConfig,
-    workspaces::{SessionGroup, SessionMeta, SessionTitleOverride, Workspace},
+    workspaces::{
+        SessionGroup, SessionMeta, SessionTitleOverride, UnreadBoundary, WaitingEntry, Workspace,
+    },
 };
 
 #[path = "../../multibot-core/tests/support/mod.rs"]
@@ -133,6 +136,27 @@ fn desktop_rebases_inflight_edits_and_keeps_authentication_local() {
     )
     .unwrap();
     // Edit A after its HTTP snapshot was taken but before the response is applied.
+    a.workspace_store.pinned_section_collapsed = true;
+    a.workspace_store.recents_section_collapsed = true;
+    a.workspace_store.rooms_section_collapsed = true;
+    a.workspace_store.unread_boundaries.insert(
+        "vps:claude:a".into(),
+        UnreadBoundary {
+            last_read_ms: 150,
+            manual_unread: Some(true),
+            ..Default::default()
+        },
+    );
+    b.workspace_store.waiting_sessions.insert(
+        "vps:claude:b".into(),
+        WaitingEntry {
+            archived_at_ms: 160,
+            ..Default::default()
+        },
+    );
+    b.workspace_store
+        .inbox_excluded
+        .insert("vps:claude:c".into());
     a.workspace_store.workspaces.push(Workspace {
         id: "a-offline".into(),
         name: "A".into(),
@@ -177,6 +201,18 @@ fn desktop_rebases_inflight_edits_and_keeps_authentication_local() {
     .unwrap();
     apply_sync_result(&mut b, &response).unwrap();
     assert_eq!(a.workspace_store, b.workspace_store);
+    assert!(b.workspace_store.pinned_section_collapsed);
+    assert!(b.workspace_store.recents_section_collapsed);
+    assert!(b.workspace_store.rooms_section_collapsed);
+    assert_eq!(
+        b.workspace_store.unread_boundaries["vps:claude:a"].manual_unread,
+        Some(true)
+    );
+    assert_eq!(
+        a.workspace_store.waiting_sessions["vps:claude:b"].archived_at_ms,
+        160
+    );
+    assert!(a.workspace_store.inbox_excluded.contains("vps:claude:c"));
     assert!(
         a.workspace_store
             .workspaces
@@ -194,6 +230,66 @@ fn desktop_rebases_inflight_edits_and_keeps_authentication_local() {
         Some("PRIVATE KEY")
     );
     assert!(b.settings.ssh_hosts[0].identity_file.is_none());
+}
+
+#[gpui_kit::test]
+fn account_inbox_and_section_changes_reach_every_open_window(cx: &mut gpui_kit::TestAppContext) {
+    let (handle_a, view_a) = crate::app::tests::open_test_view_with_entity(cx);
+    let (handle_b, view_b) = crate::app::tests::open_test_view_with_entity(cx);
+    let mut source = cx.update(|cx| cx.global::<SharedAppStore>().workspace_store.clone());
+    let mut baseline = export_sidebar_metadata(&source, &[], &Default::default(), 100);
+    cx.update(|cx| {
+        let store = cx.global_mut::<SharedAppStore>();
+        store.account.sync_state = Some(baseline.clone());
+    });
+    for collapsed in [true, false] {
+        source.pinned_section_collapsed = collapsed;
+        source.recents_section_collapsed = collapsed;
+        source.rooms_section_collapsed = collapsed;
+        if collapsed {
+            source.unread_boundaries.insert(
+                "vps:claude:a".into(),
+                UnreadBoundary {
+                    last_read_assistant_id: Some("message-1".into()),
+                    last_read_ms: 150,
+                    manual_unread: Some(false),
+                },
+            );
+            source.waiting_sessions.insert(
+                "vps:claude:b".into(),
+                WaitingEntry {
+                    archived_at_ms: 160,
+                    last_assistant_id: Some("message-2".into()),
+                    quiet_at_archive: true,
+                    approval_at_archive: true,
+                    ..Default::default()
+                },
+            );
+            source.inbox_excluded.insert("vps:claude:c".into());
+        } else {
+            source.unread_boundaries.clear();
+            source.waiting_sessions.clear();
+            source.inbox_excluded.clear();
+        }
+        let remote =
+            export_sidebar_metadata(&source, &[], &baseline, if collapsed { 200 } else { 300 });
+        cx.update(|cx| {
+            let store = cx.global_mut::<SharedAppStore>();
+            assert!(apply_sync_result(store, &remote).unwrap());
+            store.bump_revision();
+            assert_eq!(store.workspace_store, source);
+        });
+        cx.run_until_parked();
+        for (handle, view) in [(handle_a, &view_a), (handle_b, &view_b)] {
+            cx.update_window(handle, |_, _, cx| {
+                let sidebar = &view.read(cx).sidebar_state;
+                assert_eq!(sidebar.workspace_store, source);
+                assert_eq!(sidebar.recents_collapsed, collapsed);
+            })
+            .unwrap();
+        }
+        baseline = remote;
+    }
 }
 
 #[test]
