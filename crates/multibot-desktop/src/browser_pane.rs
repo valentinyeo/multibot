@@ -1,6 +1,63 @@
 use crate::app::MultibotView;
 use gpui_kit::{Context, Window};
 
+impl MultibotView {
+    #[cfg(any(windows, test))]
+    fn browser_session(&self) -> Option<String> {
+        (self.main_surface == crate::state::MainSurface::Chat
+            && self.active_modal == crate::state::ActiveModal::None
+            && !self.table_modal_state.is_open()
+            && !self.computer.is_open()
+            && self.chat_state.image_viewer.is_none())
+        .then(|| self.selection.selected_session.as_ref())
+        .flatten()
+        .map(|session| self.session_key_for(session))
+    }
+
+    pub(crate) fn open_web_url(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        if !crate::external_url::is_http_url(url) {
+            return false;
+        }
+        #[cfg(any(windows, test))]
+        {
+            let key = self
+                .browser_session()
+                .filter(|key| self.browser.model.is_open(key));
+            #[cfg(windows)]
+            let key = key
+                .filter(|key| !matches!(self.browser.tabs.get(key), Some(windows::Tab::Failed(_))));
+            if let Some(key) = key {
+                self.browser.model.set_url(&key, url.to_string());
+                #[cfg(windows)]
+                if let Some(windows::Tab::Ready(_, browser)) = self.browser.tabs.get(&key) {
+                    let cdp = browser.cdp.clone();
+                    let url = url.to_string();
+                    self.runtime.spawn(async move {
+                        let result = tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            cdp.open_url(&url),
+                        )
+                        .await;
+                        if !matches!(result, Ok(Ok(()))) {
+                            eprintln!("Could not open docked browser link: {result:?}");
+                            if let Err(error) = crate::external_url::open_external_url(&url) {
+                                eprintln!("Could not open browser link externally: {error}");
+                            }
+                        }
+                    });
+                }
+                cx.notify();
+                return true;
+            }
+        }
+        if let Err(error) = crate::external_url::open_external_url(url) {
+            self.notice = Some(format!("Could not open browser link: {error}"));
+            cx.notify();
+        }
+        false
+    }
+}
+
 #[cfg(windows)]
 #[path = "browser_pane_windows.rs"]
 pub(crate) mod native;
@@ -8,10 +65,7 @@ pub(crate) mod native;
 #[cfg(windows)]
 mod windows {
     use super::{Context, MultibotView, Window, native};
-    use crate::{
-        state::{ActiveModal, MainSurface},
-        theme,
-    };
+    use crate::theme;
     use gpui_kit::{
         AnyElement, InteractiveElement, IntoElement, Keystroke, ParentElement, Styled, Task,
         component::{Sizable, button::Button, v_flex},
@@ -25,7 +79,7 @@ mod windows {
     };
     use tokio::sync::{mpsc, oneshot};
 
-    enum Tab {
+    pub(super) enum Tab {
         Starting(u64, native::Browser),
         Ready(u64, native::Browser),
         Stopping(u64),
@@ -46,7 +100,7 @@ mod windows {
         pub(crate) model: BrowserPaneState,
         pub(super) split_container_bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
         pub(crate) browser_split_dragging: bool,
-        tabs: HashMap<String, Tab>,
+        pub(super) tabs: HashMap<String, Tab>,
         shortcuts: Option<native::Shortcuts>,
         clock: Option<Instant>,
         shown: Option<String>,
@@ -165,17 +219,6 @@ mod windows {
                     browser.bind(host.to_owned(), session.clone(), tx.clone());
                 }
             }
-        }
-
-        fn browser_session(&self) -> Option<String> {
-            (self.main_surface == MainSurface::Chat
-                && self.active_modal == ActiveModal::None
-                && !self.table_modal_state.is_open()
-                && !self.computer.is_open()
-                && self.chat_state.image_viewer.is_none())
-            .then(|| self.selection.selected_session.as_ref())
-            .flatten()
-            .map(|session| self.session_key_for(session))
         }
 
         pub(crate) fn start_browser_google_signin(
