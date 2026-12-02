@@ -1,6 +1,7 @@
 pub mod activity;
 pub mod antigravity;
 pub mod claude;
+pub(crate) mod claude_permissions;
 pub mod codex;
 pub mod cursor;
 pub mod pi;
@@ -78,6 +79,7 @@ pub struct HeaderMeta {
     pub cwd: Option<String>,
     pub title_hint: Option<String>,
     pub model: Option<String>,
+    pub effective_permission: Option<multibot_proto::PermissionLevel>,
     pub effort: Option<EffortLevel>,
 }
 
@@ -87,6 +89,7 @@ pub struct ParsedSlice {
     pub messages: Vec<ChatMessage>,
     pub todos: Vec<TodoItem>,
     pub model: Option<String>,
+    pub effective_permission: Option<multibot_proto::PermissionLevel>,
     pub effort: Option<EffortLevel>,
     pub context_tokens: Option<u64>,
     pub context_limit: Option<u64>,

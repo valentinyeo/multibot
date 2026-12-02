@@ -131,6 +131,7 @@ impl AgentProvider for PiProvider {
             }),
             model: parsed.model,
             effort: parsed.effort,
+            effective_permission: None,
         }
     }
 

@@ -191,6 +191,9 @@ impl MultibotView {
                         .iter()
                         .find(|(choice, _, _, _)| *choice == id)
                 {
+                    if self.composer_full_access_disabled() && permission.is_none() {
+                        return;
+                    }
                     self.update_composer_options(|options| options.permission = *permission, cx);
                     self.notice = Some(format!(
                         "Permission mode: {label}. Applies on the next turn."

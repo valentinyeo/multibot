@@ -33,8 +33,26 @@ impl ProcessManager {
                 let source_path = self.resolve_session_source_path(session_id, agent, cwd);
                 let has_transcript =
                     source_path.is_file() && source_path.metadata().is_ok_and(|m| m.len() > 0);
-                let args =
-                    build_claude_args(session_id, is_new_session || !has_transcript, options)?;
+                let (disabled, _) =
+                    crate::providers::claude_permissions::detect_claude_permission_policy(
+                        &self.home,
+                        cwd.map(Path::new),
+                    );
+                let disabled = disabled
+                    || self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .claude_full_access_disabled;
+                let args = build_claude_args(
+                    session_id,
+                    is_new_session || !has_transcript,
+                    options,
+                    disabled,
+                )?;
+                let requested_bypass = args
+                    .windows(2)
+                    .any(|pair| pair == ["--permission-mode", "bypassPermissions"]);
                 let mut cmd = Command::new(&bin_path);
                 cmd.kill_on_drop(true);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
@@ -88,7 +106,7 @@ impl ProcessManager {
                 tokio::spawn(async move {
                     let (status, stdout, stderr) = tokio::join!(
                         child.wait(),
-                        mgr.read_claude_output(&sid, pid, stdout),
+                        mgr.read_claude_output(&sid, pid, stdout, requested_bypass),
                         stream::read_codex_stderr(stderr)
                     );
                     let detail = match (stdout, stderr) {

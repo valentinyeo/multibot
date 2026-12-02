@@ -114,7 +114,7 @@ impl ProcessManager {
             before != watchdog.blocked_reason
         };
         if changed {
-            self.publish_watchdog_summary(session_id);
+            self.publish_session_summary(session_id);
         }
     }
 
@@ -129,7 +129,7 @@ impl ProcessManager {
             changed
         };
         if changed {
-            self.publish_watchdog_summary(session_id);
+            self.publish_session_summary(session_id);
         }
     }
 
@@ -151,11 +151,12 @@ impl ProcessManager {
         mut session: SessionSummary,
     ) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_claude_permission_policy(&state, &mut session);
         Self::apply_watchdog(&state, &mut session);
         let _ = reply.send(ServerEvent::SessionUpdated { session });
     }
 
-    fn publish_watchdog_summary(&self, session_id: &str) {
+    pub(super) fn publish_session_summary(&self, session_id: &str) {
         let metadata = MetadataStore::load(&self.home);
         let meta = metadata.get(session_id);
         let agent = self

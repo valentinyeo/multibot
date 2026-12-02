@@ -31,6 +31,9 @@ impl ClaudeProvider {
                 continue;
             }
 
+            parsed.effective_permission =
+                crate::providers::claude_permissions::init_permission(&val)
+                    .or(parsed.effective_permission);
             parsed.effort = crate::providers::reported_effort(
                 val.get("effort")
                     .or_else(|| val.get("reasoning_effort"))

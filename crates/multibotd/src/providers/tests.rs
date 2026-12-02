@@ -1,6 +1,6 @@
 use super::*;
 
-fn unique_temp_dir(tag: &str) -> PathBuf {
+pub(super) fn unique_temp_dir(tag: &str) -> PathBuf {
     let n = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "multibotd-mod-test-{tag}-{}-{n}",

@@ -108,7 +108,7 @@ fn default_permissions_bypass_for_claude_and_codex_with_or_without_other_options
     };
     for options in [None, Some(&defaults), Some(&model_only)] {
         for is_new in [true, false] {
-            let claude = build_claude_args("session", is_new, options).unwrap();
+            let claude = build_claude_args("session", is_new, options, false).unwrap();
             assert!(
                 claude
                     .windows(2)
@@ -230,7 +230,7 @@ fn composer_options_map_to_provider_flags_before_prompt_separator() {
         permission: Some(PermissionLevel::Auto),
     };
     for is_new in [true, false] {
-        let args = build_claude_args("session", is_new, Some(&options)).unwrap();
+        let args = build_claude_args("session", is_new, Some(&options), false).unwrap();
         assert!(args.windows(2).any(|a| a == ["--model", "opus"]));
         assert!(args.windows(2).any(|a| a == ["--effort", "high"]));
         assert!(args.windows(2).any(|a| a == ["--permission-mode", "auto"]));
@@ -272,7 +272,7 @@ fn composer_options_map_to_provider_flags_before_prompt_separator() {
             permission: Some(permission),
             ..Default::default()
         };
-        let args = build_claude_args("session", false, Some(&options)).unwrap();
+        let args = build_claude_args("session", false, Some(&options), false).unwrap();
         assert!(args.windows(2).any(|a| a == ["--permission-mode", mode]));
     }
 }
@@ -286,7 +286,7 @@ fn claude_max_effort_and_ask_permission_are_valid_and_forwarded() {
     };
     assert!(validate_options(AgentKind::Claude, Some(&options)).is_ok());
     for is_new in [true, false] {
-        let args = build_claude_args("session", is_new, Some(&options)).unwrap();
+        let args = build_claude_args("session", is_new, Some(&options), false).unwrap();
         assert!(args.windows(2).any(|a| a == ["--effort", "max"]));
         assert!(
             args.windows(2)
@@ -346,15 +346,15 @@ async fn composer_unsupported_options_fail_without_spawning_or_writing_metadata(
 
 #[test]
 fn cli_arg_builders_insert_double_dash_and_reject_leading_dash_session_id() {
-    let c_new = build_claude_args("sess-1", true, None).unwrap();
+    let c_new = build_claude_args("sess-1", true, None, false).unwrap();
     assert!(!c_new.iter().any(|a| a == "--help" || a == "--"));
 
-    let c_res = build_claude_args("sess-1", false, None).unwrap();
+    let c_res = build_claude_args("sess-1", false, None, false).unwrap();
     assert_eq!(c_res[0], "--resume");
     assert!(!c_res.iter().any(|a| a == "- bullet item" || a == "--"));
 
-    assert!(build_claude_args("-bad", false, None).is_err());
-    assert!(build_claude_args("", true, None).is_err());
+    assert!(build_claude_args("-bad", false, None, false).is_err());
+    assert!(build_claude_args("", true, None, false).is_err());
 
     let x_new = build_codex_args("ignored", "- fix tests", true, None).unwrap();
     assert_eq!(x_new[0], "exec");
@@ -515,6 +515,29 @@ fn pi_options_map_to_cli_flags() {
             );
             assert_eq!(&args[args.len() - 2..], ["--", "--prompt"]);
             assert!(validate_options(AgentKind::Cursor, Some(&options)).is_err());
+        }
+    }
+}
+
+#[test]
+fn disabled_claude_full_access_clamps_only_bypass_requests() {
+    for is_new in [true, false] {
+        for (permission, mode) in [
+            (None, "auto"),
+            (Some(PermissionLevel::FullAccess), "auto"),
+            (Some(PermissionLevel::Auto), "auto"),
+            (Some(PermissionLevel::Ask), "default"),
+        ] {
+            let options = SessionOptions {
+                permission,
+                ..Default::default()
+            };
+            let args = build_claude_args("session", is_new, Some(&options), true).unwrap();
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair == ["--permission-mode", mode])
+            );
+            assert!(!args.iter().any(|arg| arg == "bypassPermissions"));
         }
     }
 }

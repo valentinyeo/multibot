@@ -393,6 +393,8 @@ impl AgentProvider for ClaudeProvider {
             if is_filtered_claude_entry(&val) {
                 continue;
             }
+            meta.effective_permission =
+                super::claude_permissions::init_permission(&val).or(meta.effective_permission);
             meta.effort = super::reported_effort(
                 val.get("effort")
                     .or_else(|| val.get("reasoning_effort"))

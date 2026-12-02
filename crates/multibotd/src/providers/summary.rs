@@ -146,6 +146,8 @@ pub fn summarize_session(
 
     SessionSummary {
         waiting_for_permission: false,
+        effective_permission: tail.effective_permission.or(header.effective_permission),
+        full_access_disabled: false,
         blocked_reason: None,
         id: id.clone(),
         agent: provider.kind(),
