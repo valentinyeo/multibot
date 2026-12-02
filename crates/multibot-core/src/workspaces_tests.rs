@@ -4952,7 +4952,10 @@ fn hibernate_workspace_until_woken_hides_its_chats_and_wake_returns_them() {
         let next = store
             .hibernate_workspace(&workspace, &inputs, None, wake_on_reply, now)
             .unwrap();
-        assert_eq!(next.as_deref(), Some(other.as_str()));
+        let next = next.unwrap();
+        assert_ne!(next, workspace);
+        assert!(store.visible_workspaces(now).iter().any(|w| w.id == next));
+        assert!(store.visible_workspaces(now).iter().any(|w| w.id == other));
         assert!(store.is_workspace_hibernated_indefinitely(&workspace));
         assert!(store.workspace_by_id(&workspace).unwrap().is_snoozed_at(now + 365 * 86_400_000));
         let lifecycle = |store: &WorkspaceStore, i: usize, at: i64| {

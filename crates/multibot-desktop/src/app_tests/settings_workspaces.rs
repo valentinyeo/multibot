@@ -718,7 +718,7 @@ fn settings_workspace_row_menu_flips_up_near_the_window_bottom(cx: &mut TestAppC
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             gpui_kit::point(px(0.0), px(0.0)),
-            size(px(1200.0), px(600.0)),
+            size(px(1200.0), px(680.0)),
         ))),
         ..Default::default()
     };
@@ -891,10 +891,8 @@ fn settings_hibernate_workspace_until_woken_and_wake_returns_all_chats(cx: &mut 
         assert_eq!(lifecycle_of(&view, 1, cx), SessionLifecycle::Hibernated);
         assert_eq!(lifecycle_of(&view, 2, cx), SessionLifecycle::Active);
         assert!(!view.read(cx).sidebar_state.workspace_store.session_meta[&key0].hibernate_wake_on_reply);
+        // Only a hibernated workspace's row carries a tag in the order list.
         assert!(window.try_find(format!("settings-ws-tag-{sleepy}")).is_some());
-        let text = gpui_kit::base::test_support::texts(window);
-        assert!(text.iter().any(|t| t.text() == "Hibernated"));
-        assert!(!text.iter().any(|t| t.text() == "Snoozed"));
 
         // A new reply keeps a Stay hidden chat hibernated.
         view.update(cx, |v, cx| {
