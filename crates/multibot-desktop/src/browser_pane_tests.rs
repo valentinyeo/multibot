@@ -37,6 +37,110 @@ impl Render for SplitWindow {
 }
 
 #[gpui_kit::test]
+fn browser_pane_chat_link_routes_to_open_pane_and_externally_when_closed(cx: &mut TestAppContext) {
+    let (handle, view) = crate::app::tests::open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        crate::external_url::take_opened_urls();
+        let key = view.update(cx, |view, cx| {
+            view.main_surface = crate::state::MainSurface::Chat;
+            view.selection.selected_session = Some(multibot_proto::SessionSummary {
+                id: "link-chat".into(),
+                agent: multibot_proto::AgentKind::Claude,
+                ..Default::default()
+            });
+            view.history.messages = vec![multibot_proto::ChatMessage {
+                id: "link-message".into(),
+                role: multibot_proto::MessageRole::Assistant,
+                text: "[Browser](https://example.com/clicked)".into(),
+                ..Default::default()
+            }];
+            let key = view.session_key_for(view.selection.selected_session.as_ref().unwrap());
+            assert!(view.browser.model.toggle(&key));
+            cx.notify();
+            key
+        });
+        window.render_frame(cx);
+        window.click_at("msg-bubble-0", point(px(24.), px(20.)), cx);
+        assert_eq!(
+            view.read(cx)
+                .browser
+                .model
+                .tab(&key)
+                .unwrap()
+                .url
+                .as_deref(),
+            Some("https://example.com/clicked")
+        );
+        assert!(crate::external_url::take_opened_urls().is_empty());
+
+        view.update(cx, |view, cx| {
+            assert!(!view.browser.model.toggle(&key));
+            view.browser
+                .model
+                .set_url(&key, "https://saved.example".into());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click_at("msg-bubble-0", point(px(24.), px(20.)), cx);
+        assert_eq!(
+            crate::external_url::take_opened_urls(),
+            ["https://example.com/clicked"]
+        );
+        assert_eq!(
+            view.read(cx)
+                .browser
+                .model
+                .tab(&key)
+                .unwrap()
+                .url
+                .as_deref(),
+            Some("https://saved.example")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn browser_pane_web_routing_validates_urls_and_only_handles_the_active_chat(
+    cx: &mut TestAppContext,
+) {
+    let (_, view) = crate::app::tests::open_test_view_with_entity(cx);
+    view.update(cx, |view, cx| {
+        crate::external_url::take_opened_urls();
+        view.main_surface = crate::state::MainSurface::Chat;
+        view.selection.selected_session = Some(multibot_proto::SessionSummary {
+            id: "link-chat".into(),
+            agent: multibot_proto::AgentKind::Claude,
+            ..Default::default()
+        });
+        let key = view.session_key_for(view.selection.selected_session.as_ref().unwrap());
+        assert!(view.browser.model.toggle(&key));
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "chrome://settings",
+            "about:blank",
+        ] {
+            assert!(!view.open_web_url(url, cx));
+        }
+        assert!(view.browser.model.tab(&key).unwrap().url.is_none());
+        assert!(crate::external_url::take_opened_urls().is_empty());
+        assert!(view.open_web_url("http://example.com/inside", cx));
+        assert!(crate::external_url::take_opened_urls().is_empty());
+        view.selection.selected_session.as_mut().unwrap().id = "other-chat".into();
+        assert!(!view.open_web_url("https://example.com/outside", cx));
+        assert_eq!(
+            crate::external_url::take_opened_urls(),
+            ["https://example.com/outside"]
+        );
+        assert_eq!(
+            view.browser.model.tab(&key).unwrap().url.as_deref(),
+            Some("http://example.com/inside")
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn browser_pane_drag_layout_clamps_resets_and_saves(cx: &mut TestAppContext) {
     let (_, view) = crate::app::tests::open_test_view_with_entity(cx);
     let window = cx.update(|cx| {

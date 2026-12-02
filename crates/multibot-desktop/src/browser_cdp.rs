@@ -100,6 +100,58 @@ impl BrowserController {
         .context("Could not find this pane's Chrome tab")?
     }
 
+    pub(crate) async fn open_url(&self, url: &str) -> Result<()> {
+        validate_url(url)?;
+        ensure!(
+            crate::external_url::is_http_url(url),
+            "Only HTTP and HTTPS links can be opened"
+        );
+        let mut active = self.active_target.lock().await;
+        let target_id = active
+            .as_ref()
+            .context("This pane's browser tab is not bound yet")?;
+        let mut cdp = self.connect().await?;
+        let target = cdp
+            .call("Target.getTargetInfo", json!({"targetId": target_id}), None)
+            .await?;
+        let current_url = target["targetInfo"]["url"].as_str().unwrap_or_default();
+        if !matches!(current_url, "" | "about:blank")
+            && let Some(window_id) = *self.window_id.lock().await
+            && let Ok(created) = cdp
+                .call(
+                    "Target.createTarget",
+                    json!({"url": url, "windowId": window_id}),
+                    None,
+                )
+                .await
+        {
+            let id = created["targetId"]
+                .as_str()
+                .context("Missing new target ID")?;
+            cdp.call("Target.activateTarget", json!({"targetId": id}), None)
+                .await?;
+            *active = Some(id.to_owned());
+            return Ok(());
+        }
+        let attached = cdp
+            .call(
+                "Target.attachToTarget",
+                json!({"targetId": target_id, "flatten": true}),
+                None,
+            )
+            .await?;
+        let session = attached["sessionId"]
+            .as_str()
+            .context("Missing CDP session")?;
+        let result = cdp
+            .call("Page.navigate", json!({"url": url}), Some(session))
+            .await?;
+        if let Some(error) = result["errorText"].as_str() {
+            bail!("Navigation failed: {error}");
+        }
+        Ok(())
+    }
+
     pub(crate) async fn execute(&self, command: BrowserCommand) -> BrowserResponse {
         let result = tokio::time::timeout(Duration::from_secs(15), self.run(command)).await;
         match result {
@@ -499,6 +551,100 @@ mod tests {
         ));
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_url_rejects_non_web_urls_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let controller = BrowserController::new(dir.path().to_owned());
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "chrome://settings",
+            "data:text/html,hello",
+            "about:blank",
+            "https:example.com",
+        ] {
+            let error = controller.open_url(url).await.unwrap_err();
+            assert!(error.to_string().starts_with("Only HTTP"), "{url}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn open_url_reuses_blank_tabs_preserves_pages_and_falls_back() {
+        for (current_url, window_id, create_fails) in [
+            ("about:blank", Some(7), false),
+            ("", Some(7), false),
+            ("https://existing.example", Some(7), false),
+            ("https://existing.example", Some(7), true),
+            ("https://existing.example", None, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("DevToolsActivePort"),
+                format!("{port}\n/devtools/browser/test-open\n"),
+            )
+            .unwrap();
+            let url = "https://example.com/clicked?x=1&y=2";
+            let create = !matches!(current_url, "" | "about:blank") && window_id.is_some();
+            let new_tab = create && !create_fails;
+            let mut script = vec![(
+                json!({"method":"Target.getTargetInfo", "params":{"targetId":"page-a"}}),
+                json!({"result":{"targetInfo":{"targetId":"page-a", "type":"page", "url":current_url}}}),
+            )];
+            if create {
+                script.push((
+                    json!({"method":"Target.createTarget", "params":{"url":url, "windowId":7}}),
+                    if create_fails {
+                        json!({"error":{"message":"windowId unsupported"}})
+                    } else {
+                        json!({"result":{"targetId":"page-new"}})
+                    },
+                ));
+            }
+            if new_tab {
+                script.push((
+                    json!({"method":"Target.activateTarget", "params":{"targetId":"page-new"}}),
+                    json!({"result":{}}),
+                ));
+            } else {
+                script.extend([
+                    (json!({"method":"Target.attachToTarget", "params":{"targetId":"page-a", "flatten":true}}),
+                     json!({"result":{"sessionId":"attached-a"}})),
+                    (json!({"method":"Page.navigate", "params":{"url":url}, "sessionId":"attached-a"}),
+                     json!({"result":{"frameId":"frame-a"}})),
+                ]);
+            }
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                for (expected, mut response) in script {
+                    let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+                        panic!("Expected CDP request")
+                    };
+                    let mut request: Value = serde_json::from_str(&text).unwrap();
+                    response["id"] = request.as_object_mut().unwrap().remove("id").unwrap();
+                    assert_eq!(request, expected);
+                    ws.send(Message::Text(response.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            });
+            let controller = BrowserController::new(dir.path().to_owned());
+            *controller.active_target.lock().await = Some("page-a".into());
+            *controller.window_id.lock().await = window_id;
+            tokio::time::timeout(Duration::from_secs(2), controller.open_url(url))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                controller.active_target.lock().await.as_deref(),
+                Some(if new_tab { "page-new" } else { "page-a" })
+            );
+            server.await.unwrap();
+        }
     }
 
     #[test]
