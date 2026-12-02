@@ -187,8 +187,15 @@ fn render_queued_message_body(display: &QueuedMessageDisplay, row_id_prefix: &st
 }
 
 impl MultibotView {
-    /// The harness the composer talks to: the open session's, else the draft's.
+    /// The harness the composer talks to: the open room's, the open session's, else the draft's.
     pub(crate) fn active_composer_agent(&self) -> AgentKind {
+        if self.rooms.open.is_some() {
+            return self
+                .rooms
+                .harness
+                .as_ref()
+                .map_or(AgentKind::Claude, |h| h.agent);
+        }
         self.selection
             .selected_session
             .as_ref()

@@ -14,7 +14,7 @@ use crate::mention_picker::MentionTarget;
 use crate::state::{MainSurface, SharedAppStore};
 use gpui_kit::{Context, Entity, ScrollHandle, Window, component::input::InputState};
 use multibot_core::workspaces::{PaletteCategory, PaletteCommandSpec, canonical_session_key};
-use multibot_proto::{ClientRequest, RoomMessage, RoomSummary, ServerEvent};
+use multibot_proto::{AgentKind, ClientRequest, RoomMessage, RoomSummary, ServerEvent};
 
 pub(crate) const ROOM_PLACEHOLDER: &str = "Message room · @mention to target one bot";
 pub(crate) const CHAT_PLACEHOLDER: &str = "Message this session · Enter to send";
@@ -24,6 +24,14 @@ const ROOM_HISTORY_LIMIT: usize = 200;
 pub(crate) struct OpenRoom {
     pub host: String,
     pub room_id: String,
+}
+
+/// The harness whose slash commands and skills the room composer offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoomHarness {
+    pub host: String,
+    pub agent: AgentKind,
+    pub cwd: Option<String>,
 }
 
 /// Create (`room_id == None`) or edit draft for the room modal.
@@ -46,6 +54,8 @@ pub(crate) struct RoomsViewState {
     pub menu_open: bool,
     pub confirm_delete: bool,
     pub scroll_handle: ScrollHandle,
+    /// Set by [`MultibotView::sync_room_harness`]; its commands were last requested.
+    pub harness: Option<RoomHarness>,
     /// Whether the shared composer currently shows the room placeholder.
     placeholder_is_room: bool,
 }
@@ -167,7 +177,10 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) -> bool {
         match event {
-            ServerEvent::Rooms { .. } | ServerEvent::RoomUpdated { .. } => true,
+            ServerEvent::Rooms { .. } | ServerEvent::RoomUpdated { .. } => {
+                self.sync_room_harness(cx);
+                true
+            }
             ServerEvent::RoomCreated { room } => {
                 let mine = self
                     .rooms
@@ -236,6 +249,7 @@ impl MultibotView {
                 limit: Some(ROOM_HISTORY_LIMIT),
             });
         }
+        self.sync_room_harness(cx);
         self.focus.pending_focus_input = true;
         cx.notify();
     }
@@ -259,6 +273,64 @@ impl MultibotView {
         self.rooms.loading = false;
         self.rooms.menu_open = false;
         self.rooms.confirm_delete = false;
+        self.rooms.harness = None;
+    }
+
+    /// Resolves the open room's composer harness: the one `@mention`ed member, else the
+    /// first member. Asks the room's host for that harness's slash commands and skills
+    /// whenever the harness or its project folder changes.
+    pub(crate) fn sync_room_harness(&mut self, cx: &gpui_kit::App) {
+        let Some((host, room)) = self.open_room_summary(cx) else {
+            return;
+        };
+        let input = self.inputs.prompt_input.read(cx);
+        let mentioned: Vec<_> = room
+            .members
+            .iter()
+            .filter(|m| {
+                let key = canonical_session_key(&host, m.agent, &m.session_id);
+                input
+                    .tokens()
+                    .iter()
+                    .any(|span| span.token().id().as_ref() == key)
+            })
+            .collect();
+        let Some(member) = (match mentioned.as_slice() {
+            [only] => Some(*only),
+            _ => room.members.first(),
+        }) else {
+            return;
+        };
+        let cwd = self
+            .connection
+            .host_sessions
+            .iter()
+            .find(|(h, s)| *h == host && s.id == member.session_id)
+            .map(|(_, s)| s)
+            .or_else(|| {
+                self.connection
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == member.session_id)
+            })
+            .and_then(|s| s.cwd.clone());
+        let harness = RoomHarness {
+            host,
+            agent: member.agent,
+            cwd,
+        };
+        if self.rooms.harness.as_ref() == Some(&harness) {
+            return;
+        }
+        if harness.agent != AgentKind::Shell
+            && let Some(tx) = self.tx_for_host(&harness.host)
+        {
+            let _ = tx.send(ClientRequest::ListCommands {
+                agent: harness.agent,
+                cwd: harness.cwd.clone(),
+            });
+        }
+        self.rooms.harness = Some(harness);
     }
 
     /// Keeps the shared composer placeholder in step with the room view (needs a Window).
@@ -303,6 +375,7 @@ impl MultibotView {
                 .prompt_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.mention_picker_state.close();
+            self.slash_picker_state.close();
         } else {
             self.notice = Some("Not connected to this room's server.".into());
         }
