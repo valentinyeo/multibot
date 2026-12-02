@@ -3628,28 +3628,16 @@ fn workspace_delete_from_all_uses_picker_then_confirmation_and_keeps_chats_in_ge
 
 #[gpui_kit::test]
 fn workspace_reorder_moves_slots_and_updates_alt_digit_order(cx: &mut TestAppContext) {
-    use multibot_core::workspaces::{ALL_WORKSPACES_ID, WorkspaceView};
+    use multibot_core::workspaces::WorkspaceView;
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {
-        let (_, beta, _) = view.update(cx, |v, _| {
-            let alpha = v
-                .sidebar_state
-                .workspace_store
-                .create_workspace("Alpha", None)
-                .unwrap();
-            let beta = v
-                .sidebar_state
-                .workspace_store
-                .create_workspace("Beta", None)
-                .unwrap();
-            let gamma = v
-                .sidebar_state
-                .workspace_store
-                .create_workspace("Gamma", None)
-                .unwrap();
-            v.sidebar_state.active_workspace_id = alpha.id.clone();
+        view.update(cx, |v, _| {
+            let store = &mut v.sidebar_state.workspace_store;
+            let alpha = store.create_workspace("Alpha", None).unwrap();
+            store.create_workspace("Beta", None).unwrap();
+            store.create_workspace("Gamma", None).unwrap();
+            v.sidebar_state.active_workspace_id = alpha.id;
             v.sidebar_state.active_workspace_view = WorkspaceView::All;
-            (alpha.id, beta.id, gamma.id)
         });
         let names = |v: &MultibotView| {
             v.sidebar_state
@@ -3689,64 +3677,23 @@ fn workspace_reorder_moves_slots_and_updates_alt_digit_order(cx: &mut TestAppCon
             );
         });
 
-        // The reorder palette shows positions and keeps arranging in place.
-        view.update(cx, |v, _| {
-            v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
-            v.sidebar_state.active_workspace_view = WorkspaceView::All;
-        });
+        // MBRU-327: "Reorder workspaces" opens Settings -> Workspaces, not a palette list.
         window.render_frame(cx);
         window.press("ctrl-k", cx);
         window.input("Reorder workspaces", cx);
         window.press("enter", cx);
         window.render_frame(cx);
         view.read_with(cx, |v, _| {
-            assert_eq!(v.palette_state.mode, PaletteMode::ReorderWorkspaces);
-            let rows = v.build_palette_rows("", now_unix_ms());
-            let labels = rows
-                .iter()
-                .filter_map(|row| match row {
-                    PaletteRow::Command { label, .. } => Some(label.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            assert!(labels.contains(&"1. Beta"));
-            assert!(labels.contains(&"2. Alpha"));
-            assert!(labels.contains(&"3. Gamma"));
+            assert_eq!(v.main_surface, crate::state::MainSurface::Settings);
+            assert_eq!(v.settings_tab, crate::settings::SettingsTab::Workspaces);
+            assert_eq!(v.active_modal, ActiveModal::None);
         });
-        let now = now_unix_ms();
-        let digit_target = view.read_with(cx, |v, _| {
-            (2..=9)
-                .find(|digit| {
-                    v.sidebar_state
-                        .workspace_store
-                        .resolve_alt_digit(*digit, now)
-                        .as_deref()
-                        == Some("beta")
-                })
-                .unwrap()
-        });
-        window.click(format!("pal-ws-reorder-down:{beta}"), cx);
-        window.render_frame(cx);
-        view.read_with(cx, |v, _| {
-            assert_eq!(names(v), vec!["Alpha", "Beta", "Gamma"]);
-            assert_eq!(v.palette_state.mode, PaletteMode::ReorderWorkspaces);
-            assert_eq!(
-                v.sidebar_state
-                    .workspace_store
-                    .resolve_alt_digit(3, now)
-                    .as_deref(),
-                Some("alpha")
-            );
-            assert_eq!(
-                v.sidebar_state
-                    .workspace_store
-                    .resolve_alt_digit(5, now)
-                    .as_deref(),
-                Some("gamma")
-            );
-            assert!(digit_target >= 2);
-            assert!(v.sidebar_state.active_workspace_id == ALL_WORKSPACES_ID);
-        });
+        assert!(
+            view.read(cx)
+                .focus
+                .settings_focus_handle
+                .contains_focused(window, cx)
+        );
     })
     .unwrap();
 }

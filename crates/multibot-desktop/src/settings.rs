@@ -1,6 +1,6 @@
 use crate::app::MultibotView;
 use crate::icons::{self, lucide_icon};
-use crate::theme::{self, RADIUS_BUBBLE};
+use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_ROW};
 use gpui_kit::base::{Disableable, FocusTrapElement};
 use gpui_kit::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -264,6 +264,71 @@ impl MultibotView {
             self.connection.connection_status = "Disconnected".into();
         }
         cx.notify();
+    }
+
+    /// One `Settings -> Workspaces` row: position, name, Move up / Move down and Open.
+    fn render_workspace_order_row(
+        &self,
+        index: usize,
+        is_last: bool,
+        id: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let move_button = |action: &str, icon: &'static [u8], label: &'static str| {
+            Button::new(SharedString::from(format!("settings-workspace-{action}-{id}")))
+                .ghost()
+                .small()
+                .rounded(RADIUS_CHIP)
+                .icon(lucide_icon(icon, 14.0))
+                .accessibility_label(label)
+                .tooltip(label)
+        };
+        let up_id = id.clone();
+        let down_id = id.clone();
+        let open_id = id.clone();
+        h_flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(RADIUS_ROW)
+            .child(
+                div()
+                    .w(px(20.0))
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child((index + 1).to_string()),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(
+                move_button("up", icons::ARROW_UP, "Move up")
+                    .disabled(index == 0)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.move_workspace_by(&up_id, -1, cx);
+                    })),
+            )
+            .child(
+                move_button("down", icons::ARROW_DOWN, "Move down")
+                    .disabled(is_last)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.move_workspace_by(&down_id, 1, cx);
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("settings-workspace-open-{id}")))
+                    .small()
+                    .label("Open")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_to_workspace_and_select(
+                            open_id.clone(),
+                            multibot_core::workspaces::WorkspaceView::All,
+                            cx,
+                        );
+                        this.set_main_surface(crate::state::MainSurface::Chat);
+                        this.focus_active_surface_default(window, cx);
+                    })),
+            )
     }
 
     pub(crate) fn render_settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -554,69 +619,44 @@ impl MultibotView {
                         .child("Imports hosts, SSH keys, workspaces, session assignments and favorites. Never changes ZigShell files.")));
             }
             SettingsTab::Workspaces => {
-                let mut workspaces = v_flex()
-                    .gap_3()
-                    .p_4()
-                    .rounded(RADIUS_BUBBLE)
-                    .bg(theme::bg_surface())
-                    .border_1()
-                    .border_color(theme::border_subtle());
-                for (idx, ws) in self
+                let order: Vec<(String, String)> = self
                     .sidebar_state
                     .workspace_store
-                    .visible_workspaces(multibot_core::workspaces::now_unix_ms())
+                    .real_workspaces()
                     .into_iter()
-                    .enumerate()
-                {
-                    let id = ws.id.clone();
-                    workspaces =
-                        workspaces.child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .child(ws.name.clone())
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "settings-workspace-{idx}"
-                                    )))
-                                    .small()
-                                    .label("Open")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.switch_to_workspace_and_select(
-                                            id.clone(),
-                                            multibot_core::workspaces::WorkspaceView::All,
-                                            cx,
-                                        );
-                                        this.set_main_surface(crate::state::MainSurface::Chat);
-                                        this.focus_active_surface_default(window, cx);
-                                    })),
-                                ),
-                        );
+                    .map(|w| (w.id.clone(), w.name.clone()))
+                    .collect();
+                if !order.is_empty() {
+                    let last = order.len() - 1;
+                    let mut workspaces = v_flex()
+                        .gap_1()
+                        .p_2()
+                        .rounded(RADIUS_BUBBLE)
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle());
+                    for (index, (id, name)) in order.into_iter().enumerate() {
+                        workspaces = workspaces.child(self.render_workspace_order_row(
+                            index,
+                            index == last,
+                            id,
+                            name,
+                            cx,
+                        ));
+                    }
+                    content = content.child(workspaces);
                 }
-                content = content
-                    .child(workspaces)
-                    .child(
-                        Button::new("settings-new-workspace")
-                            .label("New workspace")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_main_surface(crate::state::MainSurface::Chat);
-                                this.set_sidebar_mode_synced(multibot_core::SidebarMode::Open, cx);
-                                this.sidebar_state.new_workspace_draft = Some(String::new());
-                                this.focus_sidebar(window, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("settings-manage-workspaces")
-                            .label("Manage workspaces…")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_palette(window, cx);
-                                this.inputs.palette_input.update(cx, |input, cx| {
-                                    input.set_value("workspace", window, cx)
-                                });
-                            })),
-                    );
+                content = content.child(
+                    Button::new("settings-new-workspace")
+                        .label("New workspace")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_main_surface(crate::state::MainSurface::Chat);
+                            this.set_sidebar_mode_synced(multibot_core::SidebarMode::Open, cx);
+                            this.sidebar_state.new_workspace_draft = Some(String::new());
+                            this.focus_sidebar(window, cx);
+                            cx.notify();
+                        })),
+                );
             }
             SettingsTab::Gpu => {
                 let (gpu, _) = self.active_gpu_summary();
