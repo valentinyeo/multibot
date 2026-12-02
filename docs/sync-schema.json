@@ -562,6 +562,15 @@
         "frequent_first": {
           "type": "boolean",
           "default": true
+        },
+        "general": {
+          "type": "boolean"
+        },
+        "split_order": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [],

@@ -3,7 +3,10 @@ use super::*;
 use crate::settings::SettingsTab;
 use crate::settings::workspaces::{WORKSPACE_MENU_MAX_HEIGHT, should_open_workspace_menu_upward};
 use crate::state::MainSurface;
-use multibot_core::workspaces::{DEFAULT_WORKSPACE_ID, WorkspaceAssignmentSource};
+use multibot_core::workspaces::{
+    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, FREQUENT_SPLIT_ID, InboxSplit, STARRED_WORKSPACE_ID,
+    WorkspaceAssignmentSource, WorkspaceView,
+};
 
 fn open_settings_workspaces(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     window.render_frame(cx);
@@ -127,32 +130,99 @@ fn settings_new_workspace_is_created_selected_and_renamed_inline(cx: &mut TestAp
     .unwrap();
 }
 
+/// The unified order Settings shows: every system view and workspace, off ones included.
+fn order(view: &Entity<MultibotView>, cx: &gpui_kit::App) -> Vec<String> {
+    view.read(cx)
+        .sidebar_state
+        .workspace_store
+        .ordered_workspace_entries(now_unix_ms(), true)
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect()
+}
+
+/// The order ids behind the Inbox split bar, before empty splits drop out.
+fn split_order(view: &Entity<MultibotView>, cx: &gpui_kit::App) -> Vec<String> {
+    let v = view.read(cx);
+    v.sidebar_state
+        .workspace_store
+        .lifecycle_inbox_splits(v.inbox_state.lifecycle, now_unix_ms())
+        .into_iter()
+        .map(|split| split_id(&split))
+        .collect()
+}
+
+fn split_id(split: &InboxSplit) -> String {
+    match split {
+        InboxSplit::Frequent => FREQUENT_SPLIT_ID.to_string(),
+        InboxSplit::All => ALL_WORKSPACES_ID.to_string(),
+        InboxSplit::Favorites => STARRED_WORKSPACE_ID.to_string(),
+        InboxSplit::Workspace(id) => id.clone(),
+    }
+}
+
+/// The order ids behind the Sidebar workspace switcher rows.
+fn switcher_order(
+    view: &Entity<MultibotView>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) -> Vec<String> {
+    view.update(cx, |v, cx| v.open_workspace_switcher(window, cx));
+    window.render_frame(cx);
+    let ids = view
+        .read(cx)
+        .build_palette_rows("", now_unix_ms())
+        .into_iter()
+        .map(|row| match row {
+            PaletteRow::Workspace {
+                workspace_id, view, ..
+            } => match (workspace_id.as_str(), view) {
+                (ALL_WORKSPACES_ID, WorkspaceView::Frequent) => FREQUENT_SPLIT_ID.to_string(),
+                (ALL_WORKSPACES_ID, WorkspaceView::Favorites) => STARRED_WORKSPACE_ID.to_string(),
+                _ => workspace_id.clone(),
+            },
+            other => panic!("workspace switcher contains {other:?}"),
+        })
+        .collect();
+    window.press("escape", cx);
+    window.render_frame(cx);
+    ids
+}
+
+fn row(id: &str) -> String {
+    format!("settings-ws-row-{id}")
+}
+
 #[gpui_kit::test]
-fn settings_workspaces_reorder_by_drag_and_alt_arrows_keeps_general_fixed(
-    cx: &mut TestAppContext,
-) {
+fn settings_workspaces_reorder_every_entry_by_drag_and_alt_arrows(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     cx.update_window(handle, |_, window, cx| {
         let [alpha, beta, gamma] = create_workspaces(&view, ["Alpha", "Beta", "Gamma"], cx);
-        let general_slot = |cx: &gpui_kit::App| {
-            view.read(cx)
-                .sidebar_state
-                .workspace_store
-                .workspaces
-                .iter()
-                .position(|w| w.id == DEFAULT_WORKSPACE_ID)
-        };
-        let general_before = general_slot(cx);
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![
+                make_session("first", AgentKind::Claude, "First", false),
+                make_session("second", AgentKind::Codex, "Second", false),
+            ];
+            let first = v.session_key_for(&v.connection.sessions[0]);
+            let second = v.session_key_for(&v.connection.sessions[1]);
+            let store = &mut v.sidebar_state.workspace_store;
+            store.assign_session_workspace(&first, &alpha);
+            store.toggle_favorite(&second);
+            cx.notify();
+        });
         open_settings_workspaces(window, cx);
-        assert!(window.try_find("settings-ws-catch-all").is_some());
-        assert!(window.try_find(format!("settings-ws-more-{DEFAULT_WORKSPACE_ID}")).is_none());
+        for id in [FREQUENT_SPLIT_ID, ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID, DEFAULT_WORKSPACE_ID] {
+            assert!(window.try_find(row(id)).is_some(), "{id} has a row");
+            assert!(window.try_find(format!("settings-ws-more-{id}")).is_none());
+        }
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            order(&view, cx),
+            ids(&[FREQUENT_SPLIT_ID, ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID, alpha.as_str(), beta.as_str(), gamma.as_str(), DEFAULT_WORKSPACE_ID])
+        );
 
         // Dropping a row on another takes that row's slot.
-        window.drag_to(
-            format!("settings-ws-row-{alpha}"),
-            format!("settings-ws-row-{gamma}"),
-            cx,
-        );
+        window.drag_to(row(&alpha), row(&gamma), cx);
         window.render_frame(cx);
         assert_eq!(real_names(&view, cx), vec!["Beta", "Gamma", "Alpha"]);
         // The shared store, which other windows and sync read, has the same order.
@@ -165,48 +235,118 @@ fn settings_workspaces_reorder_by_drag_and_alt_arrows_keeps_general_fixed(
             .collect();
         assert_eq!(shared, vec!["Beta", "Gamma", "Alpha"]);
 
-        window.drag_to(
-            format!("settings-ws-row-{alpha}"),
-            format!("settings-ws-row-{beta}"),
-            cx,
-        );
+        // System views and General move the same way.
+        window.drag_to(row(ALL_WORKSPACES_ID), row(FREQUENT_SPLIT_ID), cx);
         window.render_frame(cx);
-        assert_eq!(real_names(&view, cx), vec!["Alpha", "Beta", "Gamma"]);
+        window.drag_to(row(DEFAULT_WORKSPACE_ID), row(&beta), cx);
+        window.render_frame(cx);
+        let dragged = ids(&[ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, STARRED_WORKSPACE_ID, DEFAULT_WORKSPACE_ID, beta.as_str(), gamma.as_str(), alpha.as_str()]);
+        assert_eq!(order(&view, cx), dragged);
 
-        // Alt+Down / Alt+Up move the selected row and stop at the edges.
-        window.click(format!("settings-ws-row-{beta}"), cx);
+        // Alt+Up / Alt+Down move the selected row and stop at the edges.
+        window.click(row(STARRED_WORKSPACE_ID), cx);
+        window.render_frame(cx);
+        for _ in 0..3 {
+            window.press("alt-up", cx);
+            window.render_frame(cx);
+        }
+        let expected = ids(&[STARRED_WORKSPACE_ID, ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, DEFAULT_WORKSPACE_ID, beta.as_str(), gamma.as_str(), alpha.as_str()]);
+        assert_eq!(order(&view, cx), expected);
+        window.click(row(&gamma), cx);
         window.render_frame(cx);
         window.press("alt-down", cx);
         window.render_frame(cx);
-        assert_eq!(real_names(&view, cx), vec!["Alpha", "Gamma", "Beta"]);
         window.press("alt-down", cx);
         window.render_frame(cx);
-        assert_eq!(real_names(&view, cx), vec!["Alpha", "Gamma", "Beta"]);
-        window.press("alt-up", cx);
-        window.render_frame(cx);
-        assert_eq!(real_names(&view, cx), vec!["Alpha", "Beta", "Gamma"]);
+        let expected = ids(&[STARRED_WORKSPACE_ID, ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, DEFAULT_WORKSPACE_ID, beta.as_str(), alpha.as_str(), gamma.as_str()]);
+        assert_eq!(order(&view, cx), expected);
 
-        // General never moves and is never offered for reordering.
-        assert_eq!(general_slot(cx), general_before);
-        view.update(cx, |v, _| {
-            assert!(
-                v.sidebar_state
-                    .workspace_store
-                    .move_workspace_to(DEFAULT_WORKSPACE_ID, 0)
-                    .is_err()
-            );
-        });
-        window.click("settings-ws-catch-all", cx);
+        // The Inbox split bar and the Sidebar workspace switcher follow the same order.
+        assert_eq!(split_order(&view, cx), expected);
+        let shown: Vec<String> = view
+            .read(cx)
+            .inbox_visible_splits(now_unix_ms())
+            .iter()
+            .map(split_id)
+            .collect();
+        assert!(shown.contains(&ALL_WORKSPACES_ID.to_string()));
+        let mut in_order = expected.iter().filter(|id| shown.contains(id));
+        assert!(shown.iter().all(|id| in_order.next() == Some(id)), "{shown:?}");
+        assert_eq!(switcher_order(&view, window, cx), expected);
+
+        // System views keep their protections.
+        window.click(row(DEFAULT_WORKSPACE_ID), cx);
         window.render_frame(cx);
-        window.press("alt-up", cx);
-        window.render_frame(cx);
-        assert_eq!(real_names(&view, cx), vec!["Alpha", "Beta", "Gamma"]);
-        assert_eq!(general_slot(cx), general_before);
         assert!(window.try_find("settings-ws-general-card").is_some());
         assert!(window.try_find("settings-ws-name").is_none());
         assert!(window.try_find("settings-ws-archive").is_none());
         assert!(window.try_find("settings-ws-delete").is_none());
+        view.update(cx, |v, _| {
+            let store = &mut v.sidebar_state.workspace_store;
+            assert!(store.rename_workspace(DEFAULT_WORKSPACE_ID, "Mine").is_err());
+            assert!(store.delete_workspace(DEFAULT_WORKSPACE_ID, None).is_err());
+            assert!(store.delete_workspace(ALL_WORKSPACES_ID, None).is_err());
+        });
         assert_eq!(view.read(cx).main_surface, MainSurface::Settings);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_turns_a_system_view_off_and_on_across_inbox_and_switcher(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.to_string();
+            v.sidebar_state.active_workspace_view = WorkspaceView::Frequent;
+            v.inbox_state.active_split = InboxSplit::Frequent;
+        });
+        open_settings_workspaces(window, cx);
+        window.click(row(FREQUENT_SPLIT_ID), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-ws-system-card").is_some());
+        assert!(window.try_find("settings-ws-name").is_none());
+        assert!(window.try_find("settings-ws-archive").is_none());
+        assert!(window.try_find("settings-ws-delete").is_none());
+        assert!(window.try_find(format!("settings-ws-tag-{FREQUENT_SPLIT_ID}")).is_none());
+
+        window.click("settings-ws-system-toggle", cx);
+        window.render_frame(cx);
+        let frequent = FREQUENT_SPLIT_ID.to_string();
+        {
+            let v = view.read(cx);
+            assert!(!v.sidebar_state.workspace_store.inbox_settings.frequent);
+            assert!(!cx.global::<SharedAppStore>().workspace_store.inbox_settings.frequent);
+            // The sidebar and the Inbox leave the view that just turned off.
+            assert_eq!(v.sidebar_state.active_workspace_id, ALL_WORKSPACES_ID);
+            assert_eq!(v.sidebar_state.active_workspace_view, WorkspaceView::All);
+            assert_ne!(v.inbox_state.active_split, InboxSplit::Frequent);
+            assert_eq!(v.main_surface, MainSurface::Settings);
+        }
+        assert!(!split_order(&view, cx).contains(&frequent));
+        assert!(window.try_find(format!("settings-ws-tag-{FREQUENT_SPLIT_ID}")).is_some());
+        // Still listed in Settings, in its slot, so it is easy to turn back on.
+        assert_eq!(order(&view, cx)[0], frequent);
+        assert!(!switcher_order(&view, window, cx).contains(&frequent));
+
+        window.click(row(FREQUENT_SPLIT_ID), cx);
+        window.render_frame(cx);
+        window.click("settings-ws-system-toggle", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).sidebar_state.workspace_store.inbox_settings.frequent);
+        assert_eq!(split_order(&view, cx)[0], frequent);
+        assert_eq!(switcher_order(&view, window, cx)[0], frequent);
+        assert!(window.try_find(format!("settings-ws-tag-{FREQUENT_SPLIT_ID}")).is_none());
+
+        // Open shows the view in the sidebar and leaves Settings.
+        window.click(row(STARRED_WORKSPACE_ID), cx);
+        window.render_frame(cx);
+        window.click("settings-ws-open", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.main_surface, MainSurface::Chat);
+        assert_eq!(v.sidebar_state.active_workspace_id, ALL_WORKSPACES_ID);
+        assert_eq!(v.sidebar_state.active_workspace_view, WorkspaceView::Favorites);
     })
     .unwrap();
 }

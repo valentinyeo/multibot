@@ -294,3 +294,20 @@ test("authentication fails closed, ignores caller identity and isolates accounts
   assert.equal((await worker.fetch(request("a"), env)).status, 503);
   assert.equal((await worker.fetch(request("a"), {})).status, 503);
 });
+
+test("Inbox split order and the General switch are optional and keep their shape", async () => {
+  const instance = object();
+  const older = empty();
+  older.inbox_splits = entity("inbox_splits", { frequent: false });
+  assert.equal((await call(instance, undefined, "PUT", older)).status, 200);
+  assert.deepEqual((await (await call(instance)).json()).inbox_splits.value, { frequent: false, favorites: true, all: true, frequent_first: true });
+  const ordered = empty();
+  ordered.inbox_splits = entity("inbox_splits", { frequent: true, favorites: true, all: true, frequent_first: false, general: false, split_order: ["__all__", "general", "__frequent__"] }, 200);
+  assert.equal((await call(instance, undefined, "PUT", ordered)).status, 200);
+  assert.deepEqual((await (await call(instance)).json()).inbox_splits.value, ordered.inbox_splits.value);
+  for (const value of [{ general: "false" }, { split_order: "__all__" }, { split_order: [1] }]) {
+    const bad = empty();
+    bad.inbox_splits = entity("inbox_splits", value, 300);
+    assert.equal((await call(instance, undefined, "PUT", bad)).status, 400);
+  }
+});

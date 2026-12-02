@@ -1,5 +1,5 @@
-//! Settings -> Workspaces: a draggable order list on the left and a live inspector on
-//! the right for the selected workspace (MBRU-327).
+//! Settings -> Workspaces: one draggable order list on the left for every workspace and
+//! system view (MBRU-327, MBRU-348) and a live inspector on the right for the selection.
 use super::SettingsTab;
 use crate::app::MultibotView;
 use crate::icons::{self, lucide_icon};
@@ -23,7 +23,9 @@ use gpui_kit::{
     px,
 };
 use multibot_core::workspaces::{
-    DEFAULT_WORKSPACE_ID, SessionLifecycle, Workspace, WorkspaceView, now_unix_ms,
+    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, FREQUENT_SPLIT_ID, OrderedWorkspaceEntry,
+    STARRED_WORKSPACE_ID, SessionLifecycle, Workspace, is_system_workspace_id, now_unix_ms,
+    order_entry_sidebar_target,
 };
 use std::collections::HashMap;
 
@@ -91,7 +93,7 @@ impl SettingsWorkspacesState {
     }
 }
 
-/// Drag payload for one workspace row; `index` is its slot in the real-workspace order.
+/// Drag payload for one order row; `index` is its slot in the unified order.
 #[derive(Clone)]
 pub(crate) struct SettingsWorkspaceDrag {
     id: String,
@@ -151,27 +153,31 @@ fn card() -> gpui_kit::Div {
 }
 
 impl MultibotView {
-    /// The workspace the inspector shows: the chosen row while it is still live (or
-    /// `General`), else the active workspace, else the first one.
+    /// The row the inspector shows: the chosen row while it is still listed, else the
+    /// active workspace, else the first workspace, else the first system view.
     pub(crate) fn settings_workspace_selection(&self) -> Option<String> {
         let store = &self.sidebar_state.workspace_store;
-        let real = store.real_workspaces();
-        let is_real = |id: &str| real.iter().any(|w| w.id == id);
+        let now = now_unix_ms();
+        let entries = store.ordered_workspace_entries(now, true);
+        let snoozed = store.snoozed_workspaces(now);
+        let listed = |id: &str| {
+            entries.iter().any(|e| e.id == id) || snoozed.iter().any(|w| w.id == id)
+        };
+        let active = &self.sidebar_state.active_workspace_id;
         match self.settings_workspaces.selected.as_deref() {
-            Some(DEFAULT_WORKSPACE_ID) if store.workspace_by_id(DEFAULT_WORKSPACE_ID).is_some() => {
-                Some(DEFAULT_WORKSPACE_ID.to_string())
-            }
-            Some(id) if is_real(id) => Some(id.to_string()),
-            _ if is_real(&self.sidebar_state.active_workspace_id) => {
-                Some(self.sidebar_state.active_workspace_id.clone())
-            }
-            _ => real.first().map(|w| w.id.clone()),
+            Some(id) if listed(id) => Some(id.to_string()),
+            _ if store.is_real_workspace_id(active) && listed(active.as_str()) => Some(active.clone()),
+            _ => entries
+                .iter()
+                .find(|e| !e.system)
+                .or(entries.first())
+                .map(|e| e.id.clone()),
         }
     }
 
     fn settings_real_selection(&self) -> Option<String> {
         self.settings_workspace_selection()
-            .filter(|id| id != DEFAULT_WORKSPACE_ID)
+            .filter(|id| !is_system_workspace_id(id))
     }
 
     /// True while the inspector's Name and folder inputs are on screen.
@@ -336,11 +342,13 @@ impl MultibotView {
         }
     }
 
+    /// Opens the workspace or system view in the sidebar and leaves Settings.
     fn open_settings_workspace(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_settings_workspace_name(window, cx);
         self.settings_workspaces.menu_for = None;
         self.settings_workspaces.confirm = None;
-        self.switch_to_workspace_and_select(id, WorkspaceView::All, cx);
+        let (scope, view) = order_entry_sidebar_target(&id);
+        self.switch_to_workspace_and_select(scope.to_string(), view, cx);
         self.set_main_surface(MainSurface::Chat);
         self.focus_active_surface_default(window, cx);
         cx.notify();
@@ -460,11 +468,64 @@ impl MultibotView {
             "down" => 1,
             _ => return false,
         };
-        let Some(id) = self.settings_real_selection() else {
+        let Some(id) = self.settings_workspace_selection() else {
             return false;
         };
-        self.move_workspace_by(&id, delta, cx);
+        self.move_ordered_workspace_by(&id, delta, cx);
         true
+    }
+
+    /// `Turn off` / `Turn on` for `Frequent`, `All`, `Favorites` or `General`.
+    pub(crate) fn toggle_settings_system_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
+        let now = now_unix_ms();
+        let store = &mut self.sidebar_state.workspace_store;
+        let Some(enabled) = store
+            .ordered_workspace_entries(now, true)
+            .into_iter()
+            .find(|e| e.id == id)
+            .map(|e| e.enabled)
+        else {
+            return;
+        };
+        if !store.set_system_workspace_enabled(id, !enabled, now) {
+            return;
+        }
+        if enabled {
+            self.leave_hidden_workspace_views(now, cx);
+        }
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+        cx.notify();
+    }
+
+    /// After a view turns off, the Inbox and the sidebar move off it to the first view
+    /// still on.
+    fn leave_hidden_workspace_views(&mut self, now: i64, cx: &mut Context<Self>) {
+        let splits = self.inbox_visible_splits(now);
+        self.inbox_state.normalize_active_split(&splits);
+        let store = &self.sidebar_state.workspace_store;
+        let current = (
+            self.sidebar_state.active_workspace_id.as_str(),
+            self.sidebar_state.active_workspace_view,
+        );
+        let hidden = store
+            .ordered_workspace_entries(now, true)
+            .iter()
+            .any(|e| !e.enabled && e.sidebar_target() == current);
+        if !hidden {
+            return;
+        }
+        let Some((scope, view)) = store
+            .ordered_workspace_entries(now, false)
+            .first()
+            .map(|e| {
+                let (scope, view) = e.sidebar_target();
+                (scope.to_string(), view)
+            })
+        else {
+            return;
+        };
+        self.switch_to_workspace_and_select(scope, view, cx);
     }
 
     /// Counts the chats each workspace's sidebar shows: Active chats in an awake workspace.
@@ -497,6 +558,24 @@ impl MultibotView {
                     .text_color(theme::text_muted())
                     .into_any_element()
             })
+    }
+
+    fn render_settings_entry_icon(&self, entry: &OrderedWorkspaceEntry, size: f32) -> AnyElement {
+        let icon = match entry.id.as_str() {
+            FREQUENT_SPLIT_ID => icons::ACTIVITY,
+            ALL_WORKSPACES_ID => icons::INBOX,
+            STARRED_WORKSPACE_ID => icons::BOOKMARK,
+            DEFAULT_WORKSPACE_ID => icons::FOLDER,
+            id => {
+                if let Some(ws) = self.sidebar_state.workspace_store.workspace_by_id(id) {
+                    return self.render_settings_workspace_favicon(ws, size);
+                }
+                icons::FOLDER
+            }
+        };
+        lucide_icon(icon, size)
+            .text_color(theme::text_muted())
+            .into_any_element()
     }
 
     /// Header for `New workspace`, placed on the pane's subtitle row.
@@ -558,7 +637,9 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let store = &self.sidebar_state.workspace_store;
-        let real = store.real_workspaces();
+        let now = now_unix_ms();
+        let entries = store.ordered_workspace_entries(now, true);
+        let snoozed = store.snoozed_workspaces(now);
         let archived = store.archived_workspaces();
         let mut list = v_flex()
             .id("settings-ws-list")
@@ -588,73 +669,39 @@ impl MultibotView {
                             .id("settings-ws-count")
                             .test_support()
                             .text_color(theme::text_muted())
-                            .child(real.len().to_string()),
+                            .child(store.real_workspaces().len().to_string()),
                     ),
             );
-        for (index, ws) in real.iter().enumerate() {
-            let count = counts.get(&ws.id).copied().unwrap_or(0);
+        let count_for = |id: &str| counts.get(id).copied().unwrap_or(0);
+        for (index, entry) in entries.iter().enumerate() {
+            // `Frequent`, `All` and `Favorites` overlap the workspaces, so they show no count.
+            let count = (!entry.system || entry.id == DEFAULT_WORKSPACE_ID)
+                .then(|| count_for(&entry.id));
             list = list.child(self.render_settings_workspace_row(
-                index,
-                ws,
+                Some(index),
+                entry,
                 count,
-                selection == Some(ws.id.as_str()),
+                (!entry.enabled).then_some("Off"),
+                selection == Some(entry.id.as_str()),
                 cx,
             ));
         }
-        if store.workspace_by_id(DEFAULT_WORKSPACE_ID).is_some() {
-            let count = counts.get(DEFAULT_WORKSPACE_ID).copied().unwrap_or(0);
-            list = list.child(section_divider()).child(
-                h_flex()
-                    .id("settings-ws-catch-all")
-                    .test_support()
-                    .flex_shrink_0()
-                    .h(px(ROW_HEIGHT))
-                    .px_2()
-                    .gap_2()
-                    .items_center()
-                    .rounded(RADIUS_ROW)
-                    .cursor_pointer()
-                    .map(|el| {
-                        if selection == Some(DEFAULT_WORKSPACE_ID) {
-                            el.bg(theme::bg_active_row())
-                        } else {
-                            el.hover(|s| s.bg(theme::bg_hover()))
-                        }
-                    })
-                    .child(div().w(px(GRIP_SIZE)).flex_shrink_0())
-                    .child(lucide_icon(icons::FOLDER, 16.0).text_color(theme::text_muted()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(theme::text_primary())
-                            .child("General"),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px_2()
-                            .rounded(RADIUS_CHIP)
-                            .bg(theme::chip_bg())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child("Catch-all"),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(count.to_string()),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.select_settings_workspace(DEFAULT_WORKSPACE_ID.to_string(), window, cx);
-                    })),
-            );
+        // Snoozed workspaces sit outside the order until they wake.
+        for ws in snoozed {
+            let entry = OrderedWorkspaceEntry {
+                id: ws.id.clone(),
+                name: ws.name.clone(),
+                system: false,
+                enabled: true,
+            };
+            list = list.child(self.render_settings_workspace_row(
+                None,
+                &entry,
+                Some(count_for(&ws.id)),
+                Some("Snoozed"),
+                selection == Some(ws.id.as_str()),
+                cx,
+            ));
         }
         if !archived.is_empty() {
             list = list.child(section_divider()).child(
@@ -718,16 +765,20 @@ impl MultibotView {
         list
     }
 
+    /// One order row. `index` is its drag slot in the unified order (`None` for a snoozed
+    /// workspace). System views get no action menu; a view that is off is dimmed and tagged.
     fn render_settings_workspace_row(
         &self,
-        index: usize,
-        ws: &Workspace,
-        count: usize,
+        index: Option<usize>,
+        entry: &OrderedWorkspaceEntry,
+        count: Option<usize>,
+        tag: Option<&'static str>,
         selected: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let id = ws.id.clone();
-        let menu_open = self.settings_workspaces.menu_for.as_deref() == Some(id.as_str());
+        let id = entry.id.clone();
+        let system = entry.system;
+        let menu_open = !system && self.settings_workspaces.menu_for.as_deref() == Some(id.as_str());
         let (select_id, menu_id, right_id) = (id.clone(), id.clone(), id.clone());
         h_flex()
             .id(SharedString::from(format!("settings-ws-row-{id}")))
@@ -748,67 +799,98 @@ impl MultibotView {
                     el.hover(|s| s.bg(theme::bg_hover()))
                 }
             })
-            .child(lucide_icon(icons::GRIP_VERTICAL, GRIP_SIZE).text_color(theme::text_muted()))
-            .child(self.render_settings_workspace_favicon(ws, 16.0))
+            .child(match index {
+                Some(_) => lucide_icon(icons::GRIP_VERTICAL, GRIP_SIZE)
+                    .text_color(theme::text_muted())
+                    .into_any_element(),
+                None => div().w(px(GRIP_SIZE)).flex_shrink_0().into_any_element(),
+            })
+            .child(self.render_settings_entry_icon(entry, 16.0))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_sm()
-                    .text_color(theme::text_primary())
-                    .child(ws.name.clone()),
+                    .text_color(if entry.enabled {
+                        theme::text_primary()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .child(entry.name.clone()),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(count.to_string()),
-            )
-            .child(
-                Button::new(SharedString::from(format!("settings-ws-more-{id}")))
-                    .ghost()
-                    .xsmall()
-                    .rounded(RADIUS_CHIP)
-                    .icon(lucide_icon(icons::MORE_VERTICAL, 14.0))
-                    .accessibility_label("Workspace actions")
-                    .tooltip("Workspace actions")
-                    .on_click(cx.listener(
-                        move |this, ev: &gpui_kit::ClickEvent, window, cx| {
-                            let y: f32 = ev.position().y.into();
-                            this.open_settings_workspace_menu(menu_id.clone(), y, window, cx);
-                            cx.stop_propagation();
-                        },
-                    )),
-            )
+            .when_some(tag, |el, tag| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("settings-ws-tag-{id}")))
+                        .test_support()
+                        .flex_shrink_0()
+                        .px_2()
+                        .rounded(RADIUS_CHIP)
+                        .bg(theme::chip_bg())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(tag),
+                )
+            })
+            .when_some(count, |el, count| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(count.to_string()),
+                )
+            })
+            .when(!system, |el| {
+                el.child(
+                    Button::new(SharedString::from(format!("settings-ws-more-{id}")))
+                        .ghost()
+                        .xsmall()
+                        .rounded(RADIUS_CHIP)
+                        .icon(lucide_icon(icons::MORE_VERTICAL, 14.0))
+                        .accessibility_label("Workspace actions")
+                        .tooltip("Workspace actions")
+                        .on_click(cx.listener(
+                            move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                                let y: f32 = ev.position().y.into();
+                                this.open_settings_workspace_menu(menu_id.clone(), y, window, cx);
+                                cx.stop_propagation();
+                            },
+                        )),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, window, cx| {
+                        let y: f32 = ev.position.y.into();
+                        this.open_settings_workspace_menu(right_id.clone(), y, window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select_settings_workspace(select_id.clone(), window, cx);
             }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, window, cx| {
-                    let y: f32 = ev.position.y.into();
-                    this.open_settings_workspace_menu(right_id.clone(), y, window, cx);
-                    cx.stop_propagation();
-                }),
-            )
             // GPUI starts a drag only after the pointer moves more than 2px and then
             // suppresses the click, so a plain click still selects the row.
-            .on_drag(
-                SettingsWorkspaceDrag {
-                    id: id.clone(),
-                    name: ws.name.clone(),
-                    index,
-                },
-                |drag, _, _, cx| cx.new(|_| drag.clone()),
-            )
-            .drag_over::<SettingsWorkspaceDrag>(move |style, drag, _, _| {
-                drop_line(style, drag.index, index)
+            .when_some(index, |el, index| {
+                el.on_drag(
+                    SettingsWorkspaceDrag {
+                        id: id.clone(),
+                        name: entry.name.clone(),
+                        index,
+                    },
+                    |drag, _, _, cx| cx.new(|_| drag.clone()),
+                )
+                .drag_over::<SettingsWorkspaceDrag>(move |style, drag, _, _| {
+                    drop_line(style, drag.index, index)
+                })
+                .on_drop(cx.listener(move |this, drag: &SettingsWorkspaceDrag, _, cx| {
+                    this.move_ordered_workspace_to(&drag.id, index, cx);
+                }))
             })
-            .on_drop(cx.listener(move |this, drag: &SettingsWorkspaceDrag, _, cx| {
-                this.move_workspace_to(&drag.id, index, cx);
-            }))
             .when(menu_open, |el| {
                 el.child(gpui_kit::deferred(self.render_settings_workspace_menu(&id, cx)))
             })
@@ -976,24 +1058,8 @@ impl MultibotView {
                 ),
             );
         };
-        if id == DEFAULT_WORKSPACE_ID {
-            return inspector.child(
-                card()
-                    .id("settings-ws-general-card")
-                    .test_support()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .child(div().text_sm().text_color(theme::text_primary()).child("General"))
-                            .child(self.render_settings_workspace_open_button(id, cx)),
-                    )
-                    .child(div().text_xs().text_color(theme::text_secondary()).child(
-                        "The catch-all. Chats that no workspace claims land here. \
-                         General can't be renamed, archived, dissolved or deleted.",
-                    )),
-            );
+        if is_system_workspace_id(id) {
+            return inspector.child(self.render_settings_system_workspace_card(id, cx));
         }
         let Some(ws) = store.workspace_by_id(id) else {
             return inspector;
@@ -1004,9 +1070,79 @@ impl MultibotView {
             .child(self.render_settings_workspace_actions(&ws.id, cx))
     }
 
+    /// `Frequent`, `All`, `Favorites` or `General`: what the view shows, `Open`, and
+    /// `Turn off` / `Turn on`. The last view still on cannot be turned off.
+    fn render_settings_system_workspace_card(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let store = &self.sidebar_state.workspace_store;
+        let now = now_unix_ms();
+        let Some(entry) = store
+            .ordered_workspace_entries(now, true)
+            .into_iter()
+            .find(|e| e.id == id)
+        else {
+            return div().into_any_element();
+        };
+        let last_on = entry.enabled && store.is_last_enabled_workspace_entry(id, now);
+        let about = match id {
+            FREQUENT_SPLIT_ID => "Chats you visit most often.",
+            ALL_WORKSPACES_ID => "Every active chat across workspaces.",
+            STARRED_WORKSPACE_ID => "Chats you starred with Alt+S.",
+            _ => "The catch-all for chats no workspace claims.",
+        };
+        let state = if entry.enabled {
+            "Shown in the Inbox splits and the workspace switcher. It can't be renamed, archived or deleted."
+        } else {
+            "Off: hidden from the Inbox splits and the workspace switcher."
+        };
+        let toggle_id = entry.id.clone();
+        card()
+            .id(if id == DEFAULT_WORKSPACE_ID {
+                "settings-ws-general-card"
+            } else {
+                "settings-ws-system-card"
+            })
+            .test_support()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if entry.enabled {
+                                theme::text_primary()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(entry.name.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("settings-ws-system-toggle")
+                                    .small()
+                                    .rounded(RADIUS_CHIP)
+                                    .label(if entry.enabled { "Turn off" } else { "Turn on" })
+                                    .disabled(last_on)
+                                    .when(last_on, |b| b.tooltip("Keep at least one view on"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_settings_system_workspace(&toggle_id, cx);
+                                    })),
+                            )
+                            .child(self.render_settings_workspace_open_button(id, entry.enabled, cx)),
+                    ),
+            )
+            .child(div().text_xs().text_color(theme::text_secondary()).child(about))
+            .child(div().text_xs().text_color(theme::text_muted()).child(state))
+            .into_any_element()
+    }
+
     fn render_settings_workspace_open_button(
         &self,
         id: &str,
+        enabled: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = id.to_string();
@@ -1014,6 +1150,7 @@ impl MultibotView {
             .small()
             .rounded(RADIUS_CHIP)
             .label("Open")
+            .disabled(!enabled)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_settings_workspace(id.clone(), window, cx);
             }))
@@ -1077,7 +1214,7 @@ impl MultibotView {
                             .min_w_0()
                             .child(Input::new(&self.settings_workspaces.name_input).id("settings-ws-name")),
                     )
-                    .child(self.render_settings_workspace_open_button(&ws.id, cx)),
+                    .child(self.render_settings_workspace_open_button(&ws.id, true, cx)),
             )
             .child(
                 h_flex()
