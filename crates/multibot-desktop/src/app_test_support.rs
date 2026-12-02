@@ -465,7 +465,6 @@ impl MultibotView {
                             self.selection.last_dispatched_prompt = None;
                         }
                         "queued" => {
-                            self.chat_state.advance_busy_tick();
                         }
                         "not_found" => {
                             if !detail.is_empty() {

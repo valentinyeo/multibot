@@ -55,6 +55,7 @@ fn plain_composer_edits_do_not_notify_root_but_picker_transitions_do(cx: &mut Te
         .unwrap();
         cx.run_until_parked();
         assert_eq!(count.load(Ordering::SeqCst) > 0, redraw, "{text:?}");
+        assert!(view.read_with(cx, |v, _| v.chat_state.last_composer_keystroke_at.is_some()));
         cx.update(|cx| assert_eq!(view.read(cx).inputs.prompt_input.read(cx).value(), text));
     }
 }
@@ -516,4 +517,63 @@ fn pending_attachments_cleared_on_select_session_and_clear_active_session_view(
     .unwrap();
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[gpui_kit::test]
+fn actual_composer_keystrokes_do_not_render_chat_messages(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.main_surface = MainSurface::Chat;
+            v.selection.selected_session =
+                Some(make_session("typing", AgentKind::Claude, "Typing", false));
+            v.history.messages = vec![ChatMessage {
+                id: "cached-reply".into(),
+                role: MessageRole::Assistant,
+                text: "# Cached reply\n\n**Markdown** stays cached while typing.".into(),
+                ..Default::default()
+            }];
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // GPUI globally refreshes focus/hover styling on the mouse-to-keyboard transition.
+    // Enter keyboard mode before measuring text entry, without changing the draft.
+    cx.simulate_keystrokes(handle, "left");
+    cx.run_until_parked();
+    let initial_messages_renders = view.read_with(cx, |v, _| v.chat_state.messages_render_count);
+    assert!(initial_messages_renders > 0);
+    // The fluent window.input helper forces refreshes; dispatch real input instead.
+    cx.simulate_keystrokes(handle, "h e l l o");
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.inputs.prompt_input.read(cx).value(), "hello");
+        assert_eq!(v.chat_state.messages_render_count, initial_messages_renders);
+    });
+
+    // Notify the parent without the test helper's forced window refresh.
+    view.update(cx, |v, cx| {
+        v.history.messages.push(ChatMessage {
+            id: "new-reply".into(),
+            role: MessageRole::Assistant,
+            text: "A new reply must invalidate the cached messages.".into(),
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let updated_messages_renders = view.read_with(cx, |v, _| v.chat_state.messages_render_count);
+    assert!(updated_messages_renders > initial_messages_renders);
+    cx.update_window(handle, |_, window, _| {
+        assert!(window.find("msg-bubble-1").bounds().size.height > gpui_kit::px(0.0));
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "space w o r l d");
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.inputs.prompt_input.read(cx).value(), "hello world");
+        assert_eq!(v.chat_state.messages_render_count, updated_messages_renders);
+    });
 }

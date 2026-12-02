@@ -4,7 +4,112 @@ use gpui_kit::base::TextSelection;
 use multibot_proto::SessionOptions;
 use std::path::Path;
 
+pub(crate) fn session_sidebar_eq(a: &SessionSummary, b: &SessionSummary) -> bool {
+    a.title == b.title
+        && a.working == b.working
+        && a.subworkers.len() == b.subworkers.len()
+        && a.archived == b.archived
+        && a.waiting_for_permission == b.waiting_for_permission
+        && a.blocked_reason == b.blocked_reason
+        && a.needs_attention == b.needs_attention
+        && a.escalation == b.escalation
+        && a.last_assistant_id == b.last_assistant_id
+        && a.last_assistant_ms == b.last_assistant_ms
+        && a.repo_favicon_hash == b.repo_favicon_hash
+        && a.workspace == b.workspace
+        && a.shell_attached == b.shell_attached
+}
+
 impl MultibotView {
+    pub(crate) fn session_list_changes(
+        &self,
+        next: &[(String, SessionSummary)],
+        fallback: &[SessionSummary],
+    ) -> (bool, bool) {
+        if self.connection.host_sessions == next && self.connection.sessions == fallback {
+            return (false, false);
+        }
+        if self.main_surface != MainSurface::Chat {
+            return (
+                self.connection.host_sessions != next || self.connection.sessions != fallback,
+                false,
+            );
+        }
+        fn snapshot<'a>(
+            host_sessions: &'a [(String, SessionSummary)],
+            sessions: &'a [SessionSummary],
+            fallback_host: &str,
+        ) -> HashMap<String, &'a SessionSummary> {
+            if host_sessions.is_empty() {
+                sessions
+                    .iter()
+                    .map(|s| (canonical_session_key(fallback_host, s.agent, &s.id), s))
+                    .collect()
+            } else {
+                host_sessions
+                    .iter()
+                    .map(|(h, s)| (canonical_session_key(h, s.agent, &s.id), s))
+                    .collect()
+            }
+        }
+        let previous = snapshot(
+            &self.connection.host_sessions,
+            &self.connection.sessions,
+            self.active_session_host(),
+        );
+        let next = snapshot(next, fallback, self.active_session_host());
+        let active = self
+            .selection
+            .selected_session
+            .as_ref()
+            .map(|s| self.session_key_for(s));
+        let mut immediate = false;
+        let mut sidebar = false;
+        for key in previous.keys().chain(next.keys()) {
+            let before = previous.get(key);
+            let after = next.get(key);
+            if active.as_ref() == Some(key) {
+                immediate |= before != after;
+            } else {
+                sidebar |= match (before, after) {
+                    (Some(a), Some(b)) => !session_sidebar_eq(a, b),
+                    _ => true,
+                };
+            }
+        }
+        (immediate, sidebar)
+    }
+
+    pub(crate) fn notify_sidebar_after_typing(&mut self, cx: &mut Context<Self>) {
+        if self.chat_state.sidebar_notify_timer.is_some() {
+            return;
+        }
+        let quiet_period = Duration::from_millis(300);
+        let remaining = self
+            .chat_state
+            .last_composer_keystroke_at
+            .and_then(|last| {
+                quiet_period.checked_sub(
+                    cx.background_executor()
+                        .now()
+                        .saturating_duration_since(last),
+                )
+            })
+            .filter(|remaining| !remaining.is_zero());
+        if self.main_surface != MainSurface::Chat || remaining.is_none() {
+            cx.notify();
+            return;
+        }
+        let timer = cx.background_executor().timer(remaining.unwrap());
+        self.chat_state.sidebar_notify_timer = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |view, cx| {
+                view.chat_state.sidebar_notify_timer = None;
+                view.notify_sidebar_after_typing(cx);
+            });
+        }));
+    }
+
     fn switch_session_draft(&mut self, incoming: Option<String>, cx: &mut Context<Self>) {
         let outgoing = self
             .selection
@@ -14,6 +119,9 @@ impl MultibotView {
         if outgoing == incoming && incoming.is_some() {
             return;
         }
+        self.chat_state.sidebar_notify_timer = None;
+        self.chat_state.last_composer_keystroke_at = None;
+        self.chat_state.markdown_cache.borrow_mut().clear();
         self.clear_chat_images = true;
         self.chat_state.image_fetch_state = HashMap::new();
         if let Some(key) = outgoing {
@@ -71,7 +179,7 @@ impl MultibotView {
     pub(crate) fn clear_active_session_view(&mut self, cx: &mut Context<Self>) {
         self.close_room();
         self.switch_session_draft(None, cx);
-        self.chat_state.busy_timer = None;
+        self.chat_state.busy_dots = None;
         self.chat_state.busy_timer_key = None;
         self.chat_state.pending_harness_switch = None;
         self.voice.cancel();
@@ -597,6 +705,41 @@ impl MultibotView {
                 .selected_session
                 .as_ref()
                 .map(|s| self.session_key_for(s))
+        }
+    }
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_comparison_tracks_every_visible_indicator_not_context_ticks() {
+        let before = SessionSummary::default();
+        let mut tick = before.clone();
+        tick.updated_at_ms += 1;
+        tick.context_tokens = Some(42);
+        tick.context_limit = Some(1000);
+        assert!(session_sidebar_eq(&before, &tick));
+        let changes: &[fn(&mut SessionSummary)] = &[
+            |s| s.title = "New title".into(),
+            |s| s.working = true,
+            |s| s.subworkers.push(Default::default()),
+            |s| s.archived = true,
+            |s| s.waiting_for_permission = true,
+            |s| s.blocked_reason = Some("Needs input".into()),
+            |s| s.needs_attention = true,
+            |s| s.escalation = Some(multibot_proto::EscalationSignal::Notify),
+            |s| s.last_assistant_id = Some("reply".into()),
+            |s| s.last_assistant_ms = Some(123),
+            |s| s.repo_favicon_hash = Some("favicon".into()),
+            |s| s.workspace = Some("Workspace".into()),
+            |s| s.shell_attached = Some(true),
+        ];
+        for change in changes {
+            let mut after = before.clone();
+            change(&mut after);
+            assert!(!session_sidebar_eq(&before, &after), "missed {after:?}");
         }
     }
 }

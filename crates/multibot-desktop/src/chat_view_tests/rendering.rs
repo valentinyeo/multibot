@@ -1078,16 +1078,15 @@ fn live_subworkers_expand_without_tools_and_stop_idle_animation(cx: &mut TestApp
         assert!(!view.read(cx).is_active_chat_working());
         assert!(window.try_find("chat-live-activity").is_none());
         assert!(window.try_find("chat-live-subworkers").is_none());
-        assert!(view.read(cx).chat_state.busy_timer.is_none());
+        assert!(view.read(cx).chat_state.busy_dots.is_none());
     })
     .unwrap();
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(5));
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
-        assert!(v.chat_state.busy_timer.is_none());
+        assert!(v.chat_state.busy_dots.is_none());
         assert!(v.chat_state.busy_timer_key.is_none());
-        assert_eq!(v.chat_state.busy_tick_phase, 0);
     });
 }
 
@@ -1146,4 +1145,54 @@ fn live_activity_workers_and_many_tool_cards_keep_readable_height(cx: &mut TestA
         assert!(visible_rows > 0);
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn markdown_tables_and_mermaid_reuse_parses_across_redraws_and_zoom(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            v.history.messages = vec![ChatMessage {
+                id: "cached-markdown".into(),
+                role: MessageRole::Assistant,
+                text: "[Plan](multibot-skill://plan)\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```mermaid\nflowchart LR\nA --> B\n```".into(),
+                ..Default::default()
+            }];
+            cx.notify();
+        });
+    }).unwrap();
+    cx.run_until_parked();
+    let (parses, misses) = view.read_with(cx, |v, _| {
+        (
+            v.chat_state.markdown_parse_count.load(Ordering::SeqCst),
+            v.chat_state.markdown_cache.borrow().misses,
+        )
+    });
+    assert!(parses > 0);
+    assert!(misses > 0);
+    for _ in 0..3 {
+        cx.update(|cx| view.update(cx, |v, cx| v.zoom_chat_font(1, cx)));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.chat_state.markdown_parse_count.load(Ordering::SeqCst),
+                parses
+            );
+            assert_eq!(v.chat_state.markdown_cache.borrow().misses, misses);
+        });
+    }
+    cx.update(|cx| {
+        view.update(cx, |v, cx| {
+            v.history.messages[0]
+                .text
+                .push_str("\n\nStreaming **new text** and [Next](multibot-skill://next).");
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.chat_state.markdown_parse_count.load(Ordering::SeqCst) > parses);
+        assert!(v.chat_state.markdown_cache.borrow().misses > misses);
+    });
 }

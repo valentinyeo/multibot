@@ -125,6 +125,7 @@ pub struct MultibotView {
     pub(crate) list_order: ListReorderState,
     pub(crate) palette_state: PaletteState,
     pub(crate) chat_state: ChatViewState,
+    pub(crate) chat_messages: Entity<crate::chat_view::ChatMessagesView>,
     pub(crate) chat_image_cache: Entity<crate::chat_view::BoundedImageCache>,
     pub(crate) clear_chat_images: bool,
     pub(crate) update_ui: UpdateUiState,
@@ -338,8 +339,10 @@ impl MultibotView {
         });
         let _prompt_change_sub = cx.subscribe(&prompt_input, |this, input, event, cx| {
             if matches!(event, gpui_kit::component::input::InputEvent::Change) {
+                this.chat_state.last_composer_keystroke_at = Some(cx.background_executor().now());
                 this.sync_slash_picker_from_composer(cx);
                 if this.chat_state.pending_draft_content.is_none() {
+                    let quoted_count = this.chat_state.quoted_snippets.len();
                     this.chat_state.quoted_snippets.retain(|snippet| {
                         input
                             .read(cx)
@@ -347,6 +350,9 @@ impl MultibotView {
                             .iter()
                             .any(|span| span.token().id().as_ref() == snippet.token_id())
                     });
+                    if this.chat_state.quoted_snippets.len() != quoted_count {
+                        cx.notify();
+                    }
                 }
             }
             if matches!(event, gpui_kit::component::input::InputEvent::Change)
@@ -469,6 +475,8 @@ impl MultibotView {
         #[cfg(target_os = "windows")]
         let native_title_bar_dark =
             Some(gpui_kit::component::ThemeMode::from(window.appearance()).is_dark());
+        let parent = cx.entity();
+        let chat_messages = cx.new(|cx| crate::chat_view::ChatMessagesView::new(parent, cx));
         let mut view = Self {
             #[cfg(target_os = "windows")]
             native_title_bar_dark,
@@ -493,6 +501,7 @@ impl MultibotView {
             clear_chat_images: false,
             palette_state,
             chat_state,
+            chat_messages,
             update_ui,
             slash_picker_state: SlashPickerState::default(),
             mention_picker_state: Default::default(),
@@ -776,6 +785,10 @@ impl MultibotView {
 
 impl Render for MultibotView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.chat_state.render_count += 1;
+        }
         #[cfg(target_os = "windows")]
         crate::theme::sync_native_title_bar(window, &mut self.native_title_bar_dark);
         // Transitions may lack a Window; clear here so drop_image includes this window's atlas.
