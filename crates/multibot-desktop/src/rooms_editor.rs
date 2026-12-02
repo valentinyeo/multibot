@@ -65,6 +65,7 @@ impl MultibotView {
             ),
         };
         let room_id = room_id.filter(|_| !name.is_empty());
+        let candidates = self.snapshot_room_editor_candidates(&host, room_id.as_deref(), cx);
         let input = self
             .rooms
             .name_input
@@ -80,6 +81,7 @@ impl MultibotView {
             host,
             room_id,
             selected,
+            candidates,
         });
         self.rooms.menu_open = false;
         self.rooms.confirm_delete = false;
@@ -152,16 +154,27 @@ impl MultibotView {
         self.close_room_editor(window, cx);
     }
 
-    /// Live, non-shell sessions on the editor's server, then members whose session is offline.
-    pub(crate) fn room_editor_candidates(&self, cx: &gpui_kit::App) -> Vec<RoomCandidate> {
-        let Some(editor) = self.rooms.editor.as_ref() else {
-            return Vec::new();
-        };
+    /// The checklist rows, frozen at open so rows never move under the cursor.
+    pub(crate) fn room_editor_candidates(&self) -> &[RoomCandidate] {
+        self.rooms
+            .editor
+            .as_ref()
+            .map(|editor| editor.candidates.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// Live, non-shell sessions on `host` in recency order, then members whose session is offline.
+    fn snapshot_room_editor_candidates(
+        &self,
+        host: &str,
+        room_id: Option<&str>,
+        cx: &gpui_kit::App,
+    ) -> Vec<RoomCandidate> {
         let mut rows: Vec<RoomCandidate> = self
             .session_inputs()
             .into_iter()
             .filter(|s| {
-                s.host == editor.host && !s.summary.archived && s.summary.agent != AgentKind::Shell
+                s.host == host && !s.summary.archived && s.summary.agent != AgentKind::Shell
             })
             .map(|s| RoomCandidate {
                 session_id: s.summary.id.clone(),
@@ -174,19 +187,11 @@ impl MultibotView {
                 agent: s.summary.agent,
             })
             .collect();
-        if let Some(room) = editor
-            .room_id
-            .as_deref()
-            .and_then(|id| self.find_room(&editor.host, id, cx))
-        {
+        if let Some(room) = room_id.and_then(|id| self.find_room(host, id, cx)) {
             for member in room.members {
                 if !rows.iter().any(|r| r.session_id == member.session_id) {
                     rows.push(RoomCandidate {
-                        session_key: canonical_session_key(
-                            &editor.host,
-                            member.agent,
-                            &member.session_id,
-                        ),
+                        session_key: canonical_session_key(host, member.agent, &member.session_id),
                         session_id: member.session_id,
                         title: member.display_name,
                         agent: member.agent,
@@ -210,7 +215,7 @@ impl MultibotView {
             .map(|e| e.selected.clone())
             .unwrap_or_default();
         let valid = self.rooms.editor_valid(&self.room_editor_name(cx));
-        let candidates = self.room_editor_candidates(cx);
+        let candidates = self.room_editor_candidates();
         let mut list = v_flex().id("room-editor-members").test_support().gap_0p5();
         if candidates.is_empty() {
             list = list.child(
@@ -278,7 +283,7 @@ impl MultibotView {
                             .text_sm()
                             .text_color(theme::text_primary())
                             .child(candidate.title.clone())
-                            .test_text(candidate.title),
+                            .test_text(candidate.title.clone()),
                     )
                     .child(
                         div()
