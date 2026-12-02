@@ -747,6 +747,8 @@ fn skipped_sends_stay_above_answered_turn_from_another_client(cx: &mut TestAppCo
 
 #[gpui_kit::test]
 fn queued_and_forcing_sends_survive_a_newer_echo_until_their_own_echo(cx: &mut TestAppContext) {
+    use multibot_proto::ServerEvent;
+
     for protection in ["mapped-outbox", "shared-outbox", "forcing", "forcing-id"] {
         for append in [false, true] {
             let (handle, view) = open_test_chat_window(cx);
