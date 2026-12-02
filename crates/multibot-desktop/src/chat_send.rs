@@ -601,9 +601,13 @@ impl MultibotView {
         self.prune_delivered_queue_rows(session_id, &key, delivered)
     }
 
-    fn delivered_queued_ids(&self, key: &str, messages: &[&ChatMessage]) -> HashSet<String> {
+    fn delivered_queued_ids(
+        &self,
+        key: &str,
+        messages: &[&ChatMessage],
+    ) -> HashMap<String, String> {
         let Some(rows) = self.chat_state.queued_prompts.get(key) else {
-            return HashSet::new();
+            return HashMap::new();
         };
         let last_user = messages.iter().rposition(|m| m.role == MessageRole::User);
         let last_reply = messages
@@ -611,22 +615,34 @@ impl MultibotView {
             .rposition(|m| m.role == MessageRole::Assistant);
         let mut matched = HashSet::new();
         rows.iter()
-            .filter(|(id, text)| {
-                text != NEUTRAL_QUEUED_LABEL
-                    && messages.iter().enumerate().rev().any(|(index, message)| {
-                        !matched.contains(&index)
-                            && (Some(index) == last_user
-                                || last_reply.is_some_and(|reply| reply > index))
+            .filter_map(|(id, text)| {
+                if text == NEUTRAL_QUEUED_LABEL {
+                    return None;
+                }
+                messages
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(index, message)| {
+                        !matched.contains(index)
+                            && !self
+                                .chat_state
+                                .matched_queued_message_ids
+                                .contains(&(key.to_string(), message.id.clone()))
+                            && (Some(*index) == last_user
+                                || last_reply.is_some_and(|reply| reply > *index))
                             && multibot_proto::queued_prompt_matches_message(
                                 id,
                                 text,
                                 message,
-                                Some(index) == last_user,
+                                Some(*index) == last_user,
                             )
-                            && matched.insert(index)
+                    })
+                    .map(|(index, message)| {
+                        matched.insert(index);
+                        (id.clone(), message.id.clone())
                     })
             })
-            .map(|(id, _)| id.clone())
             .collect()
     }
 
@@ -634,13 +650,16 @@ impl MultibotView {
         &mut self,
         session_id: &str,
         key: &str,
-        delivered: HashSet<String>,
+        delivered: HashMap<String, String>,
     ) -> bool {
         if delivered.is_empty() {
             return false;
         }
-        self.remove_queued_prompt_rows(key, |id, _| delivered.contains(id));
-        for message_id in delivered {
+        self.remove_queued_prompt_rows(key, |id, _| delivered.contains_key(id));
+        for (message_id, transcript_id) in delivered {
+            self.chat_state
+                .matched_queued_message_ids
+                .insert((key.to_string(), transcript_id));
             if self
                 .chat_state
                 .pruned_queued_ids

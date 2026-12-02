@@ -355,7 +355,12 @@ impl ProcessManager {
         let mut delivered = None;
         if let Some(queue) = state.queues.get_mut(session_id) {
             queue.retain(|prompt| {
+                // Full prompts, unlike tray previews, distinguish separate routed turns.
                 if delivered.is_none()
+                    && prompt
+                        .text
+                        .split_whitespace()
+                        .eq(message.text.split_whitespace())
                     && multibot_proto::queued_prompt_matches_message(
                         &prompt.message_id,
                         &prompt.text,

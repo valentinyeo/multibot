@@ -1860,7 +1860,7 @@ fn snapshot_hosts_reconcile_delivered_cross_session_history_and_cancel_once(
                 });
                 window.render_frame(cx);
                 assert!(window.try_find("queued-messages-bar").is_none());
-                assert!(window.find("msg-bubble-0").visible());
+                assert!(window.find("incoming-msg-toggle-0").visible());
             }).unwrap();
         }
     }
@@ -1971,4 +1971,37 @@ fn duplicate_history_echo_still_reports_a_removed_queue_row(cx: &mut TestAppCont
         });
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn one_transcript_echo_never_cancels_two_identical_queued_turns(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("repeat-delivery", AgentKind::Claude, "Repeated", true);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            let snapshot = ServerEvent::PromptQueueSnapshot {
+                session_id: session.id.clone(), items: ["q-1000-1", "q-1001-2"].into_iter().map(|id|
+                    multibot_proto::QueuedPromptSummary { message_id: id.into(), preview: "From Manager: go".into() }
+                ).collect(),
+            };
+            v.handle_daemon_server_event(snapshot.clone(), cx);
+            let echo = |id: &str, depth: u8| ServerEvent::HistoryAppend {
+                session_id: session.id.clone(), messages: vec![ChatMessage {
+                    id: id.into(), role: MessageRole::User, timestamp_ms: Some(1005),
+                    text: format!("[Message from Manager (uuid)]: go\n[Multibot cross-session depth {depth}/4; no reply.]"),
+                    ..Default::default()
+                }], latest_offset: None, working: Some(true), todos: vec![], probe_sha256: None,
+            };
+            v.handle_daemon_server_event(echo("first", 1), cx);
+            let key = v.session_key_for(&session);
+            assert_eq!(v.chat_state.queued_prompts[&key], vec![("q-1001-2".into(), "From Manager: go".into())]);
+            v.handle_daemon_server_event(snapshot, cx);
+            v.handle_daemon_server_event(echo("first", 1), cx);
+            assert_eq!(v.chat_state.queued_prompts[&key].len(), 1, "a repeated echo is not another delivery");
+            v.handle_daemon_server_event(echo("second", 3), cx);
+            assert!(v.chat_state.queued_prompts.is_empty());
+        });
+    }).unwrap();
 }

@@ -1348,7 +1348,11 @@ async fn draining_publishes_waiting_snapshot_before_dispatch_status_or_turn_end(
 
 #[test]
 fn replay_prunes_delivered_cross_session_rows_but_keeps_new_repeated_prompts() {
-    for (queued_ms, body, expected_rows) in [(1000, "hold on...", 0), (90000, "yes", 1)] {
+    for (queued_ms, body, depth, expected_rows) in [
+        (1000, "hold on...", 1, 0),
+        (90000, "yes", 1, 1),
+        (1000, "hold on...", 3, 1),
+    ] {
         let home = temp_home("reconcile-queue-history");
         let sid = "reconcile";
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1375,7 +1379,7 @@ fn replay_prunes_delivered_cross_session_rows_but_keeps_new_repeated_prompts() {
                     message_id: format!("q-{queued_ms}-1"),
                     agent: AgentKind::Claude,
                     cwd: None,
-                    text: format!("From AB Test Manager: {body}"),
+                    text: text.replace("depth 1/4", &format!("depth {depth}/4")),
                     options: None,
                 });
             mgr.persist_queue(&state, sid);

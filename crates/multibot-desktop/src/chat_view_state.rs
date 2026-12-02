@@ -458,6 +458,7 @@ pub(crate) struct ChatViewState {
     pub queued_prompts: HashMap<String, Vec<(String, String)>>,
     pub forcing_prompts: HashMap<String, HashSet<String>>,
     pub pruned_queued_ids: HashSet<(String, String)>,
+    pub matched_queued_message_ids: HashSet<(String, String)>,
     /// Hosts whose daemon sends `PromptQueueSnapshot`.
     pub queue_snapshot_hosts: HashSet<String>,
     pub focus_handle: Option<FocusHandle>,
@@ -550,6 +551,7 @@ impl Default for ChatViewState {
             queued_prompts: HashMap::new(),
             forcing_prompts: HashMap::new(),
             pruned_queued_ids: HashSet::new(),
+            matched_queued_message_ids: HashSet::new(),
             queue_snapshot_hosts: HashSet::new(),
             focus_handle: None,
         }
