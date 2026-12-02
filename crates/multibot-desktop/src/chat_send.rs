@@ -280,9 +280,13 @@ impl MultibotView {
             .filter(|item| {
                 !self
                     .chat_state
-                    .forcing_prompts
-                    .get(&key)
-                    .is_some_and(|ids| ids.contains(&item.message_id))
+                    .pruned_queued_ids
+                    .contains(&(key.clone(), item.message_id.clone()))
+                    && !self
+                        .chat_state
+                        .forcing_prompts
+                        .get(&key)
+                        .is_some_and(|ids| ids.contains(&item.message_id))
             })
             .take(MAX_QUEUED_TRAY_ROWS)
             .map(|item| {
@@ -300,6 +304,7 @@ impl MultibotView {
         } else {
             self.chat_state.queued_prompts.insert(key.clone(), rows);
         }
+        self.clear_answered_queued_prompts(session_id);
         self.refresh_queued_message_visibility(&key);
     }
 
@@ -406,11 +411,15 @@ impl MultibotView {
             return;
         }
         if status == "queued"
-            && self
+            && (self
                 .chat_state
-                .forcing_prompts
-                .get(&key)
-                .is_some_and(|ids| ids.contains(message_id))
+                .pruned_queued_ids
+                .contains(&(key.clone(), message_id.into()))
+                || self
+                    .chat_state
+                    .forcing_prompts
+                    .get(&key)
+                    .is_some_and(|ids| ids.contains(message_id)))
         {
             return;
         }
@@ -545,74 +554,126 @@ impl MultibotView {
         self.refresh_queued_message_visibility(&key);
     }
 
-    /// Drops one tray row per user line that reached the transcript, for when the daemon's
-    /// `sent` status never arrived (for example across a reconnect).
+    /// Reconcile fresh server history before local pending bubbles are merged into it.
     pub(crate) fn clear_echoed_queued_prompts(
         &mut self,
         session_id: &str,
         messages: &[ChatMessage],
-    ) {
-        if self.chat_state.queued_prompts.is_empty() {
-            return;
-        }
+    ) -> bool {
         let Some(key) = self.queued_prompt_session_key(session_id) else {
-            return;
+            return false;
         };
-        let is_selected = self
+        let delivered = self.delivered_queued_ids(&key, &messages.iter().collect::<Vec<_>>());
+        self.prune_delivered_queue_rows(session_id, &key, delivered)
+    }
+
+    pub(crate) fn clear_answered_queued_prompts(&mut self, session_id: &str) -> bool {
+        let Some(session) = self
             .selection
             .selected_session
             .as_ref()
-            .is_some_and(|s| s.id == session_id);
-        let known: HashSet<&str> = if is_selected {
-            self.history
-                .messages
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect()
-        } else {
-            HashSet::new()
+            .filter(|s| s.id == session_id)
+        else {
+            return false;
         };
-        let echoes: Vec<String> = messages
-            .iter()
-            .filter(|m| m.role == MessageRole::User && !known.contains(m.id.as_str()))
-            .map(|m| multibot_proto::queued_prompt_preview(&m.text))
-            .filter(|echoed| !echoed.is_empty())
-            .collect();
-        for echoed in echoes {
-            let mut matched = false;
-            self.remove_queued_prompt_rows(&key, |_, row| {
-                let hit = !matched && row == echoed;
-                matched |= hit;
-                hit
-            });
+        let key = self.session_key_for(session);
+        if !self.chat_state.queued_prompts.contains_key(&key) {
+            return false;
         }
+        let local_ids: HashSet<&str> = self
+            .history
+            .pending_sent_messages
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .map(|sent| sent.message.id.as_str())
+            .collect();
+        let confirmed: Vec<_> = self
+            .history
+            .messages
+            .iter()
+            .filter(|message| {
+                !local_ids.contains(message.id.as_str())
+                    && !self.chat_state.failed_sends.contains_key(&message.id)
+            })
+            .collect();
+        let delivered = self.delivered_queued_ids(&key, &confirmed);
+        self.prune_delivered_queue_rows(session_id, &key, delivered)
     }
 
-    /// Drops server rows for prompts the transcript shows were already handled, for older
-    /// daemons that never send `PromptQueueSnapshot` and may miss a `sent` status. Once the
-    /// session is idle any echoed prompt counts; while it works, only one with a reply after it.
-    /// Returns whether any row left the tray.
-    pub(crate) fn clear_answered_queued_prompts(&mut self, session_id: &str, idle: bool) -> bool {
-        if self.chat_state.queued_prompts.is_empty()
-            || self
-                .chat_state
-                .queue_snapshot_hosts
-                .contains(self.active_session_host())
-        {
-            return false;
-        }
-        let Some(key) = self.queued_prompt_session_key(session_id) else {
-            return false;
+    fn delivered_queued_ids(
+        &self,
+        key: &str,
+        messages: &[&ChatMessage],
+    ) -> HashMap<String, String> {
+        let Some(rows) = self.chat_state.queued_prompts.get(key) else {
+            return HashMap::new();
         };
-        let handled = self.transcript_user_previews(&key, !idle);
-        if handled.is_empty() {
+        let last_user = messages.iter().rposition(|m| m.role == MessageRole::User);
+        let last_reply = messages
+            .iter()
+            .rposition(|m| m.role == MessageRole::Assistant);
+        let mut matched = HashSet::new();
+        rows.iter()
+            .filter_map(|(id, text)| {
+                if text == NEUTRAL_QUEUED_LABEL {
+                    return None;
+                }
+                messages
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(index, message)| {
+                        !matched.contains(index)
+                            && !self
+                                .chat_state
+                                .matched_queued_message_ids
+                                .contains(&(key.to_string(), message.id.clone()))
+                            && (Some(*index) == last_user
+                                || last_reply.is_some_and(|reply| reply > *index))
+                            && multibot_proto::queued_prompt_matches_message(
+                                id,
+                                text,
+                                message,
+                                Some(*index) == last_user,
+                            )
+                    })
+                    .map(|(index, message)| {
+                        matched.insert(index);
+                        (id.clone(), message.id.clone())
+                    })
+            })
+            .collect()
+    }
+
+    fn prune_delivered_queue_rows(
+        &mut self,
+        session_id: &str,
+        key: &str,
+        delivered: HashMap<String, String>,
+    ) -> bool {
+        if delivered.is_empty() {
             return false;
         }
-        let before = self.chat_state.queued_prompts.get(&key).map_or(0, Vec::len);
-        self.remove_queued_prompt_rows(&key, |_, row| {
-            handled.contains(&multibot_proto::queued_prompt_preview(row))
-        });
-        before != self.chat_state.queued_prompts.get(&key).map_or(0, Vec::len)
+        self.remove_queued_prompt_rows(key, |id, _| delivered.contains_key(id));
+        for (message_id, transcript_id) in delivered {
+            self.chat_state
+                .matched_queued_message_ids
+                .insert((key.to_string(), transcript_id));
+            if self
+                .chat_state
+                .pruned_queued_ids
+                .insert((key.to_string(), message_id.clone()))
+            {
+                if let Some(tx) = self.tx_for_host(self.active_session_host()) {
+                    let _ = tx.send(ClientRequest::CancelQueuedPrompt {
+                        session_id: session_id.into(),
+                        message_id,
+                    });
+                }
+            }
+        }
+        true
     }
 
     fn remove_queued_prompt_rows(&mut self, key: &str, mut remove: impl FnMut(&str, &str) -> bool) {

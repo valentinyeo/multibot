@@ -1794,3 +1794,214 @@ fn force_send_server_row_preserves_full_pending_text_without_duplicating_bubble(
         });
     }).unwrap();
 }
+
+#[gpui_kit::test]
+fn snapshot_hosts_reconcile_delivered_cross_session_history_and_cancel_once(
+    cx: &mut TestAppContext,
+) {
+    for append in [false, true] {
+        for snapshot_first in [false, true] {
+            let (handle, view) = open_test_view_with_entity(cx);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    let session = make_session("delivered-cross-session", AgentKind::Claude, "Delivered", true);
+                    v.connection.sessions = vec![session.clone()];
+                    v.connection.daemon_tx = Some(tx);
+                    v.select_session(session.clone(), cx);
+                    while rx.try_recv().is_ok() {}
+                    let snapshot = ServerEvent::PromptQueueSnapshot {
+                        session_id: session.id.clone(),
+                        items: vec![multibot_proto::QueuedPromptSummary {
+                            message_id: "q-1000-1".into(),
+                            preview: "From AB Test Manager: hold on...".into(),
+                        }],
+                    };
+                    let messages = vec![ChatMessage {
+                        id: "delivered".into(), role: MessageRole::User, timestamp_ms: Some(1005),
+                        text: "[Message from AB Test Manager (uuid)]: hold on...\n[Multibot cross-session depth 1/4; do not auto-reply.]".into(),
+                        ..Default::default()
+                    }];
+                    if snapshot_first {
+                        v.handle_daemon_server_event(snapshot.clone(), cx);
+                        assert_eq!(v.chat_state.queued_prompts[&v.session_key_for(&session)].len(), 1);
+                    }
+                    let event = if append {
+                        ServerEvent::HistoryAppend {
+                            session_id: session.id.clone(), messages, latest_offset: Some(100),
+                            working: Some(true), todos: vec![], probe_sha256: None,
+                        }
+                    } else {
+                        ServerEvent::History {
+                            session_id: session.id.clone(), messages, oldest_offset: Some(0),
+                            latest_offset: Some(100), has_more: false, file_size: Some(100),
+                            file_mtime_ms: None, probe_sha256: None, todos: vec![],
+                        }
+                    };
+                    v.handle_daemon_server_event(event, cx);
+                    if !snapshot_first {
+                        v.handle_daemon_server_event(snapshot.clone(), cx);
+                    }
+                    let host = v.active_session_host().to_string();
+                    assert!(v.chat_state.queue_snapshot_hosts.contains(&host));
+                    assert!(v.chat_state.queued_prompts.is_empty());
+                    assert_eq!(v.history.messages[0].id, "delivered");
+                    let cancellations: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                        .filter(|request| matches!(request, ClientRequest::CancelQueuedPrompt { session_id, message_id }
+                            if session_id == &session.id && message_id == "q-1000-1"))
+                        .collect();
+                    assert_eq!(cancellations.len(), 1);
+                    // Neither a stale snapshot nor an old status can resurrect the row.
+                    v.handle_daemon_server_event(snapshot, cx);
+                    v.handle_daemon_server_event(queued_status(&session.id, "q-1000-1", Some("From AB Test Manager: hold on...")), cx);
+                    assert!(v.chat_state.queued_prompts.is_empty());
+                    assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|request|
+                        matches!(request, ClientRequest::CancelQueuedPrompt { .. })));
+                });
+                window.render_frame(cx);
+                assert!(window.try_find("queued-messages-bar").is_none());
+                assert!(window.find("incoming-msg-toggle-0").visible());
+            }).unwrap();
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn old_repeated_user_text_does_not_prune_a_new_snapshot_row(cx: &mut TestAppContext) {
+    for timestamp in [Some(1000), None] {
+        let (handle, view) = open_test_view_with_entity(cx);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let session = make_session("new-yes", AgentKind::Claude, "Again", true);
+                v.connection.sessions = vec![session.clone()];
+                v.select_session(session.clone(), cx);
+                let mut messages = vec![
+                    ChatMessage {
+                        id: "old-yes".into(),
+                        role: MessageRole::User,
+                        text: "yes".into(),
+                        timestamp_ms: timestamp,
+                        ..Default::default()
+                    },
+                    ChatMessage {
+                        id: "old-reply".into(),
+                        text: "Done".into(),
+                        ..Default::default()
+                    },
+                ];
+                if timestamp.is_none() {
+                    messages.push(ChatMessage {
+                        id: "latest-user".into(),
+                        role: MessageRole::User,
+                        text: "a different task".into(),
+                        ..Default::default()
+                    });
+                }
+                v.handle_daemon_server_event(
+                    ServerEvent::PromptQueueSnapshot {
+                        session_id: session.id.clone(),
+                        items: vec![multibot_proto::QueuedPromptSummary {
+                            message_id: "q-90000-1".into(),
+                            preview: "yes".into(),
+                        }],
+                    },
+                    cx,
+                );
+                v.handle_daemon_server_event(
+                    ServerEvent::History {
+                        session_id: session.id.clone(),
+                        messages,
+                        oldest_offset: Some(0),
+                        latest_offset: Some(100),
+                        has_more: false,
+                        file_size: Some(100),
+                        file_mtime_ms: None,
+                        probe_sha256: None,
+                        todos: vec![],
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    v.chat_state.queued_prompts[&v.session_key_for(&session)],
+                    vec![("q-90000-1".into(), "yes".into())]
+                );
+                assert!(v.chat_state.pruned_queued_ids.is_empty());
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                queued_tray_text(window, "queue-preview-0-body").as_deref(),
+                Some("yes")
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn duplicate_history_echo_still_reports_a_removed_queue_row(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, _| {
+            let session = make_session("quiet-echo", AgentKind::Claude, "Echo", true);
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session.clone());
+            let message = ChatMessage {
+                id: "echo".into(),
+                role: MessageRole::User,
+                text: "already delivered".into(),
+                timestamp_ms: Some(1005),
+                ..Default::default()
+            };
+            v.history.messages = vec![message.clone()];
+            v.track_queued_prompt(&session.id, "q-1000-1", "queued", Some("already delivered"));
+            let (changed, _) = v.apply_history_append_event(ServerEvent::HistoryAppend {
+                session_id: session.id,
+                messages: vec![message],
+                latest_offset: None,
+                working: None,
+                todos: vec![],
+                probe_sha256: None,
+            });
+            assert!(
+                changed,
+                "removing a queue row needs a redraw even without a new bubble"
+            );
+            assert!(v.chat_state.queued_prompts.is_empty());
+            assert_eq!(v.history.messages.len(), 1);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn one_transcript_echo_never_cancels_two_identical_queued_turns(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("repeat-delivery", AgentKind::Claude, "Repeated", true);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            let snapshot = ServerEvent::PromptQueueSnapshot {
+                session_id: session.id.clone(), items: ["q-1000-1", "q-1001-2"].into_iter().map(|id|
+                    multibot_proto::QueuedPromptSummary { message_id: id.into(), preview: "From Manager: go".into() }
+                ).collect(),
+            };
+            v.handle_daemon_server_event(snapshot.clone(), cx);
+            let echo = |id: &str, depth: u8| ServerEvent::HistoryAppend {
+                session_id: session.id.clone(), messages: vec![ChatMessage {
+                    id: id.into(), role: MessageRole::User, timestamp_ms: Some(1005),
+                    text: format!("[Message from Manager (uuid)]: go\n[Multibot cross-session depth {depth}/4; no reply.]"),
+                    ..Default::default()
+                }], latest_offset: None, working: Some(true), todos: vec![], probe_sha256: None,
+            };
+            v.handle_daemon_server_event(echo("first", 1), cx);
+            let key = v.session_key_for(&session);
+            assert_eq!(v.chat_state.queued_prompts[&key], vec![("q-1001-2".into(), "From Manager: go".into())]);
+            v.handle_daemon_server_event(snapshot, cx);
+            v.handle_daemon_server_event(echo("first", 1), cx);
+            assert_eq!(v.chat_state.queued_prompts[&key].len(), 1, "a repeated echo is not another delivery");
+            v.handle_daemon_server_event(echo("second", 3), cx);
+            assert!(v.chat_state.queued_prompts.is_empty());
+        });
+    }).unwrap();
+}

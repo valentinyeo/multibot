@@ -178,7 +178,7 @@ impl MultibotView {
             }
             ServerEvent::SessionUpdated { session } => {
                 if matches_active_host && !session.working {
-                    changed |= self.clear_answered_queued_prompts(&session.id, true);
+                    changed |= self.clear_answered_queued_prompts(&session.id);
                 }
                 if matches_active_host
                     && self
@@ -272,21 +272,17 @@ impl MultibotView {
                 if changed {
                     self.auto_backfill_history(cx);
                 }
-                changed |= self.clear_answered_queued_prompts(&session_id, false);
+                changed |= self.clear_answered_queued_prompts(&session_id);
             }
             ev @ ServerEvent::HistoryAppend { .. } => {
                 if self.selection.selected_session.is_some() {
-                    let (session_id, idle) = match &ev {
-                        ServerEvent::HistoryAppend {
-                            session_id,
-                            working,
-                            ..
-                        } => (session_id.clone(), *working == Some(false)),
+                    let session_id = match &ev {
+                        ServerEvent::HistoryAppend { session_id, .. } => session_id.clone(),
                         _ => unreachable!(),
                     };
                     let (vis, _) = self.apply_history_append_event(ev);
                     changed |= vis;
-                    changed |= self.clear_answered_queued_prompts(&session_id, idle);
+                    changed |= self.clear_answered_queued_prompts(&session_id);
                 }
             }
             ServerEvent::Commands {

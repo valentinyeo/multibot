@@ -369,9 +369,8 @@ impl MultibotView {
                 || cached_oldest_offset
                     .is_some_and(|co| co > 0 && latest_offset.is_some_and(|lo| lo <= co)));
 
-        if !is_older_page {
-            self.clear_echoed_queued_prompts(session_id, messages);
-        }
+        let queue_changed =
+            !is_older_page && self.clear_echoed_queued_prompts(session_id, messages);
         if is_older_page {
             self.history.pending_older_page_before.remove(session_id);
             let Some(key) = cache_key else {
@@ -527,7 +526,7 @@ impl MultibotView {
                 Some(ReconcileOutcome::UpdatedBackgroundOnly)
                 | Some(ReconcileOutcome::PreservedCachedOnError)
                 | Some(ReconcileOutcome::UncachedError { .. })
-                | None => return false,
+                | None => return queue_changed,
             }
         }
 
@@ -559,7 +558,7 @@ impl MultibotView {
             }
             return true;
         }
-        false
+        queue_changed
     }
 
     /// Reconciles a `ServerEvent::HistoryAppend`, returning `(visible_change, sessions_changed)`.
@@ -574,7 +573,7 @@ impl MultibotView {
         else {
             return (false, false);
         };
-        self.clear_echoed_queued_prompts(session_id, messages);
+        let queue_changed = self.clear_echoed_queued_prompts(session_id, messages);
 
         let is_active = self
             .selection
@@ -783,7 +782,7 @@ impl MultibotView {
                 .scroll
                 .history_appended(&self.history.messages, added_count);
         }
-        (visible_changed, sessions_changed)
+        (visible_changed || queue_changed, sessions_changed)
     }
 
     pub(crate) fn search_active_session_history(
