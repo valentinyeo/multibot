@@ -432,6 +432,24 @@ fn auto_deploy_preference_survives_export_without_changing_local_settings() {
 }
 
 #[test]
+fn inbox_split_order_and_general_switch_sync_across_devices() {
+    let dir = TestDir::new();
+    let mut store = fixture();
+    let baseline = export_sidebar_state(&store, &[], &dir.0, &Default::default(), 100);
+    store.inbox_settings.general = false;
+    store.inbox_settings.split_order = vec!["__all__".into(), "general".into()];
+    let changed = export_sidebar_state(&store, &[], &dir.0, &baseline, 200);
+    let mut other = fixture();
+    apply_sidebar_state(
+        &merge_sidebar_state(&baseline, &changed),
+        &mut other,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(other.inbox_settings, store.inbox_settings);
+}
+
+#[test]
 fn inbox_settings_merge_and_tombstone_reset() {
     let dir = TestDir::new();
     let store = fixture();

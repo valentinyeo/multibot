@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STARRED_WORKSPACE_ID: &str = "__starred__";
 pub const ALL_WORKSPACES_ID: &str = "__all__";
+/// Order and visibility key for the `Frequent` view. It is never a stored workspace.
+pub const FREQUENT_SPLIT_ID: &str = "__frequent__";
 pub const DEFAULT_WORKSPACE_ID: &str = "general";
 pub const DEFAULT_WORKSPACE_NAME: &str = "General";
 pub const RESERVED_OTHER_NAME: &str = "Other";
@@ -32,6 +34,29 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn default_true() -> bool {
     true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// `Frequent`, `All`, `Favorites` and `General`: views the user can reorder and turn off,
+/// but never rename, archive, dissolve or delete.
+pub fn is_system_workspace_id(id: &str) -> bool {
+    matches!(
+        id,
+        FREQUENT_SPLIT_ID | ALL_WORKSPACES_ID | STARRED_WORKSPACE_ID | DEFAULT_WORKSPACE_ID
+    )
+}
+
+/// The sidebar scope an ordered entry opens: the system views are views over `All`.
+pub fn order_entry_sidebar_target(id: &str) -> (&str, WorkspaceView) {
+    match id {
+        FREQUENT_SPLIT_ID => (ALL_WORKSPACES_ID, WorkspaceView::Frequent),
+        ALL_WORKSPACES_ID => (ALL_WORKSPACES_ID, WorkspaceView::All),
+        STARRED_WORKSPACE_ID => (ALL_WORKSPACES_ID, WorkspaceView::Favorites),
+        id => (id, WorkspaceView::All),
+    }
 }
 
 /// Current Unix wall-clock timestamp in milliseconds.
@@ -503,6 +528,13 @@ pub struct InboxSplitSettings {
     pub all: bool,
     #[serde(default = "default_true")]
     pub frequent_first: bool,
+    /// Omitted while on, so a sync server that predates it still accepts the snapshot.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub general: bool,
+    /// The user's unified order of system views and workspace ids. Empty means the
+    /// default order; see [`WorkspaceStore::ordered_workspace_entries`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_order: Vec<String>,
 }
 
 impl Default for InboxSplitSettings {
@@ -512,7 +544,36 @@ impl Default for InboxSplitSettings {
             favorites: true,
             all: true,
             frequent_first: true,
+            general: true,
+            split_order: Vec::new(),
         }
+    }
+}
+
+/// One entry of the unified order shared by the Inbox split bar, the Sidebar workspace
+/// switcher and Settings -> Workspaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderedWorkspaceEntry {
+    pub id: String,
+    pub name: String,
+    /// `Frequent`, `All`, `Favorites` or `General`.
+    pub system: bool,
+    /// System views can be turned off; workspaces are always on.
+    pub enabled: bool,
+}
+
+impl OrderedWorkspaceEntry {
+    pub fn inbox_split(&self) -> InboxSplit {
+        match self.id.as_str() {
+            FREQUENT_SPLIT_ID => InboxSplit::Frequent,
+            ALL_WORKSPACES_ID => InboxSplit::All,
+            STARRED_WORKSPACE_ID => InboxSplit::Favorites,
+            id => InboxSplit::Workspace(id.to_string()),
+        }
+    }
+
+    pub fn sidebar_target(&self) -> (&str, WorkspaceView) {
+        order_entry_sidebar_target(&self.id)
     }
 }
 
@@ -1759,6 +1820,11 @@ impl WorkspaceStore {
     /// Writes `order` into the slots the real workspaces already occupy, so reordering
     /// never disturbs the `General` bucket or an archived workspace.
     fn apply_real_workspace_order(&mut self, order: &[String]) {
+        if !self.inbox_settings.split_order.is_empty() {
+            // Pin every entry's current slot first, so the positions this move changes
+            // cannot shift entries the saved order has not recorded yet.
+            self.inbox_settings.split_order = self.ordered_workspace_ids(now_unix_ms());
+        }
         let slots: Vec<usize> = self
             .workspaces
             .iter()
@@ -1784,6 +1850,221 @@ impl WorkspaceStore {
             remaining -= 1;
         }
         self.normalize_workspace_positions();
+        self.sync_split_order_real_slots();
+    }
+
+    /// After a real-workspace-only move, the real workspaces in a saved unified order
+    /// take their new relative order and every other entry keeps its slot.
+    fn sync_split_order_real_slots(&mut self) {
+        let saved = &self.inbox_settings.split_order;
+        if saved.is_empty() {
+            return;
+        }
+        let real: Vec<String> = self
+            .real_workspaces()
+            .into_iter()
+            .filter(|w| saved.contains(&w.id))
+            .map(|w| w.id.clone())
+            .collect();
+        let mut moved = real.iter();
+        let next: Vec<String> = saved
+            .iter()
+            .map(|id| {
+                let next = real.contains(id).then(|| moved.next()).flatten();
+                next.unwrap_or(id).clone()
+            })
+            .collect();
+        self.inbox_settings.split_order = next;
+    }
+
+    /// Workspaces that take part in the unified order: `General` and every
+    /// non-archived, non-snoozed real workspace, by position.
+    fn orderable_workspaces(&self, now_ms: i64) -> Vec<&Workspace> {
+        self.visible_workspaces(now_ms)
+            .into_iter()
+            .filter(|w| w.id != ALL_WORKSPACES_ID && w.id != STARRED_WORKSPACE_ID)
+            .collect()
+    }
+
+    /// System views (`Frequent`/`All` per `frequent_first`, then `Favorites`), then the
+    /// workspaces by position, then `General` last.
+    fn default_workspace_order(&self, now_ms: i64) -> Vec<String> {
+        let system = if self.inbox_settings.frequent_first {
+            [FREQUENT_SPLIT_ID, ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID]
+        } else {
+            [ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, STARRED_WORKSPACE_ID]
+        };
+        let workspaces = self.orderable_workspaces(now_ms);
+        let mut order: Vec<String> = system.into_iter().map(String::from).collect();
+        order.extend(
+            workspaces
+                .iter()
+                .filter(|w| w.id != DEFAULT_WORKSPACE_ID)
+                .map(|w| w.id.clone()),
+        );
+        if workspaces.iter().any(|w| w.id == DEFAULT_WORKSPACE_ID) {
+            order.push(DEFAULT_WORKSPACE_ID.to_string());
+        }
+        order
+    }
+
+    /// The saved order with archived, snoozed and deleted workspaces dropped. An entry
+    /// the saved order has never seen (a new or restored workspace) lands right after
+    /// the entry that precedes it in the default order, so a new workspace joins the
+    /// end of the workspaces and stays ahead of a trailing `General`.
+    fn ordered_workspace_ids(&self, now_ms: i64) -> Vec<String> {
+        let default = self.default_workspace_order(now_ms);
+        let saved = &self.inbox_settings.split_order;
+        if saved.is_empty() {
+            return default;
+        }
+        let mut order: Vec<String> = Vec::with_capacity(default.len());
+        for id in saved {
+            if default.contains(id) && !order.contains(id) {
+                order.push(id.clone());
+            }
+        }
+        for (index, id) in default.iter().enumerate() {
+            if order.contains(id) {
+                continue;
+            }
+            let at = default[..index]
+                .iter()
+                .rev()
+                .find_map(|prev| order.iter().position(|o| o == prev))
+                .map_or(0, |p| p + 1);
+            order.insert(at, id.clone());
+        }
+        order
+    }
+
+    /// The unified order of `Frequent`, `All`, `Favorites`, `General` and the active
+    /// workspaces. The Inbox split bar, the Sidebar workspace switcher and Settings ->
+    /// Workspaces all read it. `include_disabled` keeps system views the user turned off.
+    pub fn ordered_workspace_entries(
+        &self,
+        now_ms: i64,
+        include_disabled: bool,
+    ) -> Vec<OrderedWorkspaceEntry> {
+        let flags = &self.inbox_settings;
+        self.ordered_workspace_ids(now_ms)
+            .into_iter()
+            .filter_map(|id| {
+                let (name, system, enabled) = match id.as_str() {
+                    FREQUENT_SPLIT_ID => ("Frequent".to_string(), true, flags.frequent),
+                    ALL_WORKSPACES_ID => ("All".to_string(), true, flags.all),
+                    STARRED_WORKSPACE_ID => ("Favorites".to_string(), true, flags.favorites),
+                    DEFAULT_WORKSPACE_ID => {
+                        (DEFAULT_WORKSPACE_NAME.to_string(), true, flags.general)
+                    }
+                    _ => (self.workspace_by_id(&id)?.name.clone(), false, true),
+                };
+                (include_disabled || enabled).then_some(OrderedWorkspaceEntry {
+                    id,
+                    name,
+                    system,
+                    enabled,
+                })
+            })
+            .collect()
+    }
+
+    /// Moves any entry of the unified order one slot up or down and returns whether the
+    /// order changed.
+    pub fn move_ordered_workspace(&mut self, id: &str, delta: isize, now_ms: i64) -> bool {
+        let order = self.ordered_workspace_ids(now_ms);
+        let Some(index) = order.iter().position(|candidate| candidate == id) else {
+            return false;
+        };
+        let target = index as isize + delta;
+        if target < 0 || target as usize >= order.len() {
+            return false;
+        }
+        self.move_ordered_workspace_to(id, target as usize, now_ms)
+    }
+
+    /// Moves any entry of the unified order to `target` (drag and drop) and returns
+    /// whether the order changed. A target past the end lands last.
+    pub fn move_ordered_workspace_to(&mut self, id: &str, target: usize, now_ms: i64) -> bool {
+        let mut order = self.ordered_workspace_ids(now_ms);
+        let Some(index) = order.iter().position(|candidate| candidate == id) else {
+            return false;
+        };
+        let target = target.min(order.len() - 1);
+        if target == index {
+            return false;
+        }
+        let moved = order.remove(index);
+        order.insert(target, moved);
+        self.apply_ordered_workspace_ids(order);
+        true
+    }
+
+    /// Saves `order` as the unified order, keeps `frequent_first` in step for older
+    /// readers, and gives the listed workspaces matching positions so `Alt+2..9` follow
+    /// it. Archived and snoozed workspaces keep their slots.
+    fn apply_ordered_workspace_ids(&mut self, order: Vec<String>) {
+        let rank = |id: &str| order.iter().position(|o| o == id);
+        if let (Some(frequent), Some(all)) = (rank(FREQUENT_SPLIT_ID), rank(ALL_WORKSPACES_ID)) {
+            self.inbox_settings.frequent_first = frequent < all;
+        }
+        let listed: Vec<&String> = order
+            .iter()
+            .filter(|id| {
+                !matches!(
+                    id.as_str(),
+                    FREQUENT_SPLIT_ID | ALL_WORKSPACES_ID | STARRED_WORKSPACE_ID
+                )
+            })
+            .collect();
+        let slots: Vec<usize> = self
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| listed.contains(&&w.id))
+            .map(|(index, _)| index)
+            .collect();
+        let reordered: Vec<Workspace> = listed
+            .iter()
+            .filter_map(|id| self.workspace_by_id(id).cloned())
+            .collect();
+        if slots.len() == reordered.len() {
+            for (slot, ws) in slots.into_iter().zip(reordered) {
+                self.workspaces[slot] = ws;
+            }
+            self.normalize_workspace_positions();
+        }
+        self.inbox_settings.split_order = order;
+    }
+
+    /// True when `id` is the only entry still shown in the Inbox split bar and the
+    /// Sidebar workspace switcher, so turning it off would leave nothing to open.
+    pub fn is_last_enabled_workspace_entry(&self, id: &str, now_ms: i64) -> bool {
+        self.ordered_workspace_entries(now_ms, false)
+            .iter()
+            .all(|entry| entry.id == id)
+    }
+
+    /// Turns a system view (`Frequent`, `All`, `Favorites` or `General`) on or off in the
+    /// Inbox split bar and the Sidebar workspace switcher. Refuses to turn off the last
+    /// entry still on. Returns whether the setting changed.
+    pub fn set_system_workspace_enabled(&mut self, id: &str, enabled: bool, now_ms: i64) -> bool {
+        if !enabled && self.is_last_enabled_workspace_entry(id, now_ms) {
+            return false;
+        }
+        let flags = &mut self.inbox_settings;
+        let flag = match id {
+            FREQUENT_SPLIT_ID => &mut flags.frequent,
+            ALL_WORKSPACES_ID => &mut flags.all,
+            STARRED_WORKSPACE_ID => &mut flags.favorites,
+            DEFAULT_WORKSPACE_ID => &mut flags.general,
+            _ => return false,
+        };
+        if *flag == enabled {
+            return false;
+        }
+        *flag = enabled;
+        true
     }
 
     pub fn sort_workspaces_by_name(&mut self) {
@@ -2844,36 +3125,19 @@ impl WorkspaceStore {
     // Frequent Visits, Recent Views, Waiting/Undo, Read/Unread & Inbox Engine
     // =========================================================================
 
+    /// Every split the user has on, in the unified order. Never empty: a store with
+    /// nothing on (only reachable through old or synced settings) falls back to `All`.
     pub fn visible_inbox_splits(&self, now_ms: i64) -> Vec<InboxSplit> {
-        let mut splits = Vec::new();
-        if self.inbox_settings.frequent_first {
-            if self.inbox_settings.frequent {
-                splits.push(InboxSplit::Frequent);
-            }
-            if self.inbox_settings.all {
-                splits.push(InboxSplit::All);
-            }
-            if self.inbox_settings.favorites {
-                splits.push(InboxSplit::Favorites);
-            }
-        } else {
-            if self.inbox_settings.all {
-                splits.push(InboxSplit::All);
-            }
-            if self.inbox_settings.frequent {
-                splits.push(InboxSplit::Frequent);
-            }
-            if self.inbox_settings.favorites {
-                splits.push(InboxSplit::Favorites);
-            }
-        }
+        let splits: Vec<InboxSplit> = self
+            .ordered_workspace_entries(now_ms, false)
+            .iter()
+            .map(OrderedWorkspaceEntry::inbox_split)
+            .collect();
         if splits.is_empty() {
-            splits.push(InboxSplit::All);
+            vec![InboxSplit::All]
+        } else {
+            splits
         }
-        for ws in self.visible_workspaces(now_ms) {
-            splits.push(InboxSplit::Workspace(ws.id.clone()));
-        }
-        splits
     }
 
     pub fn lifecycle_inbox_splits(
@@ -2899,7 +3163,8 @@ impl WorkspaceStore {
     }
 
     /// Inbox split bar set: every split with `>= 1` session in the current Inbox query, plus
-    /// `All`, which always stays visible so the Inbox keeps a live tab at `0` total sessions.
+    /// `All` while it is on, so the Inbox keeps a live tab at `0` total sessions. With `All`
+    /// off and every split empty, the first split the user has on stays instead.
     ///
     /// This hides `0`-count splits (`Frequent 0`, `★ Favorites 0`, empty custom workspaces)
     /// from the Inbox split bar and from `Tab` / `Shift+Tab` cycling. `visible_inbox_splits`
@@ -2912,18 +3177,19 @@ impl WorkspaceStore {
         filter_query: &str,
         now_ms: i64,
     ) -> Vec<InboxSplit> {
-        let splits: Vec<InboxSplit> = self
-            .visible_inbox_splits(now_ms)
-            .into_iter()
+        let visible = self.visible_inbox_splits(now_ms);
+        let splits: Vec<InboxSplit> = visible
+            .iter()
             .filter(|split| {
-                *split == InboxSplit::All
+                **split == InboxSplit::All
                     || !self
                         .query_inbox(split, sessions, unread_only, filter_query, now_ms)
                         .is_empty()
             })
+            .cloned()
             .collect();
         if splits.is_empty() {
-            vec![InboxSplit::All]
+            visible.into_iter().take(1).collect()
         } else {
             splits
         }
@@ -3741,25 +4007,16 @@ pub fn rank_palette(
 
     match mode {
         PaletteMode::Workspaces => {
-            let choices = [
-                (ALL_WORKSPACES_ID, "All", WorkspaceView::All),
-                (ALL_WORKSPACES_ID, "Frequent", WorkspaceView::Frequent),
-                (ALL_WORKSPACES_ID, "Favorites", WorkspaceView::Favorites),
-            ];
-            let mut rows: Vec<_> = choices
-                .into_iter()
-                .chain(
-                    store
-                        .visible_workspaces(now_ms)
-                        .into_iter()
-                        .map(|ws| (ws.id.as_str(), ws.name.as_str(), WorkspaceView::All)),
-                )
-                .filter_map(|(id, name, view)| {
-                    let match_rank = palette_text_match_rank(name, q_trimmed);
+            let entries = store.ordered_workspace_entries(now_ms, false);
+            let mut rows: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| {
+                    let (id, view) = entry.sidebar_target();
+                    let match_rank = palette_text_match_rank(&entry.name, q_trimmed);
                     (q_trimmed.is_empty() || match_rank > 0).then(|| PaletteRow::Workspace {
                         workspace_id: id.to_string(),
                         view,
-                        name: name.to_string(),
+                        name: entry.name.clone(),
                         archived: false,
                         match_rank,
                     })

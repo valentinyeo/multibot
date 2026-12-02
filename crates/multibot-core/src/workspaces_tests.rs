@@ -930,6 +930,8 @@ fn slice1_minimal_workspaces_json_backward_compat() {
     assert!(parsed.inbox_settings.all);
     assert!(parsed.inbox_settings.favorites);
     assert!(parsed.inbox_settings.frequent_first);
+    assert!(parsed.inbox_settings.general);
+    assert!(parsed.inbox_settings.split_order.is_empty());
     assert!(parsed.favorites.contains("h:claude:s1"));
 }
 
@@ -2625,9 +2627,9 @@ fn inbox_splits_with_sessions_hides_zero_count_splits_and_keeps_all() {
             InboxSplit::Frequent,
             InboxSplit::All,
             InboxSplit::Favorites,
-            // s1 and s2 never leave the default workspace
-            InboxSplit::Workspace(DEFAULT_WORKSPACE_ID.to_string()),
             InboxSplit::Workspace(back.id.clone()),
+            // s1 and s2 never leave the default workspace, which sorts last by default
+            InboxSplit::Workspace(DEFAULT_WORKSPACE_ID.to_string()),
         ],
         "only splits with >= 1 session stay in the Inbox split bar"
     );
@@ -2913,20 +2915,13 @@ fn palette_workspaces_mode_lists_only_visible_workspaces_and_virtual_views() {
     assert_eq!(
         &choices[..3],
         &[
-            (ALL_WORKSPACES_ID, WorkspaceView::All, "All"),
             (ALL_WORKSPACES_ID, WorkspaceView::Frequent, "Frequent"),
+            (ALL_WORKSPACES_ID, WorkspaceView::All, "All"),
             (ALL_WORKSPACES_ID, WorkspaceView::Favorites, "Favorites"),
         ]
     );
     let ids: Vec<_> = choices[3..].iter().map(|c| c.0).collect();
-    assert_eq!(
-        ids,
-        store
-            .visible_workspaces(1_000)
-            .iter()
-            .map(|w| w.id.as_str())
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(ids, vec![active.id.as_str(), DEFAULT_WORKSPACE_ID]);
     assert!(
         matches!(&rank("pRoDuCt")[..], [PaletteRow::Workspace { workspace_id, view: WorkspaceView::All, .. }] if workspace_id == &active.id)
     );
@@ -4602,4 +4597,323 @@ fn section_collapse_flags_default_open_and_round_trip() {
     store.rooms_section_collapsed = true;
     let saved = serde_json::to_string(&store).unwrap();
     assert_eq!(serde_json::from_str::<WorkspaceStore>(&saved).unwrap(), store);
+}
+
+// =============================================================================
+// MBRU-348: one order and on/off switches for every workspace and system view
+// =============================================================================
+
+fn order_ids(store: &WorkspaceStore, now: i64, include_disabled: bool) -> Vec<String> {
+    store
+        .ordered_workspace_entries(now, include_disabled)
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect()
+}
+
+fn switcher_ids(store: &WorkspaceStore, now: i64) -> Vec<String> {
+    rank_palette(
+        store,
+        &PaletteStats::default(),
+        &[],
+        &[],
+        "",
+        &PaletteMode::Workspaces,
+        None,
+        None,
+        now,
+    )
+    .into_iter()
+    .map(|row| match row {
+        PaletteRow::Workspace {
+            workspace_id, view, ..
+        } => match (workspace_id.as_str(), view) {
+            (ALL_WORKSPACES_ID, WorkspaceView::Frequent) => FREQUENT_SPLIT_ID.to_string(),
+            (ALL_WORKSPACES_ID, WorkspaceView::Favorites) => STARRED_WORKSPACE_ID.to_string(),
+            _ => workspace_id.clone(),
+        },
+        other => panic!("unexpected switcher row {other:?}"),
+    })
+    .collect()
+}
+
+fn split_ids(store: &WorkspaceStore, now: i64) -> Vec<String> {
+    store
+        .visible_inbox_splits(now)
+        .into_iter()
+        .map(|split| match split {
+            InboxSplit::Frequent => FREQUENT_SPLIT_ID.to_string(),
+            InboxSplit::All => ALL_WORKSPACES_ID.to_string(),
+            InboxSplit::Favorites => STARRED_WORKSPACE_ID.to_string(),
+            InboxSplit::Workspace(id) => id,
+        })
+        .collect()
+}
+
+#[test]
+fn unified_order_defaults_to_system_views_then_workspaces_then_general() {
+    let now = 1_000;
+    let mut store = WorkspaceStore::new();
+    let alpha = store.create_workspace("Alpha", None).unwrap();
+    let beta = store.create_workspace("Beta", None).unwrap();
+    let expected = vec![
+        FREQUENT_SPLIT_ID.to_string(),
+        ALL_WORKSPACES_ID.to_string(),
+        STARRED_WORKSPACE_ID.to_string(),
+        alpha.id.clone(),
+        beta.id.clone(),
+        DEFAULT_WORKSPACE_ID.to_string(),
+    ];
+    assert_eq!(order_ids(&store, now, true), expected);
+    assert_eq!(split_ids(&store, now), expected);
+    assert_eq!(switcher_ids(&store, now), expected);
+    let entries = store.ordered_workspace_entries(now, true);
+    let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["Frequent", "All", "Favorites", "Alpha", "Beta", "General"]
+    );
+    let system: Vec<_> = entries.iter().map(|e| e.system).collect();
+    assert_eq!(system, vec![true, true, true, false, false, true]);
+    assert!(entries.iter().all(|e| e.enabled));
+
+    store.inbox_settings.frequent_first = false;
+    assert_eq!(
+        order_ids(&store, now, true)[..3],
+        [ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, STARRED_WORKSPACE_ID]
+    );
+}
+
+#[test]
+fn reordering_any_entry_drives_inbox_splits_switcher_and_alt_digits_alike() {
+    let now = 1_000;
+    let mut store = WorkspaceStore::new();
+    let alpha = store.create_workspace("Alpha", None).unwrap();
+    let beta = store.create_workspace("Beta", None).unwrap();
+
+    // All first, General up between the workspaces, Favorites in the middle.
+    assert!(store.move_ordered_workspace_to(ALL_WORKSPACES_ID, 0, now));
+    assert!(store.move_ordered_workspace_to(DEFAULT_WORKSPACE_ID, 3, now));
+    assert!(store.move_ordered_workspace_to(STARRED_WORKSPACE_ID, 4, now));
+    let expected = vec![
+        ALL_WORKSPACES_ID.to_string(),
+        FREQUENT_SPLIT_ID.to_string(),
+        DEFAULT_WORKSPACE_ID.to_string(),
+        alpha.id.clone(),
+        STARRED_WORKSPACE_ID.to_string(),
+        beta.id.clone(),
+    ];
+    assert_eq!(order_ids(&store, now, true), expected);
+    assert_eq!(split_ids(&store, now), expected);
+    assert_eq!(switcher_ids(&store, now), expected);
+    assert_eq!(store.inbox_settings.split_order, expected);
+    assert!(!store.inbox_settings.frequent_first);
+
+    // Workspace positions follow, so Alt+2.. walk the same order.
+    assert_eq!(store.resolve_alt_digit(2, now).as_deref(), Some(DEFAULT_WORKSPACE_ID));
+    assert_eq!(store.resolve_alt_digit(3, now).as_deref(), Some(alpha.id.as_str()));
+    assert_eq!(store.resolve_alt_digit(4, now).as_deref(), Some(beta.id.as_str()));
+
+    // Alt+Up / Alt+Down move one slot and stop at the edges.
+    assert!(!store.move_ordered_workspace(ALL_WORKSPACES_ID, -1, now));
+    assert!(!store.move_ordered_workspace(&beta.id, 1, now));
+    assert!(store.move_ordered_workspace(&beta.id, -1, now));
+    assert!(store.move_ordered_workspace(FREQUENT_SPLIT_ID, -1, now));
+    assert_eq!(
+        order_ids(&store, now, true),
+        vec![
+            FREQUENT_SPLIT_ID.to_string(),
+            ALL_WORKSPACES_ID.to_string(),
+            DEFAULT_WORKSPACE_ID.to_string(),
+            alpha.id.clone(),
+            beta.id.clone(),
+            STARRED_WORKSPACE_ID.to_string(),
+        ]
+    );
+    assert!(store.inbox_settings.frequent_first);
+    assert!(!store.move_ordered_workspace_to("missing", 0, now));
+
+    // A new workspace joins after the last workspace, a missing one drops out.
+    let gamma = store.create_workspace("Gamma", None).unwrap();
+    store.archive_workspace(&alpha.id).unwrap();
+    assert_eq!(
+        order_ids(&store, now, true),
+        vec![
+            FREQUENT_SPLIT_ID.to_string(),
+            ALL_WORKSPACES_ID.to_string(),
+            DEFAULT_WORKSPACE_ID.to_string(),
+            beta.id.clone(),
+            gamma.id.clone(),
+            STARRED_WORKSPACE_ID.to_string(),
+        ]
+    );
+
+    // The older real-workspace-only moves keep the saved order in step.
+    assert_eq!(store.move_workspace(&gamma.id, -1), Ok(true));
+    assert_eq!(
+        order_ids(&store, now, true)[3..5],
+        [gamma.id.clone(), beta.id.clone()]
+    );
+}
+
+#[test]
+fn new_workspace_lands_before_a_trailing_general() {
+    let now = 1_000;
+    let mut store = WorkspaceStore::new();
+    let alpha = store.create_workspace("Alpha", None).unwrap();
+    let beta = store.create_workspace("Beta", None).unwrap();
+    assert!(store.move_ordered_workspace(&beta.id, -1, now));
+    let gamma = store.create_workspace("Gamma", None).unwrap();
+    assert_eq!(
+        order_ids(&store, now, true)[3..],
+        [
+            beta.id.clone(),
+            alpha.id.clone(),
+            gamma.id.clone(),
+            DEFAULT_WORKSPACE_ID.to_string()
+        ]
+    );
+}
+
+#[test]
+fn unified_reorder_keeps_snoozed_and_archived_workspaces_in_their_slots() {
+    let now = 1_000;
+    let mut store = WorkspaceStore::new();
+    let alpha = store.create_workspace("Alpha", None).unwrap();
+    let snoozed = store.create_workspace("Snoozed", None).unwrap();
+    let beta = store.create_workspace("Beta", None).unwrap();
+    let archived = store.create_workspace("Archived", None).unwrap();
+    let gamma = store.create_workspace("Gamma", None).unwrap();
+    store.snooze_workspace(&snoozed.id, now + 60_000, now).unwrap();
+    store.archive_workspace(&archived.id).unwrap();
+
+    assert!(store.move_ordered_workspace_to(&gamma.id, 0, now));
+    let stored: Vec<_> = store.workspaces.iter().map(|w| w.id.as_str()).collect();
+    assert_eq!(
+        stored,
+        vec![
+            gamma.id.as_str(),
+            alpha.id.as_str(),
+            snoozed.id.as_str(),
+            beta.id.as_str(),
+            archived.id.as_str(),
+            DEFAULT_WORKSPACE_ID,
+        ],
+        "every workspace survives exactly once and the hidden ones keep their slots"
+    );
+    let unique: std::collections::HashSet<_> = stored.iter().collect();
+    assert_eq!(unique.len(), stored.len());
+}
+
+#[test]
+fn turning_off_a_system_view_hides_it_from_splits_and_the_switcher() {
+    let now = 10_000_000_i64;
+    let mut store = WorkspaceStore::new();
+    let back = store.create_workspace("Backend", None).unwrap();
+    let s1 = make_session("s1", AgentKind::Claude, "Visited", now - 10, false, false);
+    let s2 = make_session("s2", AgentKind::Codex, "Backend", now - 20, false, false);
+    let all = [s1, s2];
+    let inputs: Vec<_> = all.iter().map(|s| make_input("h", s)).collect();
+    store.record_session_input(&inputs[0].key, now);
+    store.assign_session_workspace(&inputs[1].key, &back.id);
+    assert!(
+        store
+            .inbox_splits_with_sessions(&inputs, false, "", now)
+            .contains(&InboxSplit::Frequent)
+    );
+
+    assert!(store.set_system_workspace_enabled(FREQUENT_SPLIT_ID, false, now));
+    assert!(!store.set_system_workspace_enabled(FREQUENT_SPLIT_ID, false, now));
+    assert!(!store.inbox_settings.frequent);
+    assert!(!split_ids(&store, now).contains(&FREQUENT_SPLIT_ID.to_string()));
+    assert!(!switcher_ids(&store, now).contains(&FREQUENT_SPLIT_ID.to_string()));
+    assert!(
+        !store
+            .inbox_splits_with_sessions(&inputs, false, "", now)
+            .contains(&InboxSplit::Frequent)
+    );
+    // Settings still lists it, marked off, in its slot.
+    let entries = store.ordered_workspace_entries(now, true);
+    assert_eq!(entries[0].id, FREQUENT_SPLIT_ID);
+    assert!(!entries[0].enabled);
+
+    // General turns off the same way.
+    assert!(store.set_system_workspace_enabled(DEFAULT_WORKSPACE_ID, false, now));
+    assert!(!split_ids(&store, now).contains(&DEFAULT_WORKSPACE_ID.to_string()));
+    assert!(!switcher_ids(&store, now).contains(&DEFAULT_WORKSPACE_ID.to_string()));
+
+    // With All off, an empty Inbox keeps the first split that is on.
+    assert!(store.set_system_workspace_enabled(ALL_WORKSPACES_ID, false, now));
+    assert_eq!(
+        store.inbox_splits_with_sessions(&inputs, false, "no-such-title", now),
+        vec![InboxSplit::Favorites]
+    );
+
+    // Back on, it returns to its old slot.
+    assert!(store.set_system_workspace_enabled(FREQUENT_SPLIT_ID, true, now));
+    assert_eq!(split_ids(&store, now)[0], FREQUENT_SPLIT_ID);
+    assert!(!store.set_system_workspace_enabled(&back.id, false, now));
+}
+
+#[test]
+fn the_last_view_that_is_on_cannot_be_turned_off() {
+    let now = 1_000;
+    let mut store = WorkspaceStore::new();
+    for id in [FREQUENT_SPLIT_ID, STARRED_WORKSPACE_ID, DEFAULT_WORKSPACE_ID] {
+        assert!(store.set_system_workspace_enabled(id, false, now));
+    }
+    assert!(store.is_last_enabled_workspace_entry(ALL_WORKSPACES_ID, now));
+    assert!(!store.set_system_workspace_enabled(ALL_WORKSPACES_ID, false, now));
+    assert!(store.inbox_settings.all);
+    assert_eq!(split_ids(&store, now), vec![ALL_WORKSPACES_ID.to_string()]);
+
+    // A real workspace counts as an open view, so All may then go.
+    store.create_workspace("Alpha", None).unwrap();
+    assert!(!store.is_last_enabled_workspace_entry(ALL_WORKSPACES_ID, now));
+    assert!(store.set_system_workspace_enabled(ALL_WORKSPACES_ID, false, now));
+}
+
+#[test]
+fn system_views_stay_protected_from_rename_archive_and_delete() {
+    let mut store = WorkspaceStore::new();
+    for id in [FREQUENT_SPLIT_ID, ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID, DEFAULT_WORKSPACE_ID] {
+        assert!(is_system_workspace_id(id));
+        assert!(store.rename_workspace(id, "Renamed").is_err());
+        assert!(store.archive_workspace(id).is_err());
+    }
+    assert!(!is_system_workspace_id("alpha"));
+    assert_eq!(
+        store.delete_workspace(DEFAULT_WORKSPACE_ID, None).map(|_| ()),
+        Err(WorkspaceError::CannotDeleteStarred)
+    );
+}
+
+#[test]
+fn inbox_split_settings_round_trip_and_read_older_json() {
+    let older: InboxSplitSettings = serde_json::from_str(
+        r#"{"frequent":false,"favorites":true,"all":true,"frequent_first":false}"#,
+    )
+    .unwrap();
+    assert!(!older.frequent);
+    assert!(!older.frequent_first);
+    assert!(older.general);
+    assert!(older.split_order.is_empty());
+
+    // Defaults stay off the wire so an older sync server still accepts the payload.
+    let json = serde_json::to_value(InboxSplitSettings::default()).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"frequent":true,"favorites":true,"all":true,"frequent_first":true})
+    );
+
+    let custom = InboxSplitSettings {
+        general: false,
+        split_order: vec![ALL_WORKSPACES_ID.into(), DEFAULT_WORKSPACE_ID.into()],
+        ..InboxSplitSettings::default()
+    };
+    let text = serde_json::to_string(&custom).unwrap();
+    assert_eq!(
+        serde_json::from_str::<InboxSplitSettings>(&text).unwrap(),
+        custom
+    );
 }

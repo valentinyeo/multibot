@@ -73,7 +73,7 @@ Deletion retains its ID and clock:
 | `groups` | Group ID → name, color, collapsed state, workspace ID, position. |
 | `session_meta` | Canonical `host:agent:session` key → workspace/group assignments, ordinary/starred pins and ordering, favicon, face/color, mute/reminder/lifecycle and activity metadata. `hibernate_reply_boundary` contains only IDs/clocks, never reply text. |
 | `favorites` | Canonical session key → `true`; removing a favorite produces a tombstone. |
-| `inbox_splits` | Optional singleton entity with ID `inbox_splits`, value containing `frequent`, `favorites`, `all`, `frequent_first` booleans. |
+| `inbox_splits` | Optional singleton entity with ID `inbox_splits`, value containing `frequent`, `favorites`, `all`, `frequent_first` booleans, plus optional `general` (boolean, omitted while true) and `split_order` (array of view and workspace IDs, omitted while empty). |
 | `section_collapse` | Optional singleton entity with ID `section_collapse`, value containing `pinned`, `recents`, `rooms` booleans (default `false`). A tombstone resets all three to expanded. |
 | `unread_boundaries` | Canonical session key → `last_read_assistant_id` (nullable message ID), `last_read_ms` (default `0`), `manual_unread` (nullable boolean). No message text. |
 | `waiting_sessions` | Canonical session key → `archived_at_ms`, `last_activity_ms` (default `0`), `last_assistant_id` (nullable message ID), `was_unread`, `quiet_at_archive`, `approval_at_archive` (booleans defaulting to `false`). Removing Waiting produces a tombstone. |
