@@ -128,7 +128,6 @@ pub(crate) enum PaletteMode {
     ConfirmDeleteWorkspace {
         workspace_id: String,
     },
-    ReorderWorkspaces,
     DirectoryPicker(SessionDirectoryPicker),
     Reminder {
         target: ReminderTarget,
@@ -348,7 +347,6 @@ impl MultibotView {
             PaletteMode::PickArchivedWorkspaceToRestore => "Choose archived workspace to restore…",
             PaletteMode::PickWorkspaceForDelete => "Choose workspace to delete…",
             PaletteMode::ConfirmDeleteWorkspace { .. } => "Confirm the delete, or Esc to cancel…",
-            PaletteMode::ReorderWorkspaces => "Filter workspaces or move them…",
             PaletteMode::AssignSessionGroup { .. } => "Choose a session group…",
             PaletteMode::CreateSessionGroup { .. } => "New group name…",
             _ => unreachable!(),
@@ -584,9 +582,6 @@ impl MultibotView {
                     ),
                     command("pal-ws-delete-cancel", "Cancel".into(), false),
                 ];
-            }
-            PaletteMode::ReorderWorkspaces => {
-                return self.reorder_workspace_rows(query);
             }
             PaletteMode::ManageWorkspaceFolders { workspace_id } => {
                 let Some(workspace) = self
@@ -1147,52 +1142,6 @@ impl MultibotView {
         )
     }
 
-    /// `ReorderWorkspaces` rows: the current order with Move up / Move down on the
-    /// highlighted workspace. Every move keeps the palette open so the whole list can
-    /// be arranged in one pass, then `Esc` closes it.
-    fn reorder_workspace_rows(&self, query: &str) -> Vec<PaletteRow> {
-        let query = query.trim().to_lowercase();
-        let names: Vec<(String, String)> = self
-            .sidebar_state
-            .workspace_store
-            .real_workspaces()
-            .into_iter()
-            .map(|w| (w.id.clone(), w.name.clone()))
-            .collect();
-        let mut rows = Vec::new();
-        for (index, (id, name)) in names.iter().enumerate() {
-            rows.push(PaletteRow::Command {
-                id: format!("pal-ws-reorder-hint:{id}"),
-                label: format!("{}. {name}", index + 1),
-                chord: if index == 0 {
-                    "Top".into()
-                } else {
-                    String::new()
-                },
-                category: PaletteCategory::WorkspacesAndWindows,
-                destructive: false,
-                match_rank: 0,
-                frecency: 0,
-            });
-            for (action, label) in [("up", "Move up"), ("down", "Move down")] {
-                let label = format!("{label} {name}");
-                if !query.is_empty() && !label.to_lowercase().contains(&query) {
-                    continue;
-                }
-                rows.push(PaletteRow::Command {
-                    id: format!("pal-ws-reorder-{action}:{id}"),
-                    label,
-                    chord: String::new(),
-                    category: PaletteCategory::WorkspacesAndWindows,
-                    destructive: false,
-                    match_rank: 0,
-                    frecency: 0,
-                });
-            }
-        }
-        rows
-    }
-
     /// Index of `id` inside the ordered real-workspace list.
     pub(crate) fn workspace_order_index(&self, id: &str) -> Option<usize> {
         self.sidebar_state
@@ -1322,7 +1271,6 @@ impl MultibotView {
                 | PaletteMode::PickArchivedWorkspaceToRestore
                 | PaletteMode::PickWorkspaceForDelete
                 | PaletteMode::ConfirmDeleteWorkspace { .. }
-                | PaletteMode::ReorderWorkspaces
                 | PaletteMode::DirectoryPicker(_)
                 | PaletteMode::Reminder { .. } => PaletteMode::Global,
             };
@@ -1931,10 +1879,6 @@ impl MultibotView {
                     "Enter · Esc",
                 )
             }
-            PaletteMode::ReorderWorkspaces => (
-                "Reorder workspaces".into(),
-                "Up/Down · Enter to move · Esc when done",
-            ),
             PaletteMode::Workspaces => ("Workspaces".into(), "Up/Down · Enter · Backspace"),
             PaletteMode::TabContext {
                 target_session_key: key,

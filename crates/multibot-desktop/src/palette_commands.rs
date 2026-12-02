@@ -364,44 +364,6 @@ impl MultibotView {
                 cx.notify();
                 return;
             }
-            PaletteMode::ReorderWorkspaces => {
-                let moved = match &row {
-                    PaletteRow::Command { id, .. } => id
-                        .strip_prefix("pal-ws-reorder-up:")
-                        .map(|ws_id| (ws_id.to_string(), -1))
-                        .or_else(|| {
-                            id.strip_prefix("pal-ws-reorder-down:")
-                                .map(|ws_id| (ws_id.to_string(), 1))
-                        }),
-                    _ => None,
-                };
-                if let Some((workspace_id, delta)) = moved {
-                    let moved = self.move_workspace_by(&workspace_id, delta, cx);
-                    // Re-render in place so the whole list can be arranged in one pass.
-                    self.palette_state.mode = PaletteMode::ReorderWorkspaces;
-                    self.active_modal = ActiveModal::Palette;
-                    if let Some(window) = window {
-                        self.inputs
-                            .palette_input
-                            .update(cx, |input, cx| input.focus(window, cx));
-                    }
-                    if moved {
-                        self.notice = None;
-                    }
-                    cx.notify();
-                    return;
-                }
-                if matches!(row, PaletteRow::Command { ref id, .. } if id.starts_with("pal-ws-reorder-hint:"))
-                {
-                    self.palette_state.mode = PaletteMode::ReorderWorkspaces;
-                    self.active_modal = ActiveModal::Palette;
-                    cx.notify();
-                    return;
-                }
-                self.close_palette();
-                cx.notify();
-                return;
-            }
             PaletteMode::AssignSessionGroup { session_key } => {
                 if let PaletteRow::Command { id, .. } = row {
                     if id == "pal-group-create" {
@@ -938,13 +900,15 @@ impl MultibotView {
                 }
 
                 if id == "pal-cmd-ws-reorder" {
+                    self.sidebar_state.rename = None;
+                    self.sidebar_state.new_workspace_draft = None;
+                    self.settings_tab = crate::settings::SettingsTab::Workspaces;
+                    self.set_main_surface(MainSurface::Settings);
+                    self.close_palette();
                     if let Some(window) = window {
-                        self.open_workspace_management_palette(
-                            PaletteMode::ReorderWorkspaces,
-                            Some(window),
-                            cx,
-                        );
+                        self.focus_active_surface_default(window, cx);
                     }
+                    cx.notify();
                     return;
                 }
 

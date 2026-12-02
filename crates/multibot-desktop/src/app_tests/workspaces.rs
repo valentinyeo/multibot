@@ -504,3 +504,60 @@ fn multi_window_workspace_create_waiting_and_unread_only_stay_synced(cx: &mut Te
     })
     .unwrap();
 }
+
+/// MBRU-327: Settings -> Workspaces reorders real workspaces in place with
+/// Move up / Move down, and the first and last rows stop at their edge.
+#[gpui_kit::test]
+fn settings_workspaces_move_up_and_down_reorders_real_workspaces(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (alpha, beta, gamma) = view.update(cx, |v, _| {
+            let store = &mut v.sidebar_state.workspace_store;
+            let alpha = store.create_workspace("Alpha", None).unwrap().id;
+            let beta = store.create_workspace("Beta", None).unwrap().id;
+            let gamma = store.create_workspace("Gamma", None).unwrap().id;
+            (alpha, beta, gamma)
+        });
+        let names = |cx: &mut gpui_kit::App| {
+            view.read(cx)
+                .sidebar_state
+                .workspace_store
+                .real_workspaces()
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        window.render_frame(cx);
+        window.press("ctrl-,", cx);
+        window.render_frame(cx);
+        window.click("settings-tab-workspaces", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).settings_tab,
+            crate::settings::SettingsTab::Workspaces
+        );
+        assert!(window.try_find("settings-manage-workspaces").is_none());
+        assert!(window.try_find("settings-new-workspace").is_some());
+
+        window.click(format!("settings-workspace-down-{alpha}"), cx);
+        window.render_frame(cx);
+        assert_eq!(names(cx), vec!["Beta", "Alpha", "Gamma"]);
+
+        window.click(format!("settings-workspace-up-{gamma}"), cx);
+        window.render_frame(cx);
+        assert_eq!(names(cx), vec!["Beta", "Gamma", "Alpha"]);
+
+        // The first row cannot move up and the last row cannot move down.
+        window.click(format!("settings-workspace-up-{beta}"), cx);
+        window.render_frame(cx);
+        window.click(format!("settings-workspace-down-{alpha}"), cx);
+        window.render_frame(cx);
+        assert_eq!(names(cx), vec!["Beta", "Gamma", "Alpha"]);
+        assert_eq!(
+            view.read(cx).main_surface,
+            crate::state::MainSurface::Settings
+        );
+    })
+    .unwrap();
+}
