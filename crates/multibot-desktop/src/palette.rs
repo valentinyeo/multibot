@@ -1161,15 +1161,33 @@ impl MultibotView {
         self.finish_workspace_move(moved, cx)
     }
 
-    /// Moves a workspace to `target` in the real-workspace order (Settings drag and drop).
-    pub(crate) fn move_workspace_to(
+    /// Moves any entry of the unified split and switcher order (`Frequent`, `All`,
+    /// `Favorites`, `General` or a workspace) by `delta` (Settings `Alt+Up` / `Alt+Down`).
+    pub(crate) fn move_ordered_workspace_by(
+        &mut self,
+        id: &str,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let moved = self
+            .sidebar_state
+            .workspace_store
+            .move_ordered_workspace(id, delta, now_unix_ms());
+        self.finish_workspace_move(Ok(moved), cx)
+    }
+
+    /// Moves any entry of the unified order to `target` (Settings drag and drop).
+    pub(crate) fn move_ordered_workspace_to(
         &mut self,
         id: &str,
         target: usize,
         cx: &mut Context<Self>,
     ) -> bool {
-        let moved = self.sidebar_state.workspace_store.move_workspace_to(id, target);
-        self.finish_workspace_move(moved, cx)
+        let moved = self
+            .sidebar_state
+            .workspace_store
+            .move_ordered_workspace_to(id, target, now_unix_ms());
+        self.finish_workspace_move(Ok(moved), cx)
     }
 
     fn finish_workspace_move(

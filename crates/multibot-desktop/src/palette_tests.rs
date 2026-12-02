@@ -1067,8 +1067,7 @@ fn workspace_shortcut_opens_only_workspaces_and_switches_with_enter(cx: &mut Tes
                 other => panic!("workspace switcher contains {other:?}"),
             })
             .collect();
-        assert_eq!(&names[..3], &["All", "Frequent", "Favorites"]);
-        window.press("down", cx);
+        assert_eq!(&names[..3], &["Frequent", "All", "Favorites"]);
         window.press("enter", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).active_modal, ActiveModal::None);

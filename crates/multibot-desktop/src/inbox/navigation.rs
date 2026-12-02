@@ -59,18 +59,27 @@ impl MultibotView {
         )
     }
 
-    /// The Inbox split bar and `Tab` / `Shift+Tab` cycle order: non-empty splits only, with
-    /// `All` always present. The Sidebar workspace switcher and Settings keep their own
-    /// unfiltered workspace lists.
+    /// The Inbox split bar and `Tab` / `Shift+Tab` cycle order: the user's split order,
+    /// non-empty splits only, with `All` always present while it is on. With `All` off and
+    /// every split empty, the first split that is on stays so the bar is never empty. The
+    /// Sidebar workspace switcher and Settings keep their own unfiltered lists.
     pub(crate) fn inbox_visible_splits(&self, now_ms: i64) -> Vec<InboxSplit> {
-        self.sidebar_state
+        let all = self
+            .sidebar_state
             .workspace_store
-            .lifecycle_inbox_splits(self.inbox_state.lifecycle, now_ms)
-            .into_iter()
+            .lifecycle_inbox_splits(self.inbox_state.lifecycle, now_ms);
+        let splits: Vec<InboxSplit> = all
+            .iter()
             .filter(|split| {
-                *split == InboxSplit::All || !self.compute_inbox_rows_for(split, now_ms).is_empty()
+                **split == InboxSplit::All || !self.compute_inbox_rows_for(split, now_ms).is_empty()
             })
-            .collect()
+            .cloned()
+            .collect();
+        if splits.is_empty() {
+            all.into_iter().take(1).collect()
+        } else {
+            splits
+        }
     }
 
     pub(crate) fn ensure_inbox_focus_handle(&mut self, cx: &mut Context<Self>) -> FocusHandle {
