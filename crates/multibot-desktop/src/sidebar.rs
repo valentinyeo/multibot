@@ -1095,7 +1095,7 @@ impl MultibotView {
             child_idx += 1;
         }
 
-        if self.connection.sessions.is_empty() {
+        if self.connection.sessions.is_empty() && self.rooms.sidebar_items.is_empty() {
             sessions_content = sessions_content.child(
                     div()
                         .when(!has_recents_header && recents_start > 0, |el| el.mt_1())
