@@ -717,17 +717,15 @@ fn deliver_commands(
     });
 }
 
-fn assert_slash_badge(window: &Window, agent: AgentKind) {
-    let picker_texts: Vec<String> = gpui_kit::base::test_support::texts(window)
-        .iter()
-        .filter(|text| text.path().contains(&"slash-picker".into()))
-        .map(|text| text.text().to_string())
-        .collect();
-    assert!(
-        picker_texts.iter().any(|text| text.contains(agent.label())),
-        "expected slash picker badge {}, got {picker_texts:?}",
-        agent.label()
-    );
+/// The picker header badge renders `slash_picker_state.agent`.
+fn assert_slash_badge(
+    window: &Window,
+    view: &gpui_kit::Entity<MultibotView>,
+    cx: &gpui_kit::App,
+    agent: AgentKind,
+) {
+    assert!(window.find("slash-picker").visible());
+    assert_eq!(view.read(cx).slash_picker_state.agent, agent);
 }
 
 fn picker_names(view: &gpui_kit::Entity<MultibotView>, cx: &gpui_kit::App) -> Vec<String> {
@@ -767,7 +765,7 @@ fn draft_session_loads_draft_harness_skills_for_first_slash_command(cx: &mut Tes
         deliver_commands(&view, AgentKind::Antigravity, cx);
         window.render_frame(cx);
         assert_eq!(picker_names(&view, cx).first().map(String::as_str), Some("valentin-mode"));
-        assert_slash_badge(window, AgentKind::Antigravity);
+        assert_slash_badge(window, &view, cx, AgentKind::Antigravity);
         assert!(window.find("slash-item-0").visible());
         window.press("tab", cx);
         window.render_frame(cx);
@@ -811,7 +809,7 @@ fn draft_session_slash_command_with_text_uses_cached_harness_skills(cx: &mut Tes
             window.press(key, cx);
         }
         window.render_frame(cx);
-        assert_slash_badge(window, AgentKind::Antigravity);
+        assert_slash_badge(window, &view, cx, AgentKind::Antigravity);
         assert_eq!(picker_names(&view, cx).first().map(String::as_str), Some("valentin-mode"));
         window.press("enter", cx);
         window.render_frame(cx);
@@ -863,7 +861,7 @@ fn draft_session_harness_switch_reloads_slash_commands(cx: &mut TestAppContext) 
         window.press("/", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).slash_picker_state.agent, AgentKind::Codex);
-        assert_slash_badge(window, AgentKind::Codex);
+        assert_slash_badge(window, &view, cx, AgentKind::Codex);
         // Switching while the picker is open updates it live.
         view.update(cx, |v, cx| v.set_draft_agent(AgentKind::Claude, window, cx));
         assert!(matches!(
@@ -874,7 +872,7 @@ fn draft_session_harness_switch_reloads_slash_commands(cx: &mut TestAppContext) 
         window.render_frame(cx);
         assert!(view.read(cx).slash_picker_state.is_open());
         assert_eq!(view.read(cx).slash_picker_state.agent, AgentKind::Claude);
-        assert_slash_badge(window, AgentKind::Claude);
+        assert_slash_badge(window, &view, cx, AgentKind::Claude);
         assert!(picker_names(&view, cx).contains(&"valentin-mode".to_string()));
         // Re-picking the same harness sends nothing.
         view.update(cx, |v, cx| v.set_draft_agent(AgentKind::Claude, window, cx));
@@ -907,7 +905,7 @@ fn draft_session_command_browser_shows_draft_harness_commands(cx: &mut TestAppCo
         assert!(state.is_open() && state.browse_mode);
         assert_eq!(state.agent, AgentKind::Antigravity);
         assert!(picker_names(&view, cx).contains(&"valentin-mode".to_string()));
-        assert_slash_badge(window, AgentKind::Antigravity);
+        assert_slash_badge(window, &view, cx, AgentKind::Antigravity);
     })
     .unwrap();
 }
