@@ -48,6 +48,46 @@ fn strip_base64_in_str_scrubs_short_uppercase_data_image_uris() {
 }
 
 #[test]
+fn strip_base64_preserves_long_http_url_tokens_but_scrubs_images_and_raw_blobs() {
+    let token = "aB09+/Z".repeat(50);
+    let access_url = format!(
+        "https://triage.ancient-glitter-9ac9.workers.dev/cdn-cgi/access/authorized?nonce=abc&state=deadbeef.{token}%3D%3D"
+    );
+    let urls = format!("{access_url} https://screencast2.com/G3wBm.png");
+    assert_eq!(strip_base64_in_str(&urls), urls);
+
+    let raw_b64 = "B".repeat(300);
+    let input = format!("{urls} data:image/png;base64,AAAA== {raw_b64}");
+    assert_eq!(
+        strip_base64_in_str(&input),
+        format!("{urls} [image omitted] [image omitted]")
+    );
+
+    for scheme in ["http", "https", "HTTP", "HtTpS"] {
+        let url = format!("{scheme}://example.com/{token}?state={token}==");
+        for (open, close) in [("", ""), ("\"", "\""), ("'", "'"), ("<", ">"), ("(", ")")] {
+            let input = format!("{open}{url}{close} {raw_b64}");
+            assert_eq!(
+                strip_base64_in_str(&input),
+                format!("{open}{url}{close} [image omitted]")
+            );
+        }
+    }
+}
+
+#[test]
+fn strip_base64_scrubs_data_images_even_inside_http_urls() {
+    let token = "A".repeat(300);
+    let url = format!(
+        "https://example.com/?state={token}&image=DaTa:IMAGE/png;BASE64,AAAA==&next={token}"
+    );
+    assert_eq!(
+        strip_base64_in_str(&url),
+        format!("https://example.com/?state={token}&image=[image omitted]&next={token}")
+    );
+}
+
+#[test]
 fn streaming_scrubber_preserves_json_escapes_utf8_and_chunk_boundaries() {
     let huge_a = "A".repeat(600 * 1024);
     let raw_b64 = "B".repeat(300);
