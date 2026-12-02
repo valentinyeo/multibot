@@ -1,6 +1,7 @@
 //! MBRU-327: Settings -> Workspaces drag list and live inspector.
 use super::*;
 use crate::settings::SettingsTab;
+use crate::settings::workspaces::{WORKSPACE_MENU_MAX_HEIGHT, should_open_workspace_menu_upward};
 use crate::state::MainSurface;
 use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
 
@@ -376,6 +377,123 @@ fn settings_workspace_row_menu_archives_deletes_renames_and_opens(cx: &mut TestA
         let v = view.read(cx);
         assert_eq!(v.main_surface, MainSurface::Chat);
         assert_eq!(v.sidebar_state.active_workspace_id, alpha);
+    })
+    .unwrap();
+}
+
+#[test]
+fn workspace_menu_opens_upward_only_when_it_does_not_fit_below() {
+    // A top row in a tall window has room below.
+    assert!(!should_open_workspace_menu_upward(120.0, 900.0));
+    // Exactly enough room below still opens downward.
+    assert!(!should_open_workspace_menu_upward(
+        900.0 - 17.0 - WORKSPACE_MENU_MAX_HEIGHT,
+        900.0
+    ));
+    // A bottom row whose menu, Cancel row included, would clip opens upward.
+    assert!(should_open_workspace_menu_upward(860.0, 900.0));
+    assert!(should_open_workspace_menu_upward(
+        900.0 - 17.0 - WORKSPACE_MENU_MAX_HEIGHT + 1.0,
+        900.0
+    ));
+    // When neither side fits, the side with more room wins.
+    assert!(!should_open_workspace_menu_upward(80.0, 240.0));
+    assert!(should_open_workspace_menu_upward(160.0, 240.0));
+}
+
+/// MBRU-345: rows near the bottom of a long list open their menu upward, so Delete
+/// and its confirm and cancel items stay inside the window.
+#[gpui_kit::test]
+fn settings_workspace_row_menu_flips_up_near_the_window_bottom(cx: &mut TestAppContext) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            gpui_kit::point(px(0.0), px(0.0)),
+            size(px(1200.0), px(600.0)),
+        ))),
+        ..Default::default()
+    };
+    let (handle, view) = open_test_view_with_settings(cx, MultibotSettings::default(), options);
+    cx.update_window(handle, |_, window, cx| {
+        let names: [String; 16] = std::array::from_fn(|i| format!("Workspace {i:02}"));
+        let ids = create_workspaces(&view, names.each_ref().map(String::as_str), cx);
+        open_settings_workspaces(window, cx);
+        let viewport = window.viewport_size().height;
+        let max_height = px(WORKSPACE_MENU_MAX_HEIGHT);
+        let row = |window: &gpui_kit::Window, id: &str| {
+            window.find(format!("settings-ws-row-{id}")).bounds()
+        };
+        let popover = |window: &gpui_kit::Window| window.find("settings-ws-menu-popover").bounds();
+        let assert_in_window = |window: &gpui_kit::Window, target: &'static str| {
+            let bounds = window.find(target).bounds();
+            assert!(bounds.top() >= px(0.0), "{target} clips above: {bounds:?}");
+            assert!(bounds.bottom() <= viewport, "{target} clips below: {bounds:?}");
+        };
+
+        // The top row has room below, so its menu opens downward as before.
+        let top = &ids[0];
+        let top_row = row(window, top.as_str());
+        assert!(viewport - top_row.bottom() >= max_height);
+        window.click(format!("settings-ws-more-{top}"), cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).settings_workspaces.menu_open_upward);
+        assert!(popover(window).top() >= top_row.bottom() - px(2.0));
+        assert_in_window(window, "settings-ws-menu-delete");
+        window.click(format!("settings-ws-row-{top}"), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("settings-ws-menu-popover").is_none());
+
+        // The lowest row the list shows in full sits too close to the bottom for the menu.
+        let list_bottom = window.find("settings-ws-list").bounds().bottom();
+        let low = ids
+            .iter()
+            .filter(|id| row(window, id.as_str()).bottom() <= list_bottom)
+            .max_by(|a, b| {
+                row(window, a.as_str())
+                    .bottom()
+                    .partial_cmp(&row(window, b.as_str()).bottom())
+                    .unwrap()
+            })
+            .unwrap()
+            .clone();
+        for right_click in [false, true] {
+            let low_row = row(window, low.as_str());
+            assert!(viewport - low_row.bottom() < max_height, "{low_row:?} in {viewport:?}");
+            if right_click {
+                window.right_click(format!("settings-ws-row-{low}"), cx);
+            } else {
+                window.click(format!("settings-ws-more-{low}"), cx);
+            }
+            window.render_frame(cx);
+            assert!(view.read(cx).settings_workspaces.menu_open_upward);
+            assert!(popover(window).bottom() <= low_row.top() + px(2.0));
+            assert_in_window(window, "settings-ws-menu-popover");
+            assert_in_window(window, "settings-ws-menu-delete");
+
+            window.click("settings-ws-menu-delete", cx);
+            window.render_frame(cx);
+            assert!(popover(window).bottom() <= low_row.top() + px(2.0));
+            assert!(popover(window).size.height <= max_height);
+            assert_in_window(window, "settings-ws-menu-delete-confirm");
+            assert_in_window(window, "settings-ws-menu-delete-cancel");
+
+            if !right_click {
+                window.click("settings-ws-menu-delete-cancel", cx);
+                window.render_frame(cx);
+                window.click(format!("settings-ws-row-{top}"), cx);
+                window.render_frame(cx);
+                assert!(window.try_find("settings-ws-menu-popover").is_none());
+            }
+        }
+
+        window.click("settings-ws-menu-delete-confirm", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx)
+                .sidebar_state
+                .workspace_store
+                .workspace_by_id(&low)
+                .is_none()
+        );
     })
     .unwrap();
 }
