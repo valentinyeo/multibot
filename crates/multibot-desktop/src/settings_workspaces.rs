@@ -7,7 +7,8 @@ use crate::state::MainSurface;
 use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_ROW};
 use gpui_kit::base::Disableable;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent,
+    AnyElement, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent,
     MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
     StyleRefinement, Subscription, TestSupportExt, Window,
     component::{
