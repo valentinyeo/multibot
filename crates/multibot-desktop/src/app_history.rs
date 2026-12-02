@@ -171,7 +171,10 @@ impl MultibotView {
                     .extend(consumed_user_ids.iter().cloned());
                 if let Some(message) = users.iter().find(|m| {
                     !sent.baseline_user_ids.contains(&m.id)
-                        && m.text.trim() == sent.message.text.trim()
+                        && multibot_proto::prompt_text_matches_delivered(
+                            &sent.message.text,
+                            &m.text,
+                        )
                 }) {
                     consumed_user_ids.insert(message.id.clone());
                     false
@@ -271,7 +274,7 @@ impl MultibotView {
                     let echoed_late = out[anchor..].iter().any(|m| {
                         m.role == MessageRole::User
                             && !self.chat_state.failed_sends.contains_key(&m.id)
-                            && m.text.trim() == text.trim()
+                            && multibot_proto::prompt_text_matches_delivered(&text, &m.text)
                     });
                     if echoed_late {
                         self.chat_state.failed_sends.remove(&id);
