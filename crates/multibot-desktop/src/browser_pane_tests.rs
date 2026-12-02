@@ -40,7 +40,7 @@ fn ctrl_k_workspace_browser_profile_persists_and_isolates_only_its_sessions(
             let other_workspace = v
                 .sidebar_state
                 .workspace_store
-                .create_workspace("other", None)
+                .create_workspace("work", None)
                 .unwrap();
             let inne_key = v.session_key_for(&inne);
             let other_key = v.session_key_for(&other);
