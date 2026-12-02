@@ -275,12 +275,7 @@ impl MultibotView {
         {
             let was_open = self.slash_picker_state.is_open();
             let prev_trigger = self.slash_picker_state.trigger.clone();
-            let agent = self
-                .selection
-                .selected_session
-                .as_ref()
-                .map(|s| s.agent)
-                .unwrap_or(multibot_proto::AgentKind::Claude);
+            let agent = self.active_composer_agent();
             self.slash_picker_state
                 .sync_from_composer(&composer_val, caret, agent);
             if self.slash_picker_state.is_open() != was_open

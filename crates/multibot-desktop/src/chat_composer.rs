@@ -187,13 +187,45 @@ fn render_queued_message_body(display: &QueuedMessageDisplay, row_id_prefix: &st
 }
 
 impl MultibotView {
-    pub(crate) fn composer_full_access_disabled(&self) -> bool {
-        let session = self.selection.selected_session.as_ref();
-        let agent = session
+    /// The harness the composer talks to: the open session's, else the draft's.
+    pub(crate) fn active_composer_agent(&self) -> AgentKind {
+        self.selection
+            .selected_session
+            .as_ref()
             .map(|s| s.agent)
             .or_else(|| self.chat_state.draft_session.as_ref().map(|d| d.agent))
-            .unwrap_or(AgentKind::Claude);
-        agent == AgentKind::Claude
+            .unwrap_or(AgentKind::Claude)
+    }
+
+    /// Switches the draft's harness and loads that harness's slash commands.
+    pub(crate) fn set_draft_agent(
+        &mut self,
+        agent: AgentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = &mut self.chat_state.draft_session else {
+            return;
+        };
+        let changed = draft.agent != agent;
+        draft.agent = agent;
+        draft.open_picker = None;
+        if changed {
+            self.chat_state.draft_options = SessionOptions::default();
+            self.request_draft_commands();
+            if self.slash_picker_state.is_open() {
+                self.sync_slash_picker_from_composer(cx);
+            }
+        }
+        self.inputs
+            .prompt_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn composer_full_access_disabled(&self) -> bool {
+        let session = self.selection.selected_session.as_ref();
+        self.active_composer_agent() == AgentKind::Claude
             && (session.is_some_and(|s| s.full_access_disabled)
                 || self.session_inputs().iter().any(|input| {
                     input.host == self.active_session_host()
@@ -277,15 +309,7 @@ impl MultibotView {
     }
 
     pub(super) fn render_composer_options(&self, cx: &mut Context<Self>) -> AnyElement {
-        let agent = self.selection.selected_session.as_ref().map_or_else(
-            || {
-                self.chat_state
-                    .draft_session
-                    .as_ref()
-                    .map_or(AgentKind::Claude, |draft| draft.agent)
-            },
-            |s| s.agent,
-        );
+        let agent = self.active_composer_agent();
         let options = self.active_composer_options();
         let caps = agent.capabilities();
         let mut menu = v_flex()
@@ -599,17 +623,7 @@ impl MultibotView {
                             button.icon(lucide_icon(icons::CHECK, 14.0))
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(draft) = &mut this.chat_state.draft_session {
-                                if draft.agent != agent {
-                                    this.chat_state.draft_options = SessionOptions::default();
-                                }
-                                draft.agent = agent;
-                                draft.open_picker = None;
-                            }
-                            this.inputs
-                                .prompt_input
-                                .update(cx, |input, cx| input.focus(window, cx));
-                            cx.notify();
+                            this.set_draft_agent(agent, window, cx);
                         })),
                 );
             }
@@ -989,8 +1003,7 @@ impl MultibotView {
                                         cx.stop_propagation();
                                         this.chat_state.composer_menu_open = !this.chat_state.composer_menu_open;
                                         if this.chat_state.composer_menu_open
-                                            && this.selection.selected_session.as_ref().map(|s| s.agent)
-                                                .or_else(|| this.chat_state.draft_session.as_ref().map(|s| s.agent)) == Some(AgentKind::Pi)
+                                            && this.active_composer_agent() == AgentKind::Pi
                                         {
                                             if let Some(tx) = this.active_session_tx() {
                                                 let _ = tx.send(ClientRequest::ListHarnesses);

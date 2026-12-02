@@ -988,7 +988,9 @@ fn directory_picker_cancels_without_spawning_and_ctrl_t_opens_draft(cx: &mut Tes
         assert!(rx.try_recv().is_err());
         window.press("ctrl-t", cx);
         window.render_frame(cx);
-        assert!(rx.try_recv().is_err());
+        // The new draft only asks for its harness's slash commands.
+        assert!(std::iter::from_fn(|| rx.try_recv().ok())
+            .all(|request| matches!(request, ClientRequest::ListCommands { .. })));
         assert!(window.find("draft-harness-pill").visible());
         window.input("Start here", cx);
         window.press("enter", cx);

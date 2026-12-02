@@ -141,6 +141,8 @@ impl MultibotView {
                 self.flush_outbox_for_host(host_label);
                 if matches_active_host && let Some(ref sel) = self.selection.selected_session {
                     self.request_daemon_commands(sel.agent, sel.cwd.clone());
+                } else if matches_active_host {
+                    self.request_draft_commands();
                 }
             }
             ServerEvent::ProjectDirs { directories } => {

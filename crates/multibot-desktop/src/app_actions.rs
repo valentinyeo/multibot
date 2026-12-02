@@ -887,6 +887,8 @@ impl MultibotView {
                 this.chat_state.close_find();
                 if let Some(ref sel) = this.selection.selected_session {
                     this.request_daemon_commands(sel.agent, sel.cwd.clone());
+                } else {
+                    this.request_draft_commands();
                 }
                 this.open_slash_browser(cx);
                 this.inputs.prompt_input.update(cx, |state, cx| {

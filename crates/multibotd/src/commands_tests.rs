@@ -380,6 +380,30 @@ fn antigravity_lists_plugin_skills_with_precedence() {
     let _ = fs::remove_dir_all(&home);
 }
 
+#[test]
+fn antigravity_lists_user_skills_the_model_may_not_auto_invoke() {
+    let home = temp_home("agy-manual-skill");
+    // Shaped like ~/.gemini/config/skills/valentin-mode/SKILL.md: only the user may invoke it.
+    write(
+        &home.join(".gemini/config/skills/valentin-mode/SKILL.md"),
+        "---\nname: valentin-mode\ndescription: >-\n  Work in Valentin's style.\n  Starts only when invoked.\ndisable-model-invocation: true\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n---\n# Valentin mode\n",
+    );
+
+    let cmds = list_commands(&home, AgentKind::Antigravity, None);
+    let skill = cmds
+        .iter()
+        .find(|c| c.name == "valentin-mode")
+        .expect("user-invoked skill must be listed");
+    assert_eq!(skill.trigger, "/");
+    assert_eq!(skill.source, "user_skill");
+    assert_eq!(
+        skill.description,
+        "Work in Valentin's style. Starts only when invoked."
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}
+
 #[cfg(unix)]
 #[test]
 fn antigravity_follows_symlinked_plugin_dirs() {
