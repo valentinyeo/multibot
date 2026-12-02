@@ -745,6 +745,191 @@ fn skipped_sends_stay_above_answered_turn_from_another_client(cx: &mut TestAppCo
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn queued_and_forcing_sends_survive_a_newer_echo_until_their_own_echo(cx: &mut TestAppContext) {
+    use multibot_proto::ServerEvent;
+
+    for protection in ["mapped-outbox", "shared-outbox", "forcing", "forcing-id"] {
+        for append in [false, true] {
+            let (handle, view) = open_test_chat_window(cx);
+            cx.update_window(handle, |_, _, cx| {
+                view.update(cx, |v, cx| {
+                    let session = SessionSummary {
+                        id: format!("protected-{protection}-{append}"),
+                        agent: AgentKind::Antigravity,
+                        working: true,
+                        ..Default::default()
+                    };
+                    v.selection.selected_session = Some(session.clone());
+                    let host = v.active_session_host().to_string();
+                    let key = v.session_key_for(&session);
+                    let mut transcript =
+                        vec![delivery_user("u0", "start"), delivery_reply("r0", "ok")];
+                    v.handle_daemon_server_event_with_hint(
+                        &host,
+                        delivery_history(&session.id, transcript.clone()),
+                        false,
+                        cx,
+                    );
+                    v.record_pending_sent_message(
+                        &host,
+                        &session,
+                        "local-msg-1".into(),
+                        "waiting A".into(),
+                    );
+                    v.record_pending_sent_message(
+                        &host,
+                        &session,
+                        "local-msg-2".into(),
+                        "lost X".into(),
+                    );
+                    v.record_pending_sent_message(
+                        &host,
+                        &session,
+                        "local-msg-3".into(),
+                        "urgent B".into(),
+                    );
+                    if protection.ends_with("outbox") {
+                        let outbox_key = multibot_core::outbox::ChatOutbox::session_key(
+                            &host,
+                            session.agent,
+                            &session.id,
+                        );
+                        if protection == "mapped-outbox" {
+                            let entry = v
+                                .outbox
+                                .chat_outbox
+                                .enqueue(&outbox_key, "waiting A", now_unix_ms())
+                                .unwrap();
+                            v.outbox
+                                .outbox_msg_map
+                                .insert("local-msg-1".into(), entry.id);
+                        } else {
+                            v.outbox
+                                .shared_chat_outbox
+                                .lock()
+                                .unwrap()
+                                .outbox
+                                .enqueue(&outbox_key, "waiting A", now_unix_ms())
+                                .unwrap();
+                            assert!(
+                                v.outbox.chat_outbox.entries.is_empty(),
+                                "shared queue can be newer than this window"
+                            );
+                        }
+                    } else {
+                        v.handle_daemon_server_event_with_hint(
+                            &host,
+                            ServerEvent::PromptStatus {
+                                session_id: session.id.clone(),
+                                message_id: if protection == "forcing-id" {
+                                    "local-msg-1"
+                                } else {
+                                    "q-server-1"
+                                }
+                                .into(),
+                                status: "forcing".into(),
+                                detail: "interrupting active turn".into(),
+                                preview: (protection == "forcing").then(|| "waiting A".into()),
+                            },
+                            false,
+                            cx,
+                        );
+                        v.handle_daemon_server_event_with_hint(
+                            &host,
+                            ServerEvent::PromptQueueSnapshot {
+                                session_id: session.id.clone(),
+                                items: vec![],
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                    let other_key = multibot_core::outbox::ChatOutbox::session_key(
+                        &host,
+                        session.agent,
+                        "another-session",
+                    );
+                    v.outbox
+                        .shared_chat_outbox
+                        .lock()
+                        .unwrap()
+                        .outbox
+                        .enqueue(other_key, "lost X", now_unix_ms())
+                        .unwrap();
+                    let newer = vec![
+                        delivery_user("ub", "urgent B"),
+                        delivery_reply("rb", "Answer B"),
+                    ];
+                    transcript.extend(newer.clone());
+                    let event = if append {
+                        ServerEvent::HistoryAppend {
+                            session_id: session.id.clone(),
+                            messages: newer,
+                            latest_offset: None,
+                            working: Some(true),
+                            todos: vec![],
+                            probe_sha256: None,
+                        }
+                    } else {
+                        delivery_history(&session.id, transcript.clone())
+                    };
+                    v.handle_daemon_server_event_with_hint(&host, event, false, cx);
+                    assert!(
+                        !v.chat_state.failed_sends.contains_key("local-msg-1"),
+                        "{protection}"
+                    );
+                    assert_eq!(v.history.pending_sent_messages[&key].len(), 1);
+                    assert_eq!(
+                        v.history.pending_sent_messages[&key][0].message.id,
+                        "local-msg-1"
+                    );
+                    assert!(
+                        v.chat_state.failed_sends["local-msg-2"]
+                            .reason
+                            .starts_with("Not delivered")
+                    );
+                    assert!(!v.chat_state.failed_sends.contains_key("local-msg-3"));
+                    assert!(
+                        v.history.messages.iter().any(|m| m.id == "local-msg-1"),
+                        "forcing sends must remain visible"
+                    );
+
+                    // The queue has dispatched A; its own echo reconciles the pending bubble.
+                    v.outbox
+                        .shared_chat_outbox
+                        .lock()
+                        .unwrap()
+                        .outbox
+                        .entries
+                        .clear();
+                    v.outbox.chat_outbox.entries.clear();
+                    v.outbox.outbox_msg_map.clear();
+                    transcript.push(delivery_user("ua", "waiting A"));
+                    v.handle_daemon_server_event_with_hint(
+                        &host,
+                        delivery_history(&session.id, transcript),
+                        false,
+                        cx,
+                    );
+                    assert!(!v.history.pending_sent_messages.contains_key(&key));
+                    assert!(!v.chat_state.forcing_prompts.contains_key(&key));
+                    assert!(!v.chat_state.failed_sends.contains_key("local-msg-1"));
+                    assert_eq!(
+                        v.history
+                            .messages
+                            .iter()
+                            .filter(|m| m.text == "waiting A")
+                            .count(),
+                        1
+                    );
+                });
+            })
+            .unwrap();
+        }
+    }
+}
+
 /// In-order delivery never flags anything, including a second send still in flight while the
 /// first one is already echoed and answered.
 #[gpui_kit::test]

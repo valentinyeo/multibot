@@ -223,6 +223,141 @@ fn live_work_excludes_idle_hosts_but_includes_turns_dispatches_and_queues() {
     fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn consecutive_force_sends_preserve_fifo_and_wait_for_each_turn() {
+    for promote_queued in [false, true] {
+        let home = temp_home("force-fifo");
+        let fake = fake_agy_gated(&home);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.set_test_bin_override(Some(fake.bin));
+        let sid = "force-fifo";
+        // Hold the old turn in cancellation until both force sends have arrived.
+        mgr.state.lock().unwrap().active.insert(
+            sid.into(),
+            ActiveSlot::Running(ActiveProcess {
+                options: SessionOptions::default(),
+                pid: 0,
+                cwd: None,
+                source_path: hosted_history_path(&home, sid),
+                stdin_tx: None,
+                busy: true,
+                awaiting_result: false,
+                interrupted: true,
+                acp: false,
+            }),
+        );
+        let (_, normal_id) = mgr
+            .send_prompt(sid, AgentKind::Antigravity, None, "normal Q1", None, None)
+            .await
+            .unwrap();
+        let normal_id = normal_id.unwrap();
+        let queued_id = if promote_queued {
+            mgr.send_prompt(sid, AgentKind::Antigravity, None, "second M2", None, None)
+                .await
+                .unwrap()
+                .1
+        } else {
+            None
+        };
+        let first = mgr
+            .steer_session(
+                sid.into(),
+                AgentKind::Antigravity,
+                None,
+                "first M1".into(),
+                None,
+            )
+            .await;
+        let second = if let Some(id) = queued_id {
+            mgr.force_send_queued_prompt(sid.into(), id).await
+        } else {
+            mgr.steer_session(
+                sid.into(),
+                AgentKind::Antigravity,
+                None,
+                "second M2".into(),
+                None,
+            )
+            .await
+        };
+        let forcing_ids: Vec<_> = [first, second]
+            .into_iter()
+            .map(|event| match event {
+                ServerEvent::PromptStatus {
+                    message_id, status, ..
+                } => {
+                    assert_eq!(status, "forcing");
+                    message_id
+                }
+                other => panic!("expected forcing status, got {other:?}"),
+            })
+            .collect();
+        {
+            let state = mgr.state.lock().unwrap();
+            let queue = &state.queues[sid];
+            assert_eq!(
+                queue
+                    .iter()
+                    .map(|p| (p.text.as_str(), p.forcing))
+                    .collect::<Vec<_>>(),
+                [
+                    ("first M1", true),
+                    ("second M2", true),
+                    ("normal Q1", false)
+                ]
+            );
+        }
+        mgr.on_process_exit(sid, 0);
+        wait_for_log_line(&fake.log, "first M1").await;
+        wait_for_running_flag(&mgr, sid, true).await;
+        mgr.drain_next_queued(sid);
+        assert!(!fs::read_to_string(&fake.log).unwrap().contains("second M2"));
+        {
+            let state = mgr.state.lock().unwrap();
+            assert!(!state.active[sid].running().unwrap().interrupted);
+            assert_eq!(
+                state.queues[sid].front().unwrap().message_id,
+                forcing_ids[1]
+            );
+        }
+        fs::write(&fake.release, "finish M1").unwrap();
+        let mut sent = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while sent.len() < 3 {
+                match rx.recv().await.expect("prompt events") {
+                    ServerEvent::PromptStatus {
+                        message_id,
+                        status,
+                        detail,
+                        ..
+                    } => {
+                        assert_ne!(status, "failed", "{detail}");
+                        if status == "sent" {
+                            sent.push(message_id);
+                        }
+                    }
+                    ServerEvent::SessionInterrupted { .. } => panic!("force send announced Stop"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("all three prompts dispatch");
+        assert_eq!(
+            sent,
+            [forcing_ids[0].clone(), forcing_ids[1].clone(), normal_id]
+        );
+        wait_for_log_line(&fake.log, "normal Q1").await;
+        let log = fs::read_to_string(&fake.log).unwrap();
+        assert!(log.find("first M1").unwrap() < log.find("second M2").unwrap());
+        assert!(log.find("second M2").unwrap() < log.find("normal Q1").unwrap());
+        mgr.stop_session(sid).await;
+        let _ = fs::remove_dir_all(home);
+    }
+}
+
 #[path = "process/tests/acp.rs"]
 mod acp;
 #[path = "process/tests/antigravity.rs"]
