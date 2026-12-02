@@ -5202,7 +5202,7 @@ fn deleting_a_room_workspace_moves_or_clears_its_room_pins() {
             .get(&WorkspaceStore::room_key("vps", "other")),
         Some(&ht)
     );
-
+}
 
 #[test]
 fn move_session_group_to_reorders_sections_and_ctrl_digits_within_one_workspace() {
