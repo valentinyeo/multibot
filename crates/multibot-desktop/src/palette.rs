@@ -725,12 +725,11 @@ impl MultibotView {
             }
             PaletteMode::PermissionPicker => {
                 let query = query.trim().to_lowercase();
-                let active = self
-                    .active_composer_options()
-                    .permission
-                    .filter(|p| *p != PermissionLevel::FullAccess);
+                let active = self.composer_effective_permission();
+                let full_access_disabled = self.composer_full_access_disabled();
                 return PERMISSION_CHOICES
                     .into_iter()
+                    .filter(|(_, _, permission, _)| !full_access_disabled || permission.is_some())
                     .filter(|(_, label, _, description)| {
                         format!("{label} {description}")
                             .to_lowercase()

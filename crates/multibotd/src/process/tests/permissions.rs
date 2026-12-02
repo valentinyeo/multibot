@@ -297,3 +297,134 @@ async fn claude_permission_result_exits_and_drains_queued_turn() {
     assert!(bin.with_extension("done").is_file());
     fs::remove_dir_all(home).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_init_forced_auto_latches_host_policy_and_broadcasts_immediately() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("claude-forced-auto");
+    let bin = home.join("fake-claude-policy");
+    fs::write(&bin, r#"#!/usr/bin/env python3
+import json, sys, pathlib
+args = sys.argv[1:]
+sid = args[args.index('--resume') + 1] if '--resume' in args else args[args.index('--session-id') + 1]
+mode = args[args.index('--permission-mode') + 1]
+pathlib.Path(__file__).with_name(sid + '.mode').write_text(mode)
+print(json.dumps({'type':'system','subtype':'init','permissionMode':'auto'}), flush=True)
+sys.stdin.readline()
+print(json.dumps({'type':'result','subtype':'success'}), flush=True)
+"#).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(bin));
+    for (sid, permission, expected_mode, disabled) in [
+        ("explicit-auto", Some(PermissionLevel::Auto), "auto", false),
+        ("first", None, "bypassPermissions", true),
+        ("second", None, "auto", true),
+    ] {
+        let options = permission.map(|permission| SessionOptions {
+            permission: Some(permission),
+            ..Default::default()
+        });
+        mgr.send_prompt(sid, AgentKind::Claude, None, "hello", options, None)
+            .await
+            .unwrap();
+        let session = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let ServerEvent::SessionUpdated { session } = rx.recv().await.unwrap()
+                    && session.id == sid
+                    && session.effective_permission.is_some()
+                {
+                    break session;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(session.full_access_disabled, disabled);
+        assert_eq!(session.effective_permission, Some(PermissionLevel::Auto));
+        assert_eq!(
+            fs::read_to_string(home.join(format!("{sid}.mode"))).unwrap(),
+            expected_mode
+        );
+    }
+    mgr.send_sessions_with_permissions(
+        &mgr.out_tx,
+        vec![SessionSummary {
+            id: "other".into(),
+            ..Default::default()
+        }],
+    );
+    let sessions = loop {
+        if let ServerEvent::Sessions { sessions } = rx.recv().await.unwrap() {
+            break sessions;
+        }
+    };
+    assert!(sessions[0].full_access_disabled);
+    assert_eq!(
+        sessions[0].effective_permission,
+        Some(PermissionLevel::Auto)
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_static_policy_is_reported_before_first_turn_and_clamps_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("claude-static-policy");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.send_sessions_with_permissions(
+        &mgr.out_tx,
+        vec![SessionSummary {
+            id: "static".into(),
+            ..Default::default()
+        }],
+    );
+    let ServerEvent::Sessions { sessions } = rx.recv().await.unwrap() else {
+        panic!("expected listing");
+    };
+    assert!(sessions[0].full_access_disabled);
+    assert_eq!(
+        sessions[0].effective_permission,
+        Some(PermissionLevel::Auto)
+    );
+    let bin = home.join("fake-static-policy");
+    fs::write(
+        &bin,
+        r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+assert args[args.index('--permission-mode') + 1] == 'auto'
+sys.stdin.readline()
+print(json.dumps({'type':'system','subtype':'init','permissionMode':'auto'}), flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    mgr.set_test_bin_override(Some(bin));
+    mgr.send_prompt("static", AgentKind::Claude, None, "hello", None, None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ServerEvent::SessionUpdated { session } = rx.recv().await.unwrap()
+                && session.effective_permission == Some(PermissionLevel::Auto)
+            {
+                assert!(session.full_access_disabled);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    fs::remove_dir_all(home).unwrap();
+}

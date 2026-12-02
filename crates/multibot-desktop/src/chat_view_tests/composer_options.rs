@@ -600,3 +600,115 @@ fn claude_model_pills_offer_fable_and_map_reported_names_to_it(cx: &mut TestAppC
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn enforced_claude_permission_disables_full_access_but_keeps_ask_clickable(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    let session = SessionSummary {
+        id: "forced-auto".into(),
+        agent: AgentKind::Claude,
+        full_access_disabled: true,
+        effective_permission: Some(PermissionLevel::Auto),
+        ..Default::default()
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session.clone());
+            v.chat_state.composer_menu_open = true;
+            cx.notify();
+        });
+        for permission in [None, Some(PermissionLevel::FullAccess)] {
+            view.update(cx, |v, cx| v.update_composer_options(|o| o.permission = permission, cx));
+            window.render_frame(cx);
+            assert_eq!(window.find("composer-permission-0").disabled(), Some(true));
+            assert_eq!(window.find("composer-permission-0").checked(), Some(false));
+            assert_eq!(window.find("composer-permission-2").checked(), Some(true));
+            assert_eq!(window.find("composer-permission-2").label(), Some("Auto"));
+            window.click("composer-permission-0", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_composer_options().permission, permission);
+            assert!(gpui_kit::base::test_support::texts(window).iter().any(|text| text.text() == "Full access is disabled on this host. Using Auto."));
+            assert!(gpui_kit::base::test_support::texts(window).iter().any(|text|
+                text.path().contains(&gpui_kit::ElementId::from("composer-options-summary")) && text.text() == "Auto"
+            ));
+        }
+        window.click("composer-permission-1", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("composer-permission-1").checked(), Some(true));
+        assert_eq!(window.find("composer-permission-2").checked(), Some(false));
+        assert_eq!(view.read(cx).active_composer_options().permission, Some(PermissionLevel::Ask));
+        assert!(gpui_kit::base::test_support::texts(window).iter().any(|text| text.text() == "Full access is disabled on this host. Using Ask."));
+        window.click("composer-permission-0", cx);
+        assert_eq!(view.read(cx).active_composer_options().permission, Some(PermissionLevel::Ask));
+        window.click("attach-file-btn", cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        window.input("Change permission mode", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(matches!(view.read(cx).palette_state.mode, crate::palette::PaletteMode::PermissionPicker));
+        let rows = view.read(cx).build_palette_rows("", 0);
+        assert!(!rows.iter().any(|row| matches!(row, multibot_core::workspaces::PaletteRow::Command { id, .. } if id == "pal-permission-full-access")));
+        assert!(rows.iter().any(|row| matches!(row, multibot_core::workspaces::PaletteRow::Command { id, chord, .. } if id == "pal-permission-ask" && chord == "Active")));
+        window.click("pal-permission-auto", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_composer_options().permission, Some(PermissionLevel::Auto));
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_claude_permission_policy_is_scoped_to_its_host_and_provider(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = None;
+            v.connection.host_sessions = vec![(
+                "restricted".into(),
+                SessionSummary {
+                    id: "restricted-claude".into(),
+                    full_access_disabled: true,
+                    effective_permission: Some(PermissionLevel::Auto),
+                    ..Default::default()
+                },
+            )];
+            v.chat_state.draft_session = Some(crate::chat_view::DraftSession {
+                agent: AgentKind::Claude,
+                cwd: None,
+                host: "restricted".into(),
+                workspace_id: None,
+                return_session: None,
+                open_picker: None,
+            });
+            v.chat_state.composer_menu_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find("composer-permission-0").disabled(), Some(true));
+        assert_eq!(window.find("composer-permission-2").checked(), Some(true));
+        for (host, agent) in [
+            ("other", AgentKind::Claude),
+            ("restricted", AgentKind::Codex),
+        ] {
+            view.update(cx, |v, cx| {
+                let draft = v.chat_state.draft_session.as_mut().unwrap();
+                draft.host = host.into();
+                draft.agent = agent;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_ne!(window.find("composer-permission-0").disabled(), Some(true));
+            assert_eq!(window.find("composer-permission-0").checked(), Some(true));
+            window.click("composer-permission-1", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("composer-permission-1").checked(), Some(true));
+            window.click("composer-permission-0", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("composer-permission-0").checked(), Some(true));
+        }
+    })
+    .unwrap();
+}

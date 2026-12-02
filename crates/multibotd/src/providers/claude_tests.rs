@@ -414,3 +414,41 @@ fn claude_interrupted_or_superseded_ask_user_question_is_not_pending() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn discovery_reports_static_policy_and_transcript_init_permissions() {
+    let home = crate::providers::tests::unique_temp_dir("claude-permission-discovery");
+    let root = home.join(".claude/projects/repo");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("session.jsonl");
+    fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &path,
+        "{\"type\":\"system\",\"subtype\":\"init\",\"permissionMode\":\"auto\"}\n",
+    )
+    .unwrap();
+    let sessions = discover_all_sessions(&home, 10);
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].full_access_disabled);
+    assert_eq!(
+        sessions[0].effective_permission,
+        Some(multibot_proto::PermissionLevel::Auto)
+    );
+    // Init in the header survives a tail scan that no longer includes it.
+    let mut transcript =
+        String::from("{\"type\":\"system\",\"subtype\":\"init\",\"permissionMode\":\"plan\"}\n");
+    for _ in 0..3000 {
+        transcript.push_str("{\"type\":\"progress\",\"padding\":\"not a message\"}\n");
+    }
+    fs::write(&path, transcript).unwrap();
+    let sessions = discover_all_sessions(&home, 10);
+    assert_eq!(
+        sessions[0].effective_permission,
+        Some(multibot_proto::PermissionLevel::Ask)
+    );
+    fs::remove_dir_all(home).unwrap();
+}

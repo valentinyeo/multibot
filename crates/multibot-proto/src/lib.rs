@@ -492,6 +492,10 @@ pub struct SessionSummary {
     #[serde(default)]
     pub waiting_for_permission: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_permission: Option<PermissionLevel>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_access_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
     #[serde(default)]
     pub archived: bool,
@@ -536,6 +540,8 @@ impl Default for SessionSummary {
             last_turn_origin: TurnOrigin::Human,
             escalation: None,
             waiting_for_permission: false,
+            effective_permission: None,
+            full_access_disabled: false,
             blocked_reason: None,
             archived: false,
             archive_kill_process: false,
@@ -1061,6 +1067,37 @@ pub fn decode_line<T: for<'de> Deserialize<'de>>(line: &str) -> Result<T, serde_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_permission_policy_is_optional_and_roundtrips() {
+        let legacy = serde_json::to_value(SessionSummary::default()).unwrap();
+        assert!(legacy.get("effective_permission").is_none());
+        assert!(legacy.get("full_access_disabled").is_none());
+        let decoded: SessionSummary = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.effective_permission, None);
+        assert!(!decoded.full_access_disabled);
+        for permission in [
+            PermissionLevel::Auto,
+            PermissionLevel::Ask,
+            PermissionLevel::FullAccess,
+        ] {
+            let session = SessionSummary {
+                effective_permission: Some(permission),
+                full_access_disabled: true,
+                ..Default::default()
+            };
+            let wire = serde_json::to_value(&session).unwrap();
+            assert_eq!(wire["full_access_disabled"], true);
+            assert_eq!(
+                wire["effective_permission"],
+                serde_json::to_value(permission).unwrap()
+            );
+            assert_eq!(
+                serde_json::from_value::<SessionSummary>(wire).unwrap(),
+                session
+            );
+        }
+    }
 
     #[test]
     fn blocked_reason_roundtrip_and_legacy_default_omission() {
@@ -1728,6 +1765,8 @@ mod tests {
             last_turn_origin: TurnOrigin::CrossSession,
             escalation: Some(EscalationSignal::Notify),
             waiting_for_permission: false,
+            effective_permission: None,
+            full_access_disabled: false,
             blocked_reason: None,
             archived: false,
             archive_kill_process: false,

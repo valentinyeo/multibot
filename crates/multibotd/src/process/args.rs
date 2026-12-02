@@ -66,6 +66,7 @@ pub(super) fn build_claude_args(
     session_id: &str,
     is_new_session: bool,
     options: Option<&SessionOptions>,
+    full_access_disabled: bool,
 ) -> Result<Vec<String>> {
     if session_id.trim().is_empty() || session_id.starts_with('-') {
         return Err(anyhow!("invalid session_id for claude CLI: {session_id:?}"));
@@ -101,6 +102,7 @@ pub(super) fn build_claude_args(
     {
         PermissionLevel::Ask => "default",
         PermissionLevel::Auto => "auto",
+        PermissionLevel::FullAccess if full_access_disabled => "auto",
         PermissionLevel::FullAccess => "bypassPermissions",
     };
     args.extend(["--permission-mode".into(), mode.into()]);

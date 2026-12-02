@@ -76,8 +76,10 @@ impl ProcessManager {
         if let Some(parent) = source_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let session = SessionSummary {
+        let mut session = SessionSummary {
             id: id.clone(),
+            effective_permission: None,
+            full_access_disabled: false,
             agent: target.agent,
             source_path: source_path.to_string_lossy().into_owned(),
             working: false,
@@ -153,6 +155,10 @@ impl ProcessManager {
             self.stop_external_claude_processes(&previous.id).await;
         }
         let previous_id = previous.id.clone();
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.apply_claude_permission_policy(&state, &mut session);
+        }
         let _ = reply.send(ServerEvent::HarnessSwitched { previous, session });
         let _ = reply.send(ServerEvent::SessionArchived {
             session_id: previous_id,
@@ -357,6 +363,8 @@ impl ProcessManager {
             ..Default::default()
         };
         crate::providers::repo_favicon::populate(&self.home, std::slice::from_mut(&mut summary));
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_claude_permission_policy(&state, &mut summary);
         let _ = reply.send(ServerEvent::SessionSpawned { session: summary });
     }
 

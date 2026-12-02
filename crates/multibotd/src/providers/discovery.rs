@@ -197,6 +197,9 @@ pub fn discover_all_sessions_with_ctx(
     deduplicate_sessions(home, &mut all, ctx.metadata);
     all.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
     all.truncate(limit);
+    for session in &mut all {
+        claude_permissions::populate(home, session);
+    }
     repo_favicon::populate(home, &mut all);
     all
 }

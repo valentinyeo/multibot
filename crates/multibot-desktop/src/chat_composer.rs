@@ -187,6 +187,39 @@ fn render_queued_message_body(display: &QueuedMessageDisplay, row_id_prefix: &st
 }
 
 impl MultibotView {
+    pub(crate) fn composer_full_access_disabled(&self) -> bool {
+        let session = self.selection.selected_session.as_ref();
+        let agent = session
+            .map(|s| s.agent)
+            .or_else(|| self.chat_state.draft_session.as_ref().map(|d| d.agent))
+            .unwrap_or(AgentKind::Claude);
+        agent == AgentKind::Claude
+            && (session.is_some_and(|s| s.full_access_disabled)
+                || self.session_inputs().iter().any(|input| {
+                    input.host == self.active_session_host()
+                        && input.summary.agent == AgentKind::Claude
+                        && input.summary.full_access_disabled
+                }))
+    }
+
+    pub(crate) fn composer_effective_permission(&self) -> Option<PermissionLevel> {
+        let requested = self
+            .active_composer_options()
+            .permission
+            .filter(|p| *p != PermissionLevel::FullAccess);
+        if self.composer_full_access_disabled() && requested.is_none() {
+            return Some(
+                self.selection
+                    .selected_session
+                    .as_ref()
+                    .and_then(|s| s.effective_permission)
+                    .filter(|p| *p != PermissionLevel::FullAccess)
+                    .unwrap_or(PermissionLevel::Auto),
+            );
+        }
+        requested
+    }
+
     pub(crate) fn composer_options_for(&self, session: &SessionSummary) -> Option<SessionOptions> {
         self.chat_state
             .composer_options
@@ -386,6 +419,8 @@ impl MultibotView {
                 .text_color(theme::text_secondary())
                 .child("Permission level"),
         );
+        let full_access_disabled = self.composer_full_access_disabled();
+        let effective_permission = self.composer_effective_permission();
         let mut row = h_flex().flex_wrap().gap_1();
         for (index, (label, permission)) in [
             ("Full access", None),
@@ -395,10 +430,8 @@ impl MultibotView {
         .into_iter()
         .enumerate()
         {
-            let selected = options
-                .permission
-                .filter(|p| *p != PermissionLevel::FullAccess)
-                == permission;
+            let selected = effective_permission == permission;
+            let disabled = !caps.permission || (full_access_disabled && permission.is_none());
             row = row.child(
                 Button::new(format!("composer-permission-{index}"))
                     .small()
@@ -407,28 +440,41 @@ impl MultibotView {
                     .selected(selected)
                     .toggled(selected)
                     .when(selected, |b| b.primary())
-                    .disabled(!caps.permission)
+                    .disabled(disabled)
+                    .when(full_access_disabled && permission.is_none(), |b| {
+                        b.tooltip("Full access is disabled on this host (forced to Auto)")
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_composer_options(|o| o.permission = permission, cx);
+                        if !disabled {
+                            this.update_composer_options(|o| o.permission = permission, cx);
+                        }
                     })),
             );
         }
+        let permission_help = if !caps.permission {
+            "This agent uses defaults; overrides are not supported."
+        } else if full_access_disabled {
+            if effective_permission == Some(PermissionLevel::Ask) {
+                "Full access is disabled on this host. Using Ask."
+            } else {
+                "Full access is disabled on this host. Using Auto."
+            }
+        } else if options.permission.is_none()
+            || options.permission == Some(PermissionLevel::FullAccess)
+        {
+            "Full access (default) bypasses approval checks."
+        } else if agent == AgentKind::Pi {
+            "Applies on the next turn. Ask limits Pi to read-only tools; Auto allows file edits, without shell commands."
+        } else {
+            "Applies on the next turn. Auto allows workspace edits."
+        };
         menu.child(row)
             .child(
                 div()
                     .text_xs()
                     .text_color(theme::text_muted())
-                    .child(if !caps.permission {
-                        "This agent uses defaults; overrides are not supported."
-                    } else if options.permission.is_none()
-                        || options.permission == Some(PermissionLevel::FullAccess)
-                    {
-                        "Full access (default) bypasses approval checks."
-                    } else if agent == AgentKind::Pi {
-                        "Applies on the next turn. Ask limits Pi to read-only tools; Auto allows file edits, without shell commands."
-                    } else {
-                        "Applies on the next turn. Auto allows workspace edits."
-                    }),
+                    .child(permission_help)
+                    .test_text(permission_help),
             )
             .child(
                 Button::new("composer-attach")
@@ -618,14 +664,16 @@ impl MultibotView {
                 }
                 .to_string()
             }),
-            options.permission.map(|permission| {
-                match permission {
-                    PermissionLevel::Ask => "Ask",
-                    PermissionLevel::Auto => "Auto",
-                    PermissionLevel::FullAccess => "Full access",
-                }
-                .to_string()
-            }),
+            self.composer_effective_permission()
+                .or(options.permission)
+                .map(|permission| {
+                    match permission {
+                        PermissionLevel::Ask => "Ask",
+                        PermissionLevel::Auto => "Auto",
+                        PermissionLevel::FullAccess => "Full access",
+                    }
+                    .to_string()
+                }),
         ]
         .into_iter()
         .flatten()
@@ -955,7 +1003,7 @@ impl MultibotView {
                         )
                         .when(!options_summary.is_empty(), |el| el.child(
                             div().id("composer-options-summary").test_support().text_xs()
-                                .text_color(theme::text_muted()).child(options_summary)
+                                .text_color(theme::text_muted()).child(options_summary.clone()).test_text(options_summary)
                         ))
                         .child(
                             div().id("prompt-input").test_support().flex_1().min_w_0().child(

@@ -144,6 +144,8 @@ struct QueuedPrompt {
 
 #[derive(Default)]
 struct ProcessState {
+    claude_full_access_disabled: bool,
+    claude_effective_permissions: HashMap<String, PermissionLevel>,
     permissions: HashMap<(String, String), PendingPermission>,
     active: HashMap<String, ActiveSlot>,
     queues: HashMap<String, VecDeque<QueuedPrompt>>,
@@ -180,6 +182,8 @@ impl ProcessManager {
             home,
             out_tx,
             state: Arc::new(Mutex::new(ProcessState {
+                claude_full_access_disabled: false,
+                claude_effective_permissions: HashMap::new(),
                 permissions: HashMap::new(),
                 active: HashMap::new(),
                 queues,

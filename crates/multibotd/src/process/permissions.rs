@@ -60,6 +60,60 @@ pub(super) fn parse_claude_permission_request(
 }
 
 impl ProcessManager {
+    pub(super) fn apply_claude_permission_policy(
+        &self,
+        state: &ProcessState,
+        session: &mut SessionSummary,
+    ) {
+        if session.agent != AgentKind::Claude {
+            return;
+        }
+        session.full_access_disabled |= state.claude_full_access_disabled;
+        session.effective_permission = state
+            .claude_effective_permissions
+            .get(&session.id)
+            .copied()
+            .or(session.effective_permission);
+        crate::providers::claude_permissions::populate(&self.home, session);
+    }
+
+    fn record_claude_init(
+        &self,
+        session_id: &str,
+        pid: u32,
+        requested_bypass: bool,
+        value: &serde_json::Value,
+    ) {
+        if value["type"] != "system" || value["subtype"] != "init" {
+            return;
+        }
+        let Some(mode) = value["permissionMode"].as_str() else {
+            return;
+        };
+        let forced = requested_bypass && mode != "bypassPermissions";
+        let Some(permission) = crate::providers::claude_permissions::permission_mode(mode)
+            .or_else(|| forced.then_some(PermissionLevel::Auto))
+        else {
+            return;
+        };
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state
+                .active
+                .get(session_id)
+                .and_then(ActiveSlot::running)
+                .is_some_and(|p| p.pid == pid && !p.interrupted)
+            {
+                return;
+            }
+            state.claude_full_access_disabled |= forced;
+            state
+                .claude_effective_permissions
+                .insert(session_id.into(), permission);
+        }
+        self.publish_session_summary(session_id);
+    }
+
     pub fn respond_permission(
         &self,
         session_id: &str,
@@ -147,6 +201,7 @@ impl ProcessManager {
             session.waiting_for_permission =
                 state.permissions.keys().any(|(sid, _)| sid == &session.id);
             session.needs_attention |= session.waiting_for_permission;
+            self.apply_claude_permission_policy(&state, session);
             Self::apply_watchdog(&state, session);
         }
         let listed: HashSet<_> = sessions.iter().map(|s| s.id.clone()).collect();
@@ -167,6 +222,7 @@ impl ProcessManager {
         session_id: &str,
         pid: u32,
         stdout: tokio::process::ChildStdout,
+        requested_bypass: bool,
     ) -> Option<String> {
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
@@ -182,6 +238,7 @@ impl ProcessManager {
             if let Some(error) = stream::output_error(&value) {
                 last_error = Some(error);
             }
+            self.record_claude_init(session_id, pid, requested_bypass, &value);
             self.room_output(session_id, pid, &value);
             if value["type"] == "result" {
                 let failed = value["is_error"] == true

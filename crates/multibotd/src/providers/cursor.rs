@@ -162,6 +162,7 @@ impl AgentProvider for CursorProvider {
             }),
             model: parsed.model,
             effort: parsed.effort,
+            effective_permission: None,
         }
     }
 
