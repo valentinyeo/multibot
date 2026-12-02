@@ -186,14 +186,27 @@ pub fn strip_base64_cow(s: &str) -> Cow<'_, str> {
     {
         return Cow::Borrowed(s);
     }
+    const DATA_IMAGE_PATTERN: &str = r#"(?i:data:image/[^;\s"'<>)]+;base64,)[A-Za-z0-9+/=_-]+"#;
     static BASE64_RE: OnceLock<Regex> = OnceLock::new();
     let re = BASE64_RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i:data:image/[^;\s"'<>)]+;base64,)[A-Za-z0-9+/=_-]+|[A-Za-z0-9+/]{256,}={0,2}"#,
-        )
+        Regex::new(&format!(
+            r#"{DATA_IMAGE_PATTERN}|(?P<url>(?i:https?://[^\s"'<>)]+))|[A-Za-z0-9+/]{{256,}}={{0,2}}"#,
+        ))
         .expect("valid base64 regex")
     });
-    re.replace_all(s, "[image omitted]")
+    re.replace_all(s, |caps: &regex::Captures<'_>| {
+        if let Some(url) = caps.name("url") {
+            // URL tokens protect raw base64, but never embedded image data URIs.
+            static DATA_IMAGE_RE: OnceLock<Regex> = OnceLock::new();
+            let image_re = DATA_IMAGE_RE
+                .get_or_init(|| Regex::new(DATA_IMAGE_PATTERN).expect("valid data image regex"));
+            image_re
+                .replace_all(url.as_str(), "[image omitted]")
+                .into_owned()
+        } else {
+            "[image omitted]".to_string()
+        }
+    })
 }
 
 pub fn strip_base64_in_str(s: &str) -> String {

@@ -371,7 +371,12 @@ impl crate::app::MultibotView {
             None => div().w_full().child(" ").into_any_element(),
         };
         let grid_body: gpui_kit::AnyElement = match &self.terminal.screen {
-            Some(screen) => render_screen(screen, mono, self.terminal.focus_handle.clone()),
+            Some(screen) => render_screen(
+                screen,
+                mono,
+                self.terminal.focus_handle.clone(),
+                cx.entity().downgrade(),
+            ),
             None => div()
                 .id("terminal-starting")
                 .test_support()
@@ -443,6 +448,7 @@ pub(super) fn render_screen(
     screen: &TerminalScreen,
     mono: gpui_kit::SharedString,
     focus_handle: Option<FocusHandle>,
+    view: gpui_kit::WeakEntity<crate::app::MultibotView>,
 ) -> gpui_kit::AnyElement {
     let mut grid = v_flex()
         .flex_1()
@@ -504,6 +510,7 @@ pub(super) fn render_screen(
             }
             if let Some(url) = link_at(start) {
                 let url = url.clone();
+                let view = view.clone();
                 runs = runs.child(
                     run.id(gpui_kit::SharedString::from(format!(
                         "terminal-link-{row}-{start}"
@@ -518,9 +525,9 @@ pub(super) fn render_screen(
                             && !event.is_middle_click()
                         {
                             cx.stop_propagation();
-                            if let Err(error) = crate::external_url::open_external_url(&url) {
-                                eprintln!("Could not open terminal link: {error}");
-                            }
+                            let _ = view.update(cx, |view, cx| {
+                                view.open_web_url(&url, cx);
+                            });
                         }
                     }),
                 );

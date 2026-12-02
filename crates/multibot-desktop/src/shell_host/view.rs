@@ -169,7 +169,8 @@ impl MultibotView {
             };
             if self.shell_host.native.is_none() {
                 let (shortcuts, mut shortcut_rx) = tokio::sync::mpsc::unbounded_channel();
-                match native::NativeHost::new(parent, shortcuts) {
+                let (links, mut link_rx) = tokio::sync::mpsc::unbounded_channel();
+                match native::NativeHost::new(parent, shortcuts, links) {
                     Ok(host) => self.shell_host.native = Some(host),
                     Err(err) => {
                         self.shell_host.entries.get_mut(&key).unwrap().connection =
@@ -177,6 +178,19 @@ impl MultibotView {
                         return;
                     }
                 }
+                cx.spawn(async move |this, cx| {
+                    while let Some(url) = link_rx.recv().await {
+                        if this
+                            .update(cx, |view, cx| {
+                                view.open_web_url(&url, cx);
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
                 let weak = cx.entity().downgrade();
                 window
                     .spawn(cx, async move |cx| {

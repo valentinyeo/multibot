@@ -228,6 +228,7 @@ impl NativeHost {
     pub(super) fn new(
         parent: usize,
         shortcuts: tokio::sync::mpsc::UnboundedSender<gpui_kit::Keystroke>,
+        links: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> Result<Self> {
         unsafe {
             let job = CreateJobObjectW(null(), null());
@@ -253,9 +254,7 @@ impl NativeHost {
                 .spawn(move || {
                     for click in requests {
                         if let Some(url) = read_console_url(click) {
-                            if let Err(error) = crate::external_url::open_external_url(&url) {
-                                eprintln!("Could not open shell link: {error}");
-                            }
+                            let _ = links.send(url);
                         }
                     }
                 })

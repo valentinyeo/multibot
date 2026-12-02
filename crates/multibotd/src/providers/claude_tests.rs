@@ -497,6 +497,33 @@ fn parses_claude_jsonl_messages_slice1_compat() {
 }
 
 #[test]
+fn claude_preserves_long_access_url_in_user_message_for_pending_send_matching() {
+    let token = "aB09+/Z".repeat(50);
+    let text = format!(
+        "https://triage.ancient-glitter-9ac9.workers.dev/cdn-cgi/access/authorized?nonce=abc&state=deadbeef.{token}%3D%3D https://screencast2.com/G3wBm.png"
+    );
+    for content in [json!(&text), json!([{"type": "text", "text": &text}])] {
+        let line = json!({
+            "type": "user",
+            "uuid": "u_access_url",
+            "message": {"content": content}
+        });
+        let payload = format!("{line}\n");
+        let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+
+        assert_eq!(parsed.messages.len(), 1);
+        let message = &parsed.messages[0];
+        assert_eq!(message.id, "u_access_url");
+        assert_eq!(message.role, MessageRole::User);
+        assert_eq!(message.text, text);
+        assert!(message.blocks.iter().any(|block| matches!(
+            block,
+            MessageBlock::Text { text: block_text } if block_text == &text
+        )));
+    }
+}
+
+#[test]
 fn claude_scrubs_inline_60kb_base64_in_user_and_assistant_text() {
     let blob = "A".repeat(60_000);
     let lines = vec![

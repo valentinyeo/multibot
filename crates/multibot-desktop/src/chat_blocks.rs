@@ -325,9 +325,9 @@ impl MultibotView {
                         });
                         return;
                     }
-                    if let Err(error) = crate::external_url::open_external_url(url) {
-                        eprintln!("Could not open chat link: {error}");
-                    }
+                    let _ = weak_mention.update(cx, |this, cx| {
+                        this.open_web_url(url, cx);
+                    });
                 }
             })
             .selectable(true)

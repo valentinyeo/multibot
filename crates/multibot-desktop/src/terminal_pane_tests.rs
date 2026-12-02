@@ -238,19 +238,26 @@ fn terminal_url_requires_ctrl_click_and_opens_exact_url(cx: &mut TestAppContext)
     use gpui_kit::test::TestWindowExt;
     struct LinkGrid {
         screen: TerminalScreen,
+        view: gpui_kit::Entity<crate::app::MultibotView>,
     }
     impl gpui_kit::Render for LinkGrid {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            render_screen(&self.screen, "monospace".into(), None)
+            render_screen(
+                &self.screen,
+                "monospace".into(),
+                None,
+                self.view.downgrade(),
+            )
         }
     }
-    cx.update(gpui_kit::init);
+    let (_, view) = crate::app::tests::open_test_view_with_entity(cx);
     let mut emulator = TerminalEmulator::new(TerminalSize::new(60, 4));
     emulator.advance(b"visit https://example.com/a_(b)).,;\r\nhttp://example.org/?a=1&b=2");
     let (handle, _) = cx.update(|cx| {
         gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
             cx.new(|_| LinkGrid {
                 screen: emulator.snapshot(),
+                view: view.clone(),
             })
         })
         .unwrap()
@@ -283,6 +290,35 @@ fn terminal_url_requires_ctrl_click_and_opens_exact_url(cx: &mut TestAppContext)
         assert_eq!(
             crate::external_url::take_opened_urls(),
             ["http://example.org/?a=1&b=2"]
+        );
+        let key = view.update(cx, |view, _| {
+            view.main_surface = crate::state::MainSurface::Chat;
+            view.selection.selected_session = Some(multibot_proto::SessionSummary {
+                id: "terminal-link-chat".into(),
+                ..Default::default()
+            });
+            let key = view.session_key_for(view.selection.selected_session.as_ref().unwrap());
+            assert!(view.browser.model.toggle(&key));
+            key
+        });
+        window.click_with_modifiers(
+            "terminal-link-0-6",
+            gpui_kit::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert!(crate::external_url::take_opened_urls().is_empty());
+        assert_eq!(
+            view.read(cx)
+                .browser
+                .model
+                .tab(&key)
+                .unwrap()
+                .url
+                .as_deref(),
+            Some("https://example.com/a_(b)")
         );
     })
     .unwrap();
