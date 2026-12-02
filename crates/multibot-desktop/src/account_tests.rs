@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::AppContext;
 use multibot_core::{
     MultibotSettings,
     settings::SshHostConfig,
