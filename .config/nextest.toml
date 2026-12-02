@@ -1,0 +1,8 @@
+[profile.default]
+fail-fast = false
+
+[profile.parity.junit]
+path = "junit.xml"
+
+[profile.parity-bugs.junit]
+path = "junit.xml"

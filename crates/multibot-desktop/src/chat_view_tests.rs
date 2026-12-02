@@ -96,6 +96,8 @@ mod navigation;
 mod pickers;
 #[path = "chat_view_tests/prompts.rs"]
 mod prompts;
+#[path = "chat_view_tests/parity_matrix.rs"]
+mod parity_matrix;
 #[path = "chat_view_tests/providers.rs"]
 mod providers;
 #[path = "chat_view_tests/quoting.rs"]

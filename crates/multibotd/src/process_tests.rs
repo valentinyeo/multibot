@@ -233,6 +233,8 @@ mod archive;
 mod harness;
 #[path = "process/tests/lifecycle.rs"]
 mod lifecycle;
+#[path = "process/tests/parity_matrix.rs"]
+mod parity_matrix;
 #[path = "process/tests/options.rs"]
 mod options;
 #[path = "process/tests/queue.rs"]
