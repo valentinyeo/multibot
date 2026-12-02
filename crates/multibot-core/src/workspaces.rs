@@ -535,6 +535,8 @@ pub struct WorkspaceStore {
     #[serde(default)]
     pub recents_section_collapsed: bool,
     #[serde(default)]
+    pub rooms_section_collapsed: bool,
+    #[serde(default)]
     pub session_titles: HashMap<String, SessionTitleOverride>,
     #[serde(default)]
     pub unread_boundaries: HashMap<String, UnreadBoundary>,
@@ -562,6 +564,7 @@ impl Default for WorkspaceStore {
             auto_sort: true,
             pinned_section_collapsed: false,
             recents_section_collapsed: false,
+            rooms_section_collapsed: false,
             session_titles: HashMap::new(),
             unread_boundaries: HashMap::new(),
             waiting_sessions: HashMap::new(),
@@ -2659,10 +2662,12 @@ impl WorkspaceStore {
             flat_display_order.push(item.session_key.clone());
         }
 
-        // Ctrl+digits follow visible rows; Ctrl+G can still hide a named group.
+        // Ctrl+digits follow visible rows.
         let mut ctrl_digit_order = Vec::new();
-        for item in &pinned_tiles {
-            ctrl_digit_order.push(item.session_key.clone());
+        if !self.pinned_section_collapsed {
+            for item in &pinned_tiles {
+                ctrl_digit_order.push(item.session_key.clone());
+            }
         }
         for gv in &groups {
             if !gv.group.collapsed {
@@ -2671,8 +2676,10 @@ impl WorkspaceStore {
                 }
             }
         }
-        for item in &recents {
-            ctrl_digit_order.push(item.session_key.clone());
+        if !(self.recents_section_collapsed && workspace_id != ALL_WORKSPACES_ID) {
+            for item in &recents {
+                ctrl_digit_order.push(item.session_key.clone());
+            }
         }
 
         SidebarLayout {

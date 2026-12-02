@@ -976,9 +976,11 @@ fn renders_pinned_groups_recents_and_cycles_three_modes(cx: &mut TestAppContext)
         assert!(window.try_find("sidebar-group-0").is_some());
         assert!(window.try_find("sidebar-unread-only-pill").is_some());
 
-        // Clicking the group header leaves it open; turn off unread-only.
+        // Collapse the group, then turn off unread-only.
         window.click("sidebar-group-0", cx);
         window.render_frame(cx);
+        assert!(view.read(cx).sidebar_state.workspace_store.groups[0].collapsed);
+        assert!(window.try_find("sidebar-group-0-item-0").is_none());
         window.click("sidebar-unread-only-pill", cx);
         window.render_frame(cx);
         assert!(window.try_find("sidebar-unread-only-pill").is_none());
@@ -1012,7 +1014,7 @@ fn renders_pinned_groups_recents_and_cycles_three_modes(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-fn section_headers_show_names_and_clicks_keep_sessions_visible(cx: &mut TestAppContext) {
+fn section_headers_show_names_and_clicks_toggle_session_visibility(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {
         for name in ["app.hypertask.ai", "Marketing / Help / Docs", "  "] {
@@ -1037,8 +1039,8 @@ fn section_headers_show_names_and_clicks_keep_sessions_visible(cx: &mut TestAppC
                 cx.notify();
             });
             window.render_frame(cx);
-            for (id, expected) in [
-                ("sidebar-pinned-header", "Pinned"),
+            for (id, expected, row) in [
+                ("sidebar-pinned-header", "Pinned", "sidebar-pinned-grid"),
                 (
                     "sidebar-group-0",
                     if name.trim().is_empty() {
@@ -1046,8 +1048,9 @@ fn section_headers_show_names_and_clicks_keep_sessions_visible(cx: &mut TestAppC
                     } else {
                         name
                     },
+                    "sidebar-group-0-item-0",
                 ),
-                ("sidebar-recents-header", "Recents"),
+                ("sidebar-recents-header", "Recents", "session-0"),
             ] {
                 let path = window.find(id).path().to_vec();
                 assert!(
@@ -1060,6 +1063,11 @@ fn section_headers_show_names_and_clicks_keep_sessions_visible(cx: &mut TestAppC
                         }),
                     "missing visible section name {expected}"
                 );
+                assert!(window.find(row).visible());
+                window.click(id, cx);
+                window.render_frame(cx);
+                assert!(window.find(id).visible());
+                assert!(window.try_find(row).is_none());
                 window.click(id, cx);
                 window.render_frame(cx);
                 assert!(window.find("sidebar-pin-0").visible());
@@ -2052,37 +2060,36 @@ fn sidebar_rename_focus_and_close_overlay_cancels_rename_without_closing_inbox(
 fn sidebar_recents_sync_pinned_collapse_and_modal_precedence(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {
-        // Old fixed-section collapse flags must not strand sessions after header toggles disappear.
         view.update(cx, |v, cx| {
             v.connection.sessions = sample_sessions();
             let k1 = v.session_key_for(&v.connection.sessions[0]);
             v.sidebar_state.workspace_store.toggle_pin(&k1, false);
-            v.sidebar_state.workspace_store.recents_section_collapsed = true;
-            v.sidebar_state.recents_collapsed = false;
-            v.sidebar_state.workspace_store.pinned_section_collapsed = true;
             cx.notify();
         });
         window.render_frame(cx);
-
         assert!(window.find("sidebar-pinned-grid").visible());
         assert!(window.find("session-0").visible());
 
-        // Clicking Recents is inert even with older collapse flags.
         window.click("sidebar-recents-header", cx);
         window.render_frame(cx);
         view.read_with(cx, |v, _| {
-            assert!(!v.sidebar_state.recents_collapsed);
+            assert!(v.sidebar_state.recents_collapsed);
             assert!(v.sidebar_state.workspace_store.recents_section_collapsed);
         });
-        assert!(window.try_find("session-0").is_some());
-
-        // Uncollapsing pinned_section_collapsed restores sidebar-pinned-grid
-        view.update(cx, |v, cx| {
-            v.sidebar_state.workspace_store.pinned_section_collapsed = false;
-            cx.notify();
-        });
+        assert!(window.try_find("session-0").is_none());
+        assert!(window.find("sidebar-recents-header").visible());
+        window.click("sidebar-recents-header", cx);
         window.render_frame(cx);
-        assert!(window.try_find("sidebar-pinned-grid").is_some());
+        assert!(window.find("session-0").visible());
+        assert!(!view.read(cx).sidebar_state.recents_collapsed);
+
+        window.click("sidebar-pinned-header", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-pinned-grid").is_none());
+        assert!(window.find("sidebar-pinned-header").visible());
+        window.click("sidebar-pinned-header", cx);
+        window.render_frame(cx);
+        assert!(window.find("sidebar-pinned-grid").visible());
 
         // (c) Focused sidebar with active rename + ActiveModal::Shortcuts on top:
         // raw keydown must not mutate rename, and 1st CloseOverlay closes Shortcuts FIRST.
@@ -2939,6 +2946,28 @@ fn opening_a_session_outside_the_sidebar_scope_follows_its_workspace(cx: &mut Te
             assert_eq!(v.sidebar_state.active_workspace_view, WorkspaceView::All);
         });
         assert!(view.read(cx).sidebar_state.active_workspace_id != inne);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn all_workspaces_shows_recents_even_when_sections_are_collapsed(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.sessions = sample_sessions();
+            v.sidebar_state.workspace_store.pinned_section_collapsed = true;
+            v.sidebar_state.workspace_store.recents_section_collapsed = true;
+            v.sidebar_state.recents_collapsed = true;
+            v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-recents-header").is_none());
+        for row in ["session-0", "session-1", "session-2"] {
+            assert!(window.find(row).visible());
+        }
+        assert_eq!(view.read(cx).active_ctrl_digit_order().len(), 3);
     })
     .unwrap();
 }

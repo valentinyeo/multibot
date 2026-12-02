@@ -455,7 +455,7 @@ fn multi_window_workspace_create_waiting_and_unread_only_stay_synced(cx: &mut Te
         );
         assert!(v1.sidebar_state.workspace_store.is_favorite(&key));
 
-        // Clicking Recents in Window 1 must not collapse it.
+        // Collapse Recents in Window 1 and propagate its saved state.
         window.click("sidebar-recents-header", cx);
         window.render_frame(cx);
 
@@ -489,11 +489,12 @@ fn multi_window_workspace_create_waiting_and_unread_only_stay_synced(cx: &mut Te
     .unwrap();
     cx.run_until_parked();
 
-    // Window 2 keeps Recents open and sees unread_only and waiting_sessions.
+    // Window 2 sees collapsed Recents, unread_only and waiting_sessions.
     cx.update_window(handle2, |_, window, cx| {
         window.render_frame(cx);
         let v2 = view2.read(cx);
-        assert!(!v2.sidebar_state.recents_collapsed);
+        assert!(v2.sidebar_state.recents_collapsed);
+        assert!(v2.sidebar_state.workspace_store.recents_section_collapsed);
         assert!(v2.sidebar_state.unread_only);
         assert!(
             v2.sidebar_state

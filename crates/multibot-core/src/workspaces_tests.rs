@@ -1995,7 +1995,11 @@ fn sidebar_frequent_ranks_by_rolling_count_then_latest_activity() {
                 now,
             );
             assert_eq!(layout.flat_display_order, vec![k(1), k(3), k(2), k(0)]);
-            assert_eq!(layout.ctrl_digit_order, layout.flat_display_order);
+            if workspace_id == ALL_WORKSPACES_ID {
+                assert_eq!(layout.ctrl_digit_order, layout.flat_display_order);
+            } else {
+                assert!(layout.ctrl_digit_order.is_empty());
+            }
             assert!(layout.groups.is_empty());
             assert!(layout.pinned_tiles.is_empty());
         }
@@ -3335,7 +3339,7 @@ fn query_inbox_preserves_json_array_order_when_positions_default_zero() {
 }
 
 #[test]
-fn ctrl_digit_order_keeps_fixed_sections_open_and_palette_matches_non_alnum_word_boundary() {
+fn ctrl_digit_order_skips_collapsed_sections_and_palette_matches_non_alnum_word_boundary() {
     let mut store = WorkspaceStore::new();
     let s1 = make_session("s1", AgentKind::Claude, "Pinned", 100, false, false);
     let s2 = make_session("s2", AgentKind::Claude, "Recent", 200, false, false);
@@ -3345,17 +3349,20 @@ fn ctrl_digit_order_keeps_fixed_sections_open_and_palette_matches_non_alnum_word
 
     store.pinned_section_collapsed = true;
     let layout1 = store.compute_sidebar_layout(DEFAULT_WORKSPACE_ID, &inputs, false, 1000);
-    assert_eq!(
-        layout1.ctrl_digit_order,
-        vec![inputs[0].key.clone(), inputs[1].key.clone()]
-    );
+    assert_eq!(layout1.ctrl_digit_order, vec![inputs[1].key.clone()]);
 
     store.pinned_section_collapsed = false;
     store.recents_section_collapsed = true;
     let layout2 = store.compute_sidebar_layout(DEFAULT_WORKSPACE_ID, &inputs, false, 1000);
+    assert_eq!(layout2.ctrl_digit_order, vec![inputs[0].key.clone()]);
+
+    store.pinned_section_collapsed = true;
+    let hidden = store.compute_sidebar_layout(DEFAULT_WORKSPACE_ID, &inputs, false, 1000);
+    assert!(hidden.ctrl_digit_order.is_empty());
+    let all = store.compute_sidebar_layout(ALL_WORKSPACES_ID, &inputs, false, 1000);
     assert_eq!(
-        layout2.ctrl_digit_order,
-        vec![inputs[0].key.clone(), inputs[1].key.clone()]
+        all.ctrl_digit_order,
+        vec![inputs[1].key.clone(), inputs[0].key.clone()]
     );
 
     // Word-boundary match for non-alphanumeric prefixes after separator
@@ -4360,4 +4367,17 @@ fn move_workspace_to_reinserts_in_real_order_and_keeps_general_and_archived_slot
     }
     let positions: Vec<usize> = store.workspaces.iter().map(|w| w.position).collect();
     assert_eq!(positions, (0..store.workspaces.len()).collect::<Vec<_>>());
+}
+
+#[test]
+fn section_collapse_flags_default_open_and_round_trip() {
+    let mut store: WorkspaceStore = serde_json::from_str("{}").unwrap();
+    assert!(!store.pinned_section_collapsed);
+    assert!(!store.recents_section_collapsed);
+    assert!(!store.rooms_section_collapsed);
+    store.pinned_section_collapsed = true;
+    store.recents_section_collapsed = true;
+    store.rooms_section_collapsed = true;
+    let saved = serde_json::to_string(&store).unwrap();
+    assert_eq!(serde_json::from_str::<WorkspaceStore>(&saved).unwrap(), store);
 }

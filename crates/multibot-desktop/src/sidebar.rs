@@ -245,6 +245,7 @@ pub(crate) struct SidebarState {
     pub pending_shell_dissolve: Option<(String, std::time::Instant)>,
     pub rename: Option<InlineRenameState>,
     pub group_rename: Option<GroupRenameState>,
+    pub last_group_click_toggle: Option<(String, std::time::Instant)>,
     pub new_workspace_draft: Option<String>,
     pub persist_to_disk: bool,
     #[cfg(test)]
@@ -279,6 +280,7 @@ impl Default for SidebarState {
             pending_shell_dissolve: None,
             rename: None,
             group_rename: None,
+            last_group_click_toggle: None,
             new_workspace_draft: None,
             persist_to_disk: false,
             #[cfg(test)]
@@ -780,47 +782,61 @@ impl MultibotView {
 
         // 1. Pinned sessions
         if !layout.pinned_tiles.is_empty() {
-            let mut pin_grid = v_flex().gap_0p5();
-            let active_pin_idx = layout
-                .pinned_tiles
-                .iter()
-                .position(|row| active_key.as_deref() == Some(row.session_key.as_str()));
-            let pin_bounds = active_pin_bounds.clone();
-            pin_grid = pin_grid.on_children_prepainted(move |bounds, _, _| {
-                pin_bounds.set(active_pin_idx.and_then(|idx| bounds.get(idx).copied()));
-            });
-            for (idx, row) in layout.pinned_tiles.iter().enumerate() {
-                let is_selected = active_key.as_deref() == Some(row.session_key.as_str());
-                if is_selected {
-                    active_child_idx = Some(child_idx + 1);
+            sessions_content = sessions_content.child(
+                div()
+                    .id("sidebar-pinned-header")
+                    .test_support()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_muted())
+                    .cursor_pointer()
+                    .rounded(RADIUS_ROW)
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_state.workspace_store.pinned_section_collapsed =
+                            !this.sidebar_state.workspace_store.pinned_section_collapsed;
+                        this.persist_workspace_store_if_enabled();
+                        this.sync_workspace_to_shared(cx);
+                        cx.notify();
+                    }))
+                    .child(Label::new("Pinned")),
+            );
+            if !self.sidebar_state.workspace_store.pinned_section_collapsed {
+                let mut pin_grid = v_flex().gap_0p5();
+                let active_pin_idx = layout
+                    .pinned_tiles
+                    .iter()
+                    .position(|row| active_key.as_deref() == Some(row.session_key.as_str()));
+                let pin_bounds = active_pin_bounds.clone();
+                pin_grid = pin_grid.on_children_prepainted(move |bounds, _, _| {
+                    pin_bounds.set(active_pin_idx.and_then(|idx| bounds.get(idx).copied()));
+                });
+                for (idx, row) in layout.pinned_tiles.iter().enumerate() {
+                    let is_selected = active_key.as_deref() == Some(row.session_key.as_str());
+                    if is_selected {
+                        active_child_idx = Some(child_idx + 1);
+                    }
+                    let badge = if jump_badges {
+                        jump_index_for(&row.session_key)
+                    } else {
+                        None
+                    };
+                    pin_grid = pin_grid.child(self.render_sidebar_session_row(
+                        SharedString::from(format!("sidebar-pin-{idx}")),
+                        row,
+                        is_selected,
+                        badge,
+                        cx,
+                    ));
                 }
-                let badge = if jump_badges {
-                    jump_index_for(&row.session_key)
-                } else {
-                    None
-                };
-                pin_grid = pin_grid.child(self.render_sidebar_session_row(
-                    SharedString::from(format!("sidebar-pin-{idx}")),
-                    row,
-                    is_selected,
-                    badge,
-                    cx,
-                ));
+                sessions_content = sessions_content
+                    .child(pin_grid.mt_1().id("sidebar-pinned-grid").test_support());
+                child_idx += 2;
+            } else {
+                child_idx += 1;
             }
-            sessions_content = sessions_content
-                .child(
-                    div()
-                        .id("sidebar-pinned-header")
-                        .test_support()
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_muted())
-                        .child(Label::new("Pinned")),
-                )
-                .child(pin_grid.mt_1().id("sidebar-pinned-grid").test_support());
-            child_idx += 2;
         }
 
         // 2. Collapsible Named Groups (Ctrl+G)
@@ -840,10 +856,34 @@ impl MultibotView {
                     .id(SharedString::from(format!("sidebar-group-{g_idx}")))
                     .when(child_idx > 0, |el| el.mt_1())
                     .test_support()
+                    .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, window, cx| {
-                            if ev.click_count == 2 && this.sidebar_state.group_rename.is_none() {
+                            if this.sidebar_state.group_rename.is_some() {
+                                return;
+                            }
+                            if ev.click_count == 1 {
+                                this.sidebar_state
+                                    .workspace_store
+                                    .toggle_group_collapsed(&group_id);
+                                this.sidebar_state.last_group_click_toggle =
+                                    Some((group_id.clone(), std::time::Instant::now()));
+                                this.persist_workspace_store_if_enabled();
+                                this.sync_workspace_to_shared(cx);
+                                cx.notify();
+                            } else if ev.click_count == 2 {
+                                // Undo the first click so renaming preserves the group's visibility.
+                                if this.sidebar_state.last_group_click_toggle.take().is_some_and(
+                                    |(id, at)| id == group_id
+                                        && at.elapsed() < std::time::Duration::from_millis(600),
+                                ) {
+                                    this.sidebar_state
+                                        .workspace_store
+                                        .toggle_group_collapsed(&group_id);
+                                    this.persist_workspace_store_if_enabled();
+                                    this.sync_workspace_to_shared(cx);
+                                }
                                 this.start_group_rename(group_id.clone(), window, cx);
                                 cx.stop_propagation();
                             }
@@ -964,6 +1004,17 @@ impl MultibotView {
                 div()
                     .id("sidebar-recents-header")
                     .test_support()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_state.workspace_store.recents_section_collapsed =
+                            !this.sidebar_state.workspace_store.recents_section_collapsed;
+                        this.sidebar_state.recents_collapsed =
+                            this.sidebar_state.workspace_store.recents_section_collapsed;
+                        this.persist_workspace_store_if_enabled();
+                        this.sync_workspace_to_shared(cx);
+                        cx.notify();
+                    }))
                     .when(child_idx > 0, |el| el.mt_1())
                     .px_2()
                     .py_1()
@@ -1015,7 +1066,9 @@ impl MultibotView {
                         "No sessions in this workspace yet."
                     }),
             );
-        } else {
+        } else if !(has_recents_header
+            && self.sidebar_state.workspace_store.recents_section_collapsed)
+        {
             for (idx, row) in layout.recents.iter().enumerate() {
                 let badge = if jump_badges {
                     jump_index_for(&row.session_key)

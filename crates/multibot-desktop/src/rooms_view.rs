@@ -35,6 +35,16 @@ impl MultibotView {
             div()
                 .id("sidebar-rooms-header")
                 .test_support()
+                .cursor_pointer()
+                .rounded(RADIUS_ROW)
+                .hover(|s| s.bg(theme::bg_hover()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_state.workspace_store.rooms_section_collapsed =
+                        !this.sidebar_state.workspace_store.rooms_section_collapsed;
+                    this.persist_workspace_store_if_enabled();
+                    this.sync_workspace_to_shared(cx);
+                    cx.notify();
+                }))
                 .px_2()
                 .py_1()
                 .text_xs()
@@ -43,6 +53,9 @@ impl MultibotView {
                 .child("Rooms")
                 .test_text("Rooms"),
         );
+        if self.sidebar_state.workspace_store.rooms_section_collapsed {
+            return Some(section.into_any_element());
+        }
         for (host, room) in rooms {
             let active = self.is_room_open(&host, &room.id);
             let count = member_count_label(&room);
