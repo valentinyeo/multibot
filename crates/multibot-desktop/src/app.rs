@@ -744,14 +744,7 @@ impl MultibotView {
                             .accessibility_label("Inbox")
                             .tooltip(crate::icons::shortcut_tooltip("Inbox", "inbox.open"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if this.table_modal_state.is_open() {
-                                    this.table_modal_state.close();
-                                }
-                                this.close_palette();
-                                this.set_main_surface(MainSurface::Inbox);
-                                this.inbox_state.select_all_split();
-                                this.focus_inbox(window, cx);
-                                cx.notify();
+                                this.open_inbox_first_split(window, cx);
                             }))
                     })
                     .child(

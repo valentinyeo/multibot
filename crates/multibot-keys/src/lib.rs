@@ -283,7 +283,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         display: "Alt+I",
         gpui_key: "alt-i",
         category: ShortcutCategory::Inbox,
-        description: "Open Cross-workspace Inbox / jump to All split",
+        description: "Open Cross-workspace Inbox / jump to first split",
         wired: true,
     },
     ShortcutSpec {

@@ -728,3 +728,215 @@ fn room_composer_sends_room_message_with_mention_text(cx: &mut TestAppContext) {
         "a room message never goes to a single session"
     );
 }
+
+fn skill(name: &str) -> SlashCommandItem {
+    SlashCommandItem {
+        name: name.into(),
+        description: format!("{name} skill"),
+        trigger: "/".into(),
+        source: "user_skill".into(),
+        opens_in_terminal: false,
+    }
+}
+
+/// Opens a room whose first member runs Antigravity and returns what opening it sent.
+fn open_antigravity_room(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    view: &Entity<MultibotView>,
+    rt: &Arc<tokio::runtime::Runtime>,
+    rx: &mut mpsc::UnboundedReceiver<ClientRequest>,
+) -> Vec<ClientRequest> {
+    push(
+        cx,
+        rt,
+        ServerEvent::Sessions {
+            sessions: vec![
+                make_session("bot-a", AgentKind::Antigravity, "Planner", false),
+                make_session("bot-b", AgentKind::Codex, "Coder", false),
+            ],
+        },
+    );
+    let mut room = sample_room();
+    room.members[0].agent = AgentKind::Antigravity;
+    push(cx, rt, ServerEvent::Rooms { rooms: vec![room] });
+    drain(rx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-room-room-1", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    drain(rx)
+}
+
+fn picker_names(view: &Entity<MultibotView>, cx: &App) -> Vec<String> {
+    view.read(cx)
+        .slash_picker_state
+        .filtered
+        .iter()
+        .map(|item| item.name.clone())
+        .collect()
+}
+
+#[gpui_kit::test]
+fn opening_a_room_loads_its_member_harness_slash_commands(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    let requests = open_antigravity_room(cx, handle, &view, &rt, &mut rx);
+    assert!(
+        requests.iter().any(|r| matches!(
+            r,
+            ClientRequest::ListCommands { agent: AgentKind::Antigravity, cwd: Some(cwd) }
+                if cwd == "/srv/app"
+        )),
+        "opening a room asks its host for the member harness's skills: {requests:?}"
+    );
+    assert_eq!(
+        view.read_with(cx, |v, _| v.active_composer_agent()),
+        AgentKind::Antigravity
+    );
+    // A single `@mention` switches the slash commands to that member's harness.
+    cx.update_window(handle, |_, window, cx| {
+        for key in ["@", "c", "o", "d"] {
+            window.press(key, cx);
+        }
+        window.render_frame(cx);
+        assert!(view.read(cx).mention_picker_state.is_open());
+        window.press("tab", cx);
+        window.press("/", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            "@coder /"
+        );
+        let v = view.read(cx);
+        assert!(v.slash_picker_state.is_open());
+        assert_eq!(v.slash_picker_state.agent, AgentKind::Codex);
+    })
+    .unwrap();
+    assert!(drain(&mut rx).iter().any(|r| matches!(
+        r,
+        ClientRequest::ListCommands {
+            agent: AgentKind::Codex,
+            ..
+        }
+    )));
+}
+
+#[gpui_kit::test]
+fn room_composer_autocompletes_skills_alongside_mentions(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    open_antigravity_room(cx, handle, &view, &rt, &mut rx);
+    push(
+        cx,
+        &rt,
+        ServerEvent::Commands {
+            agent: AgentKind::Antigravity,
+            cwd: Some("/srv/app".into()),
+            items: vec![skill("poteto-mode"), skill("valentin-mode")],
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        for key in ["/", "v", "a", "l"] {
+            window.press(key, cx);
+        }
+        window.render_frame(cx);
+        assert!(window.find("slash-picker").visible());
+        assert_eq!(
+            view.read(cx).slash_picker_state.agent,
+            AgentKind::Antigravity
+        );
+        assert_eq!(
+            picker_names(&view, cx).first().map(String::as_str),
+            Some("valentin-mode")
+        );
+        window.press("tab", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).slash_picker_state.is_open());
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            "/valentin-mode "
+        );
+        // `@mention` autocomplete still works in the same message.
+        for key in ["@", "p", "l", "a"] {
+            window.press(key, cx);
+        }
+        window.render_frame(cx);
+        assert!(window.find("mention-picker").visible());
+        assert!(!view.read(cx).slash_picker_state.is_open());
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).mention_picker_state.is_open());
+        window.input("ship it", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            "/valentin-mode @planner ship it"
+        );
+    })
+    .unwrap();
+    assert!(
+        !drain(&mut rx)
+            .iter()
+            .any(|r| matches!(r, ClientRequest::SendRoomMessage { .. })),
+        "accepting a skill or mention never sends"
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.inputs.prompt_input.read(cx).value().is_empty());
+        assert!(!v.slash_picker_state.is_open());
+    })
+    .unwrap();
+    let requests = drain(&mut rx);
+    assert!(
+        requests.iter().any(|r| matches!(
+            r,
+            ClientRequest::SendRoomMessage { room_id, text }
+                if room_id == ROOM && text == "/valentin-mode @planner ship it"
+        )),
+        "Enter sends the skill and mention to the room: {requests:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn ctrl_slash_in_a_room_browses_the_member_harness_commands(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    open_antigravity_room(cx, handle, &view, &rt, &mut rx);
+    push(
+        cx,
+        &rt,
+        ServerEvent::Commands {
+            agent: AgentKind::Antigravity,
+            cwd: Some("/srv/app".into()),
+            items: vec![skill("poteto-mode"), skill("valentin-mode")],
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-/", cx);
+        window.render_frame(cx);
+        assert!(window.find("slash-picker").visible());
+        let state = &view.read(cx).slash_picker_state;
+        assert!(state.is_open() && state.browse_mode);
+        assert_eq!(state.agent, AgentKind::Antigravity);
+        let names = picker_names(&view, cx);
+        assert!(names.contains(&"poteto-mode".to_string()));
+        assert!(names.contains(&"valentin-mode".to_string()));
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).slash_picker_state.selected, 1);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert!(!v.slash_picker_state.is_open());
+        assert!(v.rooms.open.is_some(), "Esc closes only the picker");
+    })
+    .unwrap();
+}

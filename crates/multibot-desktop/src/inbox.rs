@@ -174,11 +174,16 @@ impl InboxState {
         true
     }
 
-    pub(crate) fn select_all_split(&mut self) {
-        self.active_split = InboxSplit::All;
+    pub(crate) fn select_split(&mut self, split: InboxSplit) {
+        self.active_split = split;
         self.selected_row = 0;
         self.last_g_press_ms = None;
         self.rename = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_all_split(&mut self) {
+        self.select_split(InboxSplit::All);
     }
 
     pub(crate) fn handle_key(
@@ -288,12 +293,6 @@ impl InboxState {
             || (no_mods && (key == "/" || key_char == Some("/")))
         {
             self.open_search();
-            return InboxKeyOutcome::Handled;
-        }
-
-        // Alt+I -> jump to All split
-        if modifiers.alt && !modifiers.control && key_low == "i" {
-            self.select_all_split();
             return InboxKeyOutcome::Handled;
         }
 

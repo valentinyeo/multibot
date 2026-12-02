@@ -142,7 +142,8 @@ fn daily_driver_session_switch_paths_focus_composer(cx: &mut TestAppContext) {
                     if path == "inbox-enter" {
                         window.press("enter", cx);
                     } else {
-                        window.click("inbox-row-1", cx);
+                        // Alt+I lands on the first visible split, which may hold one row
+                        window.click("inbox-row-0", cx);
                     }
                 }
                 "shell-to-chat" => window.press("ctrl-1", cx),

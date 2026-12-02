@@ -736,6 +736,7 @@ impl MultibotView {
     /// Opens the full command browser (`Ctrl+/`) anchored above the composer.
     pub(crate) fn open_slash_browser(&mut self, cx: &mut Context<Self>) {
         self.mention_picker_state.close();
+        self.sync_room_harness(cx);
         let agent = self.active_composer_agent();
         let current = self.inputs.prompt_input.read(cx).value().to_string();
         let caret = current.len();
