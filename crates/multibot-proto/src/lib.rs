@@ -1040,7 +1040,7 @@ pub fn queued_prompt_preview(text: &str) -> String {
     out
 }
 
-/// Bounded body key shared by queue previews and transcript messages.
+/// Body key shared by queue previews and transcript messages.
 pub fn normalize_queued_match_key(text: &str) -> String {
     let mut body = strip_reply_quote(text.trim()).trim();
     let lower = body.to_ascii_lowercase();
@@ -1059,16 +1059,52 @@ pub fn normalize_queued_match_key(text: &str) -> String {
             body = body[..footer].trim_end();
         }
     }
-    let key: String = body
-        .split_whitespace()
-        .flat_map(|word| word.chars().chain(std::iter::once(' ')))
-        .take(QUEUED_PREVIEW_MAX_CHARS - 1)
-        .collect();
+    if body.ends_with(')') {
+        if let Some(note) = body.rfind("\n\n(Valentin wrote this to you. It also mentions ") {
+            body = body[..note].trim_end();
+        }
+    }
+    let mut key = String::new();
+    for word in body.split_whitespace() {
+        if !key.is_empty() {
+            key.push(' ');
+        }
+        let mention = word.strip_prefix('@').and_then(|rest| rest.split_once('{'));
+        if let Some((name, rest)) = mention {
+            if let Some((id, suffix)) = rest.split_once('}') {
+                if !name.is_empty()
+                    && !id.is_empty()
+                    && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    key.push('@');
+                    key.push_str(name);
+                    key.push_str(suffix);
+                    continue;
+                }
+            }
+        }
+        key.push_str(word);
+    }
     key.trim_end()
         .trim_end_matches('…')
         .trim_end_matches("...")
         .trim_end()
         .to_string()
+}
+
+/// Matches a sent prompt or truncated queue preview to its delivered transcript text.
+pub fn prompt_text_matches_delivered(sent_text: &str, delivered_text: &str) -> bool {
+    if sent_text.trim() == delivered_text.trim() {
+        return true;
+    }
+    let sent_norm = normalize_queued_match_key(sent_text);
+    let delivered_norm = normalize_queued_match_key(delivered_text);
+    if sent_norm.is_empty() {
+        return false;
+    }
+    sent_norm == delivered_norm
+        || ((sent_text.trim_end().ends_with('…') || sent_text.trim_end().ends_with("..."))
+            && delivered_norm.starts_with(&sent_norm))
 }
 
 /// Matches delivery evidence, allowing clock skew but never an older repeated prompt.
@@ -1098,14 +1134,7 @@ pub fn queued_prompt_matches_message(
         _ if !trailing_user => return false,
         _ => {}
     }
-    let queued = normalize_queued_match_key(text);
-    let delivered = normalize_queued_match_key(&message.text);
-    if queued.is_empty() {
-        return false;
-    }
-    queued == delivered
-        || ((text.trim_end().ends_with('…') || text.trim_end().ends_with("..."))
-            && delivered.starts_with(&queued))
+    prompt_text_matches_delivered(text, &message.text)
 }
 
 fn strip_reply_quote(text: &str) -> &str {
@@ -2203,6 +2232,48 @@ mod correlation_tests {
     }
 
     #[test]
+    fn prompt_text_matches_delivered_cross_session_previews() {
+        let delivered = "[Message from Auto Ontology (uuid)]: Auto Ontology how-to... plus more\n[Multibot cross-session depth 1/4...]";
+        for sent in [
+            "From Auto Ontology: Auto Ontology how-to... plus...",
+            "From Auto Ontology: Auto Ontology how-to... plus…",
+            "> earlier question\n\nAuto Ontology how-to... plus more",
+        ] {
+            assert!(prompt_text_matches_delivered(sent, delivered), "{sent}");
+        }
+        assert!(prompt_text_matches_delivered(" hello ", "hello"));
+        assert!(prompt_text_matches_delivered(
+            "Ask @Ontology{1234-abcd} for citations.",
+            "Ask @Ontology for citations.\n\n(Valentin wrote this to you. It also mentions @Other; do not answer for them or relay it.)",
+        ));
+    }
+
+    #[test]
+    fn prompt_text_matches_delivered_rejects_unrelated_messages() {
+        for (sent, delivered) in [
+            ("first prompt", "another prompt"),
+            ("hello", "hello there"),
+            ("hello…", "another hello"),
+            ("...", "anything"),
+            ("…", "anything"),
+            ("From CLI: ", "[Message from CLI (uuid)]: "),
+            ("Keep Case", "keep case"),
+            ("Ask @One{uuid}", "Ask @Two{uuid}"),
+        ] {
+            assert!(!prompt_text_matches_delivered(sent, delivered), "{sent}");
+        }
+        let common = "A long prompt with the same introduction. ".repeat(10);
+        assert!(!prompt_text_matches_delivered(
+            &format!("{common}accept"),
+            &format!("{common}reject"),
+        ));
+        assert!(!prompt_text_matches_delivered(
+            &format!("{common}accept..."),
+            &format!("{common}reject"),
+        ));
+    }
+
+    #[test]
     fn queued_match_keys_strip_routing_but_preserve_body_case() {
         for text in [
             "[Message from AB Test Manager (uuid)]: hold  on...\n[Multibot cross-session depth 1/4; no reply.]",
@@ -2215,7 +2286,7 @@ mod correlation_tests {
         assert_eq!(normalize_queued_match_key("Keep Case"), "Keep Case");
         assert_eq!(
             normalize_queued_match_key(&"é".repeat(200)).chars().count(),
-            159
+            200
         );
         assert_eq!(
             normalize_queued_match_key("mention [Multibot cross-session depth] inline"),

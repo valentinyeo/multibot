@@ -501,6 +501,106 @@ fn message_ids(v: &MultibotView) -> Vec<&str> {
     v.history.messages.iter().map(|m| m.id.as_str()).collect()
 }
 
+#[gpui_kit::test]
+fn force_sent_cross_session_preview_is_replaced_by_delivered_history(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "force-cross-session".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session.clone());
+            let key = v.session_key_for(&session);
+            let earlier = vec![delivery_user("u0", "start"), delivery_reply("r0", "ok")];
+            v.handle_daemon_server_event(delivery_history(&session.id, earlier.clone()), cx);
+            let preview = "From Auto Ontology: Auto Ontology how-to (from the Auto Ontology session). It answers plain-English questions over a local snapshot and returns the answer plus...";
+            v.handle_daemon_server_event(
+                multibot_proto::ServerEvent::PromptQueueSnapshot {
+                    session_id: session.id.clone(),
+                    items: vec![multibot_proto::QueuedPromptSummary {
+                        message_id: "q-1000-1".into(),
+                        preview: preview.into(),
+                    }],
+                },
+                cx,
+            );
+            while rx.try_recv().is_ok() {}
+            v.force_send_server_queued_prompt("q-1000-1");
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::ForceSendQueuedPrompt { message_id, .. }) if message_id == "q-1000-1"));
+            assert_eq!(message_ids(v), ["u0", "r0", "q-1000-1"]);
+            assert_eq!(v.history.messages[2].text, preview);
+            assert_eq!(v.history.pending_sent_messages[&key].len(), 1);
+
+            let mut transcript = earlier;
+            transcript.push(delivery_user("delivered", "[Message from Auto Ontology (1234)]: Auto Ontology how-to (from the Auto Ontology session). It answers plain-English questions over a local snapshot and returns the answer plus citations.\n[Multibot cross-session depth 1/4]"));
+            transcript.push(delivery_reply("reply", "Here are the citations."));
+            for _ in 0..2 {
+                v.handle_daemon_server_event(
+                    delivery_history(&session.id, transcript.clone()),
+                    cx,
+                );
+                assert!(v.chat_state.failed_sends.is_empty());
+                assert!(!v.history.pending_sent_messages.contains_key(&key));
+                assert_eq!(message_ids(v), ["u0", "r0", "delivered", "reply"]);
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let texts = gpui_kit::base::test_support::texts(window);
+        assert!(!texts.iter().any(|t| t.text().contains("Not delivered")));
+        assert!(window.try_find("retry-send-2").is_none());
+        assert!(window.try_find("pending-delivery-2").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn skipped_cross_session_preview_clears_when_full_echo_lands_late(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "late-cross-session".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            v.selection.selected_session = Some(session.clone());
+            let host = v.active_session_host().to_string();
+            let mut transcript = vec![delivery_user("u0", "start"), delivery_reply("r0", "ok")];
+            v.handle_daemon_server_event(delivery_history(&session.id, transcript.clone()), cx);
+            v.record_pending_sent_message(
+                &host,
+                &session,
+                "local-msg-1".into(),
+                "From Auto Ontology: Please find citations...".into(),
+            );
+            transcript.push(delivery_user("newer", "Another question"));
+            transcript.push(delivery_reply("answer", "Another answer"));
+            v.handle_daemon_server_event(delivery_history(&session.id, transcript.clone()), cx);
+            assert!(v.chat_state.failed_sends.contains_key("local-msg-1"));
+            assert_eq!(message_ids(v), ["u0", "r0", "local-msg-1", "newer", "answer"]);
+
+            transcript.push(delivery_user("echo", "[Message from Auto Ontology (1234)]: Please find citations for the answer.\n[Multibot cross-session depth 1/4]"));
+            transcript.push(delivery_reply("reply", "Here are the citations."));
+            v.handle_daemon_server_event(delivery_history(&session.id, transcript), cx);
+            assert!(v.chat_state.failed_sends.is_empty());
+            assert!(v.history.pending_sent_messages.is_empty());
+            assert_eq!(message_ids(v), ["u0", "r0", "newer", "answer", "echo", "reply"]);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let texts = gpui_kit::base::test_support::texts(window);
+        assert!(!texts.iter().any(|t| t.text().contains("Not delivered")));
+        assert!(window.try_find("retry-send-0").is_none());
+    })
+    .unwrap();
+}
+
 /// Two sends lost in a daemon restart must not drop below the newer turn that did reach the
 /// agent. They stay where they were sent, flagged for Retry.
 #[gpui_kit::test]
