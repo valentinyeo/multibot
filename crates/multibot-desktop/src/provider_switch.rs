@@ -83,11 +83,8 @@ impl MultibotView {
             cx.notify();
             return;
         }
-        let model = self
-            .active_composer_options()
-            .model
-            .clone()
-            .or_else(|| session.model.clone());
+        // Transcript model labels are for display, not CLI overrides.
+        let model = self.active_composer_options().model.clone();
         let target = HarnessChoice {
             agent: session.agent,
             model,
@@ -179,8 +176,11 @@ impl MultibotView {
             .remove(&old)
             .unwrap_or_default();
         previous_options.effort = previous_options.effort.or(previous.effort);
-        // The target model belongs to the new harness, not the old one.
-        previous_options.model = session.model.clone();
+        // Older daemons may echo display labels instead of CLI model overrides.
+        previous_options.model = session
+            .model
+            .clone()
+            .filter(|model| !model.chars().any(char::is_whitespace));
         let (carried, dropped) = session.agent.carry_options_to(&previous_options);
         self.chat_state
             .composer_options
@@ -235,7 +235,9 @@ impl MultibotView {
                 self.chat_state.quoted_snippets = draft.quoted_snippets;
                 self.chat_state.pending_attachments = draft.pending_attachments;
             }
-            let mut notice = if previous.agent == session.agent && previous.model == session.model {
+            let mut notice = if previous.agent == session.agent
+                && (previous.model == session.model || session.model.is_none())
+            {
                 format!(
                     "Restarted {} session. Conversation preserved.",
                     session.agent.label()

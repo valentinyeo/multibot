@@ -278,6 +278,42 @@ fn composer_options_map_to_provider_flags_before_prompt_separator() {
 }
 
 #[test]
+fn claude_model_args_normalize_display_labels_and_preserve_cli_ids() {
+    for (raw, expected) in [
+        ("Opus 5.5", Some("opus")),
+        ("Opus 4.6", Some("opus")),
+        ("Sonnet 4.6", Some("sonnet")),
+        ("Haiku 4.5", Some("haiku")),
+        ("Fable 4.5", Some("fable")),
+        ("  oPuS\t5.5  ", Some("opus")),
+        ("Sonnet\u{2003}4.6", Some("sonnet")),
+        ("System default", None),
+        ("Unknown model", None),
+        ("", None),
+        ("  \t ", None),
+        ("claude-opus-4-6", Some("claude-opus-4-6")),
+        ("  claude-opus-4-6  ", Some("claude-opus-4-6")),
+        ("opus", Some("opus")),
+        ("sonnet", Some("sonnet")),
+        ("haiku", Some("haiku")),
+        ("fable", Some("fable")),
+    ] {
+        let options = SessionOptions {
+            model: Some(raw.into()),
+            ..Default::default()
+        };
+        for is_new in [true, false] {
+            let args = build_claude_args("session", is_new, Some(&options), false).unwrap();
+            let model = args
+                .windows(2)
+                .find(|pair| pair[0] == "--model")
+                .map(|pair| pair[1].as_str());
+            assert_eq!(model, expected, "model {raw:?}, is_new={is_new}");
+        }
+    }
+}
+
+#[test]
 fn claude_max_effort_and_ask_permission_are_valid_and_forwarded() {
     let options = SessionOptions {
         effort: Some(EffortLevel::Max),

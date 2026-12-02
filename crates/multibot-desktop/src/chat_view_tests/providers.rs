@@ -398,3 +398,104 @@ fn restart_session_reuses_same_harness_and_preserves_conversation(cx: &mut TestA
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn restart_claude_session_does_not_pass_formatted_display_model_name(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        let previous = SessionSummary {
+            id: "restart-display-old".into(),
+            agent: AgentKind::Claude,
+            model: Some("Opus 5.5".into()),
+            cwd: Some("/repo/multibot".into()),
+            source_path: "/tmp/restart-display-old.jsonl".into(),
+            ..Default::default()
+        };
+        view.update(cx, |v, _| {
+            v.connection.daemon_tx = Some(tx.clone());
+            v.connection.sessions = vec![previous.clone()];
+            v.selection.selected_session = Some(previous.clone());
+            assert!(v.active_composer_options().model.is_none());
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Session: Restart session", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+
+        let mut switched = false;
+        while let Ok(request) = rx.try_recv() {
+            if let ClientRequest::SwitchHarness {
+                session, target, ..
+            } = request
+            {
+                assert_eq!(session.id, previous.id);
+                assert_eq!(target.agent, AgentKind::Claude);
+                assert_eq!(target.model, None);
+                switched = true;
+            }
+        }
+        assert!(switched, "restart must send SwitchHarness");
+
+        let next = SessionSummary {
+            id: "restart-display-new".into(),
+            model: None,
+            ..previous.clone()
+        };
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                multibot_proto::ServerEvent::HarnessSwitched {
+                    previous: previous.clone(),
+                    session: next.clone(),
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.selection.selected_session.as_ref(), Some(&next));
+            assert_eq!(
+                v.notice.as_deref(),
+                Some("Restarted Claude session. Conversation preserved.")
+            );
+            assert_eq!(
+                v.chat_state.composer_options[&v.session_key_for(&next)].model,
+                None
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn providers_switch_does_not_store_display_model_from_older_daemon(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let previous = SessionSummary {
+                id: "legacy-model-old".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            let next = SessionSummary {
+                id: "legacy-model-new".into(),
+                model: Some("Opus 5.5".into()),
+                ..previous.clone()
+            };
+            v.chat_state.composer_options.insert(
+                v.session_key_for(&previous),
+                SessionOptions {
+                    model: Some("sonnet".into()),
+                    ..Default::default()
+                },
+            );
+            v.apply_harness_switch("local", previous, next.clone(), cx);
+            assert_eq!(
+                v.chat_state.composer_options[&v.session_key_for(&next)].model,
+                None
+            );
+        });
+    })
+    .unwrap();
+}
