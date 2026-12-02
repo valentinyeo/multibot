@@ -1936,3 +1936,39 @@ fn old_repeated_user_text_does_not_prune_a_new_snapshot_row(cx: &mut TestAppCont
         .unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn duplicate_history_echo_still_reports_a_removed_queue_row(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, _| {
+            let session = make_session("quiet-echo", AgentKind::Claude, "Echo", true);
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session.clone());
+            let message = ChatMessage {
+                id: "echo".into(),
+                role: MessageRole::User,
+                text: "already delivered".into(),
+                timestamp_ms: Some(1005),
+                ..Default::default()
+            };
+            v.history.messages = vec![message.clone()];
+            v.track_queued_prompt(&session.id, "q-1000-1", "queued", Some("already delivered"));
+            let (changed, _) = v.apply_history_append_event(ServerEvent::HistoryAppend {
+                session_id: session.id,
+                messages: vec![message],
+                latest_offset: None,
+                working: None,
+                todos: vec![],
+                probe_sha256: None,
+            });
+            assert!(
+                changed,
+                "removing a queue row needs a redraw even without a new bubble"
+            );
+            assert!(v.chat_state.queued_prompts.is_empty());
+            assert_eq!(v.history.messages.len(), 1);
+        });
+    })
+    .unwrap();
+}

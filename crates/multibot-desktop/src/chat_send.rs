@@ -559,12 +559,12 @@ impl MultibotView {
         &mut self,
         session_id: &str,
         messages: &[ChatMessage],
-    ) {
+    ) -> bool {
         let Some(key) = self.queued_prompt_session_key(session_id) else {
-            return;
+            return false;
         };
         let delivered = self.delivered_queued_ids(&key, &messages.iter().collect::<Vec<_>>());
-        self.prune_delivered_queue_rows(session_id, &key, delivered);
+        self.prune_delivered_queue_rows(session_id, &key, delivered)
     }
 
     pub(crate) fn clear_answered_queued_prompts(&mut self, session_id: &str) -> bool {
