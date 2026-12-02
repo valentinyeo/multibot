@@ -38,23 +38,52 @@ fn create_workspaces<const N: usize>(
     })
 }
 
+/// Input events reach their subscribers only when the window update ends, so Enter
+/// goes in its own update and the test waits for it to land.
+fn submit_input(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    view: &Entity<MultibotView>,
+    pick: fn(&MultibotView) -> Entity<InputState>,
+    text: &str,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        let input = pick(view.read(cx));
+        input.update(cx, |state, cx| {
+            state.set_value(text.to_string(), window, cx);
+            state.focus(window, cx);
+        });
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn name_input(v: &MultibotView) -> Entity<InputState> {
+    v.settings_workspaces.name_input.clone()
+}
+
+fn folder_input(v: &MultibotView) -> Entity<InputState> {
+    v.settings_workspaces.folder_input.clone()
+}
+
 #[gpui_kit::test]
 fn settings_new_workspace_is_created_selected_and_renamed_inline(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
-    cx.update_window(handle, |_, window, cx| {
-        open_settings_workspaces(window, cx);
-        assert!(window.try_find("settings-ws-list").is_some());
-        assert!(window.try_find("settings-ws-inspector").is_some());
+    let id = cx
+        .update_window(handle, |_, window, cx| {
+            open_settings_workspaces(window, cx);
+            assert!(window.try_find("settings-ws-list").is_some());
+            assert!(window.try_find("settings-ws-inspector").is_some());
 
-        window.click("settings-new-workspace", cx);
-        window.render_frame(cx);
-        let (id, name) = {
-            let store = &view.read(cx).sidebar_state.workspace_store;
-            let ws = store.real_workspaces().last().copied().unwrap().clone();
-            assert_eq!(store.real_workspaces().len(), 1);
-            (ws.id, ws.name)
-        };
-        {
+            window.click("settings-new-workspace", cx);
+            window.render_frame(cx);
+            let (id, name) = {
+                let store = &view.read(cx).sidebar_state.workspace_store;
+                let ws = store.real_workspaces().last().copied().unwrap().clone();
+                assert_eq!(store.real_workspaces().len(), 1);
+                (ws.id, ws.name)
+            };
             let v = view.read(cx);
             assert_eq!(v.main_surface, MainSurface::Settings);
             assert_eq!(v.settings_tab, SettingsTab::Workspaces);
@@ -62,46 +91,37 @@ fn settings_new_workspace_is_created_selected_and_renamed_inline(cx: &mut TestAp
             let input = v.settings_workspaces.name_input.read(cx);
             assert_eq!(input.value().as_ref(), name);
             assert!(input.focus_handle(cx).is_focused(window));
-        }
-        assert!(window.try_find(format!("settings-ws-row-{id}")).is_some());
-
-        // Enter commits the new name to the workspace store.
-        view.update(cx, |v, cx| {
-            v.settings_workspaces
-                .name_input
-                .update(cx, |state, cx| state.set_value("Research", window, cx));
-        });
-        window.press("enter", cx);
-        window.render_frame(cx);
-        let saved = |cx: &gpui_kit::App| {
-            view.read(cx)
-                .sidebar_state
+            assert!(window.try_find(format!("settings-ws-row-{id}")).is_some());
+            id
+        })
+        .unwrap();
+    let saved = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            v.sidebar_state
                 .workspace_store
                 .workspace_by_id(&id)
                 .unwrap()
                 .name
                 .clone()
-        };
-        assert_eq!(saved(cx), "Research");
+        })
+    };
 
-        // A blank name is refused and the field shows the saved name again.
-        view.update(cx, |v, cx| {
-            v.settings_workspaces
-                .name_input
-                .update(cx, |state, cx| state.set_value("   ", window, cx));
-        });
-        window.press("enter", cx);
+    // Enter commits the new name to the workspace store.
+    submit_input(cx, handle, &view, name_input, "Research");
+    assert_eq!(saved(cx), "Research");
+
+    // A blank name is refused and the field shows the saved name again.
+    submit_input(cx, handle, &view, name_input, "   ");
+    assert_eq!(saved(cx), "Research");
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(saved(cx), "Research");
-        {
-            let v = view.read(cx);
-            assert!(v.notice.is_some());
-            assert_eq!(
-                v.settings_workspaces.name_input.read(cx).value().as_ref(),
-                "Research"
-            );
-            assert_eq!(v.main_surface, MainSurface::Settings);
-        }
+        let v = view.read(cx);
+        assert!(v.notice.is_some());
+        assert_eq!(
+            v.settings_workspaces.name_input.read(cx).value().as_ref(),
+            "Research"
+        );
+        assert_eq!(v.main_surface, MainSurface::Settings);
     })
     .unwrap();
 }
@@ -195,16 +215,47 @@ fn settings_inspector_edits_folders_archives_restores_and_confirms_delete(
     cx: &mut TestAppContext,
 ) {
     let (handle, view) = open_test_view_with_entity(cx);
+    let folders_of = |view: &Entity<MultibotView>, id: &str, cx: &gpui_kit::App| {
+        view.read(cx)
+            .sidebar_state
+            .workspace_store
+            .workspace_by_id(id)
+            .map(|w| w.folders.iter().map(|f| f.path.clone()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let alpha = cx
+        .update_window(handle, |_, window, cx| {
+            let [alpha, _beta] = create_workspaces(&view, ["Alpha", "Beta"], cx);
+            open_settings_workspaces(window, cx);
+            window.click(format!("settings-ws-row-{alpha}"), cx);
+            window.render_frame(cx);
+
+            // Add a folder with the button.
+            view.update(cx, |v, cx| {
+                v.settings_workspaces
+                    .folder_input
+                    .update(cx, |state, cx| state.set_value("/srv/alpha", window, cx));
+            });
+            window.click("settings-ws-add-folder", cx);
+            window.render_frame(cx);
+            assert_eq!(folders_of(&view, &alpha, cx), vec!["/srv/alpha"]);
+            assert!(window.try_find("settings-ws-folder-0").is_some());
+            assert!(
+                view.read(cx)
+                    .settings_workspaces
+                    .folder_input
+                    .read(cx)
+                    .value()
+                    .is_empty()
+            );
+            alpha
+        })
+        .unwrap();
+
+    // Add a folder with Enter.
+    submit_input(cx, handle, &view, folder_input, "/srv/alpha-docs");
     cx.update_window(handle, |_, window, cx| {
-        let [alpha, _beta] = create_workspaces(&view, ["Alpha", "Beta"], cx);
-        let folders = |cx: &gpui_kit::App| {
-            view.read(cx)
-                .sidebar_state
-                .workspace_store
-                .workspace_by_id(&alpha)
-                .map(|w| w.folders.iter().map(|f| f.path.clone()).collect::<Vec<_>>())
-                .unwrap_or_default()
-        };
+        let folders = |cx: &gpui_kit::App| folders_of(&view, &alpha, cx);
         let archived = |cx: &gpui_kit::App| {
             view.read(cx)
                 .sidebar_state
@@ -212,28 +263,6 @@ fn settings_inspector_edits_folders_archives_restores_and_confirms_delete(
                 .workspace_by_id(&alpha)
                 .map(|w| w.archived)
         };
-        open_settings_workspaces(window, cx);
-        window.click(format!("settings-ws-row-{alpha}"), cx);
-        window.render_frame(cx);
-
-        // Add folder by button, then by Enter; remove with the row's remove button.
-        view.update(cx, |v, cx| {
-            v.settings_workspaces
-                .folder_input
-                .update(cx, |state, cx| state.set_value("/srv/alpha", window, cx));
-        });
-        window.click("settings-ws-add-folder", cx);
-        window.render_frame(cx);
-        assert_eq!(folders(cx), vec!["/srv/alpha"]);
-        assert!(window.try_find("settings-ws-folder-0").is_some());
-        view.update(cx, |v, cx| {
-            assert!(v.settings_workspaces.folder_input.read(cx).value().is_empty());
-            v.settings_workspaces.folder_input.update(cx, |state, cx| {
-                state.set_value("/srv/alpha-docs", window, cx);
-                state.focus(window, cx);
-            });
-        });
-        window.press("enter", cx);
         window.render_frame(cx);
         assert_eq!(folders(cx), vec!["/srv/alpha", "/srv/alpha-docs"]);
         window.click("settings-ws-folder-remove-0", cx);
