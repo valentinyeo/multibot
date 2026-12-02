@@ -1025,6 +1025,7 @@ impl MultibotView {
             let expanded = self.chat_state.live_activity_expanded;
             let mut activity = v_flex()
                 .id("chat-live-activity-container")
+                .test_support()
                 .w_full()
                 .when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0)))
                 .mx_auto()

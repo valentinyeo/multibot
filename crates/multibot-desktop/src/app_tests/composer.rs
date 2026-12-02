@@ -541,6 +541,10 @@ fn actual_composer_keystrokes_do_not_render_chat_messages(cx: &mut TestAppContex
     })
     .unwrap();
     cx.run_until_parked();
+    // GPUI globally refreshes focus/hover styling on the mouse-to-keyboard transition.
+    // Enter keyboard mode before measuring text entry, without changing the draft.
+    cx.simulate_keystrokes(handle, "left");
+    cx.run_until_parked();
     let initial_messages_renders = view.read_with(cx, |v, _| v.chat_state.messages_render_count);
     assert!(initial_messages_renders > 0);
     // The fluent window.input helper forces refreshes; dispatch real input instead.

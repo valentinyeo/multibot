@@ -55,7 +55,11 @@ impl ChatMessagesPane {
         style.size.height = Some(gpui_kit::relative(1.0).into());
         style.min_size.height = Some(px(0.0).into());
         Self {
-            messages: messages.cached(style).into_any_element(),
+            messages: v_flex()
+                .id(("chat-messages-footer", usize::from(footer.is_some())))
+                .size_full()
+                .child(messages.cached(style))
+                .into_any_element(),
             footer,
             parent,
         }
@@ -64,7 +68,7 @@ impl ChatMessagesPane {
 
 impl Element for ChatMessagesPane {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = Option<AnyElement>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -92,8 +96,9 @@ impl Element for ChatMessagesPane {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) {
-        let height = self.footer.as_mut().map(|footer| {
+    ) -> Self::PrepaintState {
+        let mut footer = self.footer.take();
+        let height = footer.as_mut().map(|footer| {
             footer
                 .layout_as_root(
                     Size {
@@ -111,14 +116,13 @@ impl Element for ChatMessagesPane {
             parent.chat_state.messages_footer_height = height;
         });
         self.messages.prepaint(window, cx);
-        if let Some(footer) = self.footer.as_mut()
-            && let Some(parent) = self.parent.upgrade()
-        {
+        footer.and_then(|mut footer| {
+            let parent = self.parent.upgrade()?;
             let scroll = parent.read(cx).chat_state.scroll_handle.clone();
-            if let Some(slot) = scroll.bounds_for_item(scroll.children_count().saturating_sub(1)) {
-                footer.prepaint_at(slot.origin + scroll.offset(), window, cx);
-            }
-        }
+            let slot = scroll.bounds_for_item(scroll.children_count().checked_sub(1)?)?;
+            footer.prepaint_at(slot.origin + scroll.offset(), window, cx);
+            Some(footer)
+        })
     }
 
     fn paint(
@@ -127,12 +131,12 @@ impl Element for ChatMessagesPane {
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut (),
-        _: &mut (),
+        footer: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
         self.messages.paint(window, cx);
-        if let Some(footer) = self.footer.as_mut() {
+        if let Some(footer) = footer {
             footer.paint(window, cx);
         }
     }
