@@ -367,10 +367,16 @@ fn live_activity_and_busy_timer_follow_active_session_and_surface(cx: &mut TestA
         assert!(window.find("chat-busy-dots").visible());
         let scroll = view.read(cx).chat_state.scroll_handle.clone();
         let footer_slot = scroll.bounds_for_item(scroll.children_count() - 1).unwrap();
+        let activity_bounds = window.find("chat-live-activity-container").bounds();
         assert_eq!(
-            window.find("chat-live-activity-container").bounds().origin,
-            footer_slot.origin + scroll.offset(),
-            "the uncached activity row must keep its position in the scroll content"
+            activity_bounds.origin.y,
+            footer_slot.origin.y + scroll.offset().y,
+            "the uncached activity row must keep its vertical position in scroll content"
+        );
+        assert_eq!(
+            activity_bounds.center().x,
+            footer_slot.center().x + scroll.offset().x,
+            "the activity row must retain its max-width centering"
         );
         assert!(
             !gpui_kit::base::test_support::texts(window)
