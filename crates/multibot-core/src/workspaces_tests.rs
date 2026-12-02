@@ -1361,7 +1361,7 @@ fn workspace_rename_rejects_other_case_insensitively() {
     let ws = store.create_workspace("Alpha", None).unwrap();
 
     assert_eq!(
-        store.create_workspace("Research", None),
+        store.create_workspace("Other", None),
         Err(WorkspaceError::ReservedName)
     );
     assert_eq!(

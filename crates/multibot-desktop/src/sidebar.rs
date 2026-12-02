@@ -11,9 +11,9 @@ use crate::state::{ActiveModal, MainSurface};
 use crate::theme::{self, RADIUS_CHIP, RADIUS_ROW};
 use gpui_kit::base::TestTextExt;
 use gpui_kit::{
-    ClickEvent, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Point, Render, Role,
-    SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
+    AppContext, ClickEvent, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Point,
+    Render, Role, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
     component::{
         Sizable,
         button::Button,
