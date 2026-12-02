@@ -29,6 +29,17 @@ use std::collections::HashMap;
 
 const ROW_HEIGHT: f32 = 34.0;
 const GRIP_SIZE: f32 = 14.0;
+/// Tallest the row menu gets: six actions plus the Cancel row a pending confirm adds,
+/// with padding, border and a little room so it never touches the window edge.
+pub(crate) const WORKSPACE_MENU_MAX_HEIGHT: f32 = 280.0;
+
+/// The row menu opens above its row when it would not fit below and there is more
+/// room above. `trigger_y` is the window y of the click that opened it.
+pub(crate) fn should_open_workspace_menu_upward(trigger_y: f32, viewport_height: f32) -> bool {
+    let space_below = viewport_height - trigger_y - ROW_HEIGHT * 0.5;
+    let space_above = trigger_y - ROW_HEIGHT * 0.5;
+    space_below < WORKSPACE_MENU_MAX_HEIGHT && space_above > space_below
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceConfirm {
@@ -41,6 +52,8 @@ pub(crate) struct SettingsWorkspacesState {
     pub(crate) selected: Option<String>,
     /// Workspace whose row action menu is open.
     pub(crate) menu_for: Option<String>,
+    /// The open menu sits above its row because it would not fit below.
+    pub(crate) menu_open_upward: bool,
     /// A destructive action waiting for its second click.
     pub(crate) confirm: Option<(String, WorkspaceConfirm)>,
     /// Workspace whose name `name_input` currently holds.
@@ -68,6 +81,7 @@ impl SettingsWorkspacesState {
         Self {
             selected: None,
             menu_for: None,
+            menu_open_upward: false,
             confirm: None,
             name_target: None,
             name_input,
@@ -274,6 +288,21 @@ impl MultibotView {
                 .update(cx, |state, cx| state.set_value(name, window, cx));
         }
         window.focus(&self.focus.settings_focus_handle, cx);
+        cx.notify();
+    }
+
+    fn open_settings_workspace_menu(
+        &mut self,
+        id: String,
+        trigger_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_settings_workspace(id.clone(), window, cx);
+        let viewport_height: f32 = window.viewport_size().height.into();
+        self.settings_workspaces.menu_for = Some(id);
+        self.settings_workspaces.menu_open_upward =
+            should_open_workspace_menu_upward(trigger_y, viewport_height);
         cx.notify();
     }
 
@@ -745,20 +774,22 @@ impl MultibotView {
                     .icon(lucide_icon(icons::MORE_VERTICAL, 14.0))
                     .accessibility_label("Workspace actions")
                     .tooltip("Workspace actions")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_settings_workspace(menu_id.clone(), window, cx);
-                        this.settings_workspaces.menu_for = Some(menu_id.clone());
-                        cx.stop_propagation();
-                    })),
+                    .on_click(cx.listener(
+                        move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                            let y: f32 = ev.position().y.into();
+                            this.open_settings_workspace_menu(menu_id.clone(), y, window, cx);
+                            cx.stop_propagation();
+                        },
+                    )),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select_settings_workspace(select_id.clone(), window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, window, cx| {
-                    this.select_settings_workspace(right_id.clone(), window, cx);
-                    this.settings_workspaces.menu_for = Some(right_id.clone());
+                cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, window, cx| {
+                    let y: f32 = ev.position.y.into();
+                    this.open_settings_workspace_menu(right_id.clone(), y, window, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -816,7 +847,13 @@ impl MultibotView {
             .id("settings-ws-menu-popover")
             .test_support()
             .absolute()
-            .top(px(ROW_HEIGHT))
+            .map(|el| {
+                if self.settings_workspaces.menu_open_upward {
+                    el.bottom(px(ROW_HEIGHT))
+                } else {
+                    el.top(px(ROW_HEIGHT))
+                }
+            })
             .right_0()
             .w(px(208.0))
             .p_1p5()
