@@ -283,6 +283,35 @@ impl MultibotView {
                 cx.notify();
                 return;
             }
+            PaletteMode::MoveRoomToWorkspace { host, room_id } => {
+                let target = match &row {
+                    PaletteRow::Command { id, .. } => id.strip_prefix("pal-move-room-ws-target:"),
+                    _ => None,
+                };
+                let Some(ws_id) = target.map(str::to_string) else {
+                    self.palette_state.mode = PaletteMode::MoveRoomToWorkspace { host, room_id };
+                    cx.notify();
+                    return;
+                };
+                self.close_palette();
+                if self.sidebar_state.workspace_store.assign_room_workspace(
+                    &host,
+                    &room_id,
+                    Some(&ws_id),
+                ) {
+                    self.persist_workspace_store_if_enabled();
+                    self.sync_workspace_to_shared(cx);
+                }
+                let ws_name = self
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(&ws_id)
+                    .map(|ws| ws.name.clone())
+                    .unwrap_or_else(|| "workspace".into());
+                self.notice = Some(format!("Moved room to {ws_name}."));
+                cx.notify();
+                return;
+            }
             PaletteMode::PickWorkspaceForArchive => {
                 let target = match &row {
                     PaletteRow::Command { id, .. } => id.strip_prefix("pal-ws-archive-pick:"),

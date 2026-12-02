@@ -1,5 +1,8 @@
 use super::*;
-use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
+use crate::palette::PaletteMode;
+use multibot_core::workspaces::{
+    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, WorkspaceStore, canonical_session_key,
+};
 use multibot_proto::{RoomMember, RoomMessage, RoomSenderKind, RoomSummary};
 
 const HOST: &str = "vps";
@@ -499,4 +502,149 @@ fn room_composer_sends_room_message_with_mention_text(cx: &mut TestAppContext) {
             .any(|r| matches!(r, ClientRequest::SendPrompt { .. })),
         "a room message never goes to a single session"
     );
+}
+
+/// Creates `Hypertask` and `Multi Bot`, puts both `sample_room` bots in `Hypertask`, and
+/// returns the two workspace ids.
+fn hypertask_room_workspaces(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    view: &Entity<MultibotView>,
+) -> (String, String) {
+    let mut ids = None;
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let store = &mut v.sidebar_state.workspace_store;
+            let ht = store.create_workspace("Hypertask", None).unwrap().id;
+            let mb = store.create_workspace("Multi Bot", None).unwrap().id;
+            for member in &sample_room().members {
+                store.assign_session_workspace(
+                    &canonical_session_key(HOST, member.agent, &member.session_id),
+                    &ht,
+                );
+            }
+            v.sync_workspace_to_shared(cx);
+            cx.notify();
+            ids = Some((ht, mb));
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    ids.unwrap()
+}
+
+fn show_workspace(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    view: &Entity<MultibotView>,
+    workspace_id: &str,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.sidebar_state.active_workspace_id = workspace_id.to_string();
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+fn sidebar_shows_room(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) -> bool {
+    cx.update_window(handle, |_, window, _| {
+        let header = window.try_find("sidebar-rooms").is_some();
+        let row = window.try_find("sidebar-room-room-1").is_some();
+        assert_eq!(
+            header, row,
+            "the Rooms header shows exactly when a room row does"
+        );
+        row
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn rooms_show_only_in_their_members_workspace_and_all(cx: &mut TestAppContext) {
+    let (handle, view, rt, _rx, _shutdown) = setup(cx);
+    let (ht, mb) = hypertask_room_workspaces(cx, handle, &view);
+    push(
+        cx,
+        &rt,
+        ServerEvent::Rooms {
+            rooms: vec![sample_room()],
+        },
+    );
+    show_workspace(cx, handle, &view, ALL_WORKSPACES_ID);
+    assert!(sidebar_shows_room(cx, handle));
+    cx.update_window(handle, |_, window, _| {
+        assert!(window.find("sidebar-rooms").visible());
+        assert!(window.find("sidebar-room-room-1").visible());
+    })
+    .unwrap();
+    show_workspace(cx, handle, &view, &ht);
+    assert!(sidebar_shows_room(cx, handle));
+    show_workspace(cx, handle, &view, &mb);
+    assert!(!sidebar_shows_room(cx, handle));
+    show_workspace(cx, handle, &view, DEFAULT_WORKSPACE_ID);
+    assert!(!sidebar_shows_room(cx, handle));
+}
+
+#[gpui_kit::test]
+fn move_room_to_workspace_palette_moves_it_between_sidebars(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    let (ht, mb) = hypertask_room_workspaces(cx, handle, &view);
+    open_sample_room(cx, handle, &rt, &mut rx);
+    show_workspace(cx, handle, &view, &ht);
+    assert!(sidebar_shows_room(cx, handle));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        let command = view
+            .read(cx)
+            .build_palette_rows("Move Room", now_unix_ms())
+            .into_iter()
+            .find(|row| {
+                matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-move-room-workspace")
+            })
+            .expect("an open room offers Rooms: Move Room to Workspace");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(command, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::MoveRoomToWorkspace {
+                host: HOST.into(),
+                room_id: ROOM.into(),
+            }
+        );
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+
+        let target_id = format!("pal-move-room-ws-target:{mb}");
+        let target = view
+            .read(cx)
+            .build_palette_rows("Multi", now_unix_ms())
+            .into_iter()
+            .find(|row| matches!(row, PaletteRow::Command { id, .. } if id == &target_id))
+            .expect("the picker lists Multi Bot");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(target, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.active_modal, ActiveModal::None);
+        assert_eq!(
+            v.sidebar_state
+                .workspace_store
+                .room_workspaces
+                .get(&WorkspaceStore::room_key(HOST, ROOM)),
+            Some(&mb)
+        );
+    })
+    .unwrap();
+    assert!(!sidebar_shows_room(cx, handle));
+    show_workspace(cx, handle, &view, &mb);
+    assert!(sidebar_shows_room(cx, handle));
+    show_workspace(cx, handle, &view, ALL_WORKSPACES_ID);
+    assert!(sidebar_shows_room(cx, handle));
 }

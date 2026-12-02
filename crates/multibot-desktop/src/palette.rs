@@ -106,6 +106,10 @@ pub(crate) enum PaletteMode {
     MoveSessionToWorkspace {
         session_key: String,
     },
+    MoveRoomToWorkspace {
+        host: String,
+        room_id: String,
+    },
     AssignSessionGroup {
         session_key: String,
     },
@@ -838,6 +842,31 @@ impl MultibotView {
                     })
                     .collect();
             }
+            PaletteMode::MoveRoomToWorkspace { host, room_id } => {
+                let query = query.trim().to_lowercase();
+                let store = &self.sidebar_state.workspace_store;
+                let pinned = store
+                    .room_workspaces
+                    .get(&WorkspaceStore::room_key(host, room_id));
+                return store
+                    .visible_workspaces(now_ms)
+                    .into_iter()
+                    .filter(|ws| query.is_empty() || ws.name.to_lowercase().contains(&query))
+                    .map(|ws| PaletteRow::Command {
+                        id: format!("pal-move-room-ws-target:{}", ws.id),
+                        label: format!("Move to {}", ws.name),
+                        chord: if pinned == Some(&ws.id) {
+                            "Current".into()
+                        } else {
+                            String::new()
+                        },
+                        category: PaletteCategory::WorkspacesAndWindows,
+                        destructive: false,
+                        match_rank: 0,
+                        frecency: 0,
+                    })
+                    .collect();
+            }
             PaletteMode::AssignSessionGroup { session_key } => {
                 let store = &self.sidebar_state.workspace_store;
                 let workspace_id = store.effective_workspace_id(session_key);
@@ -1312,6 +1341,7 @@ impl MultibotView {
                 | PaletteMode::ServerShells
                 | PaletteMode::DissolveWorkspace { .. }
                 | PaletteMode::MoveSessionToWorkspace { .. }
+                | PaletteMode::MoveRoomToWorkspace { .. }
                 | PaletteMode::AssignSessionGroup { .. }
                 | PaletteMode::RenameGroupPicker { .. }
                 | PaletteMode::RenameGroup { .. }
@@ -1815,6 +1845,10 @@ impl MultibotView {
                     "Up/Down · Enter · Backspace",
                 )
             }
+            PaletteMode::MoveRoomToWorkspace { .. } => (
+                "Move room to workspace".into(),
+                "Up/Down · Enter · Backspace",
+            ),
             PaletteMode::AssignSessionGroup { session_key }
             | PaletteMode::CreateSessionGroup { session_key } => {
                 let workspace_id = self

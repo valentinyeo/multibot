@@ -11,6 +11,7 @@ mod view;
 
 use crate::app::MultibotView;
 use crate::mention_picker::MentionTarget;
+use crate::palette::PaletteMode;
 use crate::state::{MainSurface, SharedAppStore};
 use gpui_kit::{Context, Entity, ScrollHandle, Window, component::input::InputState};
 use multibot_core::workspaces::{PaletteCategory, PaletteCommandSpec, canonical_session_key};
@@ -53,7 +54,10 @@ pub(crate) struct RoomsViewState {
 pub(crate) fn is_room_palette_command(id: &str) -> bool {
     matches!(
         id,
-        "pal-cmd-new-room" | "pal-cmd-edit-room" | "pal-cmd-delete-room"
+        "pal-cmd-new-room"
+            | "pal-cmd-edit-room"
+            | "pal-cmd-move-room-workspace"
+            | "pal-cmd-delete-room"
     )
 }
 
@@ -129,6 +133,19 @@ impl MultibotView {
                 .then_with(|| a.id.cmp(&b.id))
         });
         rooms
+    }
+
+    /// Rooms that belong in the sidebar for the active workspace and view.
+    pub(crate) fn sidebar_rooms(&self, cx: &gpui_kit::App) -> Vec<(String, RoomSummary)> {
+        let store = &self.sidebar_state.workspace_store;
+        let workspace_id = &self.sidebar_state.active_workspace_id;
+        let view = self.sidebar_state.active_workspace_view;
+        self.all_rooms(cx)
+            .into_iter()
+            .filter(|(host, room)| {
+                store.room_matches_workspace_scope(host, room, workspace_id, view)
+            })
+            .collect()
     }
 
     pub(crate) fn find_room(
@@ -366,6 +383,11 @@ impl MultibotView {
         if self.rooms.open.is_some() {
             for (id, label, destructive) in [
                 ("pal-cmd-edit-room", "Rooms: Edit Room Members", false),
+                (
+                    "pal-cmd-move-room-workspace",
+                    "Rooms: Move Room to Workspace",
+                    false,
+                ),
                 ("pal-cmd-delete-room", "Rooms: Delete Room", true),
             ] {
                 cmds.push(PaletteCommandSpec {
@@ -401,6 +423,21 @@ impl MultibotView {
                     && let Some(open) = self.rooms.open.clone()
                 {
                     self.open_room_editor(Some(open.room_id), window, cx);
+                }
+            }
+            "pal-cmd-move-room-workspace" => {
+                if let Some(window) = window
+                    && let Some(open) = self.rooms.open.clone()
+                {
+                    self.open_palette(window, cx);
+                    self.palette_state.mode = PaletteMode::MoveRoomToWorkspace {
+                        host: open.host,
+                        room_id: open.room_id,
+                    };
+                    self.inputs.palette_input.update(cx, |input, cx| {
+                        input.set_placeholder("Move room to workspace…", window, cx);
+                    });
+                    cx.notify();
                 }
             }
             "pal-cmd-delete-room" => {

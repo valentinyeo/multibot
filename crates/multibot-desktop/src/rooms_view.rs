@@ -25,9 +25,10 @@ fn member_count_label(room: &RoomSummary) -> String {
 }
 
 impl MultibotView {
-    /// Compact Rooms block for the sidebar; `None` (no header, no spacing) while no room exists.
+    /// Compact Rooms block for the sidebar; `None` (no header, no spacing) while no room
+    /// belongs to the active workspace.
     pub(crate) fn render_sidebar_rooms(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let rooms = self.all_rooms(cx);
+        let rooms = self.sidebar_rooms(cx);
         if rooms.is_empty() {
             return None;
         }
