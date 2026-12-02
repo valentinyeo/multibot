@@ -1,6 +1,6 @@
 use crate::app::MultibotView;
 use crate::icons::{self, lucide_icon};
-use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_ROW};
+use crate::theme::{self, RADIUS_BUBBLE};
 use gpui_kit::base::{Disableable, FocusTrapElement};
 use gpui_kit::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -20,6 +20,9 @@ use multibot_core::zigshel_import::{import_zigshel_bundle_readonly, merge_zigshe
 use multibot_core::{MultibotSettings, SshHostConfig, ThemePreference};
 use multibot_gpu::GpuPreference;
 use multibot_proto::SessionSummary;
+
+#[path = "settings_workspaces.rs"]
+pub(crate) mod workspaces;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SettingsTab {
@@ -78,7 +81,7 @@ impl SettingsTab {
             Self::Account => "Sign in at account.multiprompt.dev and sync your voice key.",
             Self::Voice => "Deepgram microphone dictation. Your legacy settings stay untouched.",
             Self::Hosts => "Connect locally or over SSH. Your legacy app stays untouched.",
-            Self::Workspaces => "Organize sessions and switch your workspace.",
+            Self::Workspaces => "Drag to reorder splits and sidebar. Changes sync to Android.",
             Self::Gpu => "Keep rendering efficient. Auto never selects NVIDIA.",
             Self::Shortcuts => "The complete Multibot keyboard reference.",
             Self::Updates => "Windows releases arrive here automatically.",
@@ -264,71 +267,6 @@ impl MultibotView {
             self.connection.connection_status = "Disconnected".into();
         }
         cx.notify();
-    }
-
-    /// One `Settings -> Workspaces` row: position, name, Move up / Move down and Open.
-    fn render_workspace_order_row(
-        &self,
-        index: usize,
-        is_last: bool,
-        id: String,
-        name: String,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let move_button = |action: &str, icon: &'static [u8], label: &'static str| {
-            Button::new(SharedString::from(format!("settings-workspace-{action}-{id}")))
-                .ghost()
-                .small()
-                .rounded(RADIUS_CHIP)
-                .icon(lucide_icon(icon, 14.0))
-                .accessibility_label(label)
-                .tooltip(label)
-        };
-        let up_id = id.clone();
-        let down_id = id.clone();
-        let open_id = id.clone();
-        h_flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .rounded(RADIUS_ROW)
-            .child(
-                div()
-                    .w(px(20.0))
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child((index + 1).to_string()),
-            )
-            .child(div().flex_1().min_w_0().truncate().child(name))
-            .child(
-                move_button("up", icons::ARROW_UP, "Move up")
-                    .disabled(index == 0)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.move_workspace_by(&up_id, -1, cx);
-                    })),
-            )
-            .child(
-                move_button("down", icons::ARROW_DOWN, "Move down")
-                    .disabled(is_last)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.move_workspace_by(&down_id, 1, cx);
-                    })),
-            )
-            .child(
-                Button::new(SharedString::from(format!("settings-workspace-open-{id}")))
-                    .small()
-                    .label("Open")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.switch_to_workspace_and_select(
-                            open_id.clone(),
-                            multibot_core::workspaces::WorkspaceView::All,
-                            cx,
-                        );
-                        this.set_main_surface(crate::state::MainSurface::Chat);
-                        this.focus_active_surface_default(window, cx);
-                    })),
-            )
     }
 
     pub(crate) fn render_settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -618,46 +556,8 @@ impl MultibotView {
                     .child(div().text_xs().text_color(theme::text_secondary())
                         .child("Imports hosts, SSH keys, workspaces, session assignments and favorites. Never changes ZigShell files.")));
             }
-            SettingsTab::Workspaces => {
-                let order: Vec<(String, String)> = self
-                    .sidebar_state
-                    .workspace_store
-                    .real_workspaces()
-                    .into_iter()
-                    .map(|w| (w.id.clone(), w.name.clone()))
-                    .collect();
-                if !order.is_empty() {
-                    let last = order.len() - 1;
-                    let mut workspaces = v_flex()
-                        .gap_1()
-                        .p_2()
-                        .rounded(RADIUS_BUBBLE)
-                        .bg(theme::bg_surface())
-                        .border_1()
-                        .border_color(theme::border_subtle());
-                    for (index, (id, name)) in order.into_iter().enumerate() {
-                        workspaces = workspaces.child(self.render_workspace_order_row(
-                            index,
-                            index == last,
-                            id,
-                            name,
-                            cx,
-                        ));
-                    }
-                    content = content.child(workspaces);
-                }
-                content = content.child(
-                    Button::new("settings-new-workspace")
-                        .label("New workspace")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_main_surface(crate::state::MainSurface::Chat);
-                            this.set_sidebar_mode_synced(multibot_core::SidebarMode::Open, cx);
-                            this.sidebar_state.new_workspace_draft = Some(String::new());
-                            this.focus_sidebar(window, cx);
-                            cx.notify();
-                        })),
-                );
-            }
+            // Rendered by `render_settings_workspaces` in place of the shared scroller.
+            SettingsTab::Workspaces => {}
             SettingsTab::Gpu => {
                 let (gpu, _) = self.active_gpu_summary();
                 content =
@@ -838,6 +738,11 @@ impl MultibotView {
                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation()
                     })
+                    .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                        if this.handle_settings_workspaces_key(ev, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(rail)
                     .child(
                         v_flex()
@@ -890,13 +795,35 @@ impl MultibotView {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_secondary())
-                                            .child(self.settings_tab.subtitle()),
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .id("settings-pane-subtitle")
+                                                    .test_support()
+                                                    .text_xs()
+                                                    .text_color(theme::text_secondary())
+                                                    .child(self.settings_tab.subtitle()),
+                                            )
+                                            .when(
+                                                self.settings_tab == SettingsTab::Workspaces,
+                                                |el| {
+                                                    el.child(
+                                                        self.render_settings_new_workspace_button(
+                                                            cx,
+                                                        ),
+                                                    )
+                                                },
+                                            ),
                                     ),
                             )
-                            .child(
+                            .child(if self.settings_tab == SettingsTab::Workspaces {
+                                // Order list and inspector scroll on their own, so the
+                                // shared scroller would give them unbounded height.
+                                self.render_settings_workspaces(cx).into_any_element()
+                            } else {
                                 div()
                                     .id("settings-scroll")
                                     .flex_1()
@@ -907,8 +834,9 @@ impl MultibotView {
                                     .child(content)
                                     .when_some(self.notice.clone(), |el, note| {
                                         el.child(div().pt_4().text_xs().child(note))
-                                    }),
-                            ),
+                                    })
+                                    .into_any_element()
+                            }),
                     ),
             )
     }

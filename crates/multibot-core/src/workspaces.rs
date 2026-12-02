@@ -1703,6 +1703,32 @@ impl WorkspaceStore {
         Ok(true)
     }
 
+    /// Moves a real workspace to `target` in the real-workspace order (drag and drop)
+    /// and returns whether the list changed. A target past the end lands last.
+    /// `General`, `All`, `Starred` and archived workspaces never move.
+    pub fn move_workspace_to(
+        &mut self,
+        id: &str,
+        target: usize,
+    ) -> std::result::Result<bool, WorkspaceError> {
+        let mut order: Vec<String> = self
+            .real_workspaces()
+            .iter()
+            .map(|w| w.id.clone())
+            .collect();
+        let Some(index) = order.iter().position(|candidate| candidate == id) else {
+            return Err(WorkspaceError::NotFound(id.to_string()));
+        };
+        let target = target.min(order.len() - 1);
+        if target == index {
+            return Ok(false);
+        }
+        let moved = order.remove(index);
+        order.insert(target, moved);
+        self.apply_real_workspace_order(&order);
+        Ok(true)
+    }
+
     /// Writes `order` into the slots the real workspaces already occupy, so reordering
     /// never disturbs the `General` bucket or an archived workspace.
     fn apply_real_workspace_order(&mut self, order: &[String]) {

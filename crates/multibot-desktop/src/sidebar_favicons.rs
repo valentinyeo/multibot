@@ -24,18 +24,35 @@ impl MultibotView {
             let session = self.find_session_by_key(session_key)?;
             repo_favicon_filename(session.repo_favicon_hash.as_deref()?)?
         };
-        let path = self.sidebar_state.favicon_paths.get(&name)?;
-        // Light ink on a transparent canvas vanishes on Alabaster Paper: back it with a dark tile.
-        let backed = theme::is_day()
+        self.render_favicon_file(&name, session_key, prefix, size)
+    }
+
+    /// True when `name` is light ink on a transparent canvas that needs a dark tile on Day.
+    pub(crate) fn favicon_needs_day_backing(&self, name: &str) -> bool {
+        theme::is_day()
             && self
                 .sidebar_state
                 .favicon_needs_backing
-                .get(&name)
+                .get(name)
                 .copied()
-                .unwrap_or(false);
+                .unwrap_or(false)
+    }
+
+    /// Renders the cached favicon file `name`, backed by a dark tile on Day when needed.
+    /// Element ids are `{prefix}-favicon-{key}` and `{prefix}-favicon-tile-{key}`.
+    pub(crate) fn render_favicon_file(
+        &self,
+        name: &str,
+        key: &str,
+        prefix: &str,
+        size: f32,
+    ) -> Option<gpui_kit::AnyElement> {
+        let path = self.sidebar_state.favicon_paths.get(name)?;
+        // Light ink on a transparent canvas vanishes on Alabaster Paper: back it with a dark tile.
+        let backed = self.favicon_needs_day_backing(name);
         let inset = if backed { (size * 0.15).round().max(1.0) } else { 0.0 };
         let image = gpui_kit::img(path.clone())
-            .id(format!("{prefix}-favicon-{session_key}"))
+            .id(format!("{prefix}-favicon-{key}"))
             .test_support()
             .size(px(size - inset * 2.0))
             .flex_shrink_0()
@@ -45,7 +62,7 @@ impl MultibotView {
         }
         Some(
             div()
-                .id(format!("{prefix}-favicon-tile-{session_key}"))
+                .id(format!("{prefix}-favicon-tile-{key}"))
                 .test_support()
                 .size(px(size))
                 .flex_shrink_0()

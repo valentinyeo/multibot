@@ -4316,3 +4316,48 @@ fn approval_pending_at_done_always_wakes_even_without_a_new_reply() {
     assert!(store.auto_unarchive_waiting_if_active(&legacy_key, &legacy));
     assert!(!store.waiting_sessions.contains_key(&legacy_key));
 }
+
+#[test]
+fn move_workspace_to_reinserts_in_real_order_and_keeps_general_and_archived_slots() {
+    let mut store = WorkspaceStore::new();
+    let ids: Vec<String> = ["Alpha", "Beta", "Gamma", "Delta"]
+        .iter()
+        .map(|name| store.create_workspace(name, None).unwrap().id)
+        .collect();
+    store.archive_workspace(&ids[1]).unwrap();
+    let names = |store: &WorkspaceStore| {
+        store
+            .real_workspaces()
+            .iter()
+            .map(|w| w.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let slot = |store: &WorkspaceStore, id: &str| store.workspaces.iter().position(|w| w.id == id);
+    let general_before = slot(&store, DEFAULT_WORKSPACE_ID);
+    let archived_before = slot(&store, &ids[1]);
+    assert_eq!(names(&store), vec!["Alpha", "Gamma", "Delta"]);
+
+    // Dropping the first row on the last slot moves it there; it does not swap the two.
+    assert_eq!(store.move_workspace_to(&ids[0], 2), Ok(true));
+    assert_eq!(names(&store), vec!["Gamma", "Delta", "Alpha"]);
+    assert_eq!(store.move_workspace_to(&ids[0], 0), Ok(true));
+    assert_eq!(names(&store), vec!["Alpha", "Gamma", "Delta"]);
+
+    // The same slot, or a slot past the end for the last row, changes nothing.
+    assert_eq!(store.move_workspace_to(&ids[2], 1), Ok(false));
+    assert_eq!(store.move_workspace_to(&ids[3], 9), Ok(false));
+
+    // General, archived workspaces and the smart filters never move.
+    assert_eq!(slot(&store, DEFAULT_WORKSPACE_ID), general_before);
+    assert_eq!(slot(&store, &ids[1]), archived_before);
+    for id in [
+        DEFAULT_WORKSPACE_ID,
+        ALL_WORKSPACES_ID,
+        STARRED_WORKSPACE_ID,
+        ids[1].as_str(),
+    ] {
+        assert!(store.move_workspace_to(id, 0).is_err(), "{id} moved");
+    }
+    let positions: Vec<usize> = store.workspaces.iter().map(|w| w.position).collect();
+    assert_eq!(positions, (0..store.workspaces.len()).collect::<Vec<_>>());
+}
