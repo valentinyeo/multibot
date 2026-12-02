@@ -1,4 +1,5 @@
 use super::*;
+use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
 use multibot_proto::{RoomMember, RoomMessage, RoomSenderKind, RoomSummary};
 
 const HOST: &str = "vps";
@@ -179,6 +180,124 @@ fn rooms_sidebar_section_stays_hidden_until_rooms_arrive(cx: &mut TestAppContext
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("sidebar-rooms").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn section_header_clicks_hide_rows_persist_and_sync_across_windows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspaces.json");
+    let (handle1, view1, rt, _rx, _shutdown) = setup(cx);
+    let (handle2, view2) = open_test_view_with_entity(cx);
+    push(
+        cx,
+        &rt,
+        ServerEvent::Sessions {
+            sessions: vec![
+                make_session("pinned", AgentKind::Claude, "Pinned", false),
+                make_session("grouped", AgentKind::Codex, "Grouped", false),
+                make_session("recent", AgentKind::Claude, "Recent", false),
+            ],
+        },
+    );
+    cx.update_window(handle1, |_, _, cx| {
+        view1.update(cx, |v, cx| {
+            v.sidebar_state.active_workspace_id = DEFAULT_WORKSPACE_ID.into();
+            let pin = v.session_key_for(&v.connection.sessions[0]);
+            let grouped = v.session_key_for(&v.connection.sessions[1]);
+            v.sidebar_state.workspace_store.toggle_pin(&pin, false);
+            v.sidebar_state.workspace_store.toggle_group_for_session(
+                &grouped,
+                DEFAULT_WORKSPACE_ID,
+                None,
+                "Backend",
+            );
+            v.sidebar_state.persist_to_disk = true;
+            v.sidebar_state.workspace_path_override = Some(path.clone());
+            v.sync_workspace_to_shared(cx);
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle2, |_, _, cx| {
+        view2.update(cx, |v, cx| {
+            v.sidebar_state.active_workspace_id = DEFAULT_WORKSPACE_ID.into();
+            v.sidebar_state.persist_to_disk = true;
+            v.sidebar_state.workspace_path_override = Some(path.clone());
+            cx.notify();
+        });
+    })
+    .unwrap();
+    push(
+        cx,
+        &rt,
+        ServerEvent::Rooms {
+            rooms: vec![sample_room()],
+        },
+    );
+
+    let sections = [
+        ("sidebar-rooms-header", "sidebar-room-room-1"),
+        ("sidebar-pinned-header", "sidebar-pinned-grid"),
+        ("sidebar-group-0", "sidebar-group-0-item-0"),
+        ("sidebar-recents-header", "session-0"),
+    ];
+    cx.update_window(handle1, |_, window, cx| {
+        window.render_frame(cx);
+        for (header, row) in sections {
+            assert!(window.find(row).visible());
+            window.click(header, cx);
+            window.render_frame(cx);
+            assert!(window.find(header).visible());
+            assert!(window.try_find(row).is_none());
+        }
+        let saved = WorkspaceStore::load_from(&path).unwrap();
+        assert!(saved.rooms_section_collapsed);
+        assert!(saved.pinned_section_collapsed);
+        assert!(saved.recents_section_collapsed);
+        assert!(saved.groups[0].collapsed);
+        assert_eq!(saved, view1.read(cx).sidebar_state.workspace_store);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle2, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view2.read(cx).sidebar_state.workspace_store,
+            WorkspaceStore::load_from(&path).unwrap()
+        );
+        assert!(view2.read(cx).sidebar_state.recents_collapsed);
+        for (header, row) in sections {
+            assert!(window.find(header).visible());
+            assert!(window.try_find(row).is_none());
+            window.click(header, cx);
+            window.render_frame(cx);
+            assert!(window.find(row).visible());
+        }
+        let saved = WorkspaceStore::load_from(&path).unwrap();
+        assert!(!saved.rooms_section_collapsed);
+        assert!(!saved.pinned_section_collapsed);
+        assert!(!saved.recents_section_collapsed);
+        assert!(!saved.groups[0].collapsed);
+        assert_eq!(saved, view2.read(cx).sidebar_state.workspace_store);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle1, |_, window, cx| {
+        window.render_frame(cx);
+        for (header, row) in sections {
+            assert!(window.find(header).visible());
+            assert!(window.find(row).visible());
+        }
+        assert!(!view1.read(cx).sidebar_state.recents_collapsed);
+        assert_eq!(
+            view1.read(cx).sidebar_state.workspace_store,
+            WorkspaceStore::load_from(&path).unwrap()
+        );
     })
     .unwrap();
 }
