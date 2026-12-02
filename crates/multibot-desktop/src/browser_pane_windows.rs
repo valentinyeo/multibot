@@ -1,8 +1,8 @@
 use anyhow::{Context as _, Result, bail};
 use multibot_core::browser_pane::{
-    BrowserPaneRect, beacon_url, browser_placement_unchanged, browser_profile_root,
-    client_to_screen_rect, discover_browser, launch_args_with_bounds, locked_popup_style,
-    shared_profile, signin_launch_args, toolwindow_ex_style, window_matches_beacon,
+    BrowserPaneRect, BrowserProfileSpec, beacon_url, browser_placement_unchanged,
+    browser_profile_root, client_to_screen_rect, discover_browser, launch_args_with_bounds,
+    locked_popup_style, signin_launch_args, toolwindow_ex_style, window_matches_beacon,
 };
 use std::{
     cell::RefCell,
@@ -101,8 +101,11 @@ impl Drop for SigninProcess {
     }
 }
 
-// Runs off the UI thread, holding the shared profile reservation through process exit.
-pub(super) fn launch_google_signin(mut session: SigninProcess) -> Result<()> {
+// Runs off the UI thread, holding the sign-in reservation through process exit.
+pub(super) fn launch_google_signin(
+    mut session: SigninProcess,
+    profile_spec: &BrowserProfileSpec,
+) -> Result<()> {
     let roots = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
         .into_iter()
         .filter_map(std::env::var_os)
@@ -110,7 +113,7 @@ pub(super) fn launch_google_signin(mut session: SigninProcess) -> Result<()> {
         .collect::<Vec<_>>();
     let program = discover_browser(&roots, Path::is_file)
         .context("Install Google Chrome or Microsoft Edge to sign in")?;
-    let profile = shared_profile(&isolated_root()?);
+    let profile = profile_spec.profile_path(&isolated_root()?);
     real_directory(&profile)?;
     let job = shared_job()?;
     for hwnd in DOCKED_BY_BROWSER_HWND.lock().unwrap().keys() {
@@ -276,7 +279,11 @@ fn isolated_root() -> Result<PathBuf> {
 }
 
 impl Browser {
-    pub(super) fn launch(parent: usize, rect: Option<BrowserPaneRect>) -> Result<(Self, Process)> {
+    pub(super) fn launch(
+        parent: usize,
+        rect: Option<BrowserPaneRect>,
+        profile_spec: &BrowserProfileSpec,
+    ) -> Result<(Self, Process)> {
         if signin_active() {
             bail!("Finish signing in and close the Google sign-in Chrome window first.");
         }
@@ -287,7 +294,7 @@ impl Browser {
             .collect::<Vec<_>>();
         let program = discover_browser(&roots, Path::is_file)
             .context("Install Google Chrome or Microsoft Edge to use the browser pane")?;
-        let profile = shared_profile(&isolated_root()?);
+        let profile = profile_spec.profile_path(&isolated_root()?);
         real_directory(&profile)?;
         let generation = LAUNCH_GENERATION.fetch_add(1, Ordering::Relaxed);
         let nonce = format!("MBPANE-{}-{generation}", std::process::id());

@@ -454,6 +454,7 @@ pub fn merge_zigshel_bundle(
                 last_active_session: None,
                 favicon: None,
                 folders: Vec::new(),
+                own_browser_profile: false,
             });
             stats.workspaces_added += 1;
         }

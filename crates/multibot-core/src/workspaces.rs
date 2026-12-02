@@ -289,6 +289,8 @@ pub struct Workspace {
     pub position: usize,
     #[serde(default)]
     pub last_active_session: Option<String>,
+    #[serde(default)]
+    pub own_browser_profile: bool,
 }
 
 impl Workspace {
@@ -1248,6 +1250,7 @@ impl WorkspaceStore {
             last_active_session: None,
             favicon: None,
             folders: Vec::new(),
+            own_browser_profile: false,
         });
         id
     }
@@ -1455,6 +1458,7 @@ impl WorkspaceStore {
             last_active_session: None,
             favicon: None,
             folders: Vec::new(),
+            own_browser_profile: false,
         });
         true
     }
@@ -1571,6 +1575,7 @@ impl WorkspaceStore {
             last_active_session: None,
             favicon: None,
             folders: Vec::new(),
+            own_browser_profile: false,
         };
         self.workspaces.push(ws.clone());
         Ok(ws)
@@ -1616,6 +1621,19 @@ impl WorkspaceStore {
             }
             suffix += 1;
         }
+    }
+
+    pub fn set_workspace_own_browser_profile(
+        &mut self,
+        workspace_id: &str,
+        own: bool,
+    ) -> Option<bool> {
+        if !self.is_real_workspace_id(workspace_id) {
+            return None;
+        }
+        let workspace = self.workspaces.iter_mut().find(|w| w.id == workspace_id)?;
+        workspace.own_browser_profile = own;
+        Some(own)
     }
 
     pub fn rename_workspace(

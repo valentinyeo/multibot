@@ -87,6 +87,12 @@ impl BrowserPaneState {
         tab.open
     }
 
+    pub fn open_sessions(&self) -> impl Iterator<Item = &str> {
+        self.tabs
+            .iter()
+            .filter_map(|(key, tab)| tab.open.then_some(key.as_str()))
+    }
+
     pub fn close_all(&mut self) {
         for tab in self.tabs.values_mut() {
             tab.open = false;
@@ -176,6 +182,33 @@ pub fn discover_browser(roots: &[PathBuf], is_file: impl Fn(&Path) -> bool) -> O
 
 pub fn shared_profile(root: &Path) -> PathBuf {
     root.join("default")
+}
+
+pub fn workspace_profile(root: &Path, workspace_name: &str) -> PathBuf {
+    let name = workspace_name.trim().to_ascii_lowercase();
+    root.join(format!("own-{:x}", Sha256::digest(name.as_bytes())))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserProfileSpec {
+    Shared,
+    Workspace(String),
+}
+
+impl BrowserProfileSpec {
+    pub fn profile_path(&self, root: &Path) -> PathBuf {
+        match self {
+            Self::Shared => shared_profile(root),
+            Self::Workspace(name) => workspace_profile(root, name),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Shared => "shared",
+            Self::Workspace(name) => name,
+        }
+    }
 }
 
 pub fn beacon_url(nonce: &str) -> String {
@@ -454,6 +487,43 @@ mod tests {
             Some("https://example.com")
         );
         assert!(state.toggle("a"));
+    }
+
+    #[test]
+    fn workspace_profiles_are_stable_isolated_and_keep_names_out_of_paths() {
+        let root = browser_profile_root(Path::new("roaming"));
+        assert_eq!(root, Path::new("roaming/Multibot/browser-profile"));
+        assert_eq!(
+            workspace_profile(&root, "inne"),
+            workspace_profile(&root, " INNE ")
+        );
+        assert_ne!(
+            workspace_profile(&root, "inne"),
+            workspace_profile(&root, "other")
+        );
+        for name in [
+            "inne",
+            "../ZigShell",
+            "..\\Multiprompt",
+            "/legacy",
+            "C:\\legacy",
+        ] {
+            let profile = workspace_profile(&root, name);
+            assert_eq!(profile.parent(), Some(root.as_path()));
+            let component = profile.file_name().unwrap().to_str().unwrap();
+            let hash = component.strip_prefix("own-").unwrap();
+            assert_eq!(hash.len(), 64);
+            assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert_ne!(profile, shared_profile(&root));
+            let spec = BrowserProfileSpec::Workspace(name.into());
+            assert_eq!(spec.profile_path(&root), profile);
+            assert_eq!(spec.label(), name);
+        }
+        assert_eq!(
+            BrowserProfileSpec::Shared.profile_path(&root),
+            shared_profile(&root)
+        );
+        assert_eq!(BrowserProfileSpec::Shared.label(), "shared");
     }
 
     #[test]

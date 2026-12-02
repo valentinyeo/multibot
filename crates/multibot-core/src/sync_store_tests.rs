@@ -75,6 +75,36 @@ fn roundtrip(state: &SyncedSidebarState) -> SyncedSidebarState {
 }
 
 #[test]
+fn own_browser_profile_sync_roundtrip_and_older_snapshots_default_to_shared() {
+    let mut source = fixture();
+    assert_eq!(
+        source.set_workspace_own_browser_profile("a", true),
+        Some(true)
+    );
+    let state = roundtrip(&export_sidebar_metadata(
+        &source,
+        &[],
+        &Default::default(),
+        100,
+    ));
+    let mut restored = WorkspaceStore::new();
+    apply_sidebar_state(&state, &mut restored, &mut Vec::new()).unwrap();
+    assert!(restored.workspace_by_id("a").unwrap().own_browser_profile);
+    assert!(!restored.workspace_by_id("c").unwrap().own_browser_profile);
+
+    let mut old = serde_json::to_value(&state).unwrap();
+    for entity in old["workspaces"].as_object_mut().unwrap().values_mut() {
+        entity["value"]
+            .as_object_mut()
+            .unwrap()
+            .remove("own_browser_profile");
+    }
+    let old: SyncedSidebarState = serde_json::from_value(old).unwrap();
+    apply_sidebar_state(&old, &mut restored, &mut Vec::new()).unwrap();
+    assert!(!restored.workspace_by_id("a").unwrap().own_browser_profile);
+}
+
+#[test]
 fn concurrent_workspace_renames_pin_and_new_group_survive() {
     let dir = TestDir::new();
     let original = fixture();
