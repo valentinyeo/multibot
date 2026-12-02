@@ -5140,3 +5140,75 @@ fn move_session_group_to_reorders_sections_and_ctrl_digits_within_one_workspace(
     let loaded = WorkspaceStore::load_from(&path).unwrap();
     assert_eq!(order(&loaded), expected);
 }
+
+#[test]
+fn room_session_keys_round_trip_and_never_match_bot_keys() {
+    let key = room_session_key("Hypertask-VPS", "room-42");
+    assert_eq!(key, "hypertask-vps:room:room-42");
+    assert_eq!(
+        parse_room_session_key(&key),
+        Some(("hypertask-vps", "room-42"))
+    );
+    assert!(is_room_session_key(&key));
+    assert_eq!(room_session_key("", "r1"), "local:room:r1");
+
+    for agent in [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Antigravity,
+        AgentKind::Pi,
+        AgentKind::Cursor,
+        AgentKind::Shell,
+    ] {
+        let bot = canonical_session_key("vps", agent, "room-42");
+        assert!(!is_room_session_key(&bot), "{bot} is a bot key");
+        assert_ne!(bot, room_session_key("vps", "room-42"));
+    }
+    // A session id that happens to contain `:room:` is still a bot key.
+    assert!(!is_room_session_key("vps:claude:abc:room:def"));
+    for bad in ["", "room", "vps:room", "vps:room:", ":room:r1"] {
+        assert_eq!(parse_room_session_key(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn rooms_follow_their_members_workspace_until_moved_by_hand() {
+    let mut store = WorkspaceStore::new();
+    let hypertask = store.create_workspace("Hypertask", None).unwrap().id;
+    let multibot = store.create_workspace("Multi Bot", None).unwrap().id;
+    let bot = |id: &str| canonical_session_key("vps", AgentKind::Claude, id);
+    let (a, b, c) = (bot("bot-a"), bot("bot-b"), bot("bot-c"));
+    let room = room_session_key("vps", "ht-bugs");
+
+    // Members not placed yet: the room stays unassigned and nothing is written.
+    assert!(!store.reconcile_room_workspace(&room, &[a.clone(), b.clone()]));
+    assert!(!store.session_meta.contains_key(&room));
+    assert_eq!(store.effective_workspace_id(&room), DEFAULT_WORKSPACE_ID);
+
+    // Members land in Hypertask later: the room follows them.
+    store.assign_session_workspace(&a, &hypertask);
+    store.assign_session_workspace(&b, &hypertask);
+    assert!(store.reconcile_room_workspace(&room, &[a.clone(), b.clone()]));
+    assert_eq!(store.effective_workspace_id(&room), hypertask);
+    assert!(!store.reconcile_room_workspace(&room, &[a.clone(), b.clone()]));
+
+    // Majority wins; a tie goes to the earlier member.
+    store.assign_session_workspace(&c, &multibot);
+    let members = [c.clone(), a.clone(), b.clone()];
+    store.reconcile_room_workspace(&room, &members);
+    assert_eq!(store.effective_workspace_id(&room), hypertask);
+    store.assign_session_workspace(&b, &multibot);
+    store.reconcile_room_workspace(&room, &members);
+    assert_eq!(store.effective_workspace_id(&room), multibot);
+    store.assign_session_workspace(&b, DEFAULT_WORKSPACE_ID);
+    store.reconcile_room_workspace(&room, &members);
+    assert_eq!(store.effective_workspace_id(&room), multibot);
+
+    // A manual move sticks, even back to General.
+    store.assign_session_workspace(&room, &hypertask);
+    assert!(!store.reconcile_room_workspace(&room, &members));
+    assert_eq!(store.effective_workspace_id(&room), hypertask);
+    store.assign_session_workspace(&room, DEFAULT_WORKSPACE_ID);
+    assert!(!store.reconcile_room_workspace(&room, &members));
+    assert_eq!(store.effective_workspace_id(&room), DEFAULT_WORKSPACE_ID);
+}

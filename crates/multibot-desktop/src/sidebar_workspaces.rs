@@ -142,35 +142,7 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         let next_key = canonical_session_key(&host, session.agent, &session.id);
-        if let Some(ref current) = self.selection.selected_session {
-            let cur_key = self.session_key_for(current);
-            if cur_key != next_key {
-                self.sidebar_state.previous_session_key = Some(cur_key);
-            }
-        }
-
-        // Remember this session under its current scope and its own workspace, then
-        // follow it when it lives outside the sidebar scope on screen.
-        for ws_id in [
-            self.sidebar_state.active_workspace_id.clone(),
-            self.sidebar_state
-                .workspace_store
-                .effective_workspace_id(&next_key),
-        ] {
-            self.sidebar_state
-                .last_selected_session_by_workspace
-                .insert(ws_id, next_key.clone());
-        }
-        self.follow_session_workspace(&next_key);
-
-        let unread_visit = self.unread_visit_for(&next_key, &session);
-        let now = now_unix_ms();
-        self.sidebar_state
-            .workspace_store
-            .record_session_view(&next_key, now);
-        self.sidebar_state
-            .workspace_store
-            .mark_session_read(&next_key, &session);
+        let unread_visit = self.track_sidebar_open(&next_key, &session);
 
         if !from_inbox {
             self.inbox_state.step_index = None;
@@ -185,6 +157,40 @@ impl MultibotView {
                 .scroll
                 .history_loaded(&self.history.messages, true);
         }
+    }
+
+    /// Bookkeeping for opening a chat or a room: the previous key, per-workspace memory,
+    /// following its workspace, recents and read state. Returns the pre-open unread snapshot.
+    pub(crate) fn track_sidebar_open(
+        &mut self,
+        next_key: &str,
+        summary: &SessionSummary,
+    ) -> UnreadVisit {
+        if let Some(cur_key) = self.active_sidebar_item_key()
+            && cur_key != next_key
+        {
+            self.sidebar_state.previous_session_key = Some(cur_key);
+        }
+
+        // Remember this item under its current scope and its own workspace, then
+        // follow it when it lives outside the sidebar scope on screen.
+        for ws_id in [
+            self.sidebar_state.active_workspace_id.clone(),
+            self.sidebar_state
+                .workspace_store
+                .effective_workspace_id(next_key),
+        ] {
+            self.sidebar_state
+                .last_selected_session_by_workspace
+                .insert(ws_id, next_key.to_string());
+        }
+        self.follow_session_workspace(next_key);
+
+        let unread_visit = self.unread_visit_for(next_key, summary);
+        let store = &mut self.sidebar_state.workspace_store;
+        store.record_session_view(next_key, now_unix_ms());
+        store.mark_session_read(next_key, summary);
+        unread_visit
     }
 
     /// Snapshots the read boundary of an unread chat before anything marks it read, so the
@@ -353,8 +359,7 @@ impl MultibotView {
 
     pub(crate) fn toggle_active_favorite(&mut self, cx: &mut Context<Self>) {
         self.reset_list_order(cx);
-        if let Some(sess) = self.selection.selected_session.clone() {
-            let key = self.session_key_for(&sess);
+        if let Some(key) = self.active_sidebar_item_key() {
             self.sidebar_state.workspace_store.toggle_favorite(&key);
             self.cleanup_unmounted_surface_state();
             self.persist_workspace_store_if_enabled();
@@ -375,7 +380,7 @@ impl MultibotView {
     /// Snapshot of the ranked `Frequent` order for the active scope, taken when the
     /// user enters `Frequent` so a click cannot re-sort a row out from under the cursor.
     pub(crate) fn frequent_ranked_order(&self) -> Vec<String> {
-        let inputs = self.session_inputs();
+        let inputs = self.navigable_session_inputs();
         self.sidebar_state
             .workspace_store
             .compute_sidebar_layout_with_options(
@@ -420,14 +425,9 @@ impl MultibotView {
         if order.is_empty() {
             return;
         }
-        let current = self
-            .selection
-            .selected_session
-            .as_ref()
-            .map(|s| self.session_key_for(s));
-        if current
-            .as_deref()
-            .is_some_and(|key| order.iter().any(|k| k == key))
+        if self
+            .active_sidebar_item_key()
+            .is_some_and(|key| order.contains(&key))
         {
             return;
         }
@@ -437,9 +437,12 @@ impl MultibotView {
             .get(ws_id)
             .filter(|key| order.iter().any(|k| k == *key))
             .cloned();
-        if let Some(key) = remembered.or_else(|| order.first().cloned())
-            && let Some((host, session)) = self.host_for_session_key(&key)
-        {
+        let Some(key) = remembered.or_else(|| order.first().cloned()) else {
+            return;
+        };
+        if let Some(item) = self.room_sidebar_item(&key).cloned() {
+            self.open_room(item.host, item.summary.id, cx);
+        } else if let Some((host, session)) = self.host_for_session_key(&key) {
             self.select_session_on_host(host, session, cx);
         }
     }
@@ -505,21 +508,21 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) -> bool {
         self.reset_list_order(cx);
-        let Some(sel) = self.selection.selected_session.clone() else {
+        let Some(key) = self.active_sidebar_item_key() else {
             return false;
         };
-        let key = self.session_key_for(&sel);
         let ws_id = self.sidebar_state.active_workspace_id.clone();
         let now = now_unix_ms();
-        let sessions: Vec<_> = self
-            .session_inputs()
+        // The store borrows mutably below, so the row list is copied out first.
+        let owned: Vec<_> = self
+            .navigable_session_inputs()
             .into_iter()
-            .map(|s| (s.host.to_string(), s.summary.clone()))
+            .map(|input| (input.key, input.host.to_string(), input.summary.clone()))
             .collect();
-        let inputs: Vec<_> = sessions
+        let inputs: Vec<_> = owned
             .iter()
-            .map(|(host, summary)| SessionInput {
-                key: canonical_session_key(host, summary.agent, &summary.id),
+            .map(|(key, host, summary)| SessionInput {
+                key: key.clone(),
                 host,
                 summary,
             })
@@ -543,7 +546,7 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         self.reset_list_order(cx);
-        if self.find_session_by_key(session_key).is_none() {
+        if self.find_sidebar_item(session_key).is_none() {
             return;
         }
         let ws_id = if self.sidebar_state.active_workspace_id == ALL_WORKSPACES_ID {
@@ -618,10 +621,9 @@ impl MultibotView {
 
     /// `Ctrl+G`: collapses or expands the active session's group (no-op if ungrouped).
     pub(crate) fn toggle_active_group(&mut self, cx: &mut Context<Self>) {
-        let Some(sel) = self.selection.selected_session.clone() else {
+        let Some(key) = self.active_sidebar_item_key() else {
             return;
         };
-        let key = self.session_key_for(&sel);
         let ws_id = if self.sidebar_state.active_workspace_id == ALL_WORKSPACES_ID {
             self.sidebar_state
                 .workspace_store

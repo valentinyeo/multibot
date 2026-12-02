@@ -1133,13 +1133,9 @@ impl MultibotView {
                 }
             }
         };
-        let inputs = self.session_inputs();
+        let inputs = self.navigable_session_inputs();
         let commands = self.build_palette_command_catalog(now_ms);
-        let current_key = self
-            .selection
-            .selected_session
-            .as_ref()
-            .map(|s| self.session_key_for(s));
+        let current_key = self.active_sidebar_item_key();
 
         rank_palette(
             &self.sidebar_state.workspace_store,

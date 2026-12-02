@@ -477,6 +477,7 @@ impl MultibotView {
             }
 
             changed |= self.refresh_favicon_paths(cx);
+            changed |= self.sync_room_sidebar_items(cx);
             self.sync.last_synced_revision = rev;
         }
 

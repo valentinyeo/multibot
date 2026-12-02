@@ -177,7 +177,14 @@ impl MultibotView {
             None
         };
         let session = self.find_session_by_key(&row.session_key);
-        let subtitle = session_subtitle(row.agent, row.cwd.as_deref(), None);
+        let room_members = self
+            .room_sidebar_item(&row.session_key)
+            .map(|item| item.member_count);
+        let subtitle = match room_members {
+            Some(1) => "Room · 1 bot".to_string(),
+            Some(count) => format!("Room · {count} bots"),
+            None => session_subtitle(row.agent, row.cwd.as_deref(), None),
+        };
         let key_hover = row.session_key.clone();
         let drop_group = if self.sidebar_state.active_workspace_view == WorkspaceView::Frequent {
             None
@@ -214,9 +221,7 @@ impl MultibotView {
                 }
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some((host, sess)) = this.host_for_session_key(&key_left) {
-                    this.open_session_on_host(host, sess, false, cx);
-                }
+                this.open_session_key_with_tracking(&key_left, false, cx);
             }))
             .when(!is_renaming, |el| {
                 // GPUI starts a drag only after moving more than 2px and suppresses the click.
@@ -368,6 +373,25 @@ impl MultibotView {
                                     )
                                 },
                             )
+                            .when_some(room_members, |el, count| {
+                                let count = count.to_string();
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "sidebar-room-count-{}",
+                                            row.session_id
+                                        )))
+                                        .test_support()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .rounded(RADIUS_CHIP)
+                                        .bg(theme::chip_bg())
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(count.clone())
+                                        .test_text(count),
+                                )
+                            })
                             .when(row.favorite, |el| {
                                 el.child(
                                     lucide_icon(icons::BOOKMARK_FILLED, 14.0)
@@ -405,11 +429,7 @@ impl MultibotView {
         now: i64,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active_key = self
-            .selection
-            .selected_session
-            .as_ref()
-            .map(|s| self.session_key_for(s));
+        let active_key = self.active_sidebar_item_key();
 
         // Derive 1..9 jump badges from layout.ctrl_digit_order (matching Open sidebar & Ctrl+1..9)
         let ctrl_digit_order = layout.ctrl_digit_order;
@@ -672,9 +692,7 @@ impl MultibotView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            if let Some((host, sess)) = this.host_for_session_key(&key_left) {
-                                this.open_session_on_host(host, sess, false, cx);
-                            }
+                            this.open_session_key_with_tracking(&key_left, false, cx);
                         }),
                     )
                     .on_mouse_down(

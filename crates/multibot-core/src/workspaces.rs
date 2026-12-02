@@ -210,6 +210,25 @@ pub fn canonical_session_key_str(host: &str, agent: &str, session_id: &str) -> S
     format!("{norm_host}:{norm_agent}:{norm_sid}")
 }
 
+/// The kind segment of a Room's sidebar key. No agent slug ever equals it, so a Room key
+/// never collides with a bot session key.
+const ROOM_KEY_KIND: &str = "room";
+
+/// Sidebar key of a Room: `{host}:room:{room_id}`, normalized like every session key.
+pub fn room_session_key(host: &str, room_id: &str) -> String {
+    canonical_session_key_str(host, ROOM_KEY_KIND, room_id)
+}
+
+/// Returns the normalized `(host, room_id)` of a Room key, or `None` for any other key.
+pub fn parse_room_session_key(key: &str) -> Option<(&str, &str)> {
+    let (host, kind, room_id) = parse_session_key(key)?;
+    (kind == ROOM_KEY_KIND).then_some((host, room_id))
+}
+
+pub fn is_room_session_key(key: &str) -> bool {
+    parse_room_session_key(key).is_some()
+}
+
 pub fn parse_session_key(key: &str) -> Option<(&str, &str, &str)> {
     let mut parts = key.splitn(3, ':');
     let host = parts.next()?;
@@ -1403,6 +1422,52 @@ impl WorkspaceStore {
         meta.workspace_source = source;
         let changed = usize::from(*meta != before);
         if changed > 0 {
+            self.prune_empty_groups();
+        }
+        changed
+    }
+
+    /// Places a Room in the workspace most of its member bots belong to (ties go to the
+    /// earlier member), so a Room of Hypertask bots lands in Hypertask. A manual move sticks.
+    /// Returns `true` when the Room's workspace changed.
+    pub fn reconcile_room_workspace(&mut self, room_key: &str, member_keys: &[String]) -> bool {
+        let before = self.session_meta.get(room_key).cloned().unwrap_or_default();
+        if before.workspace_source == WorkspaceAssignmentSource::Manual
+            && before
+                .workspace_id
+                .as_deref()
+                .is_some_and(|id| id == DEFAULT_WORKSPACE_ID || self.is_real_workspace_id(id))
+        {
+            return false;
+        }
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for key in member_keys {
+            let ws = self.effective_workspace_id(key);
+            if !self.is_real_workspace_id(&ws) {
+                continue;
+            }
+            match counts.iter_mut().find(|(id, _)| *id == ws) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((ws, 1)),
+            }
+        }
+        // `max_by_key` keeps the last maximum, so scan in reverse to prefer earlier members.
+        let derived = counts
+            .into_iter()
+            .rev()
+            .max_by_key(|(_, n)| *n)
+            .map(|(id, _)| id);
+        if derived.is_none() && before.workspace_id.is_none() {
+            return false;
+        }
+        let meta = self.session_meta.entry(room_key.to_string()).or_default();
+        if meta.workspace_id != derived {
+            meta.group_id = None;
+        }
+        meta.workspace_id = derived;
+        meta.workspace_source = WorkspaceAssignmentSource::ServerHint;
+        let changed = *meta != before;
+        if changed {
             self.prune_empty_groups();
         }
         changed

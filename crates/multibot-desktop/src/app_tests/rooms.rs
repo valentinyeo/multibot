@@ -1,9 +1,11 @@
 use super::*;
-use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
+use multibot_core::workspaces::{ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, room_session_key};
 use multibot_proto::{RoomMember, RoomMessage, RoomSenderKind, RoomSummary};
 
 const HOST: &str = "vps";
 const ROOM: &str = "room-1";
+/// The member-count chip inside the room's sidebar row; clicking it opens the row.
+const ROOM_ROW: &str = "sidebar-room-count-room-1";
 
 fn member(session_id: &str, alias: &str, display_name: &str, agent: AgentKind) -> RoomMember {
     RoomMember {
@@ -106,7 +108,7 @@ fn open_sample_room(
     );
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click("sidebar-room-room-1", cx);
+        window.click(ROOM_ROW, cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -143,13 +145,12 @@ fn open_sample_room(
 }
 
 #[gpui_kit::test]
-fn rooms_sidebar_section_stays_hidden_until_rooms_arrive(cx: &mut TestAppContext) {
+fn rooms_render_as_plain_sidebar_rows_with_no_rooms_section(cx: &mut TestAppContext) {
     let (handle, view, rt, _rx, _shutdown) = setup(cx);
     push(cx, &rt, ServerEvent::Rooms { rooms: Vec::new() });
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("sidebar-rooms").is_none());
-        assert!(window.try_find("sidebar-rooms-header").is_none());
+        assert!(window.try_find(ROOM_ROW).is_none());
     })
     .unwrap();
 
@@ -160,12 +161,15 @@ fn rooms_sidebar_section_stays_hidden_until_rooms_arrive(cx: &mut TestAppContext
             rooms: vec![sample_room()],
         },
     );
+    let key = room_session_key(HOST, ROOM);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.find("sidebar-rooms-header").visible());
-        assert!(window.find("sidebar-room-room-1").visible());
-        assert!(text_inside(window, "sidebar-room-room-1", "Launch crew"));
-        assert!(text_inside(window, "sidebar-room-count-room-1", "2"));
+        assert!(window.try_find("sidebar-rooms").is_none());
+        assert!(window.try_find("sidebar-rooms-header").is_none());
+        // The room is the only chat, so it is the first Recents row.
+        assert!(text_inside(window, "session-0", "Launch crew"));
+        assert!(text_inside(window, ROOM_ROW, "2"));
+        assert!(window.find(format!("sidebar-icon-{key}")).visible());
         assert!(view.read(cx).rooms.open.is_none());
     })
     .unwrap();
@@ -179,9 +183,236 @@ fn rooms_sidebar_section_stays_hidden_until_rooms_arrive(cx: &mut TestAppContext
     );
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("sidebar-rooms").is_none());
+        assert!(window.try_find(ROOM_ROW).is_none());
+        assert!(window.try_find("session-0").is_none());
     })
     .unwrap();
+}
+
+/// Bots that live in Hypertask, plus one Multi Bot chat, as the server reports them.
+fn hypertask_sessions() -> Vec<SessionSummary> {
+    let mut a = make_session("bot-a", AgentKind::Claude, "Planner", false);
+    let mut b = make_session("bot-b", AgentKind::Codex, "Coder", false);
+    let mut other = make_session("bot-c", AgentKind::Claude, "Desktop", false);
+    a.workspace = Some("Hypertask".into());
+    b.workspace = Some("Hypertask".into());
+    other.workspace = Some("Multi Bot".into());
+    vec![a, b, other]
+}
+
+fn workspace_id_named(view: &Entity<MultibotView>, name: &str, cx: &gpui_kit::App) -> String {
+    view.read(cx)
+        .sidebar_state
+        .workspace_store
+        .workspaces
+        .iter()
+        .find(|w| w.name == name)
+        .map(|w| w.id.clone())
+        .unwrap_or_else(|| panic!("workspace {name} exists"))
+}
+
+#[gpui_kit::test]
+fn room_of_hypertask_bots_lands_in_hypertask_and_never_in_multi_bot(cx: &mut TestAppContext) {
+    let (handle, view, rt, _rx, _shutdown) = setup(cx);
+    // Rooms arrive before their bots are placed: the room must follow them later.
+    push(
+        cx,
+        &rt,
+        ServerEvent::Rooms {
+            rooms: vec![sample_room()],
+        },
+    );
+    push(
+        cx,
+        &rt,
+        ServerEvent::Sessions {
+            sessions: hypertask_sessions(),
+        },
+    );
+    let key = room_session_key(HOST, ROOM);
+    for (scope, shown) in [("Hypertask", true), ("Multi Bot", false), ("All", true)] {
+        cx.update_window(handle, |_, window, cx| {
+            let ws = if scope == "All" {
+                ALL_WORKSPACES_ID.to_string()
+            } else {
+                workspace_id_named(&view, scope, cx)
+            };
+            view.update(cx, |v, cx| {
+                v.sidebar_state.active_workspace_id = ws;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.try_find(ROOM_ROW).is_some(), shown, "{scope}");
+            let layout = view.read(cx).sidebar_layout(now_unix_ms());
+            assert_eq!(layout.ctrl_digit_order.contains(&key), shown, "{scope}");
+        })
+        .unwrap();
+    }
+    let shared = cx.update(|cx| cx.global::<SharedAppStore>().workspace_store.clone());
+    let hypertask = cx.update(|cx| workspace_id_named(&view, "Hypertask", cx));
+    assert_eq!(shared.effective_workspace_id(&key), hypertask);
+}
+
+#[gpui_kit::test]
+fn ctrl_tab_and_ctrl_digits_step_onto_and_off_a_room(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    push(
+        cx,
+        &rt,
+        ServerEvent::Sessions {
+            sessions: hypertask_sessions(),
+        },
+    );
+    push(
+        cx,
+        &rt,
+        ServerEvent::Rooms {
+            rooms: vec![sample_room()],
+        },
+    );
+    drain(&mut rx);
+    let key = room_session_key(HOST, ROOM);
+    cx.update_window(handle, |_, window, cx| {
+        let hypertask = workspace_id_named(&view, "Hypertask", cx);
+        view.update(cx, |v, cx| {
+            v.sidebar_state.active_workspace_id = hypertask;
+            let order = v.active_ctrl_digit_order();
+            assert_eq!(order.len(), 3, "two bots and the room: {order:?}");
+            let room_at = order.iter().position(|k| *k == key).unwrap();
+
+            // Ctrl+<digit> opens the room.
+            v.jump_session_index(room_at, cx);
+            assert_eq!(v.active_sidebar_item_key().as_deref(), Some(key.as_str()));
+            assert!(v.rooms.open.is_some());
+            assert!(v.selection.selected_session.is_none());
+
+            // Ctrl+Tab leaves the room for the next chat in sidebar order.
+            v.cycle_session(1, cx);
+            let next = &order[(room_at + 1) % order.len()];
+            assert!(v.rooms.open.is_none());
+            assert_eq!(v.active_sidebar_item_key().as_ref(), Some(next));
+
+            // Ctrl+Shift+Tab steps back onto the room.
+            v.cycle_session(-1, cx);
+            assert_eq!(v.active_sidebar_item_key().as_deref(), Some(key.as_str()));
+            assert!(v.selection.selected_session.is_none());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("room-panel").visible());
+    })
+    .unwrap();
+    assert!(drain(&mut rx).iter().any(|r| matches!(
+        r,
+        ClientRequest::GetRoomHistory { room_id, .. } if room_id == ROOM
+    )));
+}
+
+#[gpui_kit::test]
+fn rooms_drag_into_sections_pin_star_and_move_like_chats(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    // One bot keeps the Advisor section on screen (empty sections are not drawn).
+    push(
+        cx,
+        &rt,
+        ServerEvent::Sessions {
+            sessions: vec![make_session("advisor-bot", AgentKind::Claude, "Advisor bot", false)],
+        },
+    );
+    push(
+        cx,
+        &rt,
+        ServerEvent::Rooms {
+            rooms: vec![sample_room()],
+        },
+    );
+    let key = room_session_key(HOST, ROOM);
+    let bot = canonical_session_key(HOST, AgentKind::Claude, "advisor-bot");
+    cx.update_window(handle, |_, window, cx| {
+        let advisor = view.update(cx, |v, cx| {
+            v.sidebar_state.active_workspace_id = DEFAULT_WORKSPACE_ID.into();
+            let store = &mut v.sidebar_state.workspace_store;
+            let id = store.create_group(DEFAULT_WORKSPACE_ID, "Advisor", None).id;
+            store.toggle_group_for_session(&bot, DEFAULT_WORKSPACE_ID, Some(&id), "");
+            cx.notify();
+            id
+        });
+        window.render_frame(cx);
+        assert!(text_inside(window, "session-0", "Launch crew"));
+
+        // Drag the room into the Advisor section.
+        window.drag_to("session-0", "sidebar-group-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("session-0").is_none());
+        assert!(window.find(ROOM_ROW).visible());
+        assert_eq!(
+            view.read(cx).sidebar_state.workspace_store.session_meta[&key].group_id,
+            Some(advisor.clone())
+        );
+
+        // Open it from its row, then star it with Alt+S.
+        window.click(ROOM_ROW, cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).rooms.open.is_some());
+        window.press("alt-s", cx);
+        assert!(view.read(cx).sidebar_state.workspace_store.is_favorite(&key));
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.sidebar_state.workspace_store.toggle_pin(&key, false);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let layout = view.read(cx).sidebar_layout(now_unix_ms());
+        assert!(layout.pinned_tiles.iter().any(|r| r.session_key == key));
+        assert!(text_inside(window, "sidebar-pinned-grid", "Launch crew"));
+
+        // A room is never offered as a member of another room.
+        view.update(cx, |v, cx| {
+            v.open_room_editor(None, window, cx);
+            let candidates = v.room_editor_candidates(cx);
+            assert!(candidates.iter().all(|c| c.session_id != ROOM));
+            assert!(candidates.iter().all(|c| c.session_key != key));
+        });
+    })
+    .unwrap();
+
+    // A manual move to another workspace sticks across later room updates.
+    let multibot = cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let ws = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Multi Bot", None)
+                .unwrap()
+                .id;
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace(&key, &ws);
+            v.sync_workspace_to_shared(cx);
+            ws
+        })
+    })
+    .unwrap();
+    push(
+        cx,
+        &rt,
+        ServerEvent::RoomUpdated {
+            room: sample_room(),
+        },
+    );
+    cx.update(|cx| {
+        let store = &view.read(cx).sidebar_state.workspace_store;
+        assert_eq!(store.effective_workspace_id(&key), multibot);
+    });
+    assert!(
+        !drain(&mut rx)
+            .iter()
+            .any(|r| matches!(r, ClientRequest::SendPrompt { .. })),
+        "sidebar actions on a room never prompt a bot"
+    );
 }
 
 #[gpui_kit::test]
@@ -239,7 +470,6 @@ fn section_header_clicks_hide_rows_persist_and_sync_across_windows(cx: &mut Test
     );
 
     let sections = [
-        ("sidebar-rooms-header", "sidebar-room-room-1"),
         ("sidebar-pinned-header", "sidebar-pinned-grid"),
         ("sidebar-group-0", "sidebar-group-0-item-0"),
         ("sidebar-recents-header", "session-0"),
@@ -254,7 +484,6 @@ fn section_header_clicks_hide_rows_persist_and_sync_across_windows(cx: &mut Test
             assert!(window.try_find(row).is_none());
         }
         let saved = WorkspaceStore::load_from(&path).unwrap();
-        assert!(saved.rooms_section_collapsed);
         assert!(saved.pinned_section_collapsed);
         assert!(saved.recents_section_collapsed);
         assert!(saved.groups[0].collapsed);
@@ -278,7 +507,6 @@ fn section_header_clicks_hide_rows_persist_and_sync_across_windows(cx: &mut Test
             assert!(window.find(row).visible());
         }
         let saved = WorkspaceStore::load_from(&path).unwrap();
-        assert!(!saved.rooms_section_collapsed);
         assert!(!saved.pinned_section_collapsed);
         assert!(!saved.recents_section_collapsed);
         assert!(!saved.groups[0].collapsed);
@@ -449,7 +677,7 @@ fn new_room_from_palette_sends_create_and_opens_the_created_room(cx: &mut TestAp
         );
         assert!(v.selection.selected_session.is_none());
         assert!(window.find("room-panel").visible());
-        assert!(window.find("sidebar-room-room-1").visible());
+        assert!(window.find(ROOM_ROW).visible());
     })
     .unwrap();
     assert!(drain(&mut rx).iter().any(|r| matches!(
@@ -535,7 +763,7 @@ fn open_antigravity_room(
     drain(rx);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click("sidebar-room-room-1", cx);
+        window.click(ROOM_ROW, cx);
         window.render_frame(cx);
         view.update(cx, |v, cx| {
             v.inputs

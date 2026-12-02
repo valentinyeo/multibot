@@ -555,7 +555,7 @@ impl MultibotView {
         let store = &self.sidebar_state.workspace_store;
         let now = now_unix_ms();
         let mut counts = HashMap::new();
-        for input in self.session_inputs() {
+        for input in self.navigable_session_inputs() {
             if store.session_lifecycle(&input.key, input.summary, now) != SessionLifecycle::Active {
                 continue;
             }

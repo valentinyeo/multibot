@@ -17,6 +17,12 @@ impl MultibotView {
                 .iter()
                 .map(|(host, summary)| (host.as_str(), summary)),
         );
+        if let Some(store) = cx.try_global::<SharedAppStore>() {
+            crate::rooms::place_rooms_with_members(
+                &mut self.sidebar_state.workspace_store,
+                &store.host_rooms,
+            );
+        }
         self.cleanup_unmounted_surface_state();
         self.persist_workspace_store_if_enabled();
         self.sync_workspace_to_shared(cx);
@@ -337,6 +343,7 @@ impl MultibotView {
                                 .iter()
                                 .map(|(host, summary)| (host.as_str(), summary)),
                         );
+                        store.reconcile_room_workspaces();
                         if store.persist_to_disk {
                             let _ = crate::workspace_persistence::save(&store.workspace_store);
                         }
@@ -378,9 +385,13 @@ impl MultibotView {
                                 });
                             }
                         }
-                        store
+                        if store
                             .workspace_store
-                            .reconcile_session(host_label, &session);
+                            .reconcile_session(host_label, &session)
+                            > 0
+                        {
+                            store.reconcile_room_workspaces();
+                        }
                         if store.persist_to_disk {
                             let _ = crate::workspace_persistence::save(&store.workspace_store);
                         }
@@ -412,6 +423,9 @@ impl MultibotView {
                         let moved = store
                             .workspace_store
                             .reconcile_session(host_label, &session);
+                        if moved > 0 {
+                            store.reconcile_room_workspaces();
+                        }
                         if moved > 0 && store.persist_to_disk {
                             let _ = crate::workspace_persistence::save(&store.workspace_store);
                         }

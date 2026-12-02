@@ -18,7 +18,7 @@ impl MultibotView {
     /// pinned/group/recents sections, and existence as a non-archived session in `self.connection.sessions`).
     pub(crate) fn is_session_rendered_in_open_sidebar(&self, session_key: &str) -> bool {
         if !self
-            .find_session_by_key(session_key)
+            .find_sidebar_item(session_key)
             .is_some_and(|s| !s.archived)
         {
             return false;
