@@ -245,12 +245,7 @@ impl MultibotView {
             self.mention_picker_state.close();
             return;
         }
-        if self.rooms.open.is_some() {
-            // Rooms have no slash commands; `@` targets room members only.
-            self.slash_picker_state.close();
-            self.sync_mention_picker(cx);
-            return;
-        }
+        self.sync_room_harness(cx);
         let (composer_val, caret, inside_token) = {
             let input = self.inputs.prompt_input.read(cx);
             let composer_val = input.value().to_string();

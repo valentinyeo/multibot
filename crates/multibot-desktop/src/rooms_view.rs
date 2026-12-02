@@ -525,6 +525,7 @@ impl MultibotView {
                     .track_scroll(&self.rooms.scroll_handle)
                     .child(thread),
             )
+            .when_some(self.render_slash_picker(cx), |el, picker| el.child(picker))
             .when_some(self.render_mention_picker(cx), |el, picker| {
                 el.child(picker)
             })

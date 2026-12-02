@@ -885,7 +885,10 @@ impl MultibotView {
                 this.sidebar_state.new_workspace_draft = None;
                 this.chat_state.slash_sync_pending = false;
                 this.chat_state.close_find();
-                if let Some(ref sel) = this.selection.selected_session {
+                if this.rooms.open.is_some() {
+                    // Forget the last request so `open_slash_browser` reloads the room harness.
+                    this.rooms.harness = None;
+                } else if let Some(ref sel) = this.selection.selected_session {
                     this.request_daemon_commands(sel.agent, sel.cwd.clone());
                 } else {
                     this.request_draft_commands();
