@@ -609,6 +609,50 @@ fn live_room_appends_add_bot_replies_once(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn bot_room_replies_render_through_the_chat_markdown_renderer(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    open_sample_room(cx, handle, &rt, &mut rx);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+    cx.run_until_parked();
+    let counts = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            (
+                v.chat_state.markdown_parse_count.load(Ordering::SeqCst),
+                v.chat_state.markdown_cache.borrow().misses,
+            )
+        })
+    };
+    let (parses, misses) = counts(cx);
+    let text = "**Bold headline**\n\n- [Example](https://example.com)\n\nRun `cargo fmt` first.\n\n\
+                ┌───┬───┐\n│ K │ V │\n├───┼───┤\n│ a │ 1 │\n└───┴───┘";
+    push(
+        cx,
+        &rt,
+        ServerEvent::RoomMessageAppend {
+            room_id: ROOM.into(),
+            message: room_message(
+                "m5",
+                5,
+                Some(("bot-a", "Planner", AgentKind::Claude)),
+                text,
+            ),
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(text_inside(window, "room-msg-m5", text));
+        // The box table card only exists when the reply went through the chat Markdown path.
+        assert!(window.try_find("expand-table-box-room-md-m5-0").is_some());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (new_parses, new_misses) = counts(cx);
+    assert!(new_parses > parses, "{new_parses} <= {parses}");
+    assert!(new_misses > misses, "{new_misses} <= {misses}");
+}
+
+#[gpui_kit::test]
 fn new_room_from_palette_sends_create_and_opens_the_created_room(cx: &mut TestAppContext) {
     let (handle, view, rt, mut rx, _shutdown) = setup(cx);
     let mut shell = make_session("shell-1", AgentKind::Shell, "Shell", false);

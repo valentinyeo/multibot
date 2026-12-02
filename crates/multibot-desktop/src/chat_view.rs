@@ -110,7 +110,7 @@ impl MultibotView {
             .unwrap_or_else(|| "__default__".to_string())
     }
 
-    fn effective_font_size_pt(&self) -> u16 {
+    pub(crate) fn effective_font_size_pt(&self) -> u16 {
         self.chat_state
             .font_size_pt
             .clamp(MIN_CHAT_FONT_SIZE_PT, MAX_CHAT_FONT_SIZE_PT)
@@ -480,35 +480,14 @@ impl MultibotView {
                                                 .test_support()
                                                 .text_size(px(self.effective_font_size_pt() as f32))
                                                 .text_color(theme::text_primary())
-                                                .child(
-                                                    if crate::mention_picker::occurrences(
-                                                        &display_text,
-                                                        &self.mention_targets(),
-                                                    )
-                                                    .is_empty()
-                                                        && crate::external_url::url_ranges(
-                                                            &display_text,
-                                                        )
-                                                        .is_empty()
-                                                        && !display_text.contains(['@', '`'])
-                                                        && !display_text.contains("~~~")
-                                                        && crate::slash_picker::skill_ranges(
-                                                            &display_text,
-                                                        )
-                                                        .is_empty()
-                                                    {
-                                                        display_text.into_any_element()
-                                                    } else {
-                                                        self.render_markdown_with_actions(
-                                                            SharedString::from(format!(
-                                                                "msg-user-md-{orig_idx}-{block_idx}"
-                                                            )),
-                                                            display_text,
-                                                            orig_idx,
-                                                            cx,
-                                                        )
-                                                    },
-                                                ),
+                                                .child(self.render_user_text(
+                                                    SharedString::from(format!(
+                                                        "msg-user-md-{orig_idx}-{block_idx}"
+                                                    )),
+                                                    display_text,
+                                                    orig_idx,
+                                                    cx,
+                                                )),
                                         );
                                     } else {
                                         body_col =
@@ -615,28 +594,12 @@ impl MultibotView {
                             div()
                                 .text_size(px(self.effective_font_size_pt() as f32))
                                 .text_color(theme::text_primary())
-                                .child(
-                                    if crate::mention_picker::occurrences(
-                                        &display_text,
-                                        &self.mention_targets(),
-                                    )
-                                    .is_empty()
-                                        && crate::external_url::url_ranges(&display_text).is_empty()
-                                        && !display_text.contains(['@', '`'])
-                                        && !display_text.contains("~~~")
-                                        && crate::slash_picker::skill_ranges(&display_text)
-                                            .is_empty()
-                                    {
-                                        display_text.into_any_element()
-                                    } else {
-                                        self.render_markdown_with_actions(
-                                            SharedString::from(format!("msg-user-md-{orig_idx}")),
-                                            display_text,
-                                            orig_idx,
-                                            cx,
-                                        )
-                                    },
-                                ),
+                                .child(self.render_user_text(
+                                    SharedString::from(format!("msg-user-md-{orig_idx}")),
+                                    display_text,
+                                    orig_idx,
+                                    cx,
+                                )),
                         );
                     } else {
                         body_col = body_col.child(self.render_markdown_with_actions(
