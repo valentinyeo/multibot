@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
-pub const MAX_BROWSER_RESULT_BYTES: usize = 512 * 1024;
+pub const MAX_BROWSER_RESULT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -36,6 +36,8 @@ pub struct BrowserTarget {
     pub target_id: String,
     pub url: String,
     pub title: String,
+    #[serde(default)]
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1995,6 +1997,11 @@ mod browser_tests {
                 event
             );
         }
+        let legacy_tab: BrowserTarget = serde_json::from_value(json!({
+            "target_id":"old", "url":"about:blank", "title":"Old client"
+        }))
+        .unwrap();
+        assert!(!legacy_tab.active);
         for response in [
             BrowserResponse::Value {
                 value: json!({"data":"png"}),
@@ -2004,6 +2011,7 @@ mod browser_tests {
                     target_id: "page-a".into(),
                     url: "about:blank".into(),
                     title: "A".into(),
+                    active: true,
                 }],
             },
             BrowserResponse::Error {

@@ -33,8 +33,8 @@ impl BrowserController {
         let (port, path) =
             parse_devtools_active_port(&contents).context("Invalid DevToolsActivePort")?;
         let config = WebSocketConfig::default()
-            .max_message_size(Some(2 * 1024 * 1024))
-            .max_frame_size(Some(2 * 1024 * 1024));
+            .max_message_size(Some(4 * 1024 * 1024))
+            .max_frame_size(Some(4 * 1024 * 1024));
         // The browser UUID pins this connection to the launched process, not just a reusable port.
         let (socket, _) =
             connect_async_with_config(format!("ws://127.0.0.1:{port}{path}"), Some(config), true)
@@ -158,7 +158,7 @@ impl BrowserController {
             Ok(Ok(response)) => match serde_json::to_vec(&response) {
                 Ok(bytes) if bytes.len() <= MAX_BROWSER_RESULT_BYTES => response,
                 _ => BrowserResponse::Error {
-                    message: "Browser result exceeds 512 KiB; narrow the query or screenshot clip"
+                    message: "Browser result exceeds 2 MiB; narrow the query or screenshot clip"
                         .into(),
                 },
             },
@@ -169,6 +169,36 @@ impl BrowserController {
                 message: "Browser command timed out".into(),
             },
         }
+    }
+
+    async fn page_visible(&self, target_id: &str) -> bool {
+        // A separate connection lets a stalled or closed tab time out without poisoning the command.
+        tokio::time::timeout(Duration::from_millis(500), async {
+            let mut cdp = self.connect().await?;
+            let attached = cdp
+                .call(
+                    "Target.attachToTarget",
+                    json!({"targetId": target_id, "flatten": true}),
+                    None,
+                )
+                .await?;
+            let session = attached["sessionId"]
+                .as_str()
+                .context("Missing CDP session")?;
+            let visible = cdp
+                .evaluate("document.visibilityState === 'visible'", session)
+                .await;
+            let _ = cdp
+                .call(
+                    "Target.detachFromTarget",
+                    json!({"sessionId": session}),
+                    None,
+                )
+                .await;
+            visible
+        })
+        .await
+        .is_ok_and(|result| result.is_ok_and(|value| value == true))
     }
 
     async fn run(&self, command: BrowserCommand) -> Result<BrowserResponse> {
@@ -197,14 +227,43 @@ impl BrowserController {
                 window_pages.push(page.clone());
             }
         }
+        let mut resolved_active_id = None;
+        if window_pages.len() > 1 {
+            for page in &window_pages {
+                if let Some(id) = page["targetId"].as_str()
+                    && self.page_visible(id).await
+                {
+                    resolved_active_id = Some(id.to_owned());
+                    break;
+                }
+            }
+        }
+        let resolved_active_id = resolved_active_id
+            .or_else(|| {
+                active
+                    .as_ref()
+                    .filter(|id| {
+                        window_pages
+                            .iter()
+                            .any(|page| page["targetId"].as_str() == Some(id.as_str()))
+                    })
+                    .cloned()
+            })
+            .or_else(|| {
+                window_pages
+                    .first()?
+                    .get("targetId")?
+                    .as_str()
+                    .map(str::to_owned)
+            });
         let tabs: Vec<BrowserTarget> = window_pages
             .iter()
-            .filter(|p| p["type"] == "page")
             .filter_map(|p| {
                 Some(BrowserTarget {
                     target_id: p["targetId"].as_str()?.into(),
                     url: p["url"].as_str().unwrap_or_default().into(),
                     title: p["title"].as_str().unwrap_or_default().into(),
+                    active: p["targetId"].as_str() == resolved_active_id.as_deref(),
                 })
             })
             .collect();
@@ -227,16 +286,12 @@ impl BrowserController {
                 value: json!({"target_id": target_id}),
             });
         }
-        let target = active
-            .as_ref()
-            .and_then(|id| tabs.iter().find(|t| t.target_id == *id))
-            .or_else(|| tabs.first())
-            .context("No page in this session's browser")?;
-        *active = Some(target.target_id.clone());
+        let target_id = resolved_active_id.context("No page in this session's browser")?;
+        *active = Some(target_id.clone());
         let attached = cdp
             .call(
                 "Target.attachToTarget",
-                json!({"targetId": target.target_id, "flatten": true}),
+                json!({"targetId": target_id, "flatten": true}),
                 None,
             )
             .await?;
@@ -269,9 +324,21 @@ impl BrowserController {
                 cdp.evaluate(&format!("(() => {{ const e = document.querySelector({selector}); if (!e) throw new Error('Element not found'); e.focus(); if (e.isContentEditable) e.textContent = {text}; else {{ const p = e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const set = Object.getOwnPropertyDescriptor(p, 'value').set; set.call(e, {text}); }} e.dispatchEvent(new InputEvent('input', {{bubbles:true, inputType:'insertText', data:{text}}})); e.dispatchEvent(new Event('change', {{bubbles:true}})); return true; }})()"), session).await?
             }
             BrowserCommand::Screenshot => {
+                let response = BrowserResponse::Value {
+                    value: cdp
+                        .call(
+                            "Page.captureScreenshot",
+                            json!({"format":"png", "captureBeyondViewport":false}),
+                            Some(session),
+                        )
+                        .await?,
+                };
+                if serde_json::to_vec(&response)?.len() <= MAX_BROWSER_RESULT_BYTES {
+                    return Ok(response);
+                }
                 cdp.call(
                     "Page.captureScreenshot",
-                    json!({"format":"png", "captureBeyondViewport":false}),
+                    json!({"format":"jpeg", "quality":80, "captureBeyondViewport":false}),
                     Some(session),
                 )
                 .await?
@@ -456,6 +523,10 @@ mod tests {
                                 json!({"frameId":"frame-a"})
                             }
                             "Runtime.evaluate" => {
+                                assert_ne!(
+                                    req["params"]["expression"],
+                                    "document.visibilityState === 'visible'"
+                                );
                                 assert_eq!(req["sessionId"], "attached-a");
                                 let value = if req["params"]["expression"] == "1 + 1" {
                                     json!(2)
@@ -498,7 +569,8 @@ mod tests {
                 tabs: vec![BrowserTarget {
                     target_id: "page-a".into(),
                     url: "about:blank".into(),
-                    title: "MBPANE-test".into()
+                    title: "MBPANE-test".into(),
+                    active: true,
                 }]
             }
         );
@@ -551,6 +623,166 @@ mod tests {
         ));
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn visible_tabs_override_cached_targets_and_oversized_png_retries_as_jpeg() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/visible\n"),
+        )
+        .unwrap();
+        let visible = Arc::new(Mutex::new("page-b".to_owned()));
+        let oversized_png = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_visible = visible.clone();
+        let server_oversized = oversized_png.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let visible = server_visible.clone();
+                let oversized_png = server_oversized.clone();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        let method = req["method"].as_str().unwrap();
+                        let mut response = match method {
+                            "Target.getTargets" => json!({"result":{"targetInfos":[
+                                {"targetId":"page-a","type":"page"},
+                                {"targetId":"page-error","type":"page"},
+                                {"targetId":"page-slow","type":"page"},
+                                {"targetId":"page-b","type":"page"},
+                                {"targetId":"outside","type":"page"}
+                            ]}}),
+                            "Browser.getWindowForTarget" => {
+                                json!({"result":{"windowId":if req["params"]["targetId"] == "outside" { 2 } else { 1 }}})
+                            }
+                            "Target.attachToTarget" => {
+                                assert_ne!(req["params"]["targetId"], "outside");
+                                assert_eq!(req["params"]["flatten"], true);
+                                json!({"result":{"sessionId":req["params"]["targetId"]}})
+                            }
+                            "Target.detachFromTarget" => json!({"result":{}}),
+                            "Runtime.evaluate"
+                                if req["params"]["expression"]
+                                    == "document.visibilityState === 'visible'" =>
+                            {
+                                match req["sessionId"].as_str().unwrap() {
+                                    "page-error" => json!({"error":{"message":"tab closed"}}),
+                                    "page-slow" => continue,
+                                    id => {
+                                        json!({"result":{"result":{"value":id == *visible.lock().await}}})
+                                    }
+                                }
+                            }
+                            "Runtime.evaluate" => {
+                                let expected = visible.lock().await;
+                                let expected = if expected.is_empty() {
+                                    "page-a"
+                                } else {
+                                    &expected
+                                };
+                                assert_eq!(req["sessionId"], expected);
+                                json!({"result":{"result":{"value":expected}}})
+                            }
+                            "Page.captureScreenshot" => {
+                                let expected = visible.lock().await;
+                                assert_eq!(req["sessionId"], expected.as_str());
+                                assert_eq!(req["params"]["captureBeyondViewport"], false);
+                                match req["params"]["format"].as_str().unwrap() {
+                                    "png" => {
+                                        json!({"result":{"data":if oversized_png.load(std::sync::atomic::Ordering::Relaxed) { "A".repeat(MAX_BROWSER_RESULT_BYTES) } else { "png".into() }}})
+                                    }
+                                    "jpeg" => {
+                                        assert!(
+                                            oversized_png
+                                                .load(std::sync::atomic::Ordering::Relaxed)
+                                        );
+                                        assert_eq!(req["params"]["quality"], 80);
+                                        json!({"result":{"data":"jpeg"}})
+                                    }
+                                    format => panic!("Unexpected screenshot format {format}"),
+                                }
+                            }
+                            _ => panic!("Unexpected CDP method {method}"),
+                        };
+                        response["id"] = req["id"].clone();
+                        ws.send(Message::Text(response.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let controller = BrowserController::new(dir.path().to_owned());
+        *controller.window_id.lock().await = Some(1);
+        // Changing visibility simulates clicking Chrome's own tabs, without ActivateTab.
+        for id in ["page-b", "page-a"] {
+            *visible.lock().await = id.into();
+            for command in [
+                BrowserCommand::Tabs,
+                BrowserCommand::ReadText,
+                BrowserCommand::Eval {
+                    expression: "location.href".into(),
+                },
+                BrowserCommand::Screenshot,
+            ] {
+                *controller.active_target.lock().await =
+                    Some(if id == "page-b" { "page-a" } else { "page-b" }.into());
+                let response = controller.execute(command.clone()).await;
+                match command {
+                    BrowserCommand::Tabs => {
+                        let BrowserResponse::Tabs { tabs } = response else {
+                            panic!("{response:?}")
+                        };
+                        assert_eq!(tabs.len(), 4);
+                        let active: Vec<_> = tabs
+                            .iter()
+                            .filter(|tab| tab.active)
+                            .map(|tab| tab.target_id.as_str())
+                            .collect();
+                        assert_eq!(active, [id]);
+                    }
+                    BrowserCommand::Screenshot => assert_eq!(
+                        response,
+                        BrowserResponse::Value {
+                            value: json!({"data":"png"})
+                        }
+                    ),
+                    _ => assert_eq!(response, BrowserResponse::Value { value: json!(id) }),
+                }
+            }
+        }
+        oversized_png.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            controller.execute(BrowserCommand::Screenshot).await,
+            BrowserResponse::Value {
+                value: json!({"data":"jpeg"})
+            }
+        );
+        *visible.lock().await = String::new();
+        *controller.active_target.lock().await = Some("page-a".into());
+        assert_eq!(
+            controller.execute(BrowserCommand::ReadText).await,
+            BrowserResponse::Value {
+                value: json!("page-a")
+            }
+        );
+        *controller.active_target.lock().await = Some("closed-tab".into());
+        assert_eq!(
+            controller.execute(BrowserCommand::ReadText).await,
+            BrowserResponse::Value {
+                value: json!("page-a")
+            }
+        );
+        assert_eq!(
+            controller.active_target.lock().await.as_deref(),
+            Some("page-a")
+        );
+        server.abort();
     }
 
     #[tokio::test]
