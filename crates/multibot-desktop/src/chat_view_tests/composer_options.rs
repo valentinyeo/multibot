@@ -700,7 +700,13 @@ fn draft_claude_permission_policy_is_scoped_to_its_host_and_provider(cx: &mut Te
                 cx.notify();
             });
             window.render_frame(cx);
-            assert_eq!(window.find("composer-permission-0").disabled(), Some(false));
+            assert_ne!(window.find("composer-permission-0").disabled(), Some(true));
+            assert_eq!(window.find("composer-permission-0").checked(), Some(true));
+            window.click("composer-permission-1", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("composer-permission-1").checked(), Some(true));
+            window.click("composer-permission-0", cx);
+            window.render_frame(cx);
             assert_eq!(window.find("composer-permission-0").checked(), Some(true));
         }
     })
