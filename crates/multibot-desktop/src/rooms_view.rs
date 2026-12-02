@@ -1,4 +1,4 @@
-//! Rooms UI: the sidebar section and the shared multi-bot thread.
+//! Rooms UI: the shared multi-bot thread.
 use crate::app::MultibotView;
 use crate::icons::{self, lucide_icon};
 use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_ROW};
@@ -17,103 +17,10 @@ use gpui_kit::{
     prelude::FluentBuilder,
     px,
 };
-use multibot_core::workspaces::canonical_session_key;
+use multibot_core::workspaces::{canonical_session_key, room_session_key};
 use multibot_proto::{AgentKind, RoomMessage, RoomSenderKind, RoomSummary};
 
-fn member_count_label(room: &RoomSummary) -> String {
-    room.members.len().to_string()
-}
-
 impl MultibotView {
-    /// Compact Rooms block for the sidebar; `None` (no header, no spacing) while no room exists.
-    pub(crate) fn render_sidebar_rooms(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let rooms = self.all_rooms(cx);
-        if rooms.is_empty() {
-            return None;
-        }
-        let mut section = v_flex().id("sidebar-rooms").test_support().gap_0p5().child(
-            div()
-                .id("sidebar-rooms-header")
-                .test_support()
-                .cursor_pointer()
-                .rounded(RADIUS_ROW)
-                .hover(|s| s.bg(theme::bg_hover()))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.sidebar_state.workspace_store.rooms_section_collapsed =
-                        !this.sidebar_state.workspace_store.rooms_section_collapsed;
-                    this.persist_workspace_store_if_enabled();
-                    this.sync_workspace_to_shared(cx);
-                    cx.notify();
-                }))
-                .px_2()
-                .py_1()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_muted())
-                .child("Rooms")
-                .test_text("Rooms"),
-        );
-        if self.sidebar_state.workspace_store.rooms_section_collapsed {
-            return Some(section.into_any_element());
-        }
-        for (host, room) in rooms {
-            let active = self.is_room_open(&host, &room.id);
-            let count = member_count_label(&room);
-            let name = room.name.clone();
-            let room_id = room.id.clone();
-            section = section.child(
-                h_flex()
-                    .id(SharedString::from(format!("sidebar-room-{}", room.id)))
-                    .role(Role::Button)
-                    .test_support()
-                    .px_3()
-                    .py_2()
-                    .gap_2p5()
-                    .items_center()
-                    .rounded(RADIUS_ROW)
-                    .when(active, |el| el.bg(theme::bg_active_row()))
-                    .hover(|s| s.bg(theme::bg_hover()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_room(host.clone(), room_id.clone(), cx);
-                        this.focus_active_surface_default(window, cx);
-                    }))
-                    .child(lucide_icon(icons::USERS, 16.0).text_color(if active {
-                        theme::text_primary()
-                    } else {
-                        theme::text_muted()
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(theme::text_primary())
-                            .child(name.clone())
-                            .test_text(name),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "sidebar-room-count-{}",
-                                room.id
-                            )))
-                            .test_support()
-                            .flex_shrink_0()
-                            .px_1p5()
-                            .rounded(RADIUS_CHIP)
-                            .bg(theme::chip_bg())
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(count.clone())
-                            .test_text(count),
-                    ),
-            );
-        }
-        Some(section.into_any_element())
-    }
-
     fn render_room_member_pill(
         &self,
         host: &str,
@@ -175,7 +82,16 @@ impl MultibotView {
         room: Option<&RoomSummary>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let title = room.map_or_else(|| "Room".to_string(), |r| r.name.clone());
+        // An `F2` rename of the room's sidebar row names the open room too.
+        let title = room.map_or_else(
+            || "Room".to_string(),
+            |r| {
+                self.sidebar_state
+                    .workspace_store
+                    .effective_title(&room_session_key(host, &r.id), &r.name)
+                    .to_string()
+            },
+        );
         let count = room.map_or(0, |r| r.members.len());
         let subtitle = if count == 1 {
             "1 bot".to_string()

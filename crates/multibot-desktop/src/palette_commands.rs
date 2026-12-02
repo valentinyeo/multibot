@@ -745,12 +745,9 @@ impl MultibotView {
             .clone()
             .or_else(|| self.target_triage_session_key());
 
-        let favicon_session = explicit_tab_target.clone().or_else(|| {
-            self.selection
-                .selected_session
-                .as_ref()
-                .map(|s| self.session_key_for(s))
-        });
+        let favicon_session = explicit_tab_target
+            .clone()
+            .or_else(|| self.active_sidebar_item_key());
         let favicon_workspace = self.favicon_workspace_target();
         self.close_palette();
 
@@ -1321,7 +1318,7 @@ impl MultibotView {
                         if let Some(key) = explicit_tab_target {
                             // Tab-context rename for an explicit session `key`: never silently
                             // hijack a different Inbox row or start an unmounted rename.
-                            if let Some(sess) = self.find_session_by_key(&key) {
+                            if let Some(sess) = self.find_sidebar_item(&key) {
                                 if self.sidebar_state.mode == SidebarMode::Open
                                     && self.is_session_rendered_in_open_sidebar(&key)
                                 {

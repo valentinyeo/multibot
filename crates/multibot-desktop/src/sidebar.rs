@@ -30,7 +30,8 @@ use multibot_core::SidebarMode;
 use multibot_core::chat_scroll::UnreadVisit;
 use multibot_core::workspaces::{
     ALL_WORKSPACES_ID, MAX_SESSION_TITLE_CHARS, ReorderDirection, STARRED_WORKSPACE_ID,
-    SessionInput, SidebarRow, WorkspaceStore, WorkspaceView, canonical_session_key, now_unix_ms,
+    SessionInput, SidebarRow, WorkspaceStore, WorkspaceView, canonical_session_key,
+    is_room_session_key, now_unix_ms,
 };
 use multibot_proto::{AgentKind, ClientRequest, SessionSummary};
 
@@ -436,6 +437,35 @@ impl MultibotView {
             .collect()
     }
 
+    /// Bot sessions plus rooms: every row the sidebar, `Ctrl+Tab`, `Ctrl+1..9` and `Ctrl+K`
+    /// navigate. Daemon operations use [`Self::session_inputs`], which never holds a room.
+    pub(crate) fn navigable_session_inputs(&self) -> Vec<SessionInput<'_>> {
+        let mut inputs = self.session_inputs();
+        inputs.extend(self.rooms.sidebar_items.iter().map(|item| SessionInput {
+            key: item.key.clone(),
+            host: &item.host,
+            summary: &item.summary,
+        }));
+        inputs
+    }
+
+    /// Sidebar key of what the main column shows: the open room, else the selected chat.
+    pub(crate) fn active_sidebar_item_key(&self) -> Option<String> {
+        self.open_room_key().or_else(|| {
+            self.selection
+                .selected_session
+                .as_ref()
+                .map(|s| self.session_key_for(s))
+        })
+    }
+
+    /// Title and summary of any sidebar row, room or chat.
+    pub(crate) fn find_sidebar_item(&self, key: &str) -> Option<SessionSummary> {
+        self.room_sidebar_item(key)
+            .map(|item| item.summary.clone())
+            .or_else(|| self.find_session_by_key(key))
+    }
+
     pub(crate) fn host_for_session_key(&self, key: &str) -> Option<(String, SessionSummary)> {
         self.session_inputs()
             .into_iter()
@@ -453,6 +483,9 @@ impl MultibotView {
         from_inbox: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.open_room_key_with_tracking(key, cx) {
+            return;
+        }
         if let Some((host, session)) = self.host_for_session_key(key) {
             self.open_session_on_host(host, session, from_inbox, cx);
         }
@@ -535,7 +568,7 @@ impl MultibotView {
         if !self.can_mount_sidebar_rename(&session_key) {
             return;
         }
-        if let Some(sess) = self.find_session_by_key(&session_key) {
+        if let Some(sess) = self.find_sidebar_item(&session_key) {
             let current = self
                 .sidebar_state
                 .workspace_store
@@ -662,12 +695,8 @@ impl MultibotView {
 
     pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_unix_ms();
-        let inputs = self.session_inputs();
-        let active_key = self
-            .selection
-            .selected_session
-            .as_ref()
-            .map(|s| self.session_key_for(s));
+        let inputs = self.navigable_session_inputs();
+        let active_key = self.active_sidebar_item_key();
         let layout = self.sidebar_layout(now);
         let unread_count = self
             .sidebar_state
@@ -796,12 +825,6 @@ impl MultibotView {
                         ),
                     ),
             );
-            child_idx += 1;
-        }
-
-        // 0. Rooms (MBRU-10) — mounted only while at least one room exists.
-        if let Some(rooms) = self.render_sidebar_rooms(cx) {
-            sessions_content = sessions_content.child(rooms);
             child_idx += 1;
         }
 

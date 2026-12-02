@@ -139,12 +139,8 @@ impl MultibotView {
     }
 
     fn live_sidebar_layout(&self, now: i64) -> SidebarLayout {
-        let inputs = self.session_inputs();
-        let active_key = self
-            .selection
-            .selected_session
-            .as_ref()
-            .map(|s| self.session_key_for(s));
+        let inputs = self.navigable_session_inputs();
+        let active_key = self.active_sidebar_item_key();
         self.sidebar_state
             .workspace_store
             .compute_sidebar_layout_in_scope(

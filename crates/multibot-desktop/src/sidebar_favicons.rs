@@ -92,7 +92,9 @@ impl MultibotView {
                 self.render_session_favicon_image(session_key, prefix, 16.0)
                     .unwrap_or_else(|| {
                         lucide_icon(
-                            if agent == AgentKind::Shell {
+                            if is_room_session_key(session_key) {
+                                icons::USERS
+                            } else if agent == AgentKind::Shell {
                                 icons::TERMINAL
                             } else {
                                 icons::FOLDER

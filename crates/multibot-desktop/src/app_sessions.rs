@@ -636,18 +636,18 @@ impl MultibotView {
         if order.is_empty() {
             return;
         }
-        let active_key = self
-            .selection
-            .selected_session
-            .as_ref()
-            .map(|s| self.session_key_for(s));
+        let active_key = self.active_sidebar_item_key();
         let current = active_key
             .as_deref()
             .and_then(|k| order.iter().position(|x| x == k));
         let next = current
             .map(|current| (current as isize + delta).rem_euclid(order.len() as isize) as usize)
             .unwrap_or(if delta < 0 { order.len() - 1 } else { 0 });
-        if let Some((host, session)) = self.host_for_session_key(&order[next]) {
+        let room = self
+            .room_sidebar_item(&order[next])
+            .map(|item| (item.host.clone(), item.summary.clone()));
+        let is_room = room.is_some();
+        if let Some((host, session)) = room.or_else(|| self.host_for_session_key(&order[next])) {
             if active_key.as_deref() != Some(order[next].as_str()) {
                 self.sidebar_state.previous_session_key = active_key;
                 // Frequent navigation must not change the ranking it is traversing.
@@ -662,7 +662,11 @@ impl MultibotView {
             self.inbox_state.step_index = None;
             self.inbox_state.step_order.clear();
             // Tracking a view changes MRU order; marking read also removes rows in unread-only mode.
-            self.select_session_on_host(host, session, cx);
+            if is_room {
+                self.open_room(host, session.id, cx);
+            } else {
+                self.select_session_on_host(host, session, cx);
+            }
         }
     }
 
@@ -711,10 +715,7 @@ impl MultibotView {
         if self.main_surface == MainSurface::Inbox {
             self.selected_inbox_session_key()
         } else {
-            self.selection
-                .selected_session
-                .as_ref()
-                .map(|s| self.session_key_for(s))
+            self.active_sidebar_item_key()
         }
     }
 }

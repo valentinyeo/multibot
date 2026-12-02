@@ -1,9 +1,11 @@
 //! Rooms: multi-bot group chats hosted by `multibotd` (MBRU-10).
 //!
-//! The room list lives App-wide in [`SharedAppStore::host_rooms`] so every `Ctrl+N` window
-//! shows the same sidebar section. The open room, its thread and the editor modal are per
-//! window in [`RoomsViewState`]. The room composer reuses the chat `prompt_input`, so focus,
-//! Enter-to-send and the `@mention` picker behave exactly like a normal chat.
+//! The room list lives App-wide in [`SharedAppStore::host_rooms`]. Each window projects every
+//! room into a sidebar chat row keyed by [`room_session_key`], so rooms sort, pin, group, move
+//! between workspaces and take `Ctrl+Tab` / `Ctrl+1..9` like any chat. The open room, its
+//! thread and the editor modal are per window in [`RoomsViewState`]. The room composer reuses
+//! the chat `prompt_input`, so focus, Enter-to-send and the `@mention` picker behave exactly
+//! like a normal chat.
 #[path = "rooms_editor.rs"]
 mod editor;
 #[path = "rooms_view.rs"]
@@ -13,8 +15,13 @@ use crate::app::MultibotView;
 use crate::mention_picker::MentionTarget;
 use crate::state::{MainSurface, SharedAppStore};
 use gpui_kit::{Context, Entity, ScrollHandle, Window, component::input::InputState};
-use multibot_core::workspaces::{PaletteCategory, PaletteCommandSpec, canonical_session_key};
-use multibot_proto::{ClientRequest, RoomMessage, RoomSummary, ServerEvent};
+use multibot_core::workspaces::{
+    PaletteCategory, PaletteCommandSpec, WorkspaceStore, canonical_session_key, room_session_key,
+};
+use multibot_proto::{
+    AgentKind, ClientRequest, RoomMessage, RoomSummary, ServerEvent, SessionSummary,
+};
+use std::collections::HashMap;
 
 pub(crate) const ROOM_PLACEHOLDER: &str = "Message room · @mention to target one bot";
 pub(crate) const CHAT_PLACEHOLDER: &str = "Message this session · Enter to send";
@@ -34,9 +41,76 @@ pub(crate) struct RoomEditor {
     pub selected: Vec<String>,
 }
 
+/// A room projected into a sidebar chat row.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RoomSidebarItem {
+    /// Raw host label, as `host_rooms` and `tx_for_host` key it (the sidebar key is normalized).
+    pub host: String,
+    pub key: String,
+    pub summary: SessionSummary,
+    pub member_count: usize,
+}
+
+impl RoomSidebarItem {
+    fn new(host: &str, room: &RoomSummary) -> Self {
+        Self {
+            host: host.to_string(),
+            key: room_session_key(host, &room.id),
+            summary: SessionSummary {
+                id: room.id.clone(),
+                agent: room
+                    .members
+                    .first()
+                    .map_or(AgentKind::Antigravity, |m| m.agent),
+                title: room.name.clone(),
+                updated_at_ms: i64::try_from(room.updated_at_ms).unwrap_or(i64::MAX),
+                last_assistant_preview: room.last_preview.clone(),
+                ..SessionSummary::default()
+            },
+            member_count: room.members.len(),
+        }
+    }
+}
+
+/// Every room on every host as sidebar rows, newest activity first.
+fn room_sidebar_items(host_rooms: &HashMap<String, Vec<RoomSummary>>) -> Vec<RoomSidebarItem> {
+    let mut items: Vec<RoomSidebarItem> = host_rooms
+        .iter()
+        .flat_map(|(host, rooms)| rooms.iter().map(|room| RoomSidebarItem::new(host, room)))
+        .collect();
+    items.sort_by(|a, b| {
+        b.summary
+            .updated_at_ms
+            .cmp(&a.summary.updated_at_ms)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    items
+}
+
+/// Places each room in the workspace its member bots belong to. Returns `true` on any move.
+pub(crate) fn place_rooms_with_members(
+    store: &mut WorkspaceStore,
+    host_rooms: &HashMap<String, Vec<RoomSummary>>,
+) -> bool {
+    let mut changed = false;
+    for (host, rooms) in host_rooms {
+        for room in rooms {
+            let members: Vec<String> = room
+                .members
+                .iter()
+                .map(|m| canonical_session_key(host, m.agent, &m.session_id))
+                .collect();
+            changed |= store.reconcile_room_workspace(&room_session_key(host, &room.id), &members);
+        }
+    }
+    changed
+}
+
 #[derive(Default)]
 pub(crate) struct RoomsViewState {
     pub open: Option<OpenRoom>,
+    /// Rooms as sidebar chat rows, rebuilt from [`SharedAppStore::host_rooms`] on each sync.
+    pub sidebar_items: Vec<RoomSidebarItem>,
     pub messages: Vec<RoomMessage>,
     pub loading: bool,
     pub editor: Option<RoomEditor>,
@@ -102,6 +176,9 @@ impl SharedAppStore {
             }
             _ => return false,
         }
+        if !matches!(event, ServerEvent::RoomMessageAppend { .. }) {
+            self.reconcile_room_workspaces();
+        }
         self.bump_revision();
         true
     }
@@ -109,26 +186,56 @@ impl SharedAppStore {
     pub(crate) fn clear_host_rooms(&mut self, host: &str) {
         self.host_rooms.remove(host);
     }
+
+    /// Places rooms in their members' workspace and saves the store when one moved.
+    pub(crate) fn reconcile_room_workspaces(&mut self) -> bool {
+        let changed = place_rooms_with_members(&mut self.workspace_store, &self.host_rooms);
+        if changed && self.persist_to_disk {
+            let _ = crate::workspace_persistence::save(&self.workspace_store);
+        }
+        changed
+    }
 }
 
 impl MultibotView {
-    /// Every room on every connected host, newest activity first.
-    pub(crate) fn all_rooms(&self, cx: &gpui_kit::App) -> Vec<(String, RoomSummary)> {
+    /// Rebuilds the room rows from the App store. Returns `true` when they changed.
+    pub(crate) fn sync_room_sidebar_items(&mut self, cx: &gpui_kit::App) -> bool {
         let Some(store) = cx.try_global::<SharedAppStore>() else {
-            return Vec::new();
+            return false;
         };
-        let mut rooms: Vec<(String, RoomSummary)> = store
-            .host_rooms
-            .iter()
-            .flat_map(|(host, rooms)| rooms.iter().map(move |r| (host.clone(), r.clone())))
-            .collect();
-        rooms.sort_by(|(ha, a), (hb, b)| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
-                .then_with(|| ha.cmp(hb))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        rooms
+        let items = room_sidebar_items(&store.host_rooms);
+        if self.rooms.sidebar_items == items {
+            return false;
+        }
+        self.rooms.sidebar_items = items;
+        true
+    }
+
+    pub(crate) fn room_sidebar_item(&self, key: &str) -> Option<&RoomSidebarItem> {
+        self.rooms.sidebar_items.iter().find(|item| item.key == key)
+    }
+
+    /// Sidebar key of the open room, if any.
+    pub(crate) fn open_room_key(&self) -> Option<String> {
+        self.rooms
+            .open
+            .as_ref()
+            .map(|open| room_session_key(&open.host, &open.room_id))
+    }
+
+    /// Opens the room behind a sidebar key with the same bookkeeping as opening a chat.
+    /// Returns `false` when `key` is not a known room.
+    pub(crate) fn open_room_key_with_tracking(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(item) = self.room_sidebar_item(key).cloned() else {
+            return false;
+        };
+        self.track_sidebar_open(key, &item.summary);
+        self.inbox_state.step_index = None;
+        self.inbox_state.step_order.clear();
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+        self.open_room(item.host, item.summary.id, cx);
+        true
     }
 
     pub(crate) fn find_room(
