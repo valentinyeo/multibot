@@ -309,8 +309,105 @@ fn native_brain_transcript_parses_into_the_users_words() {
     assert_eq!(sessions[0].id, conversation);
     assert_eq!(sessions[0].title, "keep my chats responsive");
     assert_eq!(sessions[0].source_path, path.to_string_lossy());
+    assert_eq!(
+        native_brain_transcript(&dir, conversation),
+        Some(path.clone())
+    );
+    assert_eq!(transcript_target(&dir, conversation, &path), path);
+    assert_eq!(resolve_transcript(&dir, conversation, &path), path);
+    let page = crate::continuity::read_page(
+        &dir,
+        conversation,
+        AgentKind::Antigravity,
+        &path,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(page.messages.last().unwrap().text, "On it.");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_full_transcript_discovery_returns_one_untruncated_session() {
+    let dir = std::env::temp_dir().join(format!("multibotd-agy-full-{}", std::process::id()));
+    let conversation = "4d5d5535-249c-4f10-90d9-7ec49c2eeb53";
+    let compact = seed_native_brain_transcript(&dir, conversation);
+    let full = compact.with_file_name("transcript_full.jsonl");
+    fs::copy(&compact, &full).unwrap();
+    let text = "Read [Title](https://example.com/unbroken)\n\n**Still bold**";
+    append_history_record(&full, &json!({"type":"PLANNER_RESPONSE", "content":text})).unwrap();
+    append_history_record(
+        &compact,
+        &json!({"type":"PLANNER_RESPONSE", "content":"Read [Title](https://example.com/\n<truncated 129 bytes>\n**Still bold**", "truncated_fields":["content"]}),
+    )
+    .unwrap();
+
+    for compact_exists in [true, false] {
+        if !compact_exists {
+            fs::remove_file(&compact).unwrap();
+        }
+        assert_eq!(
+            native_brain_transcript(&dir, conversation),
+            Some(full.clone())
+        );
+        assert_eq!(brain_conversation_id(&full).as_deref(), Some(conversation));
+        let paths = AntigravityProvider.discover_paths(&dir, 10, &|_, _| true);
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert_eq!(paths[0].0, full);
+        let sessions = discover_all_sessions(&dir, 10);
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_eq!(sessions[0].id, conversation);
+        assert_eq!(sessions[0].source_path, full.to_string_lossy());
+        let page = crate::continuity::read_page(
+            &dir,
+            conversation,
+            AgentKind::Antigravity,
+            Path::new(&sessions[0].source_path),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(page.messages.last().unwrap().text, text);
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cached_compact_source_reads_its_full_transcript_sibling() {
+    let dir = std::env::temp_dir().join(format!("multibotd-agy-cached-{}", std::process::id()));
+    let conversation = "4d5d5535-249c-4f10-90d9-7ec49c2eeb53";
+    let compact = dir.join("cached/.system_generated/logs/transcript.jsonl");
+    append_history_record(
+        &compact,
+        &json!({"type":"PLANNER_RESPONSE", "content":"Older compact reply"}),
+    )
+    .unwrap();
+    let full = compact.with_file_name("transcript_full.jsonl");
+    let text = "[Full reply](https://example.com/full)\n\n**No cuts**";
+    append_history_record(&full, &json!({"type":"PLANNER_RESPONSE", "content":text})).unwrap();
+
+    assert_eq!(transcript_target(&dir, conversation, &compact), full);
+    assert_eq!(resolve_transcript(&dir, conversation, &compact), full);
+    let page = crate::continuity::read_page(
+        &dir,
+        conversation,
+        AgentKind::Antigravity,
+        &compact,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(page.messages.last().unwrap().text, text);
+    assert_eq!(page.file_size, full.metadata().unwrap().len());
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

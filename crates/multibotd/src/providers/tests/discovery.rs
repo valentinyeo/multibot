@@ -250,8 +250,6 @@ fn default_discovery_hides_dead_history_even_with_1200_stale_transcripts() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Writes one Antigravity transcript the way the CLI lays it out: the conversation uuid
-/// is a folder and the file is always named `transcript.jsonl`.
 #[test]
 fn antigravity_conversation_folder_matches_a_live_chat() {
     let dir = unique_temp_dir("agy-live-match");
@@ -259,6 +257,14 @@ fn antigravity_conversation_folder_matches_a_live_chat() {
     let dead = "0badc0de-249c-4f10-90d9-7ec49c2eeb53";
     seed_antigravity_transcript(&dir, live, "live agy", 30 * 86_400);
     seed_antigravity_transcript(&dir, dead, "dead agy", 30 * 86_400);
+    for cid in [live, dead] {
+        let compact = dir.join(format!(
+            ".gemini/antigravity/brain/{cid}/.system_generated/logs/transcript.jsonl"
+        ));
+        let full = compact.with_file_name("transcript_full.jsonl");
+        fs::copy(&compact, &full).unwrap();
+        set_age(&full, 30 * 86_400);
+    }
     write_live_antigravity_chat(&dir, live);
 
     let sessions = discover_all_sessions_owned(&dir, 50, false);
@@ -271,6 +277,8 @@ fn antigravity_conversation_folder_matches_a_live_chat() {
         !ids.contains(dead),
         "an ended Antigravity conversation leaked: {ids:?}"
     );
+    assert_eq!(sessions.len(), 1);
+    assert!(Path::new(&sessions[0].source_path).ends_with("transcript_full.jsonl"));
 
     let _ = fs::remove_dir_all(&dir);
 }
