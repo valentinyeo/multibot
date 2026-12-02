@@ -314,15 +314,22 @@ impl ClaudeProvider {
                 }
                 "assistant" => {
                     let msg_obj = val.get("message").unwrap_or(&val);
-                    if let Some(m) = msg_obj
+                    let is_synthetic = msg_obj
                         .get("model")
                         .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
+                        .is_some_and(is_synthetic_model);
+                    let is_api_error =
+                        val.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true);
+                    if !is_synthetic
+                        && let Some(m) = msg_obj
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
                     {
                         parsed.model = Some(format_claude_model(m));
                     }
 
-                    if let Some(usage) = msg_obj.get("usage") {
+                    if !is_synthetic && let Some(usage) = msg_obj.get("usage") {
                         if let Some(input) = usage.get("input_tokens").and_then(Value::as_u64) {
                             parsed.context_tokens = Some(
                                 input
@@ -591,6 +598,20 @@ impl ClaudeProvider {
                             flush_text(Cow::Owned(current_text), &mut blocks, &mut text_segments);
                         }
                         _ => {}
+                    }
+
+                    if is_synthetic
+                        && !is_api_error
+                        && !had_tool_use
+                        && !blocks
+                            .iter()
+                            .any(|b| matches!(b, MessageBlock::Image { .. }))
+                        && text_segments
+                            .iter()
+                            .all(|s| s.trim().eq_ignore_ascii_case("No response requested."))
+                    {
+                        parsed.tail_activity = TailActivity::Idle;
+                        continue;
                     }
 
                     if !blocks.is_empty() {

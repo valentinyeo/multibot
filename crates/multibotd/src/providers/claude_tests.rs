@@ -78,6 +78,186 @@ fn claude_filters_sidechain_meta_compact_and_cleans_user_tags() {
 }
 
 #[test]
+fn claude_force_send_hides_synthetic_placeholder_and_preserves_usage() {
+    let lines = [
+        json!({"type":"user","uuid":"u1","message":{"content":"Start"}}),
+        json!({"type":"assistant","uuid":"a1","message":{
+            "model":"claude-opus-4-5","content":[{"type":"text","text":"First reply"}],
+            "usage":{"input_tokens":12000,"context_window":200000}
+        }}),
+        json!({"type":"assistant","uuid":"synthetic","isApiErrorMessage":false,"message":{
+            "model":"<synthetic>","stop_reason":"stop_sequence",
+            "content":[{"type":"text","text":"No response requested."}],
+            "usage":{"input_tokens":0,"output_tokens":0,"context_window":1}
+        }}),
+        json!({"type":"user","uuid":"u2","message":{"content":"Do this instead"}}),
+        json!({"type":"assistant","uuid":"a2","message":{
+            "content":[{"type":"text","text":"Follow-up reply"}]
+        }}),
+    ];
+    let payload: String = lines.into_iter().map(|v| format!("{v}\n")).collect();
+    let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+
+    assert_eq!(
+        parsed
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Start", "First reply", "Do this instead", "Follow-up reply"]
+    );
+    assert_eq!(parsed.model.as_deref(), Some("Opus 4.5"));
+    assert_eq!(parsed.context_tokens, Some(12000));
+    assert_eq!(parsed.context_limit, Some(200000));
+    assert_eq!(
+        parsed.last_assistant_preview.as_deref(),
+        Some("Follow-up reply")
+    );
+}
+
+#[test]
+fn claude_trailing_synthetic_placeholder_ends_turn_without_replacing_preview() {
+    let lines = [
+        json!({"type":"assistant","uuid":"a1","timestamp":"2026-11-26T10:00:02Z","message":{
+            "model":"claude-opus-4-5","content":[{"type":"text","text":"Prior reply"}],
+            "usage":{"input_tokens":12000,"context_window":200000}
+        }}),
+        json!({"type":"user","uuid":"u1","message":{"content":"Continue"}}),
+    ];
+    let base: String = lines.into_iter().map(|v| format!("{v}\n")).collect();
+    let prior = ClaudeProvider.parse_slice(base.as_bytes(), 0);
+    let ask = json!({"type":"assistant","uuid":"ask","message":{"content":[{
+        "type":"tool_use","id":"q1","name":"AskUserQuestion","input":{"questions":[{
+            "question":"Which option?","header":"Option","options":[{"label":"A","description":"Alpha"}]
+        }]}
+    }]}});
+    let with_question = format!("{base}{ask}\n");
+    assert!(
+        ClaudeProvider
+            .parse_slice(with_question.as_bytes(), 0)
+            .has_pending_question
+    );
+
+    for prefix in [&base, &with_question] {
+        for content in [
+            json!([{"type":"text","text":"No response requested."}]),
+            json!("  no RESPONSE requested.  "),
+            json!([]),
+        ] {
+            let placeholder = json!({
+                "type":"assistant","uuid":"synthetic","isApiErrorMessage":false,
+                "timestamp":"2026-11-26T10:00:05Z","message":{
+                    "model":" <SyNtHeTiC> ","content":content,"stop_reason":"stop_sequence",
+                    "usage":{"input_tokens":0,"output_tokens":0,"context_window":1}
+                }
+            });
+            let payload = format!("{prefix}{placeholder}\n");
+            let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+
+            assert!(!parsed.messages.iter().any(|m| m.id == "synthetic"));
+            assert_eq!(parsed.tail_activity, TailActivity::Idle);
+            assert!(!parsed.has_pending_question);
+            assert!(!parsed.messages.iter().any(|m| {
+                m.blocks
+                    .iter()
+                    .any(|b| matches!(b, MessageBlock::QuestionPrompt { .. }))
+            }));
+            assert_eq!(parsed.last_assistant_id, prior.last_assistant_id);
+            assert_eq!(parsed.last_assistant_ms, prior.last_assistant_ms);
+            assert_eq!(
+                parsed.last_assistant_preview.as_deref(),
+                Some("Prior reply")
+            );
+            assert_eq!(parsed.model.as_deref(), Some("Opus 4.5"));
+            assert_eq!(parsed.context_tokens, Some(12000));
+            assert_eq!(parsed.context_limit, Some(200000));
+        }
+    }
+}
+
+#[test]
+fn claude_synthetic_api_errors_remain_visible_without_replacing_usage() {
+    for error in [
+        "Failed to authenticate: OAuth session expired",
+        "No response requested.",
+    ] {
+        let lines = [
+            json!({"type":"assistant","uuid":"a1","message":{
+                "model":"claude-opus-4-5","content":[{"type":"text","text":"Prior reply"}],
+                "usage":{"input_tokens":12000,"context_window":200000}
+            }}),
+            json!({"type":"assistant","uuid":"error","isApiErrorMessage":true,"message":{
+                "model":"<synthetic>","content":[{"type":"text","text":error}],
+                "usage":{"input_tokens":0,"output_tokens":0,"context_window":1}
+            }}),
+        ];
+        let payload: String = lines.into_iter().map(|v| format!("{v}\n")).collect();
+        let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[1].text, error);
+        assert_eq!(parsed.model.as_deref(), Some("Opus 4.5"));
+        assert_eq!(parsed.context_tokens, Some(12000));
+        assert_eq!(parsed.context_limit, Some(200000));
+    }
+}
+
+#[test]
+fn claude_keeps_non_placeholder_assistant_content() {
+    for (model, content) in [
+        (
+            "claude-opus-4-5",
+            json!([{"type":"text","text":"No response requested."}]),
+        ),
+        (
+            "<synthetic>",
+            json!([{"type":"text","text":"Another synthetic message"}]),
+        ),
+        (
+            "<synthetic>",
+            json!([
+                {"type":"text","text":"No response requested."},
+                {"type":"tool_use","id":"tool1","name":"Bash","input":{"command":"pwd"}}
+            ]),
+        ),
+        (
+            "<synthetic>",
+            json!([
+                {"type":"text","text":"No response requested."},
+                {"type":"image","source":{"type":"url","url":"https://example.com/image.png"}}
+            ]),
+        ),
+    ] {
+        let record = json!({"type":"assistant","uuid":"a1","message":{
+            "model":model,"content":content
+        }});
+        let parsed = ClaudeProvider.parse_slice(format!("{record}\n").as_bytes(), 0);
+        assert_eq!(parsed.messages.len(), 1, "{record}");
+        assert_eq!(parsed.messages[0].id, "a1");
+    }
+}
+
+#[test]
+fn claude_header_ignores_synthetic_model_before_real_model() {
+    let home = crate::providers::tests::unique_temp_dir("claude-synthetic-header");
+    fs::create_dir_all(&home).unwrap();
+    let path = home.join("session.jsonl");
+    let synthetic = json!({"type":"assistant","message":{
+        "model":" <SyNtHeTiC> ","content":[{"type":"text","text":"No response requested."}]
+    }});
+    fs::write(&path, format!("{synthetic}\n")).unwrap();
+    assert!(ClaudeProvider.extract_header_meta(&path).model.is_none());
+
+    let real = json!({"type":"assistant","message":{"model":"claude-opus-4-5"}});
+    fs::write(&path, format!("{synthetic}\n{real}\n")).unwrap();
+    assert_eq!(
+        ClaudeProvider.extract_header_meta(&path).model.as_deref(),
+        Some("Opus 4.5")
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn claude_interleaves_tools_pairs_results_diffs_todos_questions_and_model() {
     let long_output = "log line 0123456789\n".repeat(300);
     let long_b64 = "B".repeat(300);
