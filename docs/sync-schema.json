@@ -363,6 +363,10 @@
           ],
           "default": null
         },
+        "hibernated_indefinitely": {
+          "type": "boolean",
+          "default": false
+        },
         "dissolved_at_ms": {
           "anyOf": [
             {

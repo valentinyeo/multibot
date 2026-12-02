@@ -311,3 +311,20 @@ test("Inbox split order and the General switch are optional and keep their shape
     assert.equal((await call(instance, undefined, "PUT", bad)).status, 400);
   }
 });
+
+test("indefinite hibernation round-trips, defaults older session metadata to timed and rejects non-booleans", async () => {
+  const instance = object();
+  const snapshot = empty();
+  snapshot.session_meta.sleeping = entity("sleeping", { hibernated_indefinitely: true, hibernate_wake_on_reply: false });
+  snapshot.session_meta.older = entity("older", { pinned: true });
+  const response = await call(instance, undefined, "PUT", snapshot);
+  assert.equal(response.status, 200);
+  const state = await response.json();
+  assert.equal(state.session_meta.sleeping.value.hibernated_indefinitely, true);
+  assert.equal(state.session_meta.older.value.hibernated_indefinitely, false);
+  for (const value of ["true", 1, null, {}, []]) {
+    snapshot.session_meta.sleeping.value.hibernated_indefinitely = value;
+    assert.equal((await call(instance, undefined, "PUT", snapshot)).status, 400);
+    assert.deepEqual(await (await call(instance)).json(), state);
+  }
+});

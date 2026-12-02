@@ -561,7 +561,7 @@ impl MultibotView {
                         return;
                     };
                     Some(timestamp)
-                } else if id == "pal-reminder-4" {
+                } else if id == "pal-reminder-4" || id == HIBERNATE_INDEFINITE_ID {
                     None
                 } else {
                     let resolved = HIBERNATE_PRESETS
@@ -584,6 +584,7 @@ impl MultibotView {
                     };
                     Some(resolved.timestamp_ms)
                 };
+                let indefinite = id == HIBERNATE_INDEFINITE_ID;
                 match target {
                     ReminderTarget::Session(key) => {
                         let query = self.inputs.palette_input.read(cx).value().to_string();
@@ -596,7 +597,7 @@ impl MultibotView {
                             if session.archived {
                                 self.reactivate_session_key(&key, cx);
                             }
-                            let advance = at.is_some()
+                            let advance = (at.is_some() || indefinite)
                                 && self.main_surface == MainSurface::Chat
                                 && self
                                     .selection
@@ -611,13 +612,12 @@ impl MultibotView {
                                     )
                                 })
                                 .flatten();
-                            self.sidebar_state.workspace_store.hibernate_session(
-                                &key,
-                                &session,
-                                at,
-                                note,
-                                wake_on_reply,
-                            );
+                            let store = &mut self.sidebar_state.workspace_store;
+                            if indefinite {
+                                store.hibernate_session_indefinite(&key, &session, wake_on_reply);
+                            } else {
+                                store.hibernate_session(&key, &session, at, note, wake_on_reply);
+                            }
                             if advance {
                                 if let Some((host, session)) =
                                     next.and_then(|key| self.host_for_session_key(&key))
@@ -632,7 +632,14 @@ impl MultibotView {
                     }
                     ReminderTarget::Workspace(id) => {
                         self.close_palette();
-                        self.set_workspace_snooze(&id, at, cx);
+                        let real = self.sidebar_state.workspace_store.is_real_workspace_id(&id);
+                        if !real {
+                            self.set_workspace_snooze(&id, at, cx);
+                        } else if at.is_some() || indefinite {
+                            self.hibernate_workspace_by_id(&id, at, wake_on_reply, cx);
+                        } else {
+                            self.wake_workspace_by_id(&id, cx);
+                        }
                         return;
                     }
                 }
@@ -997,10 +1004,8 @@ impl MultibotView {
 
                 if let Some(ws_id) = id.strip_prefix("pal-cmd-wake:") {
                     let ws_id = ws_id.to_string();
-                    self.sidebar_state.workspace_store.wake_workspace(&ws_id);
+                    self.wake_workspace_by_id(&ws_id, cx);
                     self.switch_to_workspace_and_select(ws_id, WorkspaceView::All, cx);
-                    self.persist_workspace_store_if_enabled();
-                    self.sync_workspace_to_shared(cx);
                     return;
                 }
 

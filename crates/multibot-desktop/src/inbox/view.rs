@@ -407,7 +407,7 @@ impl MultibotView {
                                 .format("%a %H:%M")
                                 .to_string()
                         })
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| "Until woken".into());
                     format!(
                         "{wake} · {}",
                         if meta.hibernate_wake_on_reply {

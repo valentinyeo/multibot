@@ -390,7 +390,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         display: "Ctrl+Shift+Y",
         gpui_key: "ctrl-shift-y",
         category: ShortcutCategory::Workspaces,
-        description: "Snooze active workspace",
+        description: "Hibernate active workspace",
         wired: true,
     },
     ShortcutSpec {

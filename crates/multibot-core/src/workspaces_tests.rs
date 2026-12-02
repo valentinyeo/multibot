@@ -4917,3 +4917,130 @@ fn inbox_split_settings_round_trip_and_read_older_json() {
         custom
     );
 }
+
+/// MBRU-349: a whole workspace hibernates until woken; replies stay hidden by default.
+#[test]
+fn hibernate_workspace_until_woken_hides_its_chats_and_wake_returns_them() {
+    for wake_on_reply in [false, true] {
+        let mut store = WorkspaceStore::new();
+        let workspace = store.create_workspace("Sleepy", None).unwrap().id;
+        let other = store.create_workspace("Awake", None).unwrap().id;
+        let mut sessions: Vec<_> = (0..4)
+            .map(|i| make_session(&format!("ws-hib-{i}"), AgentKind::Claude, "Chat", 100, false, false))
+            .collect();
+        for session in &mut sessions {
+            session.last_assistant_id = Some("a1".into());
+        }
+        let keys: Vec<_> = sessions
+            .iter()
+            .map(|s| canonical_session_key("h", s.agent, &s.id))
+            .collect();
+        let now = now_unix_ms();
+        for key in &keys[..3] {
+            store.assign_session_workspace(key, &workspace);
+        }
+        store.assign_session_workspace(&keys[3], &other);
+        store.archive_to_waiting_session(&keys[1], now, &sessions[1]);
+        store.dissolve_session(&keys[2], now);
+        sessions[2].archived = true;
+        sessions[2].archive_kill_process = true;
+        let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
+
+        for system in [DEFAULT_WORKSPACE_ID, ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID] {
+            assert!(store.hibernate_workspace(system, &inputs, None, false, now).is_err());
+        }
+        let next = store
+            .hibernate_workspace(&workspace, &inputs, None, wake_on_reply, now)
+            .unwrap();
+        assert_eq!(next.as_deref(), Some(other.as_str()));
+        assert!(store.is_workspace_hibernated_indefinitely(&workspace));
+        assert!(store.workspace_by_id(&workspace).unwrap().is_snoozed_at(now + 365 * 86_400_000));
+        let lifecycle = |store: &WorkspaceStore, i: usize, at: i64| {
+            store.session_lifecycle(&keys[i], &sessions[i], at)
+        };
+        let far = now + 365 * 86_400_000;
+        assert_eq!(lifecycle(&store, 0, far), SessionLifecycle::Hibernated);
+        assert_eq!(lifecycle(&store, 1, far), SessionLifecycle::Hibernated);
+        assert_eq!(lifecycle(&store, 2, far), SessionLifecycle::Dissolved);
+        assert_eq!(lifecycle(&store, 3, far), SessionLifecycle::Active);
+        assert!(!store.wake_due_sessions(far));
+        // View: Hibernated lists them although their workspace is hidden.
+        let hibernated: Vec<_> = store
+            .query_lifecycle(SessionLifecycle::Hibernated, &InboxSplit::All, &inputs, false, "", now)
+            .into_iter()
+            .map(|r| r.session_key)
+            .collect();
+        assert_eq!(hibernated.len(), 2);
+        assert!(hibernated.contains(&keys[0]) && hibernated.contains(&keys[1]));
+
+        // Survives a save and reload.
+        let saved = serde_json::to_string(&store).unwrap();
+        store = serde_json::from_str(&saved).unwrap();
+        assert!(store.session_meta[&keys[0]].hibernated_indefinitely);
+
+        let mut reply = sessions[0].clone();
+        reply.last_assistant_id = Some("a2".into());
+        reply.last_assistant_ms = Some(200);
+        assert_eq!(store.auto_unarchive_waiting_if_active(&keys[0], &reply), wake_on_reply);
+        assert_eq!(
+            lifecycle(&store, 0, far),
+            if wake_on_reply { SessionLifecycle::Active } else { SessionLifecycle::Hibernated }
+        );
+        // A reply that wakes a chat brings its workspace back so the chat is visible.
+        assert_eq!(
+            store.workspace_by_id(&workspace).unwrap().is_snoozed_at(now),
+            !wake_on_reply
+        );
+
+        let woken = store.wake_hibernated_workspace(&workspace).unwrap();
+        assert_eq!(woken, if wake_on_reply { 1 } else { 2 });
+        assert!(!store.workspace_by_id(&workspace).unwrap().is_snoozed_at(now));
+        assert_eq!(lifecycle(&store, 0, now), SessionLifecycle::Active);
+        assert_eq!(lifecycle(&store, 1, now), SessionLifecycle::Active);
+        assert_eq!(lifecycle(&store, 2, now), SessionLifecycle::Dissolved);
+        assert!(!store.session_meta[&keys[1]].hibernated_indefinitely);
+        assert!(!store.session_meta[&keys[1]].hibernate_wake_on_reply);
+    }
+}
+
+#[test]
+fn timed_workspace_hibernation_wakes_chats_with_the_workspace() {
+    let mut store = WorkspaceStore::new();
+    let workspace = store.create_workspace("Later", None).unwrap().id;
+    store.create_workspace("Now", None).unwrap();
+    let session = make_session("ws-timed", AgentKind::Claude, "Chat", 100, false, false);
+    let key = canonical_session_key("h", session.agent, &session.id);
+    store.assign_session_workspace(&key, &workspace);
+    let now = 1_000;
+    let inputs = [make_input("h", &session)];
+    store
+        .hibernate_workspace(&workspace, &inputs, Some(5_000), false, now)
+        .unwrap();
+    assert!(!store.is_workspace_hibernated_indefinitely(&workspace));
+    assert_eq!(store.session_lifecycle(&key, &session, now), SessionLifecycle::Hibernated);
+    assert_eq!(store.next_deadline_ms(now), Some(5_000));
+    assert_eq!(store.wake_due_workspaces(5_000), vec![workspace.clone()]);
+    assert!(store.wake_due_sessions(5_000));
+    assert_eq!(store.session_lifecycle(&key, &session, 5_000), SessionLifecycle::Active);
+}
+
+#[test]
+fn indefinite_session_hibernation_stays_hidden_until_moved_back() {
+    let mut store = WorkspaceStore::new();
+    let mut session = make_session("solo-hib", AgentKind::Claude, "Chat", 100, false, false);
+    session.last_assistant_id = Some("a1".into());
+    let key = canonical_session_key("h", session.agent, &session.id);
+    store.hibernate_session_indefinite(&key, &session, false);
+    assert_eq!(store.session_lifecycle(&key, &session, i64::MAX), SessionLifecycle::Hibernated);
+    let mut reply = session.clone();
+    reply.last_assistant_id = Some("a2".into());
+    reply.last_assistant_ms = Some(200);
+    assert!(!store.auto_unarchive_waiting_if_active(&key, &reply));
+    // Switching to a timed hibernation replaces the indefinite one.
+    store.hibernate_session(&key, &session, Some(5_000), None, false);
+    assert!(!store.session_meta[&key].hibernated_indefinitely);
+    assert_eq!(store.session_lifecycle(&key, &session, 5_000), SessionLifecycle::Active);
+    store.hibernate_session_indefinite(&key, &session, true);
+    store.move_to_inbox(&key);
+    assert_eq!(store.session_lifecycle(&key, &session, 0), SessionLifecycle::Active);
+}
