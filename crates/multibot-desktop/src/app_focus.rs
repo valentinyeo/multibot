@@ -159,6 +159,8 @@ impl MultibotView {
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window))
+            || (self.settings_workspace_inputs_mounted()
+                && self.settings_workspace_input_focused(window, cx))
             || (self.is_sidebar_inline_edit_mounted()
                 && !self.has_mounted_chat_overlay()
                 && self
@@ -324,6 +326,8 @@ impl MultibotView {
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window))
+            || (!self.settings_workspace_inputs_mounted()
+                && self.settings_workspace_input_focused(window, cx))
             || ((self.sidebar_state.mode != SidebarMode::Open || !self.sidebar_rendered())
                 && self
                     .sidebar_state

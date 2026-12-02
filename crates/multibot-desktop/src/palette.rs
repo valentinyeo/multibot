@@ -1158,7 +1158,27 @@ impl MultibotView {
         delta: isize,
         cx: &mut Context<Self>,
     ) -> bool {
-        match self.sidebar_state.workspace_store.move_workspace(id, delta) {
+        let moved = self.sidebar_state.workspace_store.move_workspace(id, delta);
+        self.finish_workspace_move(moved, cx)
+    }
+
+    /// Moves a workspace to `target` in the real-workspace order (Settings drag and drop).
+    pub(crate) fn move_workspace_to(
+        &mut self,
+        id: &str,
+        target: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let moved = self.sidebar_state.workspace_store.move_workspace_to(id, target);
+        self.finish_workspace_move(moved, cx)
+    }
+
+    fn finish_workspace_move(
+        &mut self,
+        moved: Result<bool, multibot_core::workspaces::WorkspaceError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match moved {
             Ok(true) => {
                 self.sidebar_state.rename = None;
                 self.persist_workspace_store_if_enabled();

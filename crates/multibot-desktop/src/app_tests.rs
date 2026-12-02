@@ -193,6 +193,8 @@ mod rooms;
 mod sessions;
 #[path = "app_tests/settings.rs"]
 mod settings;
+#[path = "app_tests/settings_workspaces.rs"]
+mod settings_workspaces;
 #[path = "app_tests/shell_layout.rs"]
 mod shell_layout;
 #[path = "app_tests/shortcuts_1.rs"]

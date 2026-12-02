@@ -119,6 +119,8 @@ pub struct MultibotView {
     pub(crate) footprint_label: String,
     pub(crate) main_surface: MainSurface,
     pub(crate) settings_tab: crate::settings::SettingsTab,
+    /// Settings -> Workspaces selection, row menu, pending confirm and inspector inputs.
+    pub(crate) settings_workspaces: crate::settings::workspaces::SettingsWorkspacesState,
     pub(crate) active_modal: ActiveModal,
     pub(crate) sidebar_state: SidebarState,
     pub(crate) inbox_state: InboxState,
@@ -258,6 +260,8 @@ impl MultibotView {
             cx.new(|cx| InputState::new(window, cx).placeholder("user@vps-host (or user@host:22)"));
         let palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions and commands..."));
+        let settings_workspaces =
+            crate::settings::workspaces::SettingsWorkspacesState::new(window, cx);
 
         let deepgram_key_input = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("Deepgram API key");
@@ -493,6 +497,7 @@ impl MultibotView {
             footprint_label,
             main_surface: MainSurface::Chat,
             settings_tab: crate::settings::SettingsTab::default(),
+            settings_workspaces,
             active_modal: ActiveModal::None,
             sidebar_state,
             inbox_state: InboxState::default(),
@@ -798,6 +803,7 @@ impl Render for MultibotView {
         }
         self.sync_list_order_context(cx);
         self.apply_pending_draft(window, cx);
+        self.sync_settings_workspace_inputs(window, cx);
         self.sync_room_placeholder(window, cx);
         self.sync_busy_dots_timer(cx);
         if self.active_modal == ActiveModal::None
