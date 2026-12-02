@@ -1034,6 +1034,74 @@ pub fn queued_prompt_preview(text: &str) -> String {
     out
 }
 
+/// Bounded body key shared by queue previews and transcript messages.
+pub fn normalize_queued_match_key(text: &str) -> String {
+    let mut body = strip_reply_quote(text.trim()).trim();
+    let lower = body.to_ascii_lowercase();
+    if lower.starts_with("[message from ") {
+        if let Some(end) = body.find("]:") {
+            body = body[end + 2..].trim_start();
+        }
+    } else if lower.starts_with("from ") {
+        if let Some(end) = body.find(':') {
+            body = body[end + 1..].trim_start();
+        }
+    }
+    let lower = body.to_ascii_lowercase();
+    if body.ends_with(']') {
+        if let Some(footer) = lower.rfind("[multibot cross-session depth ") {
+            body = body[..footer].trim_end();
+        }
+    }
+    let key: String = body
+        .split_whitespace()
+        .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+        .take(QUEUED_PREVIEW_MAX_CHARS - 1)
+        .collect();
+    key.trim_end()
+        .trim_end_matches('…')
+        .trim_end_matches("...")
+        .trim_end()
+        .to_string()
+}
+
+/// Matches delivery evidence, allowing clock skew but never an older repeated prompt.
+/// Without comparable timestamps, callers must restrict matches to the trailing user turn.
+pub fn queued_prompt_matches_message(
+    message_id: &str,
+    text: &str,
+    message: &ChatMessage,
+    trailing_user: bool,
+) -> bool {
+    if message.role != MessageRole::User {
+        return false;
+    }
+    if message.id == message_id {
+        return true;
+    }
+    let queued_ms = message_id.strip_prefix("q-").and_then(|id| {
+        let (ms, seq) = id.split_once('-')?;
+        seq.parse::<u64>().ok()?;
+        ms.parse::<i64>().ok()
+    });
+    match (queued_ms, message.timestamp_ms) {
+        (Some(queued), Some(delivered)) if delivered < queued.saturating_sub(5_000) => {
+            return false;
+        }
+        (Some(_), Some(_)) => {}
+        _ if !trailing_user => return false,
+        _ => {}
+    }
+    let queued = normalize_queued_match_key(text);
+    let delivered = normalize_queued_match_key(&message.text);
+    if queued.is_empty() {
+        return false;
+    }
+    queued == delivered
+        || ((text.trim_end().ends_with('…') || text.trim_end().ends_with("..."))
+            && delivered.starts_with(&queued))
+}
+
 fn strip_reply_quote(text: &str) -> &str {
     let mut rest = text;
     let mut quoted = false;
@@ -2093,6 +2161,71 @@ mod correlation_tests {
                 .unwrap(),
             ServerEvent::Unknown
         );
+    }
+
+    #[test]
+    fn queued_match_keys_strip_routing_but_preserve_body_case() {
+        for text in [
+            "[Message from AB Test Manager (uuid)]: hold  on...\n[Multibot cross-session depth 1/4; no reply.]",
+            "[MESSAGE FROM CLI]: hold on…",
+            "fRoM AB Test Manager: hold\non...",
+            "hold on",
+        ] {
+            assert_eq!(normalize_queued_match_key(text), "hold on");
+        }
+        assert_eq!(normalize_queued_match_key("Keep Case"), "Keep Case");
+        assert_eq!(
+            normalize_queued_match_key(&"é".repeat(200)).chars().count(),
+            159
+        );
+        assert_eq!(
+            normalize_queued_match_key("mention [Multibot cross-session depth] inline"),
+            "mention [Multibot cross-session depth] inline"
+        );
+    }
+
+    #[test]
+    fn queued_match_handles_truncated_sender_previews_and_timestamp_safety() {
+        let message = ChatMessage {
+            id: "echo".into(),
+            role: MessageRole::User,
+            timestamp_ms: Some(1005),
+            text: format!(
+                "[Message from AB Test Manager (uuid)]: {}\n[Multibot cross-session depth 1/4; no reply.]",
+                "é long body ".repeat(40)
+            ),
+            ..Default::default()
+        };
+        let preview = queued_prompt_preview(&message.text);
+        assert!(preview.ends_with('…'));
+        assert!(queued_prompt_matches_message(
+            "q-1000-1", &preview, &message, true
+        ));
+        assert!(queued_prompt_matches_message(
+            "q-1000-1",
+            &preview.replace('…', "..."),
+            &message,
+            true
+        ));
+        assert!(!queued_prompt_matches_message(
+            "q-90000-1",
+            &preview,
+            &message,
+            true
+        ));
+        assert!(!queued_prompt_matches_message(
+            "q-1000-1", "é", &message, true
+        ));
+        let undated = ChatMessage {
+            timestamp_ms: None,
+            ..message
+        };
+        assert!(!queued_prompt_matches_message(
+            "q-1000-1", &preview, &undated, false
+        ));
+        assert!(queued_prompt_matches_message(
+            "q-1000-1", &preview, &undated, true
+        ));
     }
 
     #[test]

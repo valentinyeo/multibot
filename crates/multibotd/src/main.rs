@@ -411,7 +411,11 @@ impl Daemon {
                 }
                 let tx = out_tx.clone();
                 let history_home = home.clone();
+                let mgr = Arc::clone(&process_mgr);
                 let _ = disk_tx.send(Box::new(move || {
+                    if before_offset.is_none() {
+                        mgr.replay_queued_prompts(&session_id);
+                    }
                     let path = PathBuf::from(&source_path);
                     match continuity::read_page(
                         &history_home,

@@ -960,10 +960,9 @@ async fn new_prompt_waits_behind_persisted_queue_on_idle_session() {
     let _ = fs::remove_dir_all(&home);
 }
 
-/// A drained prompt stays on disk while it is being dispatched, so a crash in that window
-/// replays it on the next boot instead of losing it.
+/// A restart must not replay a prompt that has already started dispatching.
 #[test]
-fn in_flight_prompt_stays_persisted_until_dispatch_finishes() {
+fn in_flight_prompt_is_not_persisted_as_waiting_work() {
     let home = temp_home("in-flight-persist");
     let sid = "in-flight";
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -995,7 +994,7 @@ fn in_flight_prompt_stays_persisted_until_dispatch_finishes() {
             .map(|p| p.message_id)
             .collect()
     };
-    assert_eq!(ids(&home), ["front", "behind"]);
+    assert_eq!(ids(&home), ["behind"]);
     {
         let mut state = mgr.state.lock().unwrap();
         state.dispatching.remove(sid);
@@ -1285,6 +1284,114 @@ async fn busy_force_send_is_not_queued_or_stopped_and_drains_after_pending_inter
                 .all(|items| items.iter().all(|item| item.message_id != "urgent"))
         );
         mgr.stop_session("force").await;
+        let _ = fs::remove_dir_all(home);
+    }
+}
+
+#[tokio::test]
+async fn draining_publishes_waiting_snapshot_before_dispatch_status_or_turn_end() {
+    let home = temp_home("dispatch-snapshot");
+    let sid = "dispatch-snapshot";
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.enable_queue_snapshots();
+    {
+        let mut state = mgr.state.lock().unwrap();
+        state.active.insert(
+            sid.into(),
+            ActiveSlot::Running(ActiveProcess {
+                options: SessionOptions::default(),
+                pid: 999_999,
+                cwd: None,
+                source_path: hosted_history_path(&home, sid),
+                stdin_tx: Some(stdin_tx),
+                busy: false,
+                awaiting_result: false,
+                interrupted: false,
+                acp: false,
+            }),
+        );
+        for (id, text) in [("q-1000-1", "dispatch now"), ("q-2000-2", "still waiting")] {
+            state
+                .queues
+                .entry(sid.into())
+                .or_default()
+                .push_back(QueuedPrompt {
+                    forcing: false,
+                    room: None,
+                    message_id: id.into(),
+                    agent: AgentKind::Antigravity,
+                    cwd: None,
+                    text: text.into(),
+                    options: None,
+                });
+        }
+        mgr.persist_queue(&state, sid);
+    }
+    while rx.try_recv().is_ok() {}
+    mgr.drain_next_queued(sid);
+    assert!(
+        matches!(rx.try_recv(), Ok(ServerEvent::PromptQueueSnapshot { session_id, items })
+        if session_id == sid && items.len() == 1 && items[0].message_id == "q-2000-2")
+    );
+    assert!(stdin_rx.try_recv().unwrap().contains("dispatch now"));
+    assert!(
+        mgr.is_session_busy(sid),
+        "snapshot must not wait for turn completion"
+    );
+    let saved = queue_store::load_all(&home);
+    assert_eq!(saved[sid].len(), 1);
+    assert_eq!(saved[sid][0].message_id, "q-2000-2");
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn replay_prunes_delivered_cross_session_rows_but_keeps_new_repeated_prompts() {
+    for (queued_ms, body, expected_rows) in [(1000, "hold on...", 0), (90000, "yes", 1)] {
+        let home = temp_home("reconcile-queue-history");
+        let sid = "reconcile";
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.enable_queue_snapshots();
+        let path = mgr.resolve_session_source_path(sid, AgentKind::Claude, None);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = format!(
+            "[Message from AB Test Manager (uuid)]: {body}\n[Multibot cross-session depth 1/4; no reply.]"
+        );
+        fs::write(&path, format!("{}\n{}\n",
+            json!({"type":"user", "uuid":"delivered", "timestamp":"1970-01-01T00:00:01.005Z", "message":{"content":text}}),
+            json!({"type":"assistant", "uuid":"reply", "message":{"content":"Done"}}),
+        )).unwrap();
+        {
+            let mut state = mgr.state.lock().unwrap();
+            state
+                .queues
+                .entry(sid.into())
+                .or_default()
+                .push_back(QueuedPrompt {
+                    forcing: false,
+                    room: None,
+                    message_id: format!("q-{queued_ms}-1"),
+                    agent: AgentKind::Claude,
+                    cwd: None,
+                    text: format!("From AB Test Manager: {body}"),
+                    options: None,
+                });
+            mgr.persist_queue(&state, sid);
+        }
+        while rx.try_recv().is_ok() {}
+        mgr.replay_queued_prompts(sid);
+        let snapshots: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                ServerEvent::PromptQueueSnapshot { items, .. } => Some(items),
+                _ => None,
+            })
+            .collect();
+        assert!(!snapshots.is_empty());
+        assert!(snapshots.iter().all(|items| items.len() == expected_rows));
+        let saved = queue_store::load_all(&home);
+        assert_eq!(saved.get(sid).map_or(0, VecDeque::len), expected_rows);
         let _ = fs::remove_dir_all(home);
     }
 }

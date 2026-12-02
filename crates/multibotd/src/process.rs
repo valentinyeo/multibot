@@ -147,8 +147,7 @@ struct ProcessState {
     permissions: HashMap<(String, String), PendingPermission>,
     active: HashMap<String, ActiveSlot>,
     queues: HashMap<String, VecDeque<QueuedPrompt>>,
-    /// The queued prompt a drain popped and is dispatching right now. It stays on disk, ahead
-    /// of `queues`, until the dispatch is confirmed or reported failed.
+    /// In-flight prompts reserve the drain but are no longer persisted as waiting work.
     dispatching: HashMap<String, QueuedPrompt>,
     room_turns: HashMap<String, rooms::RoomCapture>,
     watchdogs: HashMap<String, watchdog::AuthQuotaWatchdog>,
@@ -319,19 +318,70 @@ impl ProcessManager {
         });
     }
 
-    /// Writes the in-flight prompt, then everything still waiting, for `session_id`, and tells
-    /// clients what is still waiting. Every queue change goes through here.
+    /// Saves only waiting work before publishing it, so a restart cannot replay an in-flight send.
     fn persist_queue(&self, state: &ProcessState, session_id: &str) {
-        self.publish_queue_snapshot(state, session_id);
-        let prompts: VecDeque<QueuedPrompt> = state
-            .dispatching
-            .get(session_id)
-            .into_iter()
-            .chain(state.queues.get(session_id).into_iter().flatten())
-            .cloned()
-            .collect();
+        let prompts = state.queues.get(session_id).cloned().unwrap_or_default();
         if let Err(err) = queue_store::save(&self.home, session_id, &prompts) {
             eprintln!("failed to persist prompt queue for {session_id}: {err:#}");
+        }
+        self.publish_queue_snapshot(state, session_id);
+    }
+
+    fn prune_delivered_queued_prompts(&self, state: &mut ProcessState, session_id: &str) {
+        let Some(prompt) = state.queues.get(session_id).and_then(|queue| queue.front()) else {
+            return;
+        };
+        let path = state
+            .active
+            .get(session_id)
+            .and_then(ActiveSlot::running)
+            .map(|process| process.source_path.clone())
+            .unwrap_or_else(|| {
+                self.resolve_session_source_path(session_id, prompt.agent, prompt.cwd.as_deref())
+            });
+        let Ok(page) =
+            crate::providers::read_history_page(prompt.agent, &path, None, None, Some(16), None)
+        else {
+            return;
+        };
+        let Some(message) = page
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == multibot_proto::MessageRole::User)
+        else {
+            return;
+        };
+        let mut delivered = None;
+        if let Some(queue) = state.queues.get_mut(session_id) {
+            queue.retain(|prompt| {
+                if delivered.is_none()
+                    && multibot_proto::queued_prompt_matches_message(
+                        &prompt.message_id,
+                        &prompt.text,
+                        message,
+                        true,
+                    )
+                {
+                    delivered = Some(prompt.message_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if let Some(message_id) = delivered {
+            if state.queues.get(session_id).is_some_and(VecDeque::is_empty) {
+                state.queues.remove(session_id);
+            }
+            self.persist_queue(state, session_id);
+            let _ = self.out_tx.send(ServerEvent::PromptStatus {
+                session_id: session_id.into(),
+                message_id,
+                status: "sent".into(),
+                detail: "already present in chat history".into(),
+                preview: None,
+            });
         }
     }
 
@@ -389,7 +439,8 @@ impl ProcessManager {
     }
 
     pub fn replay_queued_prompts(&self, session_id: &str) {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.prune_delivered_queued_prompts(&mut state, session_id);
         let detail = queued_detail(&state, session_id);
         if let Some(queue) = state.queues.get(session_id) {
             for prompt in queue {
@@ -1022,6 +1073,7 @@ impl ProcessManager {
                     self.persist_queue(&guard, session_id);
                     return;
                 }
+                self.prune_delivered_queued_prompts(&mut guard, session_id);
                 // A drain already dispatching this chat keeps draining once it finishes.
                 if guard
                     .watchdogs
@@ -1089,8 +1141,7 @@ impl ProcessManager {
                     });
                 }
             }
-            // Delivered or reported failed: only now may the prompt leave disk. The loop then
-            // stops at a busy slot, or keeps draining when the turn already ended or failed.
+            // Release the reservation so the next waiting prompt can drain.
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.dispatching.remove(session_id);
             self.persist_queue(&guard, session_id);
