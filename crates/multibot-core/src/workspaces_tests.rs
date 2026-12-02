@@ -1478,6 +1478,184 @@ fn workspace_delete_empty_nonempty_and_last_keeps_general() {
 }
 
 #[test]
+fn deleting_imported_workspaces_moves_all_lifecycles_to_general_and_survives_refresh() {
+    for name in ["Other", "Project"] {
+        let mut store = WorkspaceStore::new();
+        let mut sessions: Vec<_> = ["active", "done", "hibernated", "dissolved"]
+            .map(|id| server_summary(id, Some(name)))
+            .into();
+        sessions[1].archived = true;
+        let hints: Vec<_> = sessions
+            .iter()
+            .map(|session| {
+                (
+                    canonical_session_key("vps", session.agent, &session.id),
+                    name,
+                )
+            })
+            .collect();
+        assert_eq!(store.apply_server_workspace_hints(&hints), 4);
+        let workspace_id = store.effective_workspace_id(&hints[0].0);
+        assert!(store.is_real_workspace_id(&workspace_id));
+        store
+            .add_workspace_folder(&workspace_id, None, "/imported")
+            .unwrap();
+        sessions[0].cwd = Some("/imported".into());
+        assert_eq!(store.reconcile_session("vps", &sessions[0]), 1);
+        assert_eq!(
+            store.session_meta[&hints[0].0].workspace_source,
+            WorkspaceAssignmentSource::Folder
+        );
+        let group = store.create_group(&workspace_id, "Imported chats", None);
+        for (key, _) in &hints {
+            store.session_meta.get_mut(key).unwrap().group_id = Some(group.id.clone());
+        }
+        store.hibernate_session(&hints[2].0, &sessions[2], Some(10_000), None, false);
+        store.dissolve_session(&hints[3].0, 1_000);
+
+        // A surviving folder rule must not claim the moved chats either.
+        let keep = store.create_workspace("Keep", None).unwrap();
+        store.add_workspace_folder(&keep.id, None, "/repo").unwrap();
+        sessions[0].cwd = Some("/repo/worktree".into());
+        let outcome = store
+            .delete_workspace(&workspace_id, Some(DEFAULT_WORKSPACE_ID))
+            .unwrap();
+        assert_eq!(outcome.moved_sessions, 4);
+        assert_eq!(outcome.moved_to.as_deref(), Some(DEFAULT_WORKSPACE_ID));
+        assert!(store.workspace_by_id(&workspace_id).is_none());
+
+        let mut restored: WorkspaceStore =
+            serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        // Exercise each refresh entry point independently, then together.
+        assert_eq!(store.apply_server_workspace_hints(&hints), 0);
+        assert_eq!(
+            restored.reconcile_live_sessions(sessions.iter().map(|s| ("vps", s))),
+            0
+        );
+        assert_eq!(
+            store.reconcile_live_sessions(sessions.iter().map(|s| ("vps", s))),
+            0
+        );
+        assert_eq!(restored.apply_server_workspace_hints(&hints), 0);
+        for refreshed in [&store, &restored] {
+            assert!(refreshed.workspace_by_id(&workspace_id).is_none());
+            assert!(refreshed.workspaces.iter().all(|w| w.name != name));
+            for (((key, _), session), lifecycle) in
+                hints.iter().zip(&sessions).zip(SessionLifecycle::ALL)
+            {
+                assert_eq!(refreshed.effective_workspace_id(key), DEFAULT_WORKSPACE_ID);
+                assert_eq!(
+                    refreshed.session_meta[key].workspace_source,
+                    WorkspaceAssignmentSource::Manual
+                );
+                assert_eq!(refreshed.session_meta[key].group_id, Some(group.id.clone()));
+                assert_eq!(refreshed.session_lifecycle(key, session, 1_000), lifecycle);
+            }
+            assert_eq!(
+                refreshed
+                    .groups
+                    .iter()
+                    .find(|g| g.id == group.id)
+                    .unwrap()
+                    .workspace_id,
+                DEFAULT_WORKSPACE_ID
+            );
+        }
+    }
+}
+
+#[test]
+fn workspace_delete_ensures_general_despite_other_active_workspaces() {
+    for general_state in ["missing", "archived", "snoozed", "awake"] {
+        for session_count in [0, 1] {
+            let mut store = WorkspaceStore::new();
+            let work = store.create_workspace("Work", None).unwrap();
+            let keep = store.create_workspace("Keep", None).unwrap();
+            if general_state == "missing" {
+                store.workspaces.retain(|w| w.id != DEFAULT_WORKSPACE_ID);
+            } else {
+                let general = store
+                    .workspaces
+                    .iter_mut()
+                    .find(|w| w.id == DEFAULT_WORKSPACE_ID)
+                    .unwrap();
+                general.archived = general_state == "archived";
+                general.snoozed = general_state != "awake";
+                general.snoozed_until_ms = (general_state != "awake").then_some(10_000);
+            }
+            if session_count > 0 {
+                store.apply_server_workspace_hints(&[("vps:claude:historical".into(), "Work")]);
+                store.dissolve_session("vps:claude:historical", 1_000);
+            }
+            let before = store.clone();
+            assert!(!store.ensure_default_workspace());
+            assert_eq!(store, before);
+
+            let outcome = store
+                .delete_workspace(&work.id, Some(DEFAULT_WORKSPACE_ID))
+                .unwrap();
+            assert_eq!(outcome.moved_sessions, session_count);
+            assert_eq!(outcome.created_default_general, general_state != "awake");
+            assert!(store.workspace_by_id(&work.id).is_none());
+            assert!(store.workspace_by_id(&keep.id).is_some());
+            let general = store.workspace_by_id(DEFAULT_WORKSPACE_ID).unwrap();
+            assert_eq!(general.name, DEFAULT_WORKSPACE_NAME);
+            assert!(!general.archived);
+            assert!(!general.snoozed);
+            assert_eq!(general.snoozed_until_ms, None);
+            assert!(!store.ensure_general_workspace());
+            if session_count > 0 {
+                let meta = &store.session_meta["vps:claude:historical"];
+                assert_eq!(meta.workspace_id.as_deref(), Some(DEFAULT_WORKSPACE_ID));
+                assert_eq!(meta.workspace_source, WorkspaceAssignmentSource::Manual);
+                assert_eq!(meta.dissolved_at_ms, Some(1_000));
+            }
+        }
+    }
+}
+
+#[test]
+fn deleting_empty_workspace_clears_references_to_its_removed_groups() {
+    let mut store = WorkspaceStore::new();
+    let empty = store.create_workspace("Empty", None).unwrap();
+    let group = store.create_group(&empty.id, "Stale group", None);
+    store.assign_session_workspace("vps:claude:session", DEFAULT_WORKSPACE_ID);
+    store
+        .session_meta
+        .get_mut("vps:claude:session")
+        .unwrap()
+        .group_id = Some(group.id.clone());
+
+    let outcome = store
+        .delete_workspace(&empty.id, Some(DEFAULT_WORKSPACE_ID))
+        .unwrap();
+    assert_eq!(outcome.moved_sessions, 0);
+    assert!(store.groups.iter().all(|g| g.id != group.id));
+    assert_eq!(store.session_meta["vps:claude:session"].group_id, None);
+}
+
+#[test]
+fn built_in_workspaces_remain_protected() {
+    let mut store = WorkspaceStore::new();
+    for id in [
+        DEFAULT_WORKSPACE_ID,
+        ALL_WORKSPACES_ID,
+        STARRED_WORKSPACE_ID,
+    ] {
+        assert!(!store.is_real_workspace_id(id));
+        assert!(
+            store
+                .delete_workspace(id, Some(DEFAULT_WORKSPACE_ID))
+                .is_err()
+        );
+        assert!(store.archive_workspace(id).is_err());
+        assert!(store.rename_workspace(id, "Renamed").is_err());
+    }
+    assert_eq!(store.workspaces.len(), 1);
+    assert_eq!(store.workspaces[0].name, DEFAULT_WORKSPACE_NAME);
+}
+
+#[test]
 fn workspace_snooze_expiry_exact_boundary_and_wake() {
     let mut store = WorkspaceStore::new();
     let w2 = store.create_workspace("Focus", None).unwrap();

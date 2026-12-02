@@ -2,7 +2,7 @@
 use super::*;
 use crate::settings::SettingsTab;
 use crate::state::MainSurface;
-use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
+use multibot_core::workspaces::{DEFAULT_WORKSPACE_ID, WorkspaceAssignmentSource};
 
 fn open_settings_workspaces(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     window.render_frame(cx);
@@ -306,6 +306,112 @@ fn settings_inspector_edits_folders_archives_restores_and_confirms_delete(
                 .workspace_by_id(DEFAULT_WORKSPACE_ID)
                 .is_some()
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_confirm_delete_moves_imported_chats_to_general_and_keeps_them_on_refresh(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        for name in ["Other", "Project"] {
+            let mut session = make_session(name, AgentKind::Claude, "Imported chat", false);
+            session.workspace = Some(name.into());
+            let key = canonical_session_key("vps", session.agent, &session.id);
+            let workspace_id = view.update(cx, |v, cx| {
+                v.sidebar_state.workspace_store = WorkspaceStore::new();
+                v.connection.connected_host = Some("vps".into());
+                v.sync_workspace_to_shared(cx);
+                v.handle_bridge_event(
+                    UiBridgeEvent::Server(ServerEvent::Sessions {
+                        sessions: vec![session.clone()],
+                    }),
+                    cx,
+                );
+                let store = &mut v.sidebar_state.workspace_store;
+                let id = store.effective_workspace_id(&key);
+                store.create_workspace("Keep", None).unwrap();
+                if name == "Other" {
+                    store.workspaces.retain(|w| w.id != DEFAULT_WORKSPACE_ID);
+                } else {
+                    store
+                        .workspaces
+                        .iter_mut()
+                        .find(|w| w.id == DEFAULT_WORKSPACE_ID)
+                        .unwrap()
+                        .archived = true;
+                }
+                v.sidebar_state.active_workspace_id = id.clone();
+                v.sync_workspace_to_shared(cx);
+                id
+            });
+            if name == "Other" {
+                open_settings_workspaces(window, cx);
+            }
+            window.render_frame(cx);
+            window.click(format!("settings-ws-row-{workspace_id}"), cx);
+            window.render_frame(cx);
+            window.click("settings-ws-delete", cx);
+            window.render_frame(cx);
+            assert!(
+                view.read(cx)
+                    .sidebar_state
+                    .workspace_store
+                    .workspace_by_id(&workspace_id)
+                    .is_some()
+            );
+            window.click("settings-ws-delete-confirm", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("settings-ws-row-{workspace_id}"))
+                    .is_none()
+            );
+            assert_eq!(view.read(cx).main_surface, MainSurface::Settings);
+            assert_eq!(
+                view.read(cx).sidebar_state.active_workspace_id,
+                DEFAULT_WORKSPACE_ID
+            );
+
+            // Both desktop refresh paths still receive the stale server workspace.
+            view.update(cx, |v, cx| {
+                let assert_moved = |store: &WorkspaceStore| {
+                    assert!(store.workspace_by_id(&workspace_id).is_none());
+                    assert!(store.workspaces.iter().all(|w| w.name != name));
+                    let general = store.workspace_by_id(DEFAULT_WORKSPACE_ID).unwrap();
+                    assert!(!general.archived);
+                    assert!(!general.snoozed);
+                    assert_eq!(store.effective_workspace_id(&key), DEFAULT_WORKSPACE_ID);
+                    assert_eq!(
+                        store.session_meta[&key].workspace_source,
+                        WorkspaceAssignmentSource::Manual
+                    );
+                };
+                assert_moved(&v.sidebar_state.workspace_store);
+                assert_moved(&cx.global::<SharedAppStore>().workspace_store);
+                v.handle_bridge_event(
+                    UiBridgeEvent::Server(ServerEvent::Sessions {
+                        sessions: vec![session.clone()],
+                    }),
+                    cx,
+                );
+                assert_moved(&v.sidebar_state.workspace_store);
+                let connection_gen = cx.global::<SharedAppStore>().connection_gen;
+                assert!(MultibotView::apply_daemon_bridge_event_to_app(
+                    connection_gen,
+                    UiBridgeEvent::Server(ServerEvent::Sessions {
+                        sessions: vec![session.clone()]
+                    }),
+                    &v.runtime,
+                    cx,
+                ));
+                v.sync_from_shared_store(cx);
+                assert_moved(&v.sidebar_state.workspace_store);
+                assert_moved(&cx.global::<SharedAppStore>().workspace_store);
+            });
+        }
     })
     .unwrap();
 }

@@ -318,7 +318,7 @@ impl MultibotView {
         }
         // General is the landing bucket, so it must exist before the delete moves chats.
         let store = &mut self.sidebar_state.workspace_store;
-        store.ensure_default_workspace();
+        store.ensure_general_workspace();
         if store
             .delete_workspace(ws_id, Some(DEFAULT_WORKSPACE_ID))
             .is_err()
