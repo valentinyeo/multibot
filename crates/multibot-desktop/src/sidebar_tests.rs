@@ -269,6 +269,123 @@ fn sidebar_drag_adds_moves_and_ungroups_via_headers_and_member_rows(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn dragging_section_headers_reorders_sections_without_toggling_collapse(cx: &mut TestAppContext) {
+    for scope in [DEFAULT_WORKSPACE_ID, STARRED_WORKSPACE_ID] {
+        let (handle, view) = open_view(cx);
+        cx.update_window(handle, |_, window, cx| {
+            let (keys, ids) = view.update(cx, |v, cx| {
+                v.sidebar_state.workspace_store = WorkspaceStore::new();
+                v.connection.sessions = sample_sessions();
+                v.connection.sessions.push(SessionSummary {
+                    id: "s4".into(),
+                    agent: AgentKind::Claude,
+                    title: "Other recent".into(),
+                    updated_at_ms: 2_000,
+                    ..Default::default()
+                });
+                let keys = v
+                    .session_inputs()
+                    .iter()
+                    .map(|s| s.key.clone())
+                    .collect::<Vec<_>>();
+                let store = &mut v.sidebar_state.workspace_store;
+                if scope == STARRED_WORKSPACE_ID {
+                    for key in &keys {
+                        store.favorites.insert(key.clone());
+                    }
+                }
+                let ids = ["Innovation", "Design", "Advisor"]
+                    .iter()
+                    .zip(&keys)
+                    .map(|(name, key)| {
+                        let id = store.create_group(scope, name, None).id;
+                        store.toggle_group_for_session(key, scope, Some(&id), "");
+                        id
+                    })
+                    .collect::<Vec<_>>();
+                v.sidebar_state.active_workspace_id = scope.into();
+                v.set_sidebar_mode_synced(SidebarMode::Open, cx);
+                cx.notify();
+                (keys, ids)
+            });
+            window.render_frame(cx);
+            let sections = |cx: &gpui_kit::App| {
+                let v = view.read(cx);
+                let layout = v.sidebar_layout(0);
+                let names = layout
+                    .groups
+                    .iter()
+                    .map(|g| g.group.name.clone())
+                    .collect::<Vec<_>>();
+                (names, v.active_ctrl_digit_order())
+            };
+            let collapsed = |cx: &gpui_kit::App| {
+                view.read(cx)
+                    .sidebar_state
+                    .workspace_store
+                    .groups
+                    .iter()
+                    .map(|g| g.collapsed)
+                    .collect::<Vec<_>>()
+            };
+            let ctrl = |order: [usize; 4]| order.map(|i| keys[i].clone()).to_vec();
+            assert_eq!(
+                sections(cx),
+                (
+                    vec!["Innovation".into(), "Design".into(), "Advisor".into()],
+                    ctrl([0, 1, 2, 3])
+                )
+            );
+
+            window.drag_to("sidebar-group-2", "sidebar-group-0", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                sections(cx),
+                (
+                    vec!["Advisor".into(), "Innovation".into(), "Design".into()],
+                    ctrl([2, 0, 1, 3])
+                )
+            );
+            assert_eq!(collapsed(cx), [false, false, false]);
+            assert!(!cx.has_active_drag());
+
+            window.drag_to("sidebar-group-0", "sidebar-group-2", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                sections(cx),
+                (
+                    vec!["Innovation".into(), "Design".into(), "Advisor".into()],
+                    ctrl([0, 1, 2, 3])
+                )
+            );
+            assert_eq!(collapsed(cx), [false, false, false]);
+            assert_eq!(view.read(cx).selection.selected_session, None);
+
+            // Sessions still drop into sections through the same headers.
+            window.drag_to("session-0", "sidebar-group-1", cx);
+            let meta = &view.read(cx).sidebar_state.workspace_store.session_meta[&keys[3]];
+            let group = if scope == STARRED_WORKSPACE_ID {
+                &meta.starred_group_id
+            } else {
+                &meta.group_id
+            };
+            assert_eq!(group.as_deref(), Some(ids[1].as_str()));
+
+            // A plain click still collapses; a double-click still renames without flipping it.
+            window.click("sidebar-group-1", cx);
+            window.render_frame(cx);
+            assert_eq!(collapsed(cx), [false, true, false]);
+            window.double_click("sidebar-group-0", cx);
+            window.render_frame(cx);
+            assert_eq!(collapsed(cx), [false, true, false]);
+            let rename = view.read(cx).sidebar_state.group_rename.as_ref().unwrap();
+            assert_eq!(rename.group_id, ids[0]);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn double_click_group_header_renames_and_persists_with_sync_clocks(cx: &mut TestAppContext) {
     use multibot_core::sync_store::export_sidebar_state;
     let dir = tempfile::tempdir().unwrap();

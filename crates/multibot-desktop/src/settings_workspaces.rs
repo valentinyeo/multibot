@@ -124,7 +124,7 @@ impl Render for SettingsWorkspaceDrag {
 }
 
 /// A 2px blue line on the edge the dragged row will land on; the source row turns dashed.
-fn drop_line(style: StyleRefinement, from: usize, to: usize) -> StyleRefinement {
+pub(crate) fn drop_line(style: StyleRefinement, from: usize, to: usize) -> StyleRefinement {
     match from.cmp(&to) {
         std::cmp::Ordering::Greater => style.border_t_2().border_color(theme::accent_blue()),
         std::cmp::Ordering::Less => style.border_b_2().border_color(theme::accent_blue()),

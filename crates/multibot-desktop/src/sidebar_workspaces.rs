@@ -596,6 +596,26 @@ impl MultibotView {
         cx.notify();
     }
 
+    /// Drops a dragged section header onto another section header in the same scope.
+    pub(super) fn drop_sidebar_group(
+        &mut self,
+        source_group_id: &str,
+        target_group_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .sidebar_state
+            .workspace_store
+            .move_session_group_to(source_group_id, target_group_id)
+        {
+            return;
+        }
+        self.reset_list_order(cx);
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+        cx.notify();
+    }
+
     /// `Ctrl+G`: collapses or expands the active session's group (no-op if ungrouped).
     pub(crate) fn toggle_active_group(&mut self, cx: &mut Context<Self>) {
         let Some(sel) = self.selection.selected_session.clone() else {

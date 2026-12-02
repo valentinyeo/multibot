@@ -11,9 +11,9 @@ use crate::state::{ActiveModal, MainSurface};
 use crate::theme::{self, RADIUS_CHIP, RADIUS_ROW};
 use gpui_kit::base::TestTextExt;
 use gpui_kit::{
-    Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Point, Render, Role,
-    SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
+    AppContext, ClickEvent, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton, ParentElement, Point,
+    Render, Role, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
     component::{
         Sizable,
         button::Button,
@@ -101,6 +101,31 @@ impl Render for SidebarSessionDrag {
             .text_color(theme::text_primary())
             .truncate()
             .child(self.title.clone())
+    }
+}
+
+#[derive(Clone)]
+struct SidebarGroupDrag {
+    group_id: String,
+    name: String,
+    index: usize,
+}
+
+impl Render for SidebarGroupDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .max_w(px(240.0))
+            .rounded(RADIUS_ROW)
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::text_muted())
+            .truncate()
+            .child(self.name.clone())
     }
 }
 
@@ -851,48 +876,64 @@ impl MultibotView {
                 .as_ref()
                 .filter(|rename| rename.group_id == group_id)
                 .map(|rename| rename.input.clone());
+            let group_drag = SidebarGroupDrag {
+                group_id: group_id.clone(),
+                name: gv.group.name.clone(),
+                index: g_idx,
+            };
+            let renaming = rename_input.is_some();
             sessions_content = sessions_content.child(
                 div()
                     .id(SharedString::from(format!("sidebar-group-{g_idx}")))
                     .when(child_idx > 0, |el| el.mt_1())
                     .test_support()
                     .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, window, cx| {
-                            if this.sidebar_state.group_rename.is_some() {
-                                return;
-                            }
-                            if ev.click_count == 1 {
+                    // Clicks fire on mouse-up, so a drag (GPUI's >2px threshold) never toggles collapse.
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        if this.sidebar_state.group_rename.is_some() {
+                            return;
+                        }
+                        if ev.click_count() == 1 {
+                            this.sidebar_state
+                                .workspace_store
+                                .toggle_group_collapsed(&group_id);
+                            this.sidebar_state.last_group_click_toggle =
+                                Some((group_id.clone(), std::time::Instant::now()));
+                            this.persist_workspace_store_if_enabled();
+                            this.sync_workspace_to_shared(cx);
+                            cx.notify();
+                        } else if ev.click_count() == 2 {
+                            // Undo the first click so renaming preserves the group's visibility.
+                            if this.sidebar_state.last_group_click_toggle.take().is_some_and(
+                                |(id, at)| id == group_id
+                                    && at.elapsed() < std::time::Duration::from_millis(600),
+                            ) {
                                 this.sidebar_state
                                     .workspace_store
                                     .toggle_group_collapsed(&group_id);
-                                this.sidebar_state.last_group_click_toggle =
-                                    Some((group_id.clone(), std::time::Instant::now()));
                                 this.persist_workspace_store_if_enabled();
                                 this.sync_workspace_to_shared(cx);
-                                cx.notify();
-                            } else if ev.click_count == 2 {
-                                // Undo the first click so renaming preserves the group's visibility.
-                                if this.sidebar_state.last_group_click_toggle.take().is_some_and(
-                                    |(id, at)| id == group_id
-                                        && at.elapsed() < std::time::Duration::from_millis(600),
-                                ) {
-                                    this.sidebar_state
-                                        .workspace_store
-                                        .toggle_group_collapsed(&group_id);
-                                    this.persist_workspace_store_if_enabled();
-                                    this.sync_workspace_to_shared(cx);
-                                }
-                                this.start_group_rename(group_id.clone(), window, cx);
-                                cx.stop_propagation();
                             }
-                        }),
-                    )
+                            this.start_group_rename(group_id.clone(), window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .px_2()
                     .py_1()
                     .rounded(RADIUS_ROW)
+                    .when(!renaming, |el| {
+                        el.on_drag(group_drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                    })
+                    .drag_over::<SidebarGroupDrag>(move |style, drag, _, _| {
+                        crate::settings::workspaces::drop_line(style, drag.index, g_idx)
+                    })
                     .drag_over::<SidebarSessionDrag>(|style, _, _, _| style.bg(theme::bg_hover()))
+                    .on_drop(cx.listener({
+                        let drop_group = drop_group.clone();
+                        move |this, drag: &SidebarGroupDrag, _, cx| {
+                            this.drop_sidebar_group(&drag.group_id, &drop_group, cx);
+                        }
+                    }))
                     .on_drop(cx.listener(move |this, drag: &SidebarSessionDrag, _, cx| {
                         this.drop_sidebar_session(&drag.session_key, Some(&drop_group), cx);
                     }))
