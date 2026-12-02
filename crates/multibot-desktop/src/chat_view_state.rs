@@ -385,6 +385,9 @@ pub(crate) struct ChatViewState {
     pub last_composer_keystroke_at: Option<Instant>,
     pub sidebar_notify_timer: Option<gpui_kit::Task<()>>,
     pub markdown_cache: std::cell::RefCell<blocks::MarkdownCache>,
+    pub messages_footer_height: Option<Pixels>,
+    #[cfg(test)]
+    pub(crate) messages_render_count: usize,
     #[cfg(test)]
     pub render_count: usize,
     #[cfg(test)]
@@ -476,6 +479,9 @@ impl Default for ChatViewState {
             last_composer_keystroke_at: None,
             sidebar_notify_timer: None,
             markdown_cache: Default::default(),
+            messages_footer_height: None,
+            #[cfg(test)]
+            messages_render_count: 0,
             #[cfg(test)]
             render_count: 0,
             #[cfg(test)]

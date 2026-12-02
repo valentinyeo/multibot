@@ -125,6 +125,7 @@ pub struct MultibotView {
     pub(crate) list_order: ListReorderState,
     pub(crate) palette_state: PaletteState,
     pub(crate) chat_state: ChatViewState,
+    pub(crate) chat_messages: Entity<crate::chat_view::ChatMessagesView>,
     pub(crate) chat_image_cache: Entity<crate::chat_view::BoundedImageCache>,
     pub(crate) clear_chat_images: bool,
     pub(crate) update_ui: UpdateUiState,
@@ -474,6 +475,8 @@ impl MultibotView {
         #[cfg(target_os = "windows")]
         let native_title_bar_dark =
             Some(gpui_kit::component::ThemeMode::from(window.appearance()).is_dark());
+        let parent = cx.entity();
+        let chat_messages = cx.new(|cx| crate::chat_view::ChatMessagesView::new(parent, cx));
         let mut view = Self {
             #[cfg(target_os = "windows")]
             native_title_bar_dark,
@@ -498,6 +501,7 @@ impl MultibotView {
             clear_chat_images: false,
             palette_state,
             chat_state,
+            chat_messages,
             update_ui,
             slash_picker_state: SlashPickerState::default(),
             mention_picker_state: Default::default(),

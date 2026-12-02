@@ -17,6 +17,9 @@ mod incoming;
 mod interaction;
 #[path = "chat_markdown.rs"]
 mod markdown;
+#[path = "chat_messages.rs"]
+mod messages;
+pub(crate) use messages::ChatMessagesView;
 #[path = "chat_mermaid.rs"]
 mod mermaid_block;
 #[path = "permission_card.rs"]
@@ -234,30 +237,7 @@ impl MultibotView {
         }
     }
 
-    pub(crate) fn render_chat_panel(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        self.sync_chat_interaction_session(cx);
-        let header_title = match &self.selection.selected_session {
-            Some(s) => s.title.clone(),
-            None if self.chat_state.draft_session.is_some() => "New chat".to_string(),
-            None => "Multibot · Ready".to_string(),
-        };
-        let is_working = self.is_active_chat_working();
-        let mut confirmed_end = self.history.messages.len();
-        if let Some(session) = self.selection.selected_session.as_ref() {
-            let key = self.session_key_for(session);
-            if let Some(pending) = self.history.pending_sent_messages.get(&key) {
-                confirmed_end = self
-                    .history
-                    .messages
-                    .iter()
-                    .position(|m| pending.iter().any(|p| p.message.id == m.id))
-                    .unwrap_or(confirmed_end);
-            }
-        }
+    fn render_chat_messages(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_remote_image_fetches(cx);
         let visible_messages = project_visible_messages_with_overrides(
             &self.history.messages,
@@ -360,7 +340,7 @@ impl MultibotView {
             })
             .id("chat-scroll")
             .test_support()
-            .flex_1()
+            .h_full()
             .min_h_0()
             .w_full()
             .gap_3()
@@ -976,6 +956,36 @@ impl MultibotView {
             }
         }
 
+        if let Some(height) = self.chat_state.messages_footer_height {
+            msg_col = msg_col.child(div().w_full().h(height).flex_shrink_0());
+        }
+        msg_col
+    }
+
+    pub(crate) fn render_chat_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.sync_chat_interaction_session(cx);
+        let header_title = match &self.selection.selected_session {
+            Some(s) => s.title.clone(),
+            None if self.chat_state.draft_session.is_some() => "New chat".to_string(),
+            None => "Multibot · Ready".to_string(),
+        };
+        let is_working = self.is_active_chat_working();
+        let mut confirmed_end = self.history.messages.len();
+        if let Some(session) = self.selection.selected_session.as_ref() {
+            let key = self.session_key_for(session);
+            if let Some(pending) = self.history.pending_sent_messages.get(&key) {
+                confirmed_end = self
+                    .history
+                    .messages
+                    .iter()
+                    .position(|m| pending.iter().any(|p| p.message.id == m.id))
+                    .unwrap_or(confirmed_end);
+            }
+        }
         let mut live_activity = None;
         if is_working || self.has_active_subworkers() {
             let subworkers = self
@@ -1195,7 +1205,8 @@ impl MultibotView {
             live_activity = Some(activity.child(activity_row).pb_2());
         }
 
-        msg_col = msg_col.children(live_activity);
+        let mut footer = v_flex().w_full().gap_3().children(live_activity);
+        let mut has_footer = is_working || self.has_active_subworkers();
 
         if !is_working
             && let Some(session) = &self.selection.selected_session
@@ -1204,7 +1215,8 @@ impl MultibotView {
                 .turn_notices
                 .get(&self.session_key_for(session))
         {
-            msg_col = msg_col.child(
+            has_footer = true;
+            footer = footer.child(
                 div()
                     .id("chat-turn-notice")
                     .test_support()
@@ -1299,7 +1311,11 @@ impl MultibotView {
                 .min_h_0()
                 .overflow_hidden()
                 .child(geometry)
-                .child(msg_col)
+                .child(messages::ChatMessagesPane::new(
+                    self.chat_messages.clone(),
+                    has_footer.then(|| footer.into_any_element()),
+                    cx.entity().downgrade(),
+                ))
                 .when(
                     self.has_unloaded_older_history()
                         && (self.is_loading_older_history()

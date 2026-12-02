@@ -365,6 +365,13 @@ fn live_activity_and_busy_timer_follow_active_session_and_surface(cx: &mut TestA
         assert!(window.find("chat-live-activity").visible());
         assert!(window.find("chat-activity-label").visible());
         assert!(window.find("chat-busy-dots").visible());
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        let footer_slot = scroll.bounds_for_item(scroll.children_count() - 1).unwrap();
+        assert_eq!(
+            window.find("chat-live-activity-container").bounds().origin,
+            footer_slot.origin + scroll.offset(),
+            "the uncached activity row must keep its position in the scroll content"
+        );
         assert!(
             !gpui_kit::base::test_support::texts(window)
                 .iter()
@@ -394,13 +401,14 @@ fn live_activity_and_busy_timer_follow_active_session_and_surface(cx: &mut TestA
     })
     .unwrap();
     cx.run_until_parked();
-    let renders = view.read_with(cx, |v, _| v.chat_state.render_count);
+    let initial_messages_renders = view.read_with(cx, |v, _| v.chat_state.messages_render_count);
+    assert!(initial_messages_renders > 0);
     cx.executor().advance_clock(Duration::from_millis(320));
     cx.run_until_parked();
     assert_eq!(
-        view.read_with(cx, |v, _| v.chat_state.render_count),
-        renders,
-        "busy-dot animation must not render MultibotView"
+        view.read_with(cx, |v, _| v.chat_state.messages_render_count),
+        initial_messages_renders,
+        "busy-dot animation must reuse the cached chat messages"
     );
     assert_eq!(
         view.read_with(cx, |v, cx| v
