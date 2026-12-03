@@ -11,6 +11,7 @@ const ACP_CONV: &str = "aaaabbbb-0000-1111-2222-333344445555";
 /// - Another prompt while that turn is open ends it with `end_turn` at once and is answered
 ///   `live reply`; the new turn then stays open for the background work instead.
 /// - A prompt mentioning `hold` stays open until `session/cancel` answers it `cancelled`.
+/// - A prompt mentioning `stubborn` is never answered, not even after `session/cancel`.
 /// - Any other prompt is answered `live reply` and ends its turn.
 #[cfg(unix)]
 struct FakeAcp {
@@ -60,6 +61,8 @@ while IFS= read -r line; do
       fi ;;
     *'"method":"session/prompt"'*hold*)
       held=$id ;;
+    *'"method":"session/prompt"'*stubborn*)
+      ;;
     *'"method":"session/prompt"'*background*)
       update '{"sessionUpdate":"tool_call","toolCallId":"call_bg","name":"run_command","status":"in_progress","rawInput":{"CommandLine":"sleep 25"}}'
       say started
@@ -385,6 +388,144 @@ async fn acp_interrupt_stops_the_host_and_relaunches_queued_prompts() {
     let _ = fs::remove_dir_all(&home);
 }
 
+#[cfg(unix)]
+async fn steer(mgr: &Arc<ProcessManager>, home: &Path, sid: &str, text: &str) {
+    let event = mgr
+        .steer_session(
+            sid.into(),
+            AgentKind::Antigravity,
+            home.to_str().map(String::from),
+            text.into(),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(&event, ServerEvent::PromptStatus { status, .. } if status == "forcing"),
+        "{event:?}"
+    );
+}
+
+#[cfg(unix)]
+fn log_position(log: &str, needle: &str) -> usize {
+    log.find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} missing from {log}"))
+}
+
+/// Force Send cancels the ACP turn in process and sends the forced prompt over the same warm
+/// host, instead of killing it and paying a cold boot.
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_steer_cancels_turn_in_process_and_reuses_warm_host() {
+    let home = temp_home("acp-steer");
+    let fake = fake_acp_agy(&home);
+    let (mgr, _rx) = acp_manager(&home, &fake.bin);
+    let sid = "acp-steer";
+    let hosted = hosted_history_path(&home, sid);
+
+    mgr.send_prompt(
+        sid,
+        AgentKind::Antigravity,
+        home.to_str(),
+        "please hold",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    wait_for_log_line(&fake.log, "please hold").await;
+    let pid = acp_pid(&mgr, sid);
+    steer(&mgr, &home, sid, "urgent steer").await;
+    wait_for_log_line(&fake.log, "urgent steer").await;
+    wait_for_history(&hosted, "live reply").await;
+    wait_until_idle(&mgr, sid).await;
+
+    assert_eq!(acp_pid(&mgr, sid), pid, "the steer must reuse the warm host");
+    assert_eq!(spawn_count(&fake.log), 1);
+    assert!(Path::new(&format!("/proc/{pid}")).exists());
+    let log = fs::read_to_string(&fake.log).unwrap();
+    assert_eq!(log.matches("session/cancel").count(), 1, "{log}");
+    assert!(log_position(&log, "session/cancel") < log_position(&log, "urgent steer"));
+    mgr.stop_session(sid).await;
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// A host that ignores `session/cancel` is stopped after the grace, and the forced prompt is
+/// delivered on a fresh host without a failed status.
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_steer_falls_back_to_relaunch_when_host_ignores_cancel() {
+    let home = temp_home("acp-steer-stubborn");
+    let fake = fake_acp_agy(&home);
+    let (mgr, mut rx) = acp_manager(&home, &fake.bin);
+    *mgr.test_steer_cancel_grace.lock().unwrap() = Some(Duration::from_millis(200));
+    let sid = "acp-steer-stubborn";
+
+    mgr.send_prompt(
+        sid,
+        AgentKind::Antigravity,
+        home.to_str(),
+        "stubborn task",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    wait_for_log_line(&fake.log, "stubborn task").await;
+    let pid = acp_pid(&mgr, sid);
+    steer(&mgr, &home, sid, "urgent steer").await;
+    wait_for_log_line(&fake.log, "urgent steer").await;
+    wait_until_idle(&mgr, sid).await;
+
+    assert_ne!(acp_pid(&mgr, sid), pid);
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    assert_eq!(spawn_count(&fake.log), 2);
+    let failed: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|event| {
+            matches!(event, ServerEvent::PromptStatus { status, .. } if status == "failed")
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    mgr.stop_session(sid).await;
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// A second Force Send while the first cancel is in flight sends no second cancel: both forced
+/// prompts go out in order over the same warm host.
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_rapid_double_steer_delivers_both_without_dropping_on_warm_host() {
+    let home = temp_home("acp-steer-twice");
+    let fake = fake_acp_agy(&home);
+    let (mgr, _rx) = acp_manager(&home, &fake.bin);
+    let sid = "acp-steer-twice";
+
+    mgr.send_prompt(
+        sid,
+        AgentKind::Antigravity,
+        home.to_str(),
+        "please hold",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    wait_for_log_line(&fake.log, "please hold").await;
+    let pid = acp_pid(&mgr, sid);
+    steer(&mgr, &home, sid, "steer two").await;
+    steer(&mgr, &home, sid, "steer three").await;
+    wait_for_log_line(&fake.log, "steer three").await;
+    wait_until_idle(&mgr, sid).await;
+
+    assert_eq!(acp_pid(&mgr, sid), pid);
+    assert_eq!(spawn_count(&fake.log), 1);
+    let log = fs::read_to_string(&fake.log).unwrap();
+    assert_eq!(log.matches("session/cancel").count(), 1, "{log}");
+    assert!(log_position(&log, "steer two") < log_position(&log, "steer three"));
+    assert!(mgr.state.lock().unwrap().queues.get(sid).is_none());
+    mgr.stop_session(sid).await;
+    let _ = fs::remove_dir_all(&home);
+}
+
 /// An `agy` without a working `acp` subcommand falls back to stream-json for the same prompt,
 /// and records the prompt once.
 #[cfg(unix)]
@@ -506,6 +647,7 @@ async fn stream_json_background_wait_explains_why_prompts_queue() {
             awaiting_result: true,
             interrupted: false,
             acp: false,
+            cancelling: None,
         }),
     );
     let (detail, queued) = mgr

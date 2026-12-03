@@ -291,6 +291,7 @@ async fn agy_stale_stdin_fallback_does_not_duplicate_user_history_row() {
                 awaiting_result: false,
                 interrupted: false,
                 acp: false,
+                cancelling: None,
             }),
         );
     }
@@ -437,6 +438,7 @@ async fn send_prompt_queues_behind_busy_chat_and_enforces_queue_limit() {
             awaiting_result: false,
             interrupted: false,
             acp: false,
+            cancelling: None,
         }),
     );
     for _ in 0..MAX_QUEUED_PROMPTS_PER_SESSION {
@@ -632,6 +634,7 @@ async fn queued_prompts_survive_daemon_restart() {
             awaiting_result: true,
             interrupted: false,
             acp: false,
+            cancelling: None,
         }),
     );
     let (_, queued_id) = mgr
@@ -825,6 +828,7 @@ async fn cross_session_send_queues_on_busy_antigravity_host_and_keeps_options() 
             awaiting_result: false,
             interrupted: false,
             acp: false,
+            cancelling: None,
         }),
     );
     let (detail, queued) = mgr
@@ -1190,6 +1194,7 @@ async fn busy_force_send_is_not_queued_or_stopped_and_drains_after_pending_inter
                     awaiting_result: false,
                     interrupted: already_interrupted,
                     acp: false,
+                    cancelling: None,
                 }),
             );
             for id in ["older", "urgent"] {
@@ -1330,6 +1335,7 @@ async fn draining_publishes_waiting_snapshot_before_dispatch_status_or_turn_end(
                 awaiting_result: false,
                 interrupted: false,
                 acp: false,
+                cancelling: None,
             }),
         );
         for (id, text) in [("q-1000-1", "dispatch now"), ("q-2000-2", "still waiting")] {

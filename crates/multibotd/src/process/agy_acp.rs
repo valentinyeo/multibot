@@ -18,6 +18,8 @@ use tokio::time::{Instant, timeout};
 
 /// Written into an ACP host's `stdin_tx` to cancel its turn; the driver sends `session/cancel`.
 pub(super) const INTERRUPT_FRAME: &str = "{\"event\":\"interrupt\"}\n";
+/// Force Send's cancel: `session/cancel` for the open turn only, and the host stays up.
+pub(super) const CANCEL_TURN_FRAME: &str = "{\"event\":\"cancel_turn\"}\n";
 /// `0` keeps every Antigravity chat on stream-json. `1` skips the capability probe.
 const ACP_ENV: &str = "MULTIBOT_AGY_ACP";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -220,6 +222,7 @@ enum Frame {
     /// The stream-json user frame every live dispatch writes, sent on as `session/prompt`.
     Prompt(String),
     Interrupt,
+    CancelTurn,
     Ignored,
 }
 
@@ -233,6 +236,7 @@ fn parse_frame(line: &str) -> Frame {
             .and_then(Value::as_str)
             .map_or(Frame::Ignored, |text| Frame::Prompt(text.to_string())),
         Some("interrupt") => Frame::Interrupt,
+        Some("cancel_turn") => Frame::CancelTurn,
         _ => Frame::Ignored,
     }
 }
@@ -509,6 +513,7 @@ impl ProcessManager {
                 awaiting_result: false,
                 interrupted: false,
                 acp: true,
+                cancelling: None,
             },
             child,
         )?;
@@ -689,7 +694,18 @@ impl ProcessManager {
                                 self.finish_acp_turn(sid, pid, None);
                             }
                         }
-                        Frame::Ignored => {}
+                        // With no turn open, the one Force Send meant already ended and the
+                        // forced prompt may be the next frame. That turn must not be cancelled.
+                        Frame::CancelTurn if in_flight.is_some() => {
+                            let cancel = rpc_notification(
+                                "session/cancel",
+                                json!({"sessionId": session}),
+                            );
+                            if link.write(&cancel).await.is_err() {
+                                break;
+                            }
+                        }
+                        Frame::CancelTurn | Frame::Ignored => {}
                     }
                 }
                 _ = tokio::time::sleep_until(cancel_by.unwrap_or_else(Instant::now)),
@@ -743,6 +759,7 @@ impl ProcessManager {
             {
                 Some(p) if p.pid == pid && p.busy && !p.interrupted => {
                     p.busy = false;
+                    p.cancelling = None;
                     true
                 }
                 _ => false,
@@ -767,6 +784,7 @@ impl ProcessManager {
             {
                 Some(p) if p.pid == pid && !p.interrupted => {
                     p.busy = false;
+                    p.cancelling = None;
                     true
                 }
                 _ => false,
@@ -795,14 +813,14 @@ impl ProcessManager {
     }
 
     /// The handshake failed, so this prompt goes back to the front of the queue and the drain
-    /// relaunches it over stream-json. An interrupted launch drops it instead.
+    /// relaunches it over stream-json. A launch that was stopped or force-sent over drops it.
     fn fall_back_to_stream_json(self: &Arc<Self>, launch: &AcpLaunch, reason: &str) {
         let sid = &launch.session_id;
         eprintln!("agy acp unavailable for {sid}, using stream-json: {reason}");
         let interrupted = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let interrupted = match state.active.get(sid).and_then(ActiveSlot::running) {
-                Some(p) if p.pid == launch.pid => p.interrupted,
+                Some(p) if p.pid == launch.pid => p.interrupted || p.cancelling.is_some(),
                 _ => return,
             };
             state.active.remove(sid);

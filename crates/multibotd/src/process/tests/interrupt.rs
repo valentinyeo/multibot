@@ -32,6 +32,7 @@ async fn stuck_chat(signals: &str, expected_signal: i32) {
             awaiting_result: false,
             interrupted: false,
             acp: false,
+            cancelling: None,
         }),
     );
     let (_, queued) = mgr
@@ -191,6 +192,7 @@ async fn first_stop_leaves_workers_and_repeat_stop_kills_them() {
             awaiting_result: false,
             interrupted: false,
             acp: false,
+            cancelling: None,
         }),
     );
     let mut worker = detached_worker(&home, "owner", "worker").await;

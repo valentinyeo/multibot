@@ -88,6 +88,7 @@ impl ProcessManager {
                         awaiting_result: false,
                         interrupted: false,
                         acp: false,
+                        cancelling: None,
                     },
                     child,
                 )?;
@@ -185,6 +186,7 @@ impl ProcessManager {
                             awaiting_result: false,
                             interrupted: false,
                             acp: false,
+                            cancelling: None,
                         },
                         child,
                     )?;
@@ -346,6 +348,7 @@ impl ProcessManager {
                             awaiting_result: false,
                             interrupted: false,
                             acp: false,
+                            cancelling: None,
                         },
                         child,
                     )?;
@@ -473,6 +476,7 @@ impl ProcessManager {
                         awaiting_result: true,
                         interrupted: false,
                         acp: false,
+                        cancelling: None,
                     },
                     child,
                 )?;

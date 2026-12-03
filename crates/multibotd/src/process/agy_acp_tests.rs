@@ -79,6 +79,7 @@ fn daemon_frames_become_prompts_or_cancels() {
     )
     .unwrap();
     assert_eq!(parse_frame(&user), Frame::Prompt("next step".into()));
+    assert_eq!(parse_frame(CANCEL_TURN_FRAME), Frame::CancelTurn);
     assert_eq!(parse_frame(INTERRUPT_FRAME), Frame::Interrupt);
     assert_eq!(parse_frame("not json"), Frame::Ignored);
     assert_eq!(parse_frame(r#"{"event":"user","message":{}}"#), Frame::Ignored);
@@ -147,6 +148,7 @@ fn fallback_stays_forcing_in_persisted_queue_and_reconnect_snapshots() {
                 awaiting_result: false,
                 interrupted: false,
                 acp: true,
+                cancelling: None,
             }),
         );
         // Hold the drain so persistence and reconnect replay see the fallback awaiting launch.
