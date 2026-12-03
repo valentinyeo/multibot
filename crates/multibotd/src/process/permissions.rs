@@ -218,7 +218,7 @@ impl ProcessManager {
     }
 
     pub(super) async fn read_claude_output(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         pid: u32,
         stdout: tokio::process::ChildStdout,
@@ -227,6 +227,7 @@ impl ProcessManager {
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
         let mut last_error = None;
+        let mut delivered = false;
         while stream::read_bounded_line(&mut reader, &mut line).await {
             let raw = String::from_utf8_lossy(&line);
             let Ok(value) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
@@ -235,6 +236,11 @@ impl ProcessManager {
                 }
                 continue;
             };
+            // `system` events (init, hooks) can come before Claude records the prompt.
+            if !delivered && value["type"] != "system" {
+                delivered = true;
+                self.prompt_delivered(session_id, pid);
+            }
             if let Some(error) = stream::output_error(&value) {
                 last_error = Some(error);
             }

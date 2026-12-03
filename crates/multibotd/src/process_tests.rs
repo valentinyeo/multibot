@@ -146,6 +146,7 @@ fn live_work_excludes_idle_hosts_but_includes_turns_dispatches_and_queues() {
             interrupted: false,
             acp: false,
             cancelling: None,
+            prompt_delivered: true,
         }),
     );
     assert!(
@@ -248,6 +249,7 @@ async fn consecutive_force_sends_preserve_fifo_and_wait_for_each_turn() {
                 interrupted: true,
                 acp: false,
                 cancelling: None,
+                prompt_delivered: true,
             }),
         );
         let (_, normal_id) = mgr

@@ -13,6 +13,7 @@ const ACP_CONV: &str = "aaaabbbb-0000-1111-2222-333344445555";
 /// - A prompt mentioning `hold` stays open until `session/cancel` answers it `cancelled`.
 /// - A prompt mentioning `stubborn` is never answered, not even after `session/cancel`.
 /// - Any other prompt is answered `live reply` and ends its turn.
+/// - While `<log>.slow` exists, `session/new` takes 2 s, like a cold boot.
 #[cfg(unix)]
 struct FakeAcp {
     bin: PathBuf,
@@ -50,6 +51,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}}}}\n' "$id" ;;
     *'"method":"session/new"'*)
+      [ -f "$log.slow" ] && sleep 2
       update '{"sessionUpdate":"available_commands_update","availableCommands":[]}'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$conv" ;;
     *'"method":"session/resume"'*|*'"method":"session/set_model"'*)
@@ -526,6 +528,58 @@ async fn acp_rapid_double_steer_delivers_both_without_dropping_on_warm_host() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// Force Sends during a slow handshake wait for the first prompt to go out instead of stopping
+/// the host mid-boot, so none is dropped and all three arrive in order on the same host.
+#[cfg(unix)]
+#[tokio::test]
+async fn consecutive_force_sends_on_acp_during_startup_deliver_all_in_order() {
+    let home = temp_home("acp-steer-startup");
+    let fake = fake_acp_agy(&home);
+    fs::write(format!("{}.slow", fake.log.display()), "").unwrap();
+    let (mgr, mut rx) = acp_manager(&home, &fake.bin);
+    // Shorter than the handshake: a cancel sent during boot would stop the host mid-handshake.
+    *mgr.test_steer_cancel_grace.lock().unwrap() = Some(Duration::from_secs(1));
+    let sid = "acp-steer-startup";
+    let hosted = hosted_history_path(&home, sid);
+
+    mgr.send_prompt(
+        sid,
+        AgentKind::Antigravity,
+        home.to_str(),
+        "please hold alpha",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    wait_for_log_line(&fake.log, "session/new").await;
+    steer(&mgr, &home, sid, "steer bravo").await;
+    steer(&mgr, &home, sid, "steer charlie").await;
+    wait_for_log_line(&fake.log, "steer charlie").await;
+    wait_until_idle(&mgr, sid).await;
+
+    let log = fs::read_to_string(&fake.log).unwrap();
+    assert_eq!(spawn_count(&fake.log), 1, "{log}");
+    assert_eq!(log.matches("session/cancel").count(), 1, "{log}");
+    assert!(log_position(&log, "please hold alpha") < log_position(&log, "session/cancel"));
+    assert!(log_position(&log, "session/cancel") < log_position(&log, "steer bravo"));
+    assert!(log_position(&log, "steer bravo") < log_position(&log, "steer charlie"));
+    assert!(
+        fs::read_to_string(&hosted)
+            .unwrap()
+            .contains("please hold alpha"),
+        "the first prompt must stay in the chat"
+    );
+    let failed: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|event| {
+            matches!(event, ServerEvent::PromptStatus { status, .. } if status == "failed")
+        })
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    mgr.stop_session(sid).await;
+    let _ = fs::remove_dir_all(&home);
+}
+
 /// The turn ended between Force Send's check and its cancel: the drain owns the forced prompt
 /// now, so no cancel goes out and no fallback timer can kill the forced turn later.
 #[tokio::test]
@@ -551,6 +605,7 @@ async fn acp_steer_after_turn_ended_sends_no_cancel() {
                 interrupted: false,
                 acp: true,
                 cancelling: None,
+                prompt_delivered: true,
             }),
         );
         state.queues.entry(sid.into()).or_default().push_back(QueuedPrompt {
@@ -696,6 +751,7 @@ async fn stream_json_background_wait_explains_why_prompts_queue() {
             interrupted: false,
             acp: false,
             cancelling: None,
+            prompt_delivered: true,
         }),
     );
     let (detail, queued) = mgr

@@ -89,6 +89,7 @@ impl ProcessManager {
                         interrupted: false,
                         acp: false,
                         cancelling: None,
+                        prompt_delivered: false,
                     },
                     child,
                 )?;
@@ -187,6 +188,7 @@ impl ProcessManager {
                             interrupted: false,
                             acp: false,
                             cancelling: None,
+                            prompt_delivered: true,
                         },
                         child,
                     )?;
@@ -349,6 +351,7 @@ impl ProcessManager {
                             interrupted: false,
                             acp: false,
                             cancelling: None,
+                            prompt_delivered: true,
                         },
                         child,
                     )?;
@@ -477,6 +480,7 @@ impl ProcessManager {
                         interrupted: false,
                         acp: false,
                         cancelling: None,
+                        prompt_delivered: false,
                     },
                     child,
                 )?;
@@ -544,6 +548,10 @@ impl ProcessManager {
                             last_error = Some(trimmed.chars().take(2048).collect());
                             continue;
                         };
+                        // `agy` prints `init` as it boots, before it reads stdin.
+                        if val.get("event").and_then(serde_json::Value::as_str) != Some("init") {
+                            mgr_stdout.prompt_delivered(&sid_stdout, pid);
+                        }
                         if let Some(error) = stream::output_error(&val) {
                             last_error = Some(error);
                         }

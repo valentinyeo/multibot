@@ -292,6 +292,7 @@ async fn agy_stale_stdin_fallback_does_not_duplicate_user_history_row() {
                 interrupted: false,
                 acp: false,
                 cancelling: None,
+                prompt_delivered: true,
             }),
         );
     }
@@ -439,6 +440,7 @@ async fn send_prompt_queues_behind_busy_chat_and_enforces_queue_limit() {
             interrupted: false,
             acp: false,
             cancelling: None,
+            prompt_delivered: true,
         }),
     );
     for _ in 0..MAX_QUEUED_PROMPTS_PER_SESSION {
@@ -635,6 +637,7 @@ async fn queued_prompts_survive_daemon_restart() {
             interrupted: false,
             acp: false,
             cancelling: None,
+            prompt_delivered: true,
         }),
     );
     let (_, queued_id) = mgr
@@ -829,6 +832,7 @@ async fn cross_session_send_queues_on_busy_antigravity_host_and_keeps_options() 
             interrupted: false,
             acp: false,
             cancelling: None,
+            prompt_delivered: true,
         }),
     );
     let (detail, queued) = mgr
@@ -1081,7 +1085,7 @@ async fn opted_in_clients_get_authoritative_queue_snapshots() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn force_send_dispatches_idle_queue_and_cancelled_starting_slot_immediately() {
+async fn force_send_dispatches_idle_queue_and_waits_for_starting_launch() {
     for starting in [false, true] {
         let home = temp_home("force-idle-or-starting");
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1115,6 +1119,16 @@ async fn force_send_dispatches_idle_queue_and_cancelled_starting_slot_immediatel
             .await;
         assert!(matches!(event, ServerEvent::PromptStatus { status, .. }
             if status == if starting { "forcing" } else { "sent" }));
+        if starting {
+            // The launch in flight already took its prompt off the queue; cancelling it would
+            // drop that prompt. The forced one waits until the launch is over.
+            assert!(matches!(
+                mgr.state.lock().unwrap().active.get("force"),
+                Some(ActiveSlot::Starting { token: 42 })
+            ));
+            mgr.state.lock().unwrap().active.remove("force");
+            mgr.drain_next_queued("force");
+        }
         let first_sent = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(event) = rx.recv().await {
                 if let ServerEvent::PromptStatus {
@@ -1195,6 +1209,7 @@ async fn busy_force_send_is_not_queued_or_stopped_and_drains_after_pending_inter
                     interrupted: already_interrupted,
                     acp: false,
                     cancelling: None,
+                    prompt_delivered: true,
                 }),
             );
             for id in ["older", "urgent"] {
@@ -1336,6 +1351,7 @@ async fn draining_publishes_waiting_snapshot_before_dispatch_status_or_turn_end(
                 interrupted: false,
                 acp: false,
                 cancelling: None,
+                prompt_delivered: true,
             }),
         );
         for (id, text) in [("q-1000-1", "dispatch now"), ("q-2000-2", "still waiting")] {
