@@ -147,6 +147,11 @@ pub struct MultibotView {
     /// Last Computer View URL this window connected to, offered again on reopen. A
     /// remembered address never starts a browser on its own.
     pub(crate) last_computer_url: Option<crate::computer_view::SafeUrl>,
+    /// Bumped by every Computer View connect and close, so a webview that finishes
+    /// starting after the user moved on is dropped instead of installed.
+    pub(crate) computer_connect_generation: u64,
+    /// Computer View backends waiting to be dropped outside the `App` borrow.
+    pub(crate) retired_computer_backends: crate::computer_view::RetiredBackends,
     pub(crate) connection: ViewConnectionState,
     pub(crate) selection: SessionSelectionState,
     pub(crate) history: TranscriptState,
@@ -520,6 +525,8 @@ impl MultibotView {
             shell_host: crate::shell_host::ShellHost::default(),
             computer: ComputerViewState::default(),
             last_computer_url: None,
+            computer_connect_generation: 0,
+            retired_computer_backends: Default::default(),
             connection: ViewConnectionState {
                 connected_host,
                 connection_status,
@@ -794,6 +801,8 @@ impl Render for MultibotView {
         }
         #[cfg(target_os = "windows")]
         crate::theme::sync_native_title_bar(window, &mut self.native_title_bar_dark);
+        // Surface transitions tear the Computer View down without a `Context`.
+        self.release_retired_computer_backends(cx);
         // Transitions may lack a Window; clear here so drop_image includes this window's atlas.
         if std::mem::take(&mut self.clear_chat_images) {
             self.chat_image_cache

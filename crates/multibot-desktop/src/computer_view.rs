@@ -56,6 +56,45 @@ const COMPUTER_HEADER_HEIGHT_PX: f32 = 34.0;
 /// layout maths, and so GPUI resolves it without a measurement pass.
 pub(crate) const COMPUTER_PANE_WIDTH_PX: f32 = 520.0;
 
+/// Where the surface body sits, in window-client logical pixels. The origin matters:
+/// the WebView2 child window is placed in the parent window's client coordinates, so
+/// dropping it would pin the webview to the top-left corner over the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct PaneRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// [`PaneRect`] in physical pixels, never zero-sized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PhysicalPaneRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PaneRect {
+    /// Scales to physical pixels. A collapsed or not-yet-measured pane becomes 1x1 so
+    /// the native window is never asked to be zero-sized.
+    pub(crate) fn to_physical(self, scale_factor: f32) -> PhysicalPaneRect {
+        let scale = if scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let side = |logical: f32| ((logical * scale).round() as u32).max(1);
+        PhysicalPaneRect {
+            x: (self.x * scale).round() as i32,
+            y: (self.y * scale).round() as i32,
+            width: side(self.width),
+            height: side(self.height),
+        }
+    }
+}
+
 /// Why a typed URL was rejected. Carries the user-facing sentence because the same
 /// text is rendered in the toolbar and asserted by the tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,8 +362,8 @@ pub(crate) struct ComputerViewOpen {
     pub url_input: Entity<InputState>,
     /// Keeps the URL field's Enter handler alive exactly as long as the pane.
     pub _input_sub: Subscription,
-    /// Measured size of the surface, refreshed by the prepaint hook.
-    pub bounds: Option<(f32, f32)>,
+    /// Measured position and size of the surface, refreshed by the prepaint hook.
+    pub bounds: Option<PaneRect>,
     backend_state: BackendState,
 }
 
@@ -410,14 +449,13 @@ impl BackendState {
         *self = Self::Detached;
     }
 
-    #[allow(unused_variables)]
-    fn set_bounds(&mut self, bounds: (f32, f32)) {
+    fn set_bounds(&mut self, bounds: PaneRect) {
         match self {
             Self::Detached => {}
             #[cfg(target_os = "windows")]
             Self::WebView2(backend) => backend.set_bounds(bounds),
             #[cfg(not(target_os = "windows"))]
-            Self::Preview(backend) => backend.set_bounds(bounds.0, bounds.1),
+            Self::Preview(backend) => backend.set_bounds(bounds),
         }
     }
 
@@ -464,7 +502,7 @@ impl BackendState {
 pub(crate) struct PreviewBackend {
     /// Last bounds the pane was laid out at, so the preview keeps up with resizes
     /// exactly like the real backend does.
-    bounds: Option<(f32, f32)>,
+    bounds: Option<PaneRect>,
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -473,13 +511,40 @@ impl PreviewBackend {
         Self { bounds: None }
     }
 
-    fn set_bounds(&mut self, width: f32, height: f32) {
-        self.bounds = Some((width, height));
+    fn set_bounds(&mut self, bounds: PaneRect) {
+        self.bounds = Some(bounds);
     }
 
     #[cfg(test)]
-    fn bounds(&self) -> Option<(f32, f32)> {
+    fn bounds(&self) -> Option<PaneRect> {
         self.bounds
+    }
+}
+
+/// Backends taken off a closed pane, waiting to be dropped from a foreground task.
+///
+/// Closing WebView2 destroys a child window, which sends Win32 messages straight back
+/// into the GPUI window procedure. Dropping it inside a click or key handler, while
+/// GPUI holds the `App` borrow, would re-enter that borrow and panic, so teardown parks
+/// the backend here and [`crate::app::MultibotView::release_retired_computer_backends`]
+/// drops it once the handler has returned.
+#[derive(Default)]
+pub(crate) struct RetiredBackends(Vec<BackendState>);
+
+impl RetiredBackends {
+    fn retire(&mut self, backend: BackendState) {
+        if backend.is_live() {
+            self.0.push(backend);
+        }
+    }
+
+    fn take(&mut self) -> Option<Vec<BackendState>> {
+        (!self.0.is_empty()).then(|| std::mem::take(&mut self.0))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -489,7 +554,12 @@ impl PreviewBackend {
 mod windows_backend {
     use std::path::{Path, PathBuf};
 
+    use raw_window_handle::{
+        HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
+    };
     use wry::WebViewBuilderExtWindows;
+
+    use super::PaneRect;
 
     /// Chromium flags for the pane. The GPU stack is disabled on purpose: a webview
     /// that enumerates adapters can wake the discrete adapter the app skips for its own
@@ -499,6 +569,29 @@ mod windows_backend {
         --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
         --autoplay-policy=no-user-gesture-required";
 
+    /// The GPUI window's HWND, copied out so the webview can be created after the event
+    /// handler that asked for it has returned and released the `App` borrow.
+    pub(crate) struct ParentWindow(Win32WindowHandle);
+
+    impl ParentWindow {
+        pub(crate) fn capture(window: &gpui_kit::Window) -> Result<Self, String> {
+            match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+                Ok(RawWindowHandle::Win32(handle)) => Ok(Self(handle)),
+                Ok(_) => Err("The app window is not a Win32 window.".to_string()),
+                Err(error) => Err(format!("No native window to attach to: {error}")),
+            }
+        }
+    }
+
+    impl HasWindowHandle for ParentWindow {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            // SAFETY: the HWND belongs to the GPUI window that owns the view. The
+            // connect task only uses it after confirming that view (and so its window)
+            // is still alive, on the same thread, with no await in between.
+            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(self.0)) })
+        }
+    }
+
     /// The live WebView2 webview plus the context that owns its user data.
     ///
     /// Field order matters: the webview is created from the context and must be dropped
@@ -507,22 +600,23 @@ mod windows_backend {
         webview: Option<wry::WebView>,
         context: Option<wry::WebContext>,
         data_dir: PathBuf,
-        bounds: Option<(f32, f32)>,
+        bounds: Option<PaneRect>,
         scale_factor: f32,
     }
 
     impl WebView2Backend {
-        /// Creates the webview as a child of `window`, loading `url`.
+        /// Creates the webview as a child of `parent`, loading `url`.
         ///
         /// This is the only place in the app that starts a browser process, and it is
-        /// only reached from an explicit user action.
+        /// only reached from an explicit user action. WebView2 pumps Win32 messages
+        /// while it starts, so this must never run while GPUI holds the `App` borrow.
         pub(crate) fn create(
-            window: &gpui_kit::Window,
+            parent: &ParentWindow,
             url: &str,
             data_dir: PathBuf,
-            bounds: (f32, f32),
+            bounds: PaneRect,
+            scale_factor: f32,
         ) -> Result<Self, String> {
-            let scale_factor = window.scale_factor();
             let rect = rect_from_bounds(bounds, scale_factor);
             let mut context = wry::WebContext::new(Some(data_dir.clone()));
             // Canvas color behind the page so a slow first paint never flashes a
@@ -532,11 +626,16 @@ mod windows_backend {
             let webview = wry::WebViewBuilder::new_with_web_context(&mut context)
                 .with_url(url)
                 .with_bounds(rect)
-                .with_background_color((channel(canvas.r), channel(canvas.g), channel(canvas.b), 255))
+                .with_background_color((
+                    channel(canvas.r),
+                    channel(canvas.g),
+                    channel(canvas.b),
+                    255,
+                ))
                 .with_devtools(false)
                 .with_hotkeys_zoom(false)
                 .with_additional_browser_args(BROWSER_ARGS)
-                .build_as_child(window)
+                .build_as_child(parent)
                 .map_err(|error| format!("Could not start WebView2: {error}"))?;
             Ok(Self {
                 webview: Some(webview),
@@ -567,7 +666,7 @@ mod windows_backend {
 
         /// Re-fits the webview to the pane. No-op when the bounds are unchanged, so a
         /// repaint never touches the native window.
-        pub(crate) fn set_bounds(&mut self, bounds: (f32, f32)) {
+        pub(crate) fn set_bounds(&mut self, bounds: PaneRect) {
             if self.bounds == Some(bounds) {
                 return;
             }
@@ -582,7 +681,7 @@ mod windows_backend {
         }
 
         #[cfg(test)]
-        pub(crate) fn bounds(&self) -> Option<(f32, f32)> {
+        pub(crate) fn bounds(&self) -> Option<PaneRect> {
             self.bounds
         }
     }
@@ -596,45 +695,19 @@ mod windows_backend {
         }
     }
 
-    /// Maps logical pane pixels to the physical `wry::Rect` the child window expects.
-    pub(crate) fn rect_from_bounds(bounds: (f32, f32), scale_factor: f32) -> wry::Rect {
-        let width = if bounds.0 > 0.0 { bounds.0 } else { 1.0 };
-        let height = if bounds.1 > 0.0 { bounds.1 } else { 1.0 };
+    /// Maps the logical pane rectangle to the physical `wry::Rect` the child window
+    /// expects, in the parent window's client coordinates.
+    pub(crate) fn rect_from_bounds(bounds: PaneRect, scale_factor: f32) -> wry::Rect {
+        let physical = bounds.to_physical(scale_factor);
         wry::Rect {
-            position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(),
-            size: wry::dpi::LogicalSize::new(width, height)
-                .to_physical::<u32>(scale_factor as f64)
-                .into(),
+            position: wry::dpi::PhysicalPosition::new(physical.x, physical.y).into(),
+            size: wry::dpi::PhysicalSize::new(physical.width, physical.height).into(),
         }
     }
 }
 
 #[cfg(target_os = "windows")]
 use windows_backend::WebView2Backend;
-
-/// Creates the platform backend. Split out so the Windows/Linux divide lives in one
-/// place and the lifecycle code above stays platform-free.
-#[cfg(target_os = "windows")]
-fn create_backend(
-    window: &mut Window,
-    url: &str,
-    bounds: (f32, f32),
-) -> Result<BackendState, String> {
-    let backend = WebView2Backend::create(window, url, webview2_data_dir(), bounds)?;
-    Ok(BackendState::WebView2(Box::new(backend)))
-}
-
-#[cfg(not(target_os = "windows"))]
-fn create_backend(
-    _window: &mut Window,
-    url: &str,
-    bounds: (f32, f32),
-) -> Result<BackendState, String> {
-    let _ = url;
-    let mut backend = PreviewBackend::new();
-    backend.set_bounds(bounds.0, bounds.1);
-    Ok(BackendState::Preview(backend))
-}
 
 /// Launches the OS browser for an already-validated http/https URL.
 ///
@@ -730,6 +803,7 @@ impl crate::app::MultibotView {
     /// process, no thread and no native window.
     pub(crate) fn close_computer_view(&mut self, cx: &mut Context<Self>) {
         self.teardown_computer_view();
+        self.release_retired_computer_backends(cx);
         self.focus.pending_focus_input = true;
         cx.notify();
     }
@@ -737,12 +811,157 @@ impl crate::app::MultibotView {
     /// Drops the pane's state without a notification. Used by surface transitions that
     /// already repaint (the Inbox unmount owns no `Context`) and by
     /// [`Self::close_computer_view`].
+    ///
+    /// The backend is parked in [`RetiredBackends`] rather than dropped here, and the
+    /// next render releases it outside the `App` borrow.
     pub(crate) fn teardown_computer_view(&mut self) {
+        // A connect still creating its webview must not land in this pane or a later one.
+        self.computer_connect_generation = self.computer_connect_generation.wrapping_add(1);
         if let Some(open) = self.computer.open_mut() {
-            open.backend_state.teardown();
+            let backend = std::mem::replace(&mut open.backend_state, BackendState::Detached);
+            self.retired_computer_backends.retire(backend);
         }
         // Dropping the state also drops the URL input entity and its subscription.
         self.computer = ComputerViewState::Closed;
+    }
+
+    /// Drops retired backends from a foreground task, which runs after the current
+    /// event handler or frame has released the `App` borrow. Called from `render` and
+    /// [`Self::close_computer_view`].
+    pub(crate) fn release_retired_computer_backends(&mut self, cx: &mut Context<Self>) {
+        if let Some(retired) = self.retired_computer_backends.take() {
+            cx.spawn(async move |_, _| drop(retired)).detach();
+        }
+    }
+
+    /// Marks a new connect attempt and returns its generation. Any attempt still
+    /// creating its backend becomes stale.
+    pub(crate) fn begin_computer_connect(&mut self) -> u64 {
+        self.computer_connect_generation = self.computer_connect_generation.wrapping_add(1);
+        if let Some(open) = self.computer.open_mut() {
+            open.status = ComputerStatus::Connecting;
+        }
+        self.computer_connect_generation
+    }
+
+    /// Installs the outcome of connect attempt `generation` if it is still the current
+    /// attempt on an open pane. A stale attempt (pane closed, or a newer connect began)
+    /// changes nothing and hands its backend back, so the caller can drop it outside
+    /// any `App` borrow.
+    #[must_use]
+    fn finish_computer_connect(
+        &mut self,
+        generation: u64,
+        url: SafeUrl,
+        created: Result<BackendState, String>,
+    ) -> Option<BackendState> {
+        let current = generation == self.computer_connect_generation;
+        let Some(open) = self.computer.open_mut().filter(|_| current) else {
+            return created.ok();
+        };
+        match created {
+            Ok(mut backend) => {
+                // The pane may have moved or resized while the webview was starting.
+                if let Some(bounds) = open.bounds {
+                    backend.set_bounds(bounds);
+                }
+                open.backend_state = backend;
+                open.url = Some(url.clone());
+                open.status = ComputerStatus::Loaded;
+                self.remember_computer_url(&url);
+            }
+            Err(error) => {
+                open.backend_state = BackendState::Detached;
+                open.status = ComputerStatus::Failed(error);
+            }
+        }
+        None
+    }
+
+    /// Finishes attempt `generation` with a fresh preview backend, the way the Windows
+    /// connect task finishes with a WebView2 one. True when the backend was installed.
+    #[cfg(all(test, not(target_os = "windows")))]
+    pub(crate) fn finish_preview_connect(&mut self, generation: u64, url: SafeUrl) -> bool {
+        let created = Ok(BackendState::Preview(PreviewBackend::new()));
+        self.finish_computer_connect(generation, url, created)
+            .is_none()
+    }
+
+    /// The bounds connect attempt `generation` should create its webview at, or `None`
+    /// when the attempt is stale.
+    #[cfg(target_os = "windows")]
+    fn computer_connect_bounds(&self, generation: u64) -> Option<PaneRect> {
+        if generation != self.computer_connect_generation {
+            return None;
+        }
+        self.computer
+            .open()
+            .map(|open| open.bounds.unwrap_or_default())
+    }
+
+    /// Creates the WebView2 backend for `url`.
+    ///
+    /// `wry` pumps Win32 messages while WebView2 starts. Doing that inside this click or
+    /// Enter handler, while GPUI holds the `App` borrow, re-enters the borrow and
+    /// panics (MBRU-391). So the handler only records the attempt; a foreground task
+    /// creates the webview after the handler has returned, then installs it if the
+    /// attempt is still current.
+    #[cfg(target_os = "windows")]
+    fn start_computer_backend(
+        &mut self,
+        url: SafeUrl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.begin_computer_connect();
+        cx.notify();
+        let parent = match windows_backend::ParentWindow::capture(window) {
+            Ok(parent) => parent,
+            Err(error) => {
+                let _ = self.finish_computer_connect(generation, url, Err(error));
+                return;
+            }
+        };
+        let scale_factor = window.scale_factor();
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(bounds)) =
+                this.read_with(cx, |view, _| view.computer_connect_bounds(generation))
+            else {
+                return;
+            };
+            let created = WebView2Backend::create(
+                &parent,
+                url.as_str(),
+                webview2_data_dir(),
+                bounds,
+                scale_factor,
+            )
+            .map(|backend| BackendState::WebView2(Box::new(backend)));
+            let stale = this.update(cx, |view, cx| {
+                let stale = view.finish_computer_connect(generation, url, created);
+                cx.notify();
+                stale
+            });
+            // Dropped here, after `update` released the `App` borrow.
+            drop(stale);
+        })
+        .detach();
+    }
+
+    /// The preview backend holds no native window, so it is created synchronously
+    /// through the same begin/finish bookkeeping the Windows path uses.
+    #[cfg(not(target_os = "windows"))]
+    fn start_computer_backend(
+        &mut self,
+        url: SafeUrl,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.begin_computer_connect();
+        let created = Ok(BackendState::Preview(PreviewBackend::new()));
+        let stale = self.finish_computer_connect(generation, url, created);
+        debug_assert!(stale.is_none(), "a synchronous connect is always current");
+        cx.notify();
     }
 
     /// Records a successful connection so the next open can offer the same address.
@@ -761,25 +980,7 @@ impl crate::app::MultibotView {
             return;
         };
         if !open.backend_state.is_live() {
-            let bounds = open.bounds.unwrap_or((0.0, 0.0));
-            open.status = ComputerStatus::Connecting;
-            match create_backend(window, url.as_str(), bounds) {
-                Ok(state) => {
-                    self.remember_computer_url(&url);
-                    if let Some(open) = self.computer.open_mut() {
-                        open.backend_state = state;
-                        open.url = Some(url);
-                        open.status = ComputerStatus::Loaded;
-                    }
-                }
-                Err(error) => {
-                    if let Some(open) = self.computer.open_mut() {
-                        open.backend_state = BackendState::Detached;
-                        open.status = ComputerStatus::Failed(error);
-                    }
-                }
-            }
-            cx.notify();
+            self.start_computer_backend(url, window, cx);
             return;
         }
         let result = open.backend_state.navigate(url.as_str());
@@ -1147,16 +1348,21 @@ impl crate::app::MultibotView {
                 .child(header)
                 .child(body)
                 .on_children_prepainted(move |child_bounds, _window, cx| {
-                    // The surface body is the measured child; its size is what the
-                    // backend should fill. No notify: layout already changed, so this
-                    // frame carries the resize and the next one re-fits the webview.
+                    // The surface body is the measured child; its window-client rectangle
+                    // is what the backend should fill. No notify: layout already changed,
+                    // so this frame carries the resize and the next one re-fits the webview.
                     let Some(bounds) = child_bounds.last() else {
                         return;
                     };
-                    let size = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
+                    let rect = PaneRect {
+                        x: bounds.origin.x.as_f32(),
+                        y: bounds.origin.y.as_f32(),
+                        width: bounds.size.width.as_f32(),
+                        height: bounds.size.height.as_f32(),
+                    };
                     let _ = weak.update(cx, |view, _cx| {
                         if let Some(open) = view.computer.open_mut() {
-                            open.bounds = Some(size);
+                            open.bounds = Some(rect);
                         }
                         view.sync_computer_view_bounds();
                     });
@@ -1374,14 +1580,90 @@ mod tests {
         assert!(!backend.is_live());
     }
 
+    #[test]
+    fn pane_rect_keeps_its_origin_and_scales_to_physical_pixels() {
+        let rect = PaneRect {
+            x: 260.0,
+            y: 34.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        assert_eq!(
+            rect.to_physical(1.5),
+            PhysicalPaneRect {
+                x: 390,
+                y: 51,
+                width: 450,
+                height: 300,
+            }
+        );
+        assert_eq!(
+            rect.to_physical(1.0),
+            PhysicalPaneRect {
+                x: 260,
+                y: 34,
+                width: 300,
+                height: 200,
+            }
+        );
+    }
+
+    #[test]
+    fn unmeasured_pane_rect_never_asks_for_a_zero_sized_window() {
+        assert_eq!(
+            PaneRect::default().to_physical(2.0),
+            PhysicalPaneRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            }
+        );
+        // A bogus scale factor falls back to 1x instead of collapsing the pane.
+        let rect = PaneRect {
+            x: 10.0,
+            y: 20.0,
+            width: 30.0,
+            height: 40.0,
+        };
+        assert_eq!(
+            rect.to_physical(0.0),
+            PhysicalPaneRect {
+                x: 10,
+                y: 20,
+                width: 30,
+                height: 40,
+            }
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn retired_backends_hold_only_live_backends_until_taken() {
+        let mut retired = RetiredBackends::default();
+        retired.retire(BackendState::Detached);
+        assert_eq!(retired.len(), 0);
+        assert!(retired.take().is_none());
+        retired.retire(BackendState::Preview(PreviewBackend::new()));
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired.take().map(|backends| backends.len()), Some(1));
+        assert_eq!(retired.len(), 0);
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn preview_backend_tracks_bounds_and_is_torn_down() {
         let mut backend = BackendState::Preview(PreviewBackend::new());
         assert!(backend.is_live());
-        backend.set_bounds((640.0, 480.0));
+        let rect = PaneRect {
+            x: 260.0,
+            y: 34.0,
+            width: 640.0,
+            height: 480.0,
+        };
+        backend.set_bounds(rect);
         match &backend {
-            BackendState::Preview(preview) => assert_eq!(preview.bounds(), Some((640.0, 480.0))),
+            BackendState::Preview(preview) => assert_eq!(preview.bounds(), Some(rect)),
             _ => panic!("expected the preview backend"),
         }
         assert!(backend.navigate("http://localhost:6080").is_ok());
@@ -1397,17 +1679,28 @@ mod windows_tests {
 
     #[test]
     fn webview2_bounds_convert_to_physical_pixels() {
-        let rect = windows_backend::rect_from_bounds((300.0, 200.0), 2.0);
+        let bounds = PaneRect {
+            x: 260.0,
+            y: 34.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        let rect = windows_backend::rect_from_bounds(bounds, 2.0);
         let size = match rect.size {
             wry::dpi::Size::Physical(size) => size,
             other => panic!("expected a physical size, got {other:?}"),
         };
         assert_eq!((size.width, size.height), (600, 400));
+        let position = match rect.position {
+            wry::dpi::Position::Physical(position) => position,
+            other => panic!("expected a physical position, got {other:?}"),
+        };
+        assert_eq!((position.x, position.y), (520, 68));
     }
 
     #[test]
     fn zero_bounds_never_ask_for_a_zero_sized_window() {
-        let rect = windows_backend::rect_from_bounds((0.0, 0.0), 1.0);
+        let rect = windows_backend::rect_from_bounds(PaneRect::default(), 1.0);
         let size = match rect.size {
             wry::dpi::Size::Physical(size) => size,
             other => panic!("expected a physical size, got {other:?}"),

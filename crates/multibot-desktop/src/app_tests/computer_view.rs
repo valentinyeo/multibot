@@ -387,3 +387,75 @@ fn computer_view_reload_connects_without_a_live_backend(cx: &mut TestAppContext)
     })
     .unwrap();
 }
+
+#[cfg(not(target_os = "windows"))]
+#[gpui_kit::test]
+fn computer_view_stale_connects_never_install_a_backend(cx: &mut TestAppContext) {
+    use crate::computer_view::{ComputerStatus, normalise_user_input};
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let url = normalise_user_input("localhost:6080").unwrap();
+        view.update(cx, |v, cx| {
+            // Closing mid-connect cancels it, even once the pane is open again.
+            v.open_computer_view(window, cx);
+            let closed = v.begin_computer_connect();
+            assert_eq!(
+                v.computer.open().unwrap().status,
+                ComputerStatus::Connecting
+            );
+            v.close_computer_view(cx);
+            assert!(!v.finish_preview_connect(closed, url.clone()));
+            assert!(!v.computer.is_open());
+            v.open_computer_view(window, cx);
+            assert!(!v.finish_preview_connect(closed, url.clone()));
+            assert_eq!(v.computer.backend_handle_count(), 0);
+            assert_eq!(v.computer.open().unwrap().status, ComputerStatus::NeedsUrl);
+
+            // A newer connect supersedes an older one still in flight.
+            let first = v.begin_computer_connect();
+            let second = v.begin_computer_connect();
+            assert!(!v.finish_preview_connect(first, url.clone()));
+            assert_eq!(v.computer.backend_handle_count(), 0);
+            assert!(v.finish_preview_connect(second, url.clone()));
+            let open = v.computer.open().unwrap();
+            assert_eq!(open.status, ComputerStatus::Loaded);
+            assert!(open.backend_live());
+            assert_eq!(open.url.as_ref().unwrap().as_str(), "http://localhost:6080");
+            assert_eq!(
+                v.last_computer_url.as_ref().map(|url| url.as_str()),
+                Some("http://localhost:6080")
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[cfg(not(target_os = "windows"))]
+#[gpui_kit::test]
+fn computer_view_teardown_drops_the_backend_after_the_handler(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_computer_view(window, cx);
+            v.computer
+                .open()
+                .unwrap()
+                .url_input
+                .update(cx, |input, cx| {
+                    input.set_value("localhost:6080", window, cx);
+                });
+            v.connect_computer_view_with_window(window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).computer.backend_handle_count(), 1);
+        // Leaving chat has no `Context`, so the backend is parked, not dropped in place.
+        view.update(cx, |v, _| v.set_main_surface(MainSurface::Settings));
+        assert!(!view.read(cx).computer.is_open());
+        assert_eq!(view.read(cx).retired_computer_backends.len(), 1);
+        view.update(cx, |_, cx| cx.notify());
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).retired_computer_backends.len(), 0);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
