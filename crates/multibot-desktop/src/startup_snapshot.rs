@@ -53,6 +53,7 @@ impl SharedAppStore {
                     daemon_version: None,
                     daemon_binary_hash: None,
                     daemon_upgrade_attempted: false,
+                    daemon_upgrade_staged: false,
                     sessions: cached.sessions,
                 },
             );

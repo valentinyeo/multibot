@@ -65,6 +65,7 @@ pub(crate) struct ViewSyncState {
     pub(crate) last_synced_connection_gen: u64,
     pub(crate) last_synced_host_gens: HashMap<String, u64>,
     pub(crate) last_daemon_notice_seq: u64,
+    pub(crate) last_daemon_notice: Option<String>,
 }
 
 pub(crate) struct ViewSubscriptions {

@@ -477,10 +477,11 @@ impl MultibotView {
             }
             if daemon_notice_seq != self.sync.last_daemon_notice_seq {
                 self.sync.last_daemon_notice_seq = daemon_notice_seq;
-                if let Some(msg) = daemon_notice {
-                    self.notice = Some(msg);
+                if daemon_notice.is_some() || self.notice == self.sync.last_daemon_notice {
+                    self.notice = daemon_notice.clone();
                     changed = true;
                 }
+                self.sync.last_daemon_notice = daemon_notice;
             }
             if update_notice_seq != self.updater.last_update_notice_seq {
                 self.updater.last_update_notice_seq = update_notice_seq;

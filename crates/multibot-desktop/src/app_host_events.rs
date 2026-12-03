@@ -216,7 +216,13 @@ impl MultibotView {
                                 expected_ver,
                                 &expected_hash,
                             ) {
-                                if !entry.daemon_upgrade_attempted
+                                if entry.daemon_upgrade_staged {
+                                    store.daemon_notice = Some(format!(
+                                        "{host_label} daemon v{daemon_version} will finish switching to v{expected_ver} when active chats go idle."
+                                    ));
+                                    store.daemon_notice_seq =
+                                        store.daemon_notice_seq.wrapping_add(1);
+                                } else if !entry.daemon_upgrade_attempted
                                     && let Some(DaemonTarget::RemoteSsh {
                                         host,
                                         bundled_linux_binary: Some(local_bin),
@@ -235,6 +241,23 @@ impl MultibotView {
                                     store.daemon_notice = Some(format!(
                                         "Remote multibotd v{daemon_version} differs from desktop v{expected_ver}."
                                     ));
+                                    store.daemon_notice_seq =
+                                        store.daemon_notice_seq.wrapping_add(1);
+                                }
+                                store.daemon_upgrade_notice = store
+                                    .daemon_notice
+                                    .clone()
+                                    .map(|notice| (host_label.to_string(), notice));
+                            } else {
+                                entry.daemon_upgrade_staged = false;
+                                if store.daemon_upgrade_notice.as_ref().is_some_and(
+                                    |(host, notice)| {
+                                        host == host_label
+                                            && store.daemon_notice.as_ref() == Some(notice)
+                                    },
+                                ) {
+                                    store.daemon_notice = None;
+                                    store.daemon_upgrade_notice = None;
                                     store.daemon_notice_seq =
                                         store.daemon_notice_seq.wrapping_add(1);
                                 }
@@ -277,6 +300,11 @@ impl MultibotView {
                                     }
                                     match res {
                                         Ok(Ok(_)) => {
+                                            cx.global_mut::<SharedAppStore>()
+                                                .host_connections
+                                                .get_mut(&host_label)
+                                                .unwrap()
+                                                .daemon_upgrade_staged = true;
                                             Self::connect_to_target_on_app(
                                                 rt_reconnect,
                                                 host_label,

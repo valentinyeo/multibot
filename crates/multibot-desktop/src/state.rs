@@ -52,6 +52,7 @@ pub(crate) struct HostConnectionState {
     pub daemon_version: Option<String>,
     pub daemon_binary_hash: Option<String>,
     pub daemon_upgrade_attempted: bool,
+    pub daemon_upgrade_staged: bool,
     pub sessions: Vec<SessionSummary>,
 }
 
@@ -224,6 +225,8 @@ pub(crate) struct SharedAppStore {
     /// Latest user-facing notice emitted by App-scoped daemon events (monotonic seq avoids re-showing).
     pub daemon_notice: Option<String>,
     pub daemon_notice_seq: u64,
+    // Keep the host and text so a matching daemon cannot clear another host's notice.
+    pub daemon_upgrade_notice: Option<(String, String)>,
     /// Original CLI args preserved across update relaunch & manual restart (including `--gpu=...`).
     pub preserved_cli_args: Vec<String>,
     /// Shared update action sender so any `Ctrl+N` window can trigger Check / Update / Restart.
@@ -327,6 +330,7 @@ impl SharedAppStore {
             daemon_binary_hash: None,
             daemon_notice: None,
             daemon_notice_seq: 0,
+            daemon_upgrade_notice: None,
             preserved_cli_args: Vec::new(),
             update_action_tx: None,
             update_poller_started: false,
@@ -381,6 +385,7 @@ impl SharedAppStore {
             daemon_binary_hash: None,
             daemon_notice: None,
             daemon_notice_seq: 0,
+            daemon_upgrade_notice: None,
             preserved_cli_args,
             update_action_tx: None,
             update_poller_started: false,
