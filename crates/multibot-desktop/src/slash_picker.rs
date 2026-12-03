@@ -732,6 +732,21 @@ pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
     }
 }
 
+/// Floats a composer popup (slash or mention picker) above its `relative()` composer
+/// anchor, so opening it never resizes the composer or shifts the chat behind it.
+pub(crate) fn composer_popup(picker: AnyElement) -> AnyElement {
+    gpui_kit::deferred(
+        div()
+            .absolute()
+            .bottom_full()
+            .left_0()
+            .right_0()
+            .pb(px(8.0))
+            .child(picker),
+    )
+    .into_any_element()
+}
+
 impl MultibotView {
     /// Opens the full command browser (`Ctrl+/`) anchored above the composer.
     pub(crate) fn open_slash_browser(&mut self, cx: &mut Context<Self>) {
@@ -938,10 +953,6 @@ impl MultibotView {
                 .id("slash-picker")
                 .test_support()
                 .w_full()
-                .when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0)))
-                .mx_auto()
-                .px_5()
-                .pb_1()
                 .child(
                     v_flex()
                         .id("slash-picker-popover")
@@ -951,6 +962,8 @@ impl MultibotView {
                         .bg(theme::bg_surface())
                         .border_1()
                         .border_color(theme::border_subtle())
+                        .shadow_lg()
+                        .occlude()
                         .overflow_hidden()
                         .child(
                             h_flex()

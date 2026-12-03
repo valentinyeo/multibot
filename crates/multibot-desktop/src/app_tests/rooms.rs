@@ -1050,6 +1050,65 @@ fn picker_names(view: &Entity<MultibotView>, cx: &App) -> Vec<String> {
 }
 
 #[gpui_kit::test]
+fn room_pickers_overlay_the_thread_without_moving_it(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    open_antigravity_room(cx, handle, &view, &rt, &mut rx);
+    push(
+        cx,
+        &rt,
+        ServerEvent::Commands {
+            agent: AgentKind::Antigravity,
+            cwd: Some("/srv/app".into()),
+            items: vec![skill("poteto-mode"), skill("valentin-mode")],
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        for (keys, picker, item, expected) in [
+            (&["/", "v", "a", "l"][..], "slash-picker", "slash-item-0", "/valentin-mode "),
+            (&["@", "p", "l", "a"][..], "mention-picker", "mention-item-0", "@Planner "),
+        ] {
+            view.update(cx, |v, cx| {
+                v.inputs.prompt_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                    input.focus(window, cx);
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let thread = window.find("room-thread").bounds();
+            let pill = window.find("room-composer-pill").bounds();
+            for key in keys {
+                window.press(key, cx);
+            }
+            window.render_frame(cx);
+            let popup = window.find(picker);
+            assert!(popup.visible(), "{picker}");
+            let popup = popup.bounds();
+            assert!(popup.bottom() <= pill.top(), "{picker} floats above the composer");
+            assert_eq!((popup.left(), popup.right()), (pill.left(), pill.right()), "{picker}");
+            assert_eq!(
+                window.find("room-thread").bounds(),
+                thread,
+                "{picker} must not shrink the room thread and push it up"
+            );
+            assert_eq!(window.find("room-composer-pill").bounds(), pill, "{picker}");
+            window.click(item, cx);
+            window.render_frame(cx);
+            let v = view.read(cx);
+            assert!(!v.slash_picker_state.is_open() && !v.mention_picker_state.is_open());
+            assert_eq!(v.inputs.prompt_input.read(cx).value().as_ref(), expected);
+        }
+    })
+    .unwrap();
+    assert!(
+        !drain(&mut rx)
+            .iter()
+            .any(|r| matches!(r, ClientRequest::SendRoomMessage { .. })),
+        "clicking a picker row never sends"
+    );
+}
+
+#[gpui_kit::test]
 fn opening_a_room_loads_its_member_harness_slash_commands(cx: &mut TestAppContext) {
     let (handle, view, rt, mut rx, _shutdown) = setup(cx);
     let requests = open_antigravity_room(cx, handle, &view, &rt, &mut rx);

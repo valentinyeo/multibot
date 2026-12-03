@@ -729,11 +729,15 @@ fn chat_companion_overlays_match_the_column_width(cx: &mut TestAppContext) {
                 let overlay = window.find(id);
                 assert!(overlay.visible(), "{id}");
                 let bounds = overlay.bounds();
-                assert_eq!(bounds.size.width, column_width, "{id}");
+                // Pickers float edge-to-edge with the composer pill; find spans the column.
+                let pinned_to_pill = id != "chat-find-bar-container";
+                let width = if pinned_to_pill { composer.size.width } else { column_width };
+                assert_eq!(bounds.size.width, width, "{id}");
                 assert_eq!(bounds.center().x, composer.center().x, "{id}");
                 if fullscreen {
                     assert!(bounds.size.width > px(960.0), "{id}");
-                } else {
+                }
+                if pinned_to_pill || !fullscreen {
                     assert_eq!(bounds.left(), composer.left(), "{id}");
                     assert_eq!(bounds.right(), composer.right(), "{id}");
                 }
