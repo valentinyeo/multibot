@@ -8,6 +8,8 @@ registry entry, public port, or extra service is needed.
 ~/.multibot/multibotd browser --session <session-id> navigate https://example.com
 ~/.multibot/multibotd browser --session <session-id> tabs
 ~/.multibot/multibotd browser --session <session-id> activate <target-id>
+~/.multibot/multibotd browser --session <session-id> new-tab https://example.com
+~/.multibot/multibotd browser --session <session-id> close-tab <target-id>
 ~/.multibot/multibotd browser --session <session-id> text
 ~/.multibot/multibotd browser --session <session-id> click '#submit'
 ~/.multibot/multibotd browser --session <session-id> type '#search' 'search terms'
@@ -40,6 +42,28 @@ Closed, failed, or hibernated panes are unavailable. Reopen the pane before retr
 If the same session has panes in two windows, close the extra pane. If two desktop
 connections on the VPS own that session, select one with `--daemon <pid>` immediately
 after `--session <session-id>`; the PID is the connected daemon's PID, not Chrome's.
+
+## VPS Computer Chrome fallback
+
+When no docked pane is bound for the session, commands run against one shared
+Chrome on the VPS instead. `status` then reports `"mode": "computer"` (`"docked"`
+for a pane, `"none"` when neither exists). The daemon looks for it in this order:
+`MULTIBOT_COMPUTER_CDP_URL` (only `http://127.0.0.1:<port>` or `http://[::1]:<port>`;
+when set it is the only source), `~/.multibot/computer-browser-profile/DevToolsActivePort`,
+then `127.0.0.1:9222`. Each probe gives up after 250 ms. Agents never open the docked
+pane; only a person does, with Alt+A.
+
+All sessions share that Chrome, so agent tabs are leased per session in
+`~/.multibot/computer-browser-tabs.json` under a file lock:
+
+- `navigate` reuses the session's tab and opens one only when it has none.
+- A session keeps at most 3 tabs and all agents at most 12; opening another closes
+  the least recently used one.
+- Agent tabs idle for 30 minutes close on the next command or status check, and a
+  session's tabs close when it is archived.
+- `tabs` lists the session's own tabs plus tabs a person opened, marked `"human": true`.
+  `activate` may select a human tab for reading, but `close-tab`, eviction and reaping
+  only ever touch tabs the session itself opened. Other sessions' tabs stay hidden.
 
 ## Resource limits
 

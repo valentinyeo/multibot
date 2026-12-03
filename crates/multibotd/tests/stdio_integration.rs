@@ -1716,6 +1716,8 @@ async fn browser_cli_roundtrip_through_connected_daemon() {
     let rejected = Command::new(bin)
         .args(["browser", "--session", "not-bound", "tabs"])
         .env("MULTIBOT_DISABLE_HUB", "1")
+        // Nothing listens on port 1, so the VPS Computer Chrome fallback is unreachable too.
+        .env("MULTIBOT_COMPUTER_CDP_URL", "http://127.0.0.1:1")
         .env("HOME", &home)
         .output()
         .await

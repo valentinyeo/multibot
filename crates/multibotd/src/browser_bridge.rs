@@ -1,3 +1,4 @@
+use crate::computer_browser::{CdpDiscovery, ComputerBrowser};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use multibot_proto::{
@@ -392,8 +393,13 @@ NEVER use legacy `multiprompt-browser` or `zsb` for Multibot sessions.
 The current session is auto-targeted through $MULTIBOT_SESSION_ID.
 
 Start with `multibot-browser status` and `multibot-browser tabs`.
-If no docked browser is bound, ask the user to press `Alt+A` to open the pane.
+`status` reports `mode`: `docked` (the user's pane), `computer` (the shared VPS
+Computer Chrome, used when no pane is bound) or `none`. Only the user opens the
+docked pane; if you need it, ask them to press `Alt+A`.
 If several tabs are open, use their target IDs from `tabs` with `activate`.
+In `computer` mode every session shares one Chrome: `navigate` reuses your tab,
+you keep at most 3 tabs (the oldest is closed for a new one), idle tabs close
+after 30 minutes, and tabs marked `human` belong to a person and are never closed.
 
 ```bash
 multibot-browser status
@@ -402,6 +408,8 @@ multibot-browser activate <target_id>
 multibot-browser text
 multibot-browser screenshot -o /tmp/pane.png
 multibot-browser navigate "<url>"
+multibot-browser new-tab "<url>"
+multibot-browser close-tab <target_id>
 multibot-browser click "<selector>"
 multibot-browser type "<selector>" "<text>"
 multibot-browser eval "<js>"
@@ -511,7 +519,7 @@ async fn exchange(path: &Path, request: &LocalRequest) -> Result<BrowserResponse
 pub(crate) fn cli(args: &[String]) -> Result<()> {
     if args.is_empty() || args == ["--help"] {
         println!(
-            "multibotd browser [--session <id>] [--daemon <pid>] navigate <url>|tabs|activate <target>|text|click <selector>|type <selector> <text>|eval <expression>|screenshot [-o <path> | --output <path>]|status|cdp <method> <params-json>\n--session defaults to $MULTIBOT_SESSION_ID. Open the session's docked browser first. Results are JSON; screenshots contain base64 PNG (or JPEG fallback) data unless saved with -o. status reports whether the session is bound and its tab count."
+            "multibotd browser [--session <id>] [--daemon <pid>] navigate <url>|tabs|activate <target>|new-tab [url]|close-tab <target>|text|click <selector>|type <selector> <text>|eval <expression>|screenshot [-o <path> | --output <path>]|status|cdp <method> <params-json>\n--session defaults to $MULTIBOT_SESSION_ID. Commands use the session's docked Desktop browser pane, or the shared VPS Computer Chrome (MULTIBOT_COMPUTER_CDP_URL, ~/.multibot/computer-browser-profile/DevToolsActivePort or 127.0.0.1:9222) when no pane is bound. Results are JSON; screenshots contain base64 PNG (or JPEG fallback) data unless saved with -o. status reports bound, mode (docked, computer or none) and the session's tab count."
         );
         return Ok(());
     }
@@ -525,7 +533,14 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let response = runtime.block_on(request_browser(&home, session_id, daemon, command))?;
+    let discovery = CdpDiscovery::from_env(&home);
+    let response = runtime.block_on(request_browser(
+        &home,
+        session_id,
+        daemon,
+        command,
+        &discovery,
+    ))?;
     if let Some(path) = output
         && !matches!(response, BrowserResponse::Error { .. })
     {
@@ -539,40 +554,27 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-async fn request_browser(
-    home: &Path,
-    session_id: String,
-    daemon: Option<u32>,
-    command: Option<BrowserCommand>,
-) -> Result<BrowserResponse> {
-    let status = command.is_none();
-    let command = command.unwrap_or(BrowserCommand::Tabs);
+const NO_BROWSER: &str = "No browser for this session: no docked Desktop browser pane is bound (the user opens it with Alt+A in Multibot Desktop) and no VPS Computer Chrome is reachable (start Chrome with --remote-debugging-port=9222 on this server or set MULTIBOT_COMPUTER_CDP_URL=http://127.0.0.1:<port>)";
+
+/// Desktop bridge sockets whose daemon has a docked pane bound for `session_id`.
+async fn docked_sockets(home: &Path, session_id: &str, daemon: Option<u32>) -> Vec<PathBuf> {
     let root = socket_root(home);
-    let mut candidates = Vec::new();
-    if let Some(pid) = daemon {
-        candidates.push(root.join(format!("{pid}.sock")));
-    } else {
-        let entries = match std::fs::read_dir(&root) {
-            Ok(entries) => entries,
-            Err(e) if status && e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(browser_status(false, 0));
-            }
-            Err(e) => return Err(e).context("No connected Multibot desktop browser bridge"),
-        };
-        for entry in entries {
-            let path = entry?.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "sock")
-            {
-                candidates.push(path);
-            }
-        }
-    }
+    let candidates: Vec<PathBuf> = match daemon {
+        Some(pid) => vec![root.join(format!("{pid}.sock"))],
+        None => std::fs::read_dir(&root)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|extension| extension == "sock"))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+    };
     let mut matching = Vec::new();
     for path in candidates {
         let probe = LocalRequest::Probe {
-            session_id: session_id.clone(),
+            session_id: session_id.to_owned(),
         };
         if let Ok(Ok(BrowserResponse::Value { value })) =
             tokio::time::timeout(Duration::from_secs(1), exchange(&path, &probe)).await
@@ -581,42 +583,76 @@ async fn request_browser(
             matching.push(path);
         }
     }
-    if status && matching.is_empty() {
-        return Ok(browser_status(false, 0));
-    }
+    matching
+}
+
+/// Routes to the session's docked Desktop pane first, then to the shared VPS Computer Chrome.
+async fn request_browser(
+    home: &Path,
+    session_id: String,
+    daemon: Option<u32>,
+    command: Option<BrowserCommand>,
+    discovery: &CdpDiscovery,
+) -> Result<BrowserResponse> {
+    let status = command.is_none();
+    let matching = docked_sockets(home, &session_id, daemon).await;
     ensure!(
-        !matching.is_empty(),
-        "No connected desktop has a docked browser for this session"
-    );
-    ensure!(
-        matching.len() == 1,
+        matching.len() <= 1,
         "Session is connected to multiple desktops; use --daemon <pid>"
     );
-    let response = tokio::time::timeout(
-        Duration::from_secs(21),
-        exchange(
-            &matching[0],
-            &LocalRequest::Execute {
-                session_id,
-                command,
-            },
-        ),
-    )
-    .await
-    .context("Browser bridge timed out")??;
-    Ok(if status {
-        match response {
-            BrowserResponse::Tabs { tabs } => browser_status(true, tabs.len()),
+    if let Some(socket) = matching.first() {
+        let response = tokio::time::timeout(
+            Duration::from_secs(21),
+            exchange(
+                socket,
+                &LocalRequest::Execute {
+                    session_id,
+                    command: command.unwrap_or(BrowserCommand::Tabs),
+                },
+            ),
+        )
+        .await
+        .context("Browser bridge timed out")??;
+        return Ok(match response {
+            BrowserResponse::Tabs { tabs } if status => {
+                browser_status(BrowserMode::Docked, tabs.len())
+            }
             response => response,
+        });
+    }
+    let Some(endpoint) = discovery.discover().await? else {
+        if status {
+            return Ok(browser_status(BrowserMode::None, 0));
         }
-    } else {
-        response
+        bail!("{NO_BROWSER}");
+    };
+    let computer = ComputerBrowser::new(home, endpoint);
+    Ok(match command {
+        Some(command) => computer.execute(&session_id, command).await,
+        None => match computer.status(&session_id).await {
+            Ok(tabs) => browser_status(BrowserMode::Computer, tabs),
+            Err(error) => BrowserResponse::Error {
+                message: format!("{error:#}"),
+            },
+        },
     })
 }
 
-fn browser_status(bound: bool, tabs: usize) -> BrowserResponse {
+#[derive(Clone, Copy)]
+enum BrowserMode {
+    Docked,
+    Computer,
+    None,
+}
+
+fn browser_status(mode: BrowserMode, tabs: usize) -> BrowserResponse {
+    let (bound, mode) = match mode {
+        BrowserMode::Docked => (true, "docked"),
+        BrowserMode::Computer => (true, "computer"),
+        BrowserMode::None => (false, "none"),
+    };
     BrowserResponse::Value {
-        value: json!({"bound": bound, "tabs": tabs}),
+        value: json!({"bound": bound, "mode": mode, "tabs": tabs}),
     }
 }
 
@@ -679,13 +715,15 @@ fn parse_args_with_session(
             .context("Missing command argument")
             .map(str::to_owned)
     };
-    let command = if next == "status" {
+    let mut command = if next == "status" {
         None
     } else {
         Some(match next {
             "navigate" => BrowserCommand::Navigate { url: arg()? },
             "tabs" => BrowserCommand::Tabs,
             "activate" => BrowserCommand::ActivateTab { target_id: arg()? },
+            "new-tab" => BrowserCommand::NewTab { url: None },
+            "close-tab" => BrowserCommand::CloseTab { target_id: arg()? },
             "text" => BrowserCommand::ReadText,
             "click" => BrowserCommand::Click { selector: arg()? },
             "type" => BrowserCommand::Type {
@@ -701,6 +739,9 @@ fn parse_args_with_session(
             _ => bail!("Unknown browser command; run multibotd browser --help"),
         })
     };
+    if let Some(BrowserCommand::NewTab { url }) = command.as_mut() {
+        *url = args.next().map(str::to_owned);
+    }
     if next == "screenshot"
         && let Some(option) = args.next()
     {
@@ -729,6 +770,14 @@ fn parse_args_with_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_computer_chrome() -> CdpDiscovery {
+        CdpDiscovery {
+            env_url: None,
+            port_file: None,
+            default_addr: None,
+        }
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("mb-browser-{tag}-{}", std::process::id()));
@@ -990,6 +1039,8 @@ mod tests {
             "type \"<selector>\" \"<text>\"",
             "eval \"<js>\"",
             "cdp <Method> '<json>'",
+            "new-tab \"<url>\"",
+            "close-tab <target_id>",
         ] {
             assert!(BROWSER_SKILL.contains(&format!("multibot-browser {command}\n")));
         }
@@ -1004,6 +1055,9 @@ mod tests {
             vec!["type", "#input", "text"],
             vec!["eval", "document.title"],
             vec!["cdp", "Page.getFrameTree", "{}"],
+            vec!["new-tab"],
+            vec!["new-tab", "https://example.com"],
+            vec!["close-tab", "target"],
         ] {
             assert!(
                 parse_args_with_session(
@@ -1049,27 +1103,28 @@ mod tests {
         let home = temp_dir("status");
         for daemon in [None, Some(std::process::id())] {
             assert_eq!(
-                request_browser(&home, "a".into(), daemon, None)
+                request_browser(&home, "a".into(), daemon, None, &no_computer_chrome())
                     .await
                     .unwrap(),
-                browser_status(false, 0)
+                browser_status(BrowserMode::None, 0)
             );
         }
         let bridge = BrowserBridge::default();
         let (out, mut rx) = mpsc::unbounded_channel();
         let guard = bridge.listen(&home, out).unwrap();
         assert_eq!(
-            request_browser(&home, "a".into(), None, None)
+            request_browser(&home, "a".into(), None, None, &no_computer_chrome())
                 .await
                 .unwrap(),
-            browser_status(false, 0)
+            browser_status(BrowserMode::None, 0)
         );
         assert!(rx.try_recv().is_err());
         bridge.handle(ClientRequest::BrowserBind {
             session_id: "a".into(),
             binding_id: "window-a".into(),
         });
-        let request = request_browser(&home, "a".into(), None, None);
+        let discovery = no_computer_chrome();
+        let request = request_browser(&home, "a".into(), None, None, &discovery);
         let desktop = async {
             let ServerEvent::BrowserCommand {
                 request_id,
@@ -1090,6 +1145,7 @@ mod tests {
                         url: "about:blank".into(),
                         title: "A".into(),
                         active: true,
+                        human: false,
                     }],
                 },
             });
@@ -1097,9 +1153,127 @@ mod tests {
         let (response, _) = tokio::join!(request, desktop);
         assert_eq!(
             serde_json::to_value(response.unwrap()).unwrap(),
-            json!({"result":"value", "value":{"bound":true,"tabs":1}})
+            json!({"result":"value", "value":{"bound":true,"mode":"docked","tabs":1}})
         );
         drop(guard);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn docked_pane_wins_and_unbound_sessions_fall_back_to_computer_chrome() {
+        let chrome = crate::computer_browser::fake::FakeChrome::start(&["human-1"]).await;
+        let discovery = CdpDiscovery {
+            env_url: Some(format!("http://{}", chrome.addr)),
+            port_file: None,
+            default_addr: None,
+        };
+        let home = temp_dir("fallback");
+        let bridge = BrowserBridge::default();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let guard = bridge.listen(&home, out).unwrap();
+        bridge.handle(ClientRequest::BrowserBind {
+            session_id: "docked".into(),
+            binding_id: "window-a".into(),
+        });
+        let request = request_browser(
+            &home,
+            "docked".into(),
+            None,
+            Some(BrowserCommand::ReadText),
+            &discovery,
+        );
+        let desktop = async {
+            let ServerEvent::BrowserCommand {
+                request_id,
+                binding_id,
+                command,
+                ..
+            } = rx.recv().await.unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(command, BrowserCommand::ReadText);
+            bridge.handle(ClientRequest::BrowserResult {
+                request_id,
+                binding_id,
+                response: BrowserResponse::Value {
+                    value: json!("docked page"),
+                },
+            });
+        };
+        let (response, _) = tokio::join!(request, desktop);
+        assert_eq!(
+            response.unwrap(),
+            BrowserResponse::Value {
+                value: json!("docked page")
+            }
+        );
+        assert_eq!(chrome.page_ids(), ["human-1"]);
+        let navigate = Some(BrowserCommand::Navigate {
+            url: "https://example.com".into(),
+        });
+        let BrowserResponse::Value { value } =
+            request_browser(&home, "unbound".into(), None, navigate, &discovery)
+                .await
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(value["target_id"], "agent-1");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(chrome.page_ids(), ["human-1", "agent-1"]);
+        assert_eq!(
+            request_browser(&home, "unbound".into(), None, None, &discovery)
+                .await
+                .unwrap(),
+            browser_status(BrowserMode::Computer, 1)
+        );
+        drop(guard);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_browser_error_names_both_options_and_cdp_urls_stay_loopback() {
+        let home = temp_dir("no-browser");
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unreachable = CdpDiscovery {
+            env_url: Some(format!("http://{}", closed.local_addr().unwrap())),
+            port_file: None,
+            default_addr: None,
+        };
+        drop(closed);
+        let error = request_browser(
+            &home,
+            "a".into(),
+            None,
+            Some(BrowserCommand::ReadText),
+            &unreachable,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Alt+A") && error.contains("VPS Computer Chrome"));
+        assert_eq!(
+            serde_json::to_value(
+                request_browser(&home, "a".into(), None, None, &unreachable)
+                    .await
+                    .unwrap()
+            )
+            .unwrap(),
+            json!({"result":"value", "value":{"bound":false,"mode":"none","tabs":0}})
+        );
+        for url in ["http://example.com:9222", "http://10.0.0.5:9222"] {
+            let remote = CdpDiscovery {
+                env_url: Some(url.into()),
+                port_file: None,
+                default_addr: None,
+            };
+            assert!(
+                request_browser(&home, "a".into(), None, None, &remote)
+                    .await
+                    .is_err()
+            );
+        }
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -1271,5 +1445,34 @@ mod tests {
         );
         assert!(parse(&["--session", "a", "eval", "1", "extra"]).is_err());
         assert!(parse(&["--session", "a", "cdp", "Page.reload", "not-json"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_new_tab_with_optional_url_and_close_tab() {
+        let command = |args: &[&str]| {
+            parse_args_with_session(
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                Some("a".into()),
+            )
+            .map(|parsed| parsed.command)
+        };
+        assert_eq!(
+            command(&["new-tab"]).unwrap(),
+            Some(BrowserCommand::NewTab { url: None })
+        );
+        assert_eq!(
+            command(&["new-tab", "https://example.com"]).unwrap(),
+            Some(BrowserCommand::NewTab {
+                url: Some("https://example.com".into())
+            })
+        );
+        assert_eq!(
+            command(&["close-tab", "page-a"]).unwrap(),
+            Some(BrowserCommand::CloseTab {
+                target_id: "page-a".into()
+            })
+        );
+        assert!(command(&["close-tab"]).is_err());
+        assert!(command(&["new-tab", "https://a.example", "extra"]).is_err());
     }
 }
