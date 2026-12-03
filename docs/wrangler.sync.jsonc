@@ -1,0 +1,36 @@
+{
+  "name": "multibot-sync",
+  "main": "./sync-worker.mjs",
+  "compatibility_date": "2026-01-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    {
+      "pattern": "account.multiprompt.dev/v1/multibot/*",
+      "zone_name": "multiprompt.dev"
+    }
+  ],
+  "services": [
+    {
+      "binding": "AUTH",
+      "service": "multiprompt-account"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SYNC",
+        "class_name": "SidebarSync"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SidebarSync"]
+    }
+  ],
+  "vars": {
+    "AUTH_PATH": "/v1/me"
+  }
+}

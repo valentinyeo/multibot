@@ -65,6 +65,7 @@ function normalize(value, rule) {
         if (!Object.hasOwn(value, key) && !Object.hasOwn(field, "default")) continue;
         const normalized = normalize(Object.hasOwn(value, key) ? value[key] : field.default, field);
         if (rule === schema.$defs.workspace && key === "folders" && normalized.length === 0) continue;
+        if (rule === schema.$defs.workspace && key === "own_browser_profile_overridden" && normalized === false) continue;
         if (rule === schema.$defs.folder && key === "host" && normalized === null) continue;
         output[key] = normalized;
       }
@@ -197,11 +198,19 @@ export default {
     const authorization = request.headers.get("Authorization");
     if (!authorization?.startsWith("Bearer ")) return json({ error: "unauthorized" }, 401);
     try {
-      // AUTH must validate the token, issuer/audience/expiry and return the stable account sub.
-      const identity = await env.AUTH.fetch("https://account.internal/oauth/userinfo", { headers: { Authorization: authorization }, redirect: "manual" });
+      // AUTH must validate the token, issuer/audience/expiry and return the stable account ID.
+      const authPath = typeof env.AUTH_PATH === "string" && env.AUTH_PATH.startsWith("/") ? env.AUTH_PATH : "/oauth/userinfo";
+      const identity = await env.AUTH.fetch(`https://account.internal${authPath}`, { headers: { Authorization: authorization }, redirect: "manual" });
       if (identity.status === 401 || identity.status === 403) return json({ error: "unauthorized" }, 401);
       if (!identity.ok) return json({ error: "unavailable" }, 503);
-      const { sub } = JSON.parse(decoder.decode(await boundedBody(identity, 64 * 1024)));
+      const parsed = JSON.parse(decoder.decode(await boundedBody(identity, 64 * 1024)));
+      let sub;
+      if (authPath === "/v1/me") {
+        if (typeof parsed?.device_id !== "string" || !parsed.device_id.length) return json({ error: "device_required" }, 403);
+        sub = parsed.account;
+      } else {
+        sub = parsed?.sub;
+      }
       if (typeof sub !== "string" || !sub.length || sub.length > 1024) return json({ error: "unavailable" }, 503);
       return await env.SYNC.get(env.SYNC.idFromName(sub)).fetch(request);
     } catch { return json({ error: "unavailable" }, 503); }
