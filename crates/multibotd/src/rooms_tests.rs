@@ -183,6 +183,16 @@ fn completed_reply_is_scoped_deduplicated_and_never_fans_out() {
 }
 
 #[test]
+fn format_room_timestamp_is_iso_8601_utc_or_empty() {
+    assert_eq!(
+        format_room_timestamp(1_700_000_000_000),
+        "2023-11-14T22:13:20Z"
+    );
+    assert_eq!(format_room_timestamp(0), "");
+    assert_eq!(format_room_timestamp(u64::MAX), "");
+}
+
+#[test]
 fn context_includes_recent_replies_once_member_has_taken_its_turn() {
     let fixture = Fixture::new();
     let store = fixture.store();
@@ -194,7 +204,23 @@ fn context_includes_recent_replies_once_member_has_taken_its_turn() {
     store.complete(&turns[0].0, "The first answer").unwrap();
     let (_, turns) = store.post(&created.id, "@pi second", &sessions).unwrap();
     assert!(turns[0].1.starts_with("Room \"Planning\" recent messages:"));
+    let reply = store
+        .history(&created.id, None)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.text == "The first answer")
+        .unwrap();
+    let stamp = format_room_timestamp(reply.timestamp_ms);
+    assert_eq!(stamp.len(), 20, "expected ISO-8601 UTC seconds, got {stamp}");
+    assert!(stamp.ends_with('Z'));
     assert!(turns[0].1.contains("Code Review: The first answer"));
+    assert!(
+        turns[0]
+            .1
+            .contains(&format!("[{stamp}] Code Review: The first answer")),
+        "missing injected timestamp in {:?}",
+        turns[0].1
+    );
     assert!(turns[0].1.contains("New human message:\n@pi second"));
     store.complete(&turns[0].0, "Pi answer").unwrap();
     let (_, turns) = store.post(&created.id, "@pi third", &sessions).unwrap();
