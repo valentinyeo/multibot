@@ -146,6 +146,40 @@ fn startup_backfill_restores_workspaces_after_session_view_history() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn startup_backfill_enables_legacy_browser_opt_ins_once() {
+    let seq = APP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "multibot-backfill-browser-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("session.json"),
+        r#"{"workspaces":[{"wid":"work","name":"Work"}]}"#,
+    )
+    .unwrap();
+    let mut store = WorkspaceStore::new();
+    let work = store.create_workspace("Work", None).unwrap();
+    store.assign_session_workspace("vps0:claude:existing", &work.id);
+    assert!(!store.workspace_by_id(&work.id).unwrap().own_browser_profile);
+
+    std::fs::write(
+        root.join("browser-own-profile.txt"),
+        format!("{}\n", work.id),
+    )
+    .unwrap();
+    assert!(backfill_zigshel_workspaces(&mut store, &root));
+    assert!(store.workspace_by_id(&work.id).unwrap().own_browser_profile);
+
+    store
+        .set_workspace_own_browser_profile(&work.id, false)
+        .unwrap();
+    assert!(!backfill_zigshel_workspaces(&mut store, &root));
+    assert!(!store.workspace_by_id(&work.id).unwrap().own_browser_profile);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[gpui_kit::test]
 fn session_lists_reconcile_imported_keys_in_app_and_view_paths(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);

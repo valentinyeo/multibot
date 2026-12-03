@@ -8,6 +8,8 @@ pub(super) fn backfill_zigshel_workspaces(
         return false;
     }
     let mut bundle = import_zigshel_bundle_readonly(Some(dir));
+    let has_browser_opt_ins = bundle.own_browser_profile_contents.is_some()
+        || bundle.workspaces.iter().any(|ws| ws.own_browser_profile);
     if store
         .session_meta
         .values()
@@ -27,12 +29,15 @@ pub(super) fn backfill_zigshel_workspaces(
                 .iter()
                 .any(|session| session.session_key == s.session_key)
         });
-        if bundle.sessions.is_empty() {
+        if bundle.sessions.is_empty() && !has_browser_opt_ins {
             return false;
         }
     }
     let stats = merge_zigshel_bundle(store, &bundle);
-    stats.sessions_assigned > 0 || stats.favorites_added > 0 || stats.workspaces_added > 0
+    stats.sessions_assigned > 0
+        || stats.favorites_added > 0
+        || stats.workspaces_added > 0
+        || stats.browser_profiles_enabled > 0
 }
 
 impl MultibotView {

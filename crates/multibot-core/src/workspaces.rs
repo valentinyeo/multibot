@@ -38,6 +38,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn is_true(value: &bool) -> bool {
     *value
 }
@@ -337,6 +341,10 @@ pub struct Workspace {
     pub last_active_session: Option<String>,
     #[serde(default)]
     pub own_browser_profile: bool,
+    /// True once the user switches this workspace back to the shared profile, so the
+    /// legacy `ZigShell` opt-in import never turns its dedicated profile on again.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub own_browser_profile_overridden: bool,
 }
 
 impl Workspace {
@@ -1401,6 +1409,7 @@ impl WorkspaceStore {
             favicon: None,
             folders: Vec::new(),
             own_browser_profile: false,
+            own_browser_profile_overridden: false,
         });
         id
     }
@@ -1661,6 +1670,7 @@ impl WorkspaceStore {
             favicon: None,
             folders: Vec::new(),
             own_browser_profile: false,
+            own_browser_profile_overridden: false,
         });
         true
     }
@@ -1778,6 +1788,7 @@ impl WorkspaceStore {
             favicon: None,
             folders: Vec::new(),
             own_browser_profile: false,
+            own_browser_profile_overridden: false,
         };
         self.workspaces.push(ws.clone());
         Ok(ws)
@@ -1835,6 +1846,7 @@ impl WorkspaceStore {
         }
         let workspace = self.workspaces.iter_mut().find(|w| w.id == workspace_id)?;
         workspace.own_browser_profile = own;
+        workspace.own_browser_profile_overridden = true;
         Some(own)
     }
 

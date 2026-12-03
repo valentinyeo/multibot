@@ -1,7 +1,8 @@
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -209,6 +210,434 @@ impl BrowserProfileSpec {
             Self::Workspace(name) => name,
         }
     }
+}
+
+pub const LEGACY_BROWSER_OWN_PROFILE_FILE: &str = "browser-own-profile.txt";
+
+const LEGACY_PROFILE_FILE_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Chrome caches that carry no user data and are rebuilt on the next launch.
+const LEGACY_EXCLUDED_PROFILE_DIRS: [&str; 18] = [
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "DawnCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "ShaderCache",
+    "CacheStorage",
+    "ScriptCache",
+    "blob_storage",
+    "Crashpad",
+    "optimization_guide_hint_cache_store",
+    "optimization_guide_model_metadata_store",
+    "Download Service",
+    "VideoDecodeStats",
+    "Shared Dictionary",
+];
+
+/// Files Chrome holds open while running. Copying them would fail or corrupt the clone.
+const LEGACY_EXCLUDED_PROFILE_FILES: [&str; 4] =
+    ["lockfile", "SingletonLock", "SingletonCookie", "SingletonSocket"];
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn is_plain_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.is_dir() && !is_symlink_or_reparse(&meta))
+        .unwrap_or(false)
+}
+
+fn read_plain_file_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || is_symlink_or_reparse(&meta) || meta.len() > max_bytes {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn trim_legacy_line(text: &str) -> &str {
+    text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'))
+}
+
+fn trim_legacy_token(text: &str) -> &str {
+    text.trim_matches(|c| matches!(c, ' ' | '\t'))
+}
+
+/// Parses the legacy opt-in file into `(key, chosen seed)` pairs in file order.
+fn legacy_own_profile_entries(contents: &str) -> Vec<(&str, &str)> {
+    let body = contents.strip_prefix('\u{FEFF}').unwrap_or(contents);
+    let mut entries = Vec::new();
+    for raw in body.split('\n') {
+        let line = trim_legacy_line(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let (key, pinned) = match line.rsplit_once('=') {
+            Some((key, pinned)) => (trim_legacy_token(key), trim_legacy_token(pinned)),
+            None => (line, ""),
+        };
+        let chosen = if pinned.is_empty() { key } else { pinned };
+        if chosen.is_empty() {
+            continue;
+        }
+        entries.push((key, chosen));
+    }
+    entries
+}
+
+/// Legacy Multiprompt's `browser-own-profile.txt` lookup: one workspace per line, either a
+/// bare workspace id or `name=<seed>`. An exact id wins, then an exact name, then a case
+/// insensitive name, so an opt-in survives a regenerated workspace id.
+pub fn legacy_own_profile_seed(
+    contents: &str,
+    workspace_id: &str,
+    workspace_name: &str,
+) -> Option<String> {
+    if workspace_id.is_empty() && workspace_name.is_empty() {
+        return None;
+    }
+    let entries = legacy_own_profile_entries(contents);
+    if !workspace_id.is_empty()
+        && let Some((_, chosen)) = entries.iter().find(|(key, _)| *key == workspace_id)
+    {
+        return Some((*chosen).to_owned());
+    }
+    if !workspace_name.is_empty()
+        && let Some((_, chosen)) = entries.iter().find(|(key, _)| *key == workspace_name)
+    {
+        return Some((*chosen).to_owned());
+    }
+    let trimmed = workspace_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    entries
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(trimmed))
+        .map(|(_, chosen)| (*chosen).to_owned())
+}
+
+/// Legacy profile folder name for a seed: `own-` plus the first 24 hex chars of SHA-256.
+pub fn legacy_own_profile_token(seed: &str) -> Option<String> {
+    if seed.is_empty() {
+        return None;
+    }
+    let hex = format!("{:x}", Sha256::digest(seed.as_bytes()));
+    Some(format!("own-{}", hex.get(..24)?))
+}
+
+/// True when `dir` already holds Chrome profile data: a `Local State` file or any profile
+/// directory with a `Preferences` file. Symlinks and Windows reparse points never count.
+pub fn has_chrome_profile_data(dir: &Path) -> bool {
+    if !is_plain_directory(dir) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        if meta.is_file() && name.eq_ignore_ascii_case("Local State") {
+            return true;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(children) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for child in children.flatten() {
+            if !child
+                .file_name()
+                .to_str()
+                .is_some_and(|child_name| child_name.eq_ignore_ascii_case("Preferences"))
+            {
+                continue;
+            }
+            if std::fs::symlink_metadata(child.path())
+                .map(|child_meta| child_meta.is_file() && !is_symlink_or_reparse(&child_meta))
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Locates the legacy `%LOCALAPPDATA%\ZigShell` Chrome folder for a profile, strictly
+/// read-only. Dedicated profiles are `BrowserWorkspaces\chrome\own-<hash>`; the shared one
+/// is `ChromeUserData`.
+pub fn discover_legacy_profile_source(
+    spec: &BrowserProfileSpec,
+    workspace_id: Option<&str>,
+    roaming_zigshel: &Path,
+    local_zigshel: &Path,
+) -> Option<PathBuf> {
+    if !is_plain_directory(local_zigshel) {
+        return None;
+    }
+    match spec {
+        BrowserProfileSpec::Shared => {
+            let candidate = local_zigshel.join("ChromeUserData");
+            has_chrome_profile_data(&candidate).then_some(candidate)
+        }
+        BrowserProfileSpec::Workspace(name) => {
+            let mut seeds: Vec<String> = Vec::new();
+            if is_plain_directory(roaming_zigshel) {
+                let opt_in = roaming_zigshel.join(LEGACY_BROWSER_OWN_PROFILE_FILE);
+                if let Some(contents) =
+                    read_plain_file_capped(&opt_in, LEGACY_PROFILE_FILE_MAX_BYTES)
+                    && let Some(seed) =
+                        legacy_own_profile_seed(&contents, workspace_id.unwrap_or(""), name)
+                {
+                    seeds.push(seed);
+                }
+            }
+            if let Some(id) = workspace_id.map(str::trim).filter(|id| !id.is_empty()) {
+                seeds.push(id.to_owned());
+            }
+            let trimmed_name = name.trim();
+            if !trimmed_name.is_empty() {
+                seeds.push(trimmed_name.to_owned());
+            }
+            let mut seen = HashSet::new();
+            let chrome = local_zigshel.join("BrowserWorkspaces").join("chrome");
+            for seed in seeds {
+                if !seen.insert(seed.clone()) {
+                    continue;
+                }
+                let Some(token) = legacy_own_profile_token(&seed) else {
+                    continue;
+                };
+                let candidate = chrome.join(token);
+                if has_chrome_profile_data(&candidate) {
+                    return Some(candidate);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// True when one path is the other or sits beneath it, so a clone can never write into
+/// the folder it is reading from.
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+fn has_plain_preferences(dir: &Path) -> io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Preferences"))
+        {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        if meta.is_file() && !is_symlink_or_reparse(&meta) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_excluded_profile_dir(name: &str) -> bool {
+    LEGACY_EXCLUDED_PROFILE_DIRS
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+}
+
+fn is_excluded_profile_file(name: &str) -> bool {
+    LEGACY_EXCLUDED_PROFILE_FILES
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+}
+
+fn link_error(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("legacy browser profile contains a link: {}", path.display()),
+    )
+}
+
+fn copy_profile_directory(source: &Path, dest: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(link_error(&path));
+        }
+        if meta.is_dir() {
+            if is_excluded_profile_dir(&name) {
+                continue;
+            }
+            let target = dest.join(&name);
+            std::fs::create_dir(&target)?;
+            copy_profile_directory(&path, &target)?;
+        } else if meta.is_file() {
+            if is_excluded_profile_file(&name) {
+                continue;
+            }
+            std::fs::copy(&path, dest.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies `Local State` and every profile directory that holds a `Preferences` file.
+/// Returns how many profile directories were copied.
+fn copy_profile_root(source: &Path, partial: &Path) -> io::Result<usize> {
+    let mut profiles = 0;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(link_error(&path));
+        }
+        if meta.is_file() {
+            if name.eq_ignore_ascii_case("Local State") {
+                std::fs::copy(&path, partial.join(&name))?;
+            }
+            continue;
+        }
+        if !meta.is_dir() || !has_plain_preferences(&path)? {
+            continue;
+        }
+        let target = partial.join(&name);
+        std::fs::create_dir(&target)?;
+        copy_profile_directory(&path, &target)?;
+        profiles += 1;
+    }
+    Ok(profiles)
+}
+
+/// One-time, strictly read-only carry-over of a legacy ZigShell Chrome profile into this
+/// app's isolated profile directory. Returns `Ok(false)` when the destination already holds
+/// profile data, when the source has nothing to copy, or when a stale staging directory
+/// cannot be reused. Copies skip caches and lockfiles, stage next to the destination, and
+/// rename into place so a half-written profile never ships.
+pub fn clone_chrome_profile_if_empty(source: &Path, dest: &Path) -> io::Result<bool> {
+    if has_chrome_profile_data(dest) {
+        return Ok(false);
+    }
+    if !is_plain_directory(source) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "legacy browser profile source is not a plain directory",
+        ));
+    }
+    if paths_overlap(source, dest) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "browser profile destination overlaps its legacy source",
+        ));
+    }
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if !meta.is_dir() || is_symlink_or_reparse(&meta) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "browser profile destination is not a plain directory",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let parent = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "browser profile destination has no parent directory",
+            )
+        })?;
+    let file_name = dest.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "browser profile destination has no file name",
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let mut staged_name = file_name.to_os_string();
+    staged_name.push(".partial");
+    let partial = parent.join(staged_name);
+
+    match std::fs::symlink_metadata(&partial) {
+        Ok(meta) if meta.is_dir() && !is_symlink_or_reparse(&meta) => {
+            std::fs::remove_dir_all(&partial)?;
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "browser profile staging path is not a plain directory",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::create_dir(&partial)?;
+
+    let copied = match copy_profile_root(source, &partial) {
+        Ok(copied) => copied,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&partial);
+            return Err(error);
+        }
+    };
+    if copied == 0 {
+        let _ = std::fs::remove_dir_all(&partial);
+        return Ok(false);
+    }
+
+    if std::fs::symlink_metadata(dest).is_ok()
+        && let Err(error) = std::fs::remove_dir(dest)
+    {
+        let _ = std::fs::remove_dir_all(&partial);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&partial, dest) {
+        let _ = std::fs::remove_dir_all(&partial);
+        return Err(error);
+    }
+    Ok(true)
 }
 
 /// The Google account Chrome shows for a profile, read without touching the profile.
@@ -886,5 +1315,240 @@ mod tests {
             }
         );
         assert_eq!(BrowserPaneRect::from_bounds(10., 44., -1., 0., 2.).width, 0);
+    }
+
+    fn legacy_root(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "multibot-legacy-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_profile_file(root: &Path, relative: &str, contents: &str) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn profile_dir_with_preferences(root: &Path, relative: &str) -> PathBuf {
+        let dir = root.join(relative);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Preferences"), "{}").unwrap();
+        dir
+    }
+
+    #[test]
+    fn legacy_own_profile_token_matches_legacy_vector() {
+        assert_eq!(
+            legacy_own_profile_token("ws-own-test"),
+            Some("own-adee37bbc9fa6013ec24ccfd".into())
+        );
+        assert_eq!(legacy_own_profile_token(""), None);
+        let token = legacy_own_profile_token("ws-own-test").unwrap();
+        assert_eq!(token.len(), 28);
+        assert_ne!(token, legacy_own_profile_token("ws-other-test").unwrap());
+    }
+
+    #[test]
+    fn legacy_own_profile_seed_parses_bom_crlf_and_pins() {
+        assert_eq!(
+            legacy_own_profile_seed("ws-own-test\n", "ws-own-test", ""),
+            Some("ws-own-test".into())
+        );
+        assert_eq!(
+            legacy_own_profile_seed("\u{feff}ws-a\r\n  ws-own-test  \r\n", "ws-own-test", ""),
+            Some("ws-own-test".into())
+        );
+        assert_eq!(
+            legacy_own_profile_seed("inne=ws-before-sync\n", "ws-after-sync", "inne"),
+            Some("ws-before-sync".into())
+        );
+        assert_eq!(
+            legacy_own_profile_seed("\u{feff}inne = ws-before-sync \r\n", "", "Inne"),
+            Some("ws-before-sync".into())
+        );
+        assert_eq!(
+            legacy_own_profile_seed("ws-own-test-2\n", "ws-own-test", ""),
+            None
+        );
+        assert_eq!(legacy_own_profile_seed("", "ws-own-test", ""), None);
+        assert_eq!(legacy_own_profile_seed("ws-own-test\n", "", ""), None);
+        assert_eq!(
+            legacy_own_profile_seed(
+                "inne=ws-name-seed\nws-current=ws-id-seed\n",
+                "ws-current",
+                "inne"
+            ),
+            Some("ws-id-seed".into())
+        );
+        assert_eq!(
+            legacy_own_profile_seed("inne=ws-name-seed\n", "ws-regenerated", "INNE"),
+            Some("ws-name-seed".into())
+        );
+        assert_eq!(
+            legacy_own_profile_seed("inne=ws-name-seed\n", "ws-regenerated", "inne chat"),
+            None
+        );
+    }
+
+    #[test]
+    fn has_chrome_profile_data_needs_local_state_or_a_profile_directory() {
+        let root = legacy_root("has-data");
+        assert!(!has_chrome_profile_data(&root));
+        std::fs::create_dir_all(root.join("Empty")).unwrap();
+        assert!(!has_chrome_profile_data(&root));
+        std::fs::write(root.join("Local State"), "{}").unwrap();
+        assert!(has_chrome_profile_data(&root));
+
+        let other = legacy_root("has-preferences");
+        profile_dir_with_preferences(&other, "Profile 1");
+        assert!(has_chrome_profile_data(&other));
+        assert!(!has_chrome_profile_data(&other.join("missing")));
+    }
+
+    #[test]
+    fn discover_legacy_profile_source_finds_dedicated_and_shared_folders() {
+        let root = legacy_root("discover");
+        let roaming = root.join("roaming").join("ZigShell");
+        let local = root.join("local").join("ZigShell");
+        let chrome = local.join("BrowserWorkspaces").join("chrome");
+        let pinned = legacy_own_profile_token("ws-pinned").unwrap();
+        profile_dir_with_preferences(&chrome, &format!("{pinned}/Default"));
+        let by_id = legacy_own_profile_token("ws-direct").unwrap();
+        profile_dir_with_preferences(&chrome, &format!("{by_id}/Default"));
+        let by_name = legacy_own_profile_token("Inne").unwrap();
+        profile_dir_with_preferences(&chrome, &format!("{by_name}/Default"));
+        profile_dir_with_preferences(&local, "ChromeUserData/Default");
+        std::fs::create_dir_all(&roaming).unwrap();
+
+        let workspace = |id: Option<&str>, name: &str, file: &str| {
+            std::fs::write(roaming.join(LEGACY_BROWSER_OWN_PROFILE_FILE), file).unwrap();
+            discover_legacy_profile_source(
+                &BrowserProfileSpec::Workspace(name.into()),
+                id,
+                &roaming,
+                &local,
+            )
+        };
+        assert_eq!(
+            workspace(Some("ws-current"), "inne", "inne=ws-pinned\n"),
+            Some(chrome.join(&pinned))
+        );
+        assert_eq!(
+            workspace(Some("ws-direct"), "inne", ""),
+            Some(chrome.join(&by_id))
+        );
+        assert_eq!(workspace(None, "Inne", ""), Some(chrome.join(&by_name)));
+        assert_eq!(workspace(Some("ws-missing"), "missing", ""), None);
+        assert_eq!(
+            discover_legacy_profile_source(&BrowserProfileSpec::Shared, None, &roaming, &local),
+            Some(local.join("ChromeUserData"))
+        );
+
+        let empty = legacy_root("discover-empty");
+        let empty_local = empty.join("local").join("ZigShell");
+        std::fs::create_dir_all(empty_local.join("ChromeUserData")).unwrap();
+        let empty_roaming = empty.join("roaming").join("ZigShell");
+        assert_eq!(
+            discover_legacy_profile_source(
+                &BrowserProfileSpec::Shared,
+                None,
+                &empty_roaming,
+                &empty_local
+            ),
+            None
+        );
+        assert_eq!(
+            discover_legacy_profile_source(
+                &BrowserProfileSpec::Workspace("inne".into()),
+                None,
+                &empty_roaming,
+                &empty_local
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn clone_chrome_profile_copies_user_data_and_skips_caches_and_locks() {
+        let root = legacy_root("clone");
+        let source = root.join("source");
+        write_profile_file(&source, "Local State", "state");
+        write_profile_file(&source, "Default/Preferences", "prefs");
+        write_profile_file(&source, "Default/Bookmarks", "bookmarks");
+        write_profile_file(&source, "Default/Cookies", "cookies");
+        write_profile_file(&source, "Default/History", "history");
+        write_profile_file(&source, "Default/lockfile", "lock");
+        write_profile_file(&source, "Default/SingletonLock", "lock");
+        write_profile_file(&source, "Default/SingletonCookie", "lock");
+        write_profile_file(&source, "Default/SingletonSocket", "lock");
+        for excluded in LEGACY_EXCLUDED_PROFILE_DIRS {
+            write_profile_file(&source, &format!("Default/{excluded}/blob"), "cache");
+        }
+        write_profile_file(&source, "Default/Local Storage/leveldb/000001.log", "db");
+        write_profile_file(&source, "Not A Profile/file", "skip");
+        write_profile_file(&source, "Other Root File", "skip");
+        let dest = root.join("dest");
+
+        assert!(clone_chrome_profile_if_empty(&source, &dest).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("Local State")).unwrap(),
+            "state"
+        );
+        for relative in ["Default/Preferences", "Default/Bookmarks", "Default/Cookies"] {
+            assert!(dest.join(relative).is_file(), "missing {relative}");
+        }
+        assert!(dest.join("Default/Local Storage/leveldb/000001.log").is_file());
+        for excluded in LEGACY_EXCLUDED_PROFILE_DIRS {
+            assert!(
+                !dest.join("Default").join(excluded).exists(),
+                "copied cache {excluded}"
+            );
+        }
+        for lock in LEGACY_EXCLUDED_PROFILE_FILES {
+            assert!(
+                !dest.join("Default").join(lock).exists(),
+                "copied lock {lock}"
+            );
+        }
+        assert!(!dest.join("Not A Profile").exists());
+        assert!(!dest.join("Other Root File").exists());
+        assert!(!root.join("dest.partial").exists());
+        assert!(source.join("Default/Cache").exists());
+        assert!(source.join("Default/lockfile").is_file());
+        assert!(!clone_chrome_profile_if_empty(&source, &dest).unwrap());
+    }
+
+    #[test]
+    fn clone_chrome_profile_cleans_staging_and_accepts_an_empty_destination() {
+        let root = legacy_root("clone-staging");
+        let source = root.join("source");
+        write_profile_file(&source, "Default/Preferences", "prefs");
+        let dest = root.join("dest");
+        write_profile_file(&root, "dest.partial/leftover", "stale");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        assert!(clone_chrome_profile_if_empty(&source, &dest).unwrap());
+        assert!(dest.join("Default/Preferences").is_file());
+        assert!(!root.join("dest.partial").exists());
+
+        let nothing = root.join("nothing");
+        std::fs::create_dir_all(&nothing).unwrap();
+        let untouched = root.join("untouched");
+        assert!(!clone_chrome_profile_if_empty(&nothing, &untouched).unwrap());
+        assert!(!untouched.exists());
+        assert!(!root.join("untouched.partial").exists());
+        assert_eq!(
+            clone_chrome_profile_if_empty(&source, &source.join("nested"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 }

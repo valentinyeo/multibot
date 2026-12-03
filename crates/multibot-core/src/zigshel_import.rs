@@ -1,3 +1,4 @@
+use crate::browser_pane::{LEGACY_BROWSER_OWN_PROFILE_FILE, legacy_own_profile_seed};
 use crate::settings::{SshHostConfig, sanitize_identity_file};
 use crate::workspaces::{
     MAX_WORKSPACE_NAME_CHARS, STARRED_WORKSPACE_ID, Workspace, WorkspaceStore,
@@ -25,6 +26,9 @@ pub struct ImportedWorkspace {
     pub archived: bool,
     #[serde(default)]
     pub snoozed: bool,
+    /// Legacy `browser-own-profile.txt` opts this workspace into a dedicated Chrome profile.
+    #[serde(default)]
+    pub own_browser_profile: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -59,6 +63,9 @@ pub struct ZigShellImportBundle {
     pub favorite_keys: Vec<String>,
     #[serde(default)]
     pub sessions: Vec<ImportedSession>,
+    /// Raw `browser-own-profile.txt` contents, read-only. Absent when the legacy file is missing.
+    #[serde(default)]
+    pub own_browser_profile_contents: Option<String>,
     pub source_files_read: Vec<PathBuf>,
 }
 
@@ -67,6 +74,7 @@ pub struct ImportMergeStats {
     pub workspaces_added: usize,
     pub favorites_added: usize,
     pub sessions_assigned: usize,
+    pub browser_profiles_enabled: usize,
 }
 
 /// Returns the legacy `%APPDATA%\ZigShell` directory (read-only source).
@@ -152,6 +160,14 @@ pub fn import_zigshel_bundle_from_dir(dir: &Path) -> ZigShellImportBundle {
                 &mut host_slot_map,
             );
         }
+    }
+
+    // 2b. Read-only `browser-own-profile.txt` opt-ins. Matching runs after every JSON file
+    // produced its workspaces, because ids and names can come from any of them.
+    let own_profile_file = dir.join(LEGACY_BROWSER_OWN_PROFILE_FILE);
+    if let Some(text) = read_regular_file_capped(&own_profile_file, MAX_IMPORT_FILE_BYTES) {
+        bundle.source_files_read.push(own_profile_file);
+        bundle.own_browser_profile_contents = Some(text);
     }
 
     // 3. Collect and deterministically sort top-level regular `*.json` files (case-insensitive)
@@ -250,6 +266,7 @@ pub fn import_zigshel_bundle_from_dir(dir: &Path) -> ZigShellImportBundle {
                         color,
                         archived,
                         snoozed,
+                        own_browser_profile: false,
                     },
                 );
             }
@@ -293,6 +310,7 @@ pub fn import_zigshel_bundle_from_dir(dir: &Path) -> ZigShellImportBundle {
                         color: None,
                         archived,
                         snoozed: false,
+                        own_browser_profile: false,
                     },
                 );
             }
@@ -408,6 +426,11 @@ pub fn import_zigshel_bundle_from_dir(dir: &Path) -> ZigShellImportBundle {
     }
 
     bundle.hosts = dedup_hosts(raw_hosts);
+    if let Some(contents) = bundle.own_browser_profile_contents.as_deref() {
+        for ws in &mut workspaces {
+            ws.own_browser_profile = legacy_own_profile_seed(contents, &ws.id, &ws.name).is_some();
+        }
+    }
     bundle.workspaces = workspaces;
     bundle.favorites = deduped_favs;
     bundle.favorite_keys = favorite_keys;
@@ -428,7 +451,7 @@ pub fn merge_zigshel_bundle(
         if ws.id == STARRED_WORKSPACE_ID {
             continue;
         }
-        let existing = store
+        let existing_id = store
             .workspaces
             .iter()
             .find(|existing| existing.id.eq_ignore_ascii_case(&ws.id))
@@ -437,9 +460,19 @@ pub fn merge_zigshel_bundle(
                     .workspaces
                     .iter()
                     .find(|existing| existing.name.eq_ignore_ascii_case(&ws.name))
-            });
-        if let Some(existing) = existing {
-            ws_id_remap.insert(ws.id.clone(), existing.id.clone());
+            })
+            .map(|existing| existing.id.clone());
+        if let Some(existing_id) = existing_id {
+            ws_id_remap.insert(ws.id.clone(), existing_id.clone());
+            if ws.own_browser_profile && store.is_real_workspace_id(&existing_id) {
+                if let Some(existing) = store.workspaces.iter_mut().find(|w| w.id == existing_id)
+                    && !existing.own_browser_profile
+                    && !existing.own_browser_profile_overridden
+                {
+                    existing.own_browser_profile = true;
+                    stats.browser_profiles_enabled += 1;
+                }
+            }
         } else {
             ws_id_remap.insert(ws.id.clone(), ws.id.clone());
             let pos = store.workspaces.len();
@@ -454,9 +487,33 @@ pub fn merge_zigshel_bundle(
                 last_active_session: None,
                 favicon: None,
                 folders: Vec::new(),
-                own_browser_profile: false,
+                own_browser_profile: ws.own_browser_profile,
+                own_browser_profile_overridden: false,
             });
             stats.workspaces_added += 1;
+        }
+    }
+
+    // Apply raw opt-ins to workspaces the user already has, keeping any explicit switch
+    // back to the shared profile. Only real workspaces can own a Chrome profile.
+    if let Some(contents) = bundle.own_browser_profile_contents.as_deref() {
+        let eligible: HashSet<String> = store
+            .workspaces
+            .iter()
+            .filter(|ws| {
+                !ws.own_browser_profile
+                    && !ws.own_browser_profile_overridden
+                    && store.is_real_workspace_id(&ws.id)
+            })
+            .map(|ws| ws.id.clone())
+            .collect();
+        for ws in &mut store.workspaces {
+            if eligible.contains(&ws.id)
+                && legacy_own_profile_seed(contents, &ws.id, &ws.name).is_some()
+            {
+                ws.own_browser_profile = true;
+                stats.browser_profiles_enabled += 1;
+            }
         }
     }
 
@@ -1377,6 +1434,7 @@ mod tests {
                 workspaces_added: 0,
                 favorites_added: 1,
                 sessions_assigned: 3,
+                browser_profiles_enabled: 0,
             }
         );
         assert_eq!(
@@ -1973,6 +2031,7 @@ mod tests {
                     color: Some("#60A5FA".into()),
                     archived: false,
                     snoozed: false,
+                    own_browser_profile: false,
                 },
                 ImportedWorkspace {
                     id: "userowned".into(),
@@ -1980,6 +2039,7 @@ mod tests {
                     color: None,
                     archived: false,
                     snoozed: false,
+                    own_browser_profile: false,
                 },
             ],
             favorites: vec![ImportedFavorite {
@@ -1989,6 +2049,7 @@ mod tests {
             }],
             favorite_keys: vec!["prod:claude:s1".into()],
             sessions: Vec::new(),
+            own_browser_profile_contents: None,
             source_files_read: Vec::new(),
         };
 
@@ -2523,5 +2584,104 @@ Host after-match
         assert_eq!(after.identity_file, None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn imports_browser_opt_ins_readonly_and_marks_matching_workspaces() {
+        let dir = unique_dir("browser-opt-in");
+        let source = r#"{"workspaces":[{"wid":"inne","name":"Inne"},{"wid":"other","name":"Other"}]}"#;
+        std::fs::write(dir.join("session.json"), source).unwrap();
+        let opt_ins = "inne\n";
+        std::fs::write(dir.join(LEGACY_BROWSER_OWN_PROFILE_FILE), opt_ins).unwrap();
+
+        let bundle = import_zigshel_bundle_from_dir(&dir);
+        let inne = bundle.workspaces.iter().find(|ws| ws.id == "inne").unwrap();
+        let other = bundle.workspaces.iter().find(|ws| ws.id == "other").unwrap();
+        assert!(inne.own_browser_profile);
+        assert!(!other.own_browser_profile);
+        assert_eq!(bundle.own_browser_profile_contents.as_deref(), Some(opt_ins));
+        assert!(
+            bundle
+                .source_files_read
+                .contains(&dir.join(LEGACY_BROWSER_OWN_PROFILE_FILE))
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(LEGACY_BROWSER_OWN_PROFILE_FILE)).unwrap(),
+            opt_ins
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("session.json")).unwrap(), source);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn merge_enables_legacy_browser_opt_ins_only_until_the_user_switches_back() {
+        let dir = unique_dir("browser-merge");
+        std::fs::write(
+            dir.join("session.json"),
+            r#"{"workspaces":[{"wid":"inne","name":"Inne"},{"wid":"fresh","name":"Fresh"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(LEGACY_BROWSER_OWN_PROFILE_FILE),
+            "inne\nfresh\ngeneral\n__starred__\n",
+        )
+        .unwrap();
+        let bundle = import_zigshel_bundle_from_dir(&dir);
+
+        let mut store = WorkspaceStore::new();
+        let inne = store.create_workspace("Inne", None).unwrap();
+        store.create_workspace("Shared", None).unwrap();
+        store.record_session_view("vps:claude:session", 1);
+        store.assign_session_workspace("vps:claude:session", &inne.id);
+
+        let stats = merge_zigshel_bundle(&mut store, &bundle);
+        // A brand-new workspace takes the flag directly; only an existing one counts as enabled.
+        assert_eq!(stats.workspaces_added, 1);
+        assert_eq!(stats.browser_profiles_enabled, 1);
+        assert!(store.workspace_by_id(&inne.id).unwrap().own_browser_profile);
+        assert!(store.workspace_by_id("fresh").unwrap().own_browser_profile);
+        let general = store
+            .workspace_by_id(crate::workspaces::DEFAULT_WORKSPACE_ID)
+            .unwrap();
+        assert!(!general.own_browser_profile);
+        assert!(
+            store
+                .workspaces
+                .iter()
+                .filter(|ws| ws.own_browser_profile)
+                .all(|ws| store.is_real_workspace_id(&ws.id))
+        );
+
+        store.set_workspace_own_browser_profile(&inne.id, false);
+        let again = merge_zigshel_bundle(&mut store, &bundle);
+        assert_eq!(again.browser_profiles_enabled, 0);
+        assert!(!store.workspace_by_id(&inne.id).unwrap().own_browser_profile);
+        assert!(
+            store
+                .workspace_by_id(&inne.id)
+                .unwrap()
+                .own_browser_profile_overridden
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn merge_leaves_explicit_shared_switch_alone_for_new_legacy_workspaces() {
+        let mut store = WorkspaceStore::new();
+        let shared = store.create_workspace("Fresh", None).unwrap();
+        store.set_workspace_own_browser_profile(&shared.id, false);
+        let bundle = ZigShellImportBundle {
+            workspaces: vec![ImportedWorkspace {
+                id: shared.id.clone(),
+                name: "Fresh".into(),
+                own_browser_profile: true,
+                ..Default::default()
+            }],
+            own_browser_profile_contents: Some("Fresh\n".into()),
+            ..Default::default()
+        };
+        let stats = merge_zigshel_bundle(&mut store, &bundle);
+        assert_eq!(stats.browser_profiles_enabled, 0);
+        assert!(!store.workspace_by_id(&shared.id).unwrap().own_browser_profile);
     }
 }
