@@ -264,14 +264,29 @@ impl MultibotView {
             .when_some(menu, |el, menu| el.child(gpui_kit::deferred(menu)))
     }
 
-    fn render_room_message(&self, host: &str, message: &RoomMessage) -> AnyElement {
+    fn render_room_message(
+        &self,
+        host: &str,
+        msg_idx: usize,
+        message: &RoomMessage,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_human = message.sender_kind == RoomSenderKind::Human;
+        let md_id = SharedString::from(format!("room-md-{}", message.id));
         let text = message.text.clone();
-        let body = div()
-            .text_sm()
+        let content = if is_human {
+            self.render_user_text(md_id, text, msg_idx, cx)
+        } else {
+            self.render_markdown_with_actions(md_id, text, msg_idx, cx)
+        };
+        let body = v_flex()
+            .w_full()
+            .min_w_0()
+            .text_size(px(self.effective_font_size_pt() as f32))
             .text_color(theme::text_primary())
-            .child(text.clone())
-            .test_text(text);
-        if message.sender_kind == RoomSenderKind::Human {
+            .child(content)
+            .test_text(message.text.clone());
+        if is_human {
             return h_flex()
                 .id(SharedString::from(format!("room-msg-{}", message.id)))
                 .test_support()
@@ -279,6 +294,7 @@ impl MultibotView {
                 .justify_end()
                 .child(
                     div()
+                        .min_w_0()
                         .max_w(gpui_kit::relative(0.8))
                         .px_4()
                         .py_2p5()
@@ -333,6 +349,7 @@ impl MultibotView {
             )
             .child(
                 div()
+                    .min_w_0()
                     .max_w(gpui_kit::relative(0.9))
                     .px_4()
                     .py_2p5()
@@ -425,8 +442,8 @@ impl MultibotView {
                     .child(hint),
             );
         }
-        for message in &self.rooms.messages {
-            thread = thread.child(self.render_room_message(&host, message));
+        for (msg_idx, message) in self.rooms.messages.iter().enumerate() {
+            thread = thread.child(self.render_room_message(&host, msg_idx, message, cx));
         }
         let panel = v_flex()
             .id("room-panel")

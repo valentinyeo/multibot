@@ -267,7 +267,27 @@ impl MultibotView {
             .into_any_element()
     }
 
-    pub(super) fn render_markdown_with_actions(
+    /// User text stays plain unless a mention, link, skill or code span needs Markdown.
+    pub(crate) fn render_user_text(
+        &self,
+        id: SharedString,
+        text: String,
+        msg_idx: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let plain = crate::mention_picker::occurrences(&text, &self.mention_targets()).is_empty()
+            && crate::external_url::url_ranges(&text).is_empty()
+            && !text.contains(['@', '`'])
+            && !text.contains("~~~")
+            && crate::slash_picker::skill_ranges(&text).is_empty();
+        if plain {
+            text.into_any_element()
+        } else {
+            self.render_markdown_with_actions(id, text, msg_idx, cx)
+        }
+    }
+
+    pub(crate) fn render_markdown_with_actions(
         &self,
         id: SharedString,
         text: String,
