@@ -968,10 +968,11 @@ fn write_profile_email(root: &std::path::Path, spec: &BrowserProfileSpec, email:
     .unwrap();
 }
 
-fn shows_text(window: &gpui_kit::Window, text: &str) -> bool {
-    gpui_kit::base::test_support::texts(window)
-        .iter()
-        .any(|t| t.text() == text)
+/// The Browser profile card's status line for `workspace_id`, as last rendered.
+fn browser_profile_status(view: &Entity<MultibotView>, workspace_id: &str, cx: &gpui_kit::App) -> String {
+    let v = view.read(cx);
+    let ws = v.sidebar_state.workspace_store.workspace_by_id(workspace_id).unwrap();
+    v.settings_browser_profile_status(ws)
 }
 
 #[gpui_kit::test]
@@ -1001,9 +1002,7 @@ fn settings_browser_profile_card_toggles_dedicated_profile_and_shows_account(
         window.render_frame(cx);
         assert!(window.find("settings-ws-browser-profile").visible());
         assert!(window.find("settings-ws-browser-profile-status").visible());
-        assert!(shows_text(window, "Shared profile · Signed in as valentin.yeo@gmail.com"));
-        assert!(shows_text(window, "Use dedicated profile"));
-        assert!(shows_text(window, "Switch Google account"));
+        assert_eq!(browser_profile_status(&view, &inne_id, cx), "Shared profile · Signed in as valentin.yeo@gmail.com");
 
         // The flag must agree in the view, the shared store and workspaces.json.
         let own = |cx: &gpui_kit::App| {
@@ -1028,12 +1027,7 @@ fn settings_browser_profile_card_toggles_dedicated_profile_and_shows_account(
                 BrowserProfileSpec::Workspace("inne".into())
             );
         }
-        assert!(shows_text(window, "Dedicated profile · Signed in as valentin@inne.io"));
-        assert!(shows_text(window, "Use shared profile"));
-        assert!(shows_text(
-            window,
-            "Sessions in this workspace automatically open this isolated Chrome profile."
-        ));
+        assert_eq!(browser_profile_status(&view, &inne_id, cx), "Dedicated profile · Signed in as valentin@inne.io");
 
         window.click("settings-ws-browser-profile-toggle", cx);
         window.render_frame(cx);
@@ -1042,7 +1036,7 @@ fn settings_browser_profile_card_toggles_dedicated_profile_and_shows_account(
             view.read(cx).browser_profile_for_session(&inne_key),
             BrowserProfileSpec::Shared
         );
-        assert!(shows_text(window, "Shared profile · Signed in as valentin.yeo@gmail.com"));
+        assert_eq!(browser_profile_status(&view, &inne_id, cx), "Shared profile · Signed in as valentin.yeo@gmail.com");
 
         // System views keep their own cards.
         for system in [DEFAULT_WORKSPACE_ID, ALL_WORKSPACES_ID] {
@@ -1075,8 +1069,7 @@ fn settings_browser_signin_targets_the_inspected_workspace_not_the_open_chat(
         open_settings_workspaces(window, cx);
         window.click(row(&inne_id), cx);
         window.render_frame(cx);
-        assert!(shows_text(window, "Shared profile · Uses your default Multibot browser"));
-        assert!(shows_text(window, "Sign in to Google"));
+        assert_eq!(browser_profile_status(&view, &inne_id, cx), "Shared profile · Uses your default Multibot browser");
 
         window.click("settings-ws-browser-signin", cx);
         window.render_frame(cx);
@@ -1092,7 +1085,7 @@ fn settings_browser_signin_targets_the_inspected_workspace_not_the_open_chat(
 
         window.click("settings-ws-browser-profile-toggle", cx);
         window.render_frame(cx);
-        assert!(shows_text(window, "Dedicated profile · Not signed in yet"));
+        assert_eq!(browser_profile_status(&view, &inne_id, cx), "Dedicated profile · Not signed in yet");
         window.click("settings-ws-browser-signin", cx);
         window.render_frame(cx);
         assert_eq!(

@@ -53,25 +53,34 @@ impl MultibotView {
         None
     }
 
+    /// The cached Google account for the workspace's current profile.
+    fn settings_browser_profile_account(&self, workspace_id: &str) -> Option<&str> {
+        let spec = self.browser_profile_spec_for_workspace(workspace_id);
+        self.settings_workspaces
+            .profile_accounts
+            .get(&spec)?
+            .as_deref()
+    }
+
+    /// The card's status line: which profile the workspace uses and who is signed in.
+    pub(crate) fn settings_browser_profile_status(&self, ws: &Workspace) -> String {
+        let account = self.settings_browser_profile_account(&ws.id);
+        match (ws.own_browser_profile, account) {
+            (true, Some(account)) => format!("Dedicated profile · Signed in as {account}"),
+            (true, None) => "Dedicated profile · Not signed in yet".into(),
+            (false, Some(account)) => format!("Shared profile · Signed in as {account}"),
+            (false, None) => "Shared profile · Uses your default Multibot browser".into(),
+        }
+    }
+
     pub(crate) fn render_settings_workspace_browser_profile(
         &self,
         ws: &Workspace,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let own = ws.own_browser_profile;
-        let spec = self.browser_profile_spec_for_workspace(&ws.id);
-        let account = self
-            .settings_workspaces
-            .profile_accounts
-            .get(&spec)
-            .cloned()
-            .flatten();
-        let status = match (own, &account) {
-            (true, Some(account)) => format!("Dedicated profile · Signed in as {account}"),
-            (true, None) => "Dedicated profile · Not signed in yet".into(),
-            (false, Some(account)) => format!("Shared profile · Signed in as {account}"),
-            (false, None) => "Shared profile · Uses your default Multibot browser".into(),
-        };
+        let signed_in = self.settings_browser_profile_account(&ws.id).is_some();
+        let status = self.settings_browser_profile_status(ws);
         let note = if own {
             "Sessions in this workspace automatically open this isolated Chrome profile."
         } else {
@@ -119,7 +128,7 @@ impl MultibotView {
                         Button::new("settings-ws-browser-signin")
                             .small()
                             .rounded(RADIUS_CHIP)
-                            .label(if account.is_some() {
+                            .label(if signed_in {
                                 "Switch Google account"
                             } else {
                                 "Sign in to Google"
