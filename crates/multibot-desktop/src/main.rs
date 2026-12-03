@@ -24,6 +24,8 @@ mod settings;
 mod shell_host;
 mod sidebar;
 mod slash_picker;
+mod startup_snapshot;
+mod startup_snapshot_writer;
 mod state;
 mod table_modal;
 mod terminal_pane;
@@ -286,7 +288,10 @@ fn main() {
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
-        cx.on_app_quit(|_| {
+        cx.on_app_quit(|cx| {
+            if let Some(store) = cx.try_global::<state::SharedAppStore>() {
+                store.flush_startup_snapshot();
+            }
             workspace_persistence::flush();
             async {}
         })

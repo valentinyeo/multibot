@@ -33,8 +33,13 @@ impl MultibotView {
             false
         };
         self.sync_from_shared_store(cx);
+        let first_sessions = matches!(event, ServerEvent::Sessions { .. })
+            && !self.list_order.hydrated_hosts.contains(host_label);
         if !background_noop {
             self.observe_list_event(host_label, &event, cx);
+        }
+        if first_sessions {
+            self.refresh_startup_selection(host_label);
         }
         if !is_older_page_hint {
             self.observe_turn_event(host_label, &event);
@@ -157,7 +162,8 @@ impl MultibotView {
                     );
             }
             ServerEvent::Sessions { .. } => {
-                if self.selection.selected_session.is_none()
+                if self.main_surface == MainSurface::Chat
+                    && self.selection.selected_session.is_none()
                     && self.chat_state.draft_session.is_none()
                     && self.rooms.open.is_none()
                     && let Some(first) = self
