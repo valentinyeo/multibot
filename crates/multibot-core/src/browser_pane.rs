@@ -189,7 +189,7 @@ pub fn workspace_profile(root: &Path, workspace_name: &str) -> PathBuf {
     root.join(format!("own-{:x}", Sha256::digest(name.as_bytes())))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BrowserProfileSpec {
     Shared,
     Workspace(String),
@@ -209,6 +209,36 @@ impl BrowserProfileSpec {
             Self::Workspace(name) => name,
         }
     }
+}
+
+/// The Google account Chrome shows for a profile, read without touching the profile.
+/// Prefers `Default/Preferences` (`account_info` email, then full name) and falls back
+/// to `Local State` (`user_name`, then `gaia_name`). Missing or malformed files give `None`.
+pub fn read_profile_account_label(profile_dir: &Path) -> Option<String> {
+    fn read_json(path: &Path) -> Option<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+    fn first_text<'a>(
+        values: impl IntoIterator<Item = &'a serde_json::Value>,
+        key: &str,
+    ) -> Option<String> {
+        values
+            .into_iter()
+            .filter_map(|value| value.get(key)?.as_str())
+            .map(str::trim)
+            .find(|text| !text.is_empty())
+            .map(str::to_owned)
+    }
+    let from_preferences = read_json(&profile_dir.join("Default").join("Preferences"))
+        .and_then(|preferences| {
+            let accounts = preferences.get("account_info")?.as_array()?;
+            first_text(accounts, "email").or_else(|| first_text(accounts, "full_name"))
+        });
+    from_preferences.or_else(|| {
+        let state = read_json(&profile_dir.join("Local State"))?;
+        let default = state.pointer("/profile/info_cache/Default")?;
+        first_text([default], "user_name").or_else(|| first_text([default], "gaia_name"))
+    })
 }
 
 pub fn beacon_url(nonce: &str) -> String {
@@ -368,6 +398,94 @@ impl BrowserPaneRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_profile(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "multibot-profile-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Default")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn profile_account_label_prefers_preferences_email() {
+        let dir = temp_profile("email");
+        std::fs::write(
+            dir.join("Default").join("Preferences"),
+            r#"{"account_info":[{"email":"  ","full_name":"Ignored"},{"email":" valentin@inne.io ","full_name":"Valentin"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"user_name":"other@example.com"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_profile_account_label(&dir).as_deref(),
+            Some("valentin@inne.io")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_account_label_falls_back_to_full_name() {
+        let dir = temp_profile("full-name");
+        std::fs::write(
+            dir.join("Default").join("Preferences"),
+            r#"{"account_info":[{"full_name":"Valentin Yeo"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_profile_account_label(&dir).as_deref(),
+            Some("Valentin Yeo")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_account_label_falls_back_to_local_state() {
+        let dir = temp_profile("local-state");
+        std::fs::write(
+            dir.join("Default").join("Preferences"),
+            r#"{"account_info":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"user_name":" valentin.yeo@gmail.com ","gaia_name":"Valentin"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_profile_account_label(&dir).as_deref(),
+            Some("valentin.yeo@gmail.com")
+        );
+        std::fs::write(
+            dir.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"user_name":"","gaia_name":"Valentin"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(read_profile_account_label(&dir).as_deref(), Some("Valentin"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_account_label_is_none_for_missing_or_malformed_profiles() {
+        let missing = std::env::temp_dir().join(format!(
+            "multibot-profile-missing-{}",
+            std::process::id()
+        ));
+        assert_eq!(read_profile_account_label(&missing), None);
+        let dir = temp_profile("malformed");
+        std::fs::write(dir.join("Default").join("Preferences"), "{not json").unwrap();
+        std::fs::write(dir.join("Local State"), "[]").unwrap();
+        assert_eq!(read_profile_account_label(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn browser_placement_retries_hidden_windows_but_deduplicates_visible_ones() {

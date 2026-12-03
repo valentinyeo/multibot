@@ -28,6 +28,7 @@ use multibot_core::workspaces::{
     STARRED_WORKSPACE_ID, SessionLifecycle, Workspace, is_system_workspace_id, now_unix_ms,
     order_entry_sidebar_target,
 };
+use multibot_core::browser_pane::BrowserProfileSpec;
 use std::collections::HashMap;
 
 const ROW_HEIGHT: f32 = 34.0;
@@ -63,6 +64,12 @@ pub(crate) struct SettingsWorkspacesState {
     name_target: Option<String>,
     pub(crate) name_input: Entity<InputState>,
     pub(crate) folder_input: Entity<InputState>,
+    /// Google account signed into each browser profile, read once per Settings visit.
+    pub(crate) profile_accounts: HashMap<BrowserProfileSpec, Option<String>>,
+    #[cfg(test)]
+    pub(crate) browser_profile_root_override: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    pub(crate) last_browser_signin_spec: Option<BrowserProfileSpec>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -89,6 +96,11 @@ impl SettingsWorkspacesState {
             name_target: None,
             name_input,
             folder_input,
+            profile_accounts: HashMap::new(),
+            #[cfg(test)]
+            browser_profile_root_override: None,
+            #[cfg(test)]
+            last_browser_signin_spec: None,
             _subscriptions: [name_sub, folder_sub],
         }
     }
@@ -143,7 +155,7 @@ fn section_divider() -> impl IntoElement {
         .bg(theme::border_subtle())
 }
 
-fn card() -> gpui_kit::Div {
+pub(super) fn card() -> gpui_kit::Div {
     v_flex()
         .gap_3()
         .p_4()
@@ -176,7 +188,7 @@ impl MultibotView {
         }
     }
 
-    fn settings_real_selection(&self) -> Option<String> {
+    pub(super) fn settings_real_selection(&self) -> Option<String> {
         self.settings_workspace_selection()
             .filter(|id| !is_system_workspace_id(id))
     }
@@ -1105,6 +1117,7 @@ impl MultibotView {
         inspector
             .child(self.render_settings_workspace_identity(ws, cx))
             .child(self.render_settings_workspace_folders(ws, cx))
+            .child(self.render_settings_workspace_browser_profile(ws, cx))
             .child(self.render_settings_workspace_actions(&ws.id, cx))
     }
 

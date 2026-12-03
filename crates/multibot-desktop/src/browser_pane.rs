@@ -4,14 +4,67 @@ use multibot_core::browser_pane::BrowserProfileSpec;
 
 impl MultibotView {
     pub(crate) fn browser_profile_for_session(&self, key: &str) -> BrowserProfileSpec {
+        let id = self.sidebar_state.workspace_store.effective_workspace_id(key);
+        self.browser_profile_spec_for_workspace(&id)
+    }
+
+    pub(crate) fn browser_profile_spec_for_workspace(&self, workspace_id: &str) -> BrowserProfileSpec {
         let store = &self.sidebar_state.workspace_store;
-        let id = store.effective_workspace_id(key);
         store
-            .workspace_by_id(&id)
-            .filter(|workspace| workspace.own_browser_profile && store.is_real_workspace_id(&id))
+            .workspace_by_id(workspace_id)
+            .filter(|workspace| {
+                workspace.own_browser_profile && store.is_real_workspace_id(workspace_id)
+            })
             .map_or(BrowserProfileSpec::Shared, |workspace| {
                 BrowserProfileSpec::Workspace(workspace.name.clone())
             })
+    }
+
+    /// Ctrl+K and Settings -> Workspaces both switch a workspace's browser profile here.
+    /// Returns the workspace name when the switch applied.
+    pub(crate) fn set_workspace_own_browser_profile(
+        &mut self,
+        workspace_id: &str,
+        own: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.sidebar_state
+            .workspace_store
+            .set_workspace_own_browser_profile(workspace_id, own)?;
+        #[cfg(any(windows, test))]
+        self.close_workspace_browsers(workspace_id);
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+        self.settings_workspaces.profile_accounts.clear();
+        cx.notify();
+        self.sidebar_state
+            .workspace_store
+            .workspace_by_id(workspace_id)
+            .map(|workspace| workspace.name.clone())
+    }
+
+    /// Settings -> Workspaces signs in the inspected workspace's profile, not the chat's.
+    pub(crate) fn start_settings_workspace_browser_signin(
+        &mut self,
+        workspace_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = self.browser_profile_spec_for_workspace(workspace_id);
+        #[cfg(test)]
+        {
+            self.settings_workspaces.last_browser_signin_spec = Some(spec.clone());
+        }
+        #[cfg(all(windows, not(test)))]
+        self.start_browser_google_signin_for(spec, window, cx);
+        #[cfg(not(windows))]
+        {
+            let _ = (spec, window);
+            self.notice = Some("Browser profile sign-in is available on Windows.".into());
+        }
+        #[cfg(all(windows, test))]
+        let _ = (spec, window);
+        cx.notify();
     }
 
     pub(crate) fn browser_profile_workspace(
@@ -283,7 +336,6 @@ mod windows {
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
-            multibot_core::crash::record_breadcrumb("action:StartBrowserGoogleSignin");
             let profile_spec = self
                 .selection
                 .selected_session
@@ -291,11 +343,20 @@ mod windows {
                 .map(|session| self.browser_profile_for_session(&self.session_key_for(session)))
                 .unwrap_or_else(|| {
                     self.browser_profile_workspace()
-                        .filter(|workspace| workspace.own_browser_profile)
                         .map_or(BrowserProfileSpec::Shared, |workspace| {
-                            BrowserProfileSpec::Workspace(workspace.name.clone())
+                            self.browser_profile_spec_for_workspace(&workspace.id)
                         })
                 });
+            self.start_browser_google_signin_for(profile_spec, window, cx);
+        }
+
+        pub(crate) fn start_browser_google_signin_for(
+            &mut self,
+            profile_spec: BrowserProfileSpec,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
+            multibot_core::crash::record_breadcrumb("action:StartBrowserGoogleSignin");
             let session = match self.browser.start_google_signin() {
                 Ok(session) => session,
                 Err(error) => {
@@ -331,6 +392,8 @@ mod windows {
                         Ok(Err(error)) => format!("Could not complete Google sign-in: {error}"),
                         Err(_) => "Google sign-in monitor stopped unexpectedly.".into(),
                     });
+                    // Chrome has written the signed-in account; Settings reads it again.
+                    view.settings_workspaces.profile_accounts.clear();
                     cx.notify();
                 });
             })

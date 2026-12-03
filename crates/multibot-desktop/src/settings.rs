@@ -23,6 +23,8 @@ use multibot_proto::SessionSummary;
 
 #[path = "settings_workspaces.rs"]
 pub(crate) mod workspaces;
+#[path = "settings_workspace_browser.rs"]
+mod workspace_browser;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SettingsTab {
