@@ -145,39 +145,6 @@ impl MultibotView {
         self.persist_workspace_store_if_enabled();
         self.reset_list_order(cx);
         self.sync_workspace_to_shared(cx);
-        let targets = self.mention_targets();
-        let mut delivered = HashSet::new();
-        for mention in crate::mention_picker::occurrences(&text, &targets) {
-            if text[..mention.range.start]
-                .rsplit('\n')
-                .next()
-                .is_some_and(|line| line.trim_start().starts_with('>'))
-            {
-                continue;
-            }
-            if let Some(target) = mention.target
-                && target.session_key != key
-                && let Some((target_host, _)) = self.host_for_session_key(&target.session_key)
-                && delivered.insert(target.session_key.clone())
-                && let Some(tx) = self.tx_for_host(&target_host)
-            {
-                let result = tx.send(ClientRequest::SendCrossSession {
-                    from_session_id: if target_host == host {
-                        session.id.clone()
-                    } else {
-                        format!("{host}:{}", session.id)
-                    },
-                    target_session_id: target.session_id,
-                    text: text.clone(),
-                });
-                if result.is_err() {
-                    self.notice = Some(format!(
-                        "Could not deliver to {}: connection closed",
-                        target.name
-                    ));
-                }
-            }
-        }
         if force {
             let options = self
                 .chat_state
@@ -224,10 +191,50 @@ impl MultibotView {
             self.record_pending_sent_message(host, &session, msg_id.clone(), text.clone());
             if !sent {
                 self.notice = Some("Could not force send: not connected".into());
-                self.record_send_failure(msg_id.clone(), text, "Not connected".into(), cx);
+                self.record_send_failure(
+                    msg_id.clone(),
+                    text.clone(),
+                    "Not connected".into(),
+                    cx,
+                );
             }
         } else {
-            self.send_or_queue_prompt_on_host(host, &session, msg_id.clone(), text);
+            self.send_or_queue_prompt_on_host(host, &session, msg_id.clone(), text.clone());
+        }
+        // Mentions go out after the active chat's own prompt, so its user turn clears the
+        // stale automated depth before the daemon opens a fresh depth-1 chain for each one.
+        let targets = self.mention_targets();
+        let mut delivered = HashSet::new();
+        for mention in crate::mention_picker::occurrences(&text, &targets) {
+            if text[..mention.range.start]
+                .rsplit('\n')
+                .next()
+                .is_some_and(|line| line.trim_start().starts_with('>'))
+            {
+                continue;
+            }
+            if let Some(target) = mention.target
+                && target.session_key != key
+                && let Some((target_host, _)) = self.host_for_session_key(&target.session_key)
+                && delivered.insert(target.session_key.clone())
+                && let Some(tx) = self.tx_for_host(&target_host)
+            {
+                let result = tx.send(ClientRequest::SendCrossSession {
+                    from_session_id: if target_host == host {
+                        session.id.clone()
+                    } else {
+                        format!("{host}:{}", session.id)
+                    },
+                    target_session_id: target.session_id,
+                    text: text.clone(),
+                });
+                if result.is_err() {
+                    self.notice = Some(format!(
+                        "Could not deliver to {}: connection closed",
+                        target.name
+                    ));
+                }
+            }
         }
         if let Some(sent) = self
             .history

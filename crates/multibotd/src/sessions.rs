@@ -124,13 +124,35 @@ impl Sessions {
         Ok(depth)
     }
 
+    /// Depth of one cross-session send, before the target's own bookkeeping.
+    ///
+    /// A message a human sent from Desktop or Android is a new user turn: it clears the
+    /// sending chat's stale automated depth and opens a fresh chain at depth 1, whether the
+    /// sender is a session on this daemon or a `host:id` from another one. Automated
+    /// agent-to-agent sends keep climbing through `next_depth`.
+    fn start_depth(&self, from: &str, from_user: bool) -> Result<u8> {
+        if from_user {
+            self.user_turn(from);
+            return Ok(1);
+        }
+        self.next_depth(from)
+    }
+
     /// Records that `target` received a message at `depth` from `from`.
     ///
     /// For a known session the target's depth is overwritten, not accumulated: unrelated
     /// fresh pings from different chats to one hub chat must not add up against each other,
     /// and a bot-to-bot loop still climbs one hop per reply through `next_depth`. An unknown
-    /// sender has no user turn to reset it, so its messages keep stacking on the target.
-    fn admit(&self, from: &str, target: &str, depth: u8, known_sender: bool) -> Result<u8> {
+    /// sender has no user turn to reset it, so its messages keep stacking on the target,
+    /// unless a human typed the mention, which overwrites the target's depth with its own.
+    fn admit(
+        &self,
+        from: &str,
+        target: &str,
+        depth: u8,
+        known_sender: bool,
+        from_user: bool,
+    ) -> Result<u8> {
         {
             let mut rates = self.rates.lock().unwrap();
             rates.retain(|_, (start, _)| start.elapsed() < RATE_WINDOW);
@@ -153,7 +175,7 @@ impl Sessions {
             depths.len() < MAX_TRACKED || depths.contains_key(target),
             "Too many cross-session conversations"
         );
-        let depth = if known_sender {
+        let depth = if known_sender || from_user {
             depth
         } else {
             depths
@@ -173,6 +195,26 @@ impl Sessions {
     }
 
     pub(crate) async fn send(&self, from: &str, target: &str, text: &str) -> Result<String> {
+        self.send_inner(from, target, text, false).await
+    }
+
+    /// A mention a human sent from Desktop or Android. It starts a fresh user turn at depth 1.
+    pub(crate) async fn send_from_user(
+        &self,
+        from: &str,
+        target: &str,
+        text: &str,
+    ) -> Result<String> {
+        self.send_inner(from, target, text, true).await
+    }
+
+    async fn send_inner(
+        &self,
+        from: &str,
+        target: &str,
+        text: &str,
+        from_user: bool,
+    ) -> Result<String> {
         let sessions = self.list().await?;
         let metadata = providers::MetadataStore::load(&self.home);
         let from = if sessions.iter().any(|s| {
@@ -187,7 +229,7 @@ impl Sessions {
         } else {
             from
         };
-        let depth = self.next_depth(from)?;
+        let depth = self.start_depth(from, from_user)?;
         let target = resolve(&sessions, target, &metadata)?;
         ensure!(
             from != target.id,
@@ -198,10 +240,13 @@ impl Sessions {
             "Message must contain 1..={MAX_TEXT_BYTES} bytes"
         );
         #[cfg(unix)]
-        if let Some(reply) = self.forward_to_owner(from, &target.id, text, depth).await? {
+        if let Some(reply) = self
+            .forward_to_owner(from, &target.id, text, depth, from_user)
+            .await?
+        {
             return Ok(reply);
         }
-        self.deliver(from, target, text, depth).await
+        self.deliver(from, target, text, depth, from_user).await
     }
 
     async fn deliver(
@@ -210,6 +255,7 @@ impl Sessions {
         target: &SessionSummary,
         text: &str,
         depth: u8,
+        from_user: bool,
     ) -> Result<String> {
         ensure!(
             (1..=MAX_DEPTH).contains(&depth),
@@ -231,7 +277,7 @@ impl Sessions {
         );
         let sessions = self.list().await?;
         let known_sender = sessions.iter().any(|s| s.id == from);
-        let depth = self.admit(from, &target.id, depth, known_sender)?;
+        let depth = self.admit(from, &target.id, depth, known_sender, from_user)?;
         let sender = sessions
             .iter()
             .find(|s| s.id == from)
@@ -434,7 +480,7 @@ mod tests {
             ..Default::default()
         };
         let error = sessions
-            .deliver("sender", &target, "Hello", 1)
+            .deliver("sender", &target, "Hello", 1, false)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("busy outside this daemon"));
@@ -454,8 +500,16 @@ mod tests {
 
     /// One cross-session send as `send` performs it: depth from the sender, then delivery bookkeeping.
     fn hop(sessions: &Sessions, from: &str, target: &str) -> Result<u8> {
-        let depth = sessions.next_depth(from)?;
-        sessions.admit(from, target, depth, true)
+        let depth = sessions.start_depth(from, false)?;
+        sessions.admit(from, target, depth, true, false)
+    }
+
+    /// One mention a human sent from Desktop or Android, as `send_from_user` performs it.
+    /// A `host:id` sender lives on another daemon, so it is unknown here.
+    fn user_mention(sessions: &Sessions, from: &str, target: &str) -> Result<u8> {
+        let known_sender = !from.contains(':');
+        let depth = sessions.start_depth(from, true)?;
+        sessions.admit(from, target, depth, known_sender, true)
     }
 
     #[test]
@@ -505,8 +559,8 @@ mod tests {
     #[test]
     fn admit_rejects_depths_outside_the_guard() {
         let sessions = router();
-        assert!(sessions.admit("a", "b", 0, true).is_err());
-        assert!(sessions.admit("a", "b", MAX_DEPTH + 1, true).is_err());
+        assert!(sessions.admit("a", "b", 0, true, false).is_err());
+        assert!(sessions.admit("a", "b", MAX_DEPTH + 1, true, false).is_err());
         assert!(sessions.depths.lock().unwrap().is_empty());
     }
 
@@ -515,10 +569,53 @@ mod tests {
         let sessions = router();
         for expected in 1..=MAX_DEPTH {
             let depth = sessions.next_depth("external").unwrap();
-            let admitted = sessions.admit("external", "hub", depth, false).unwrap();
+            let admitted = sessions
+                .admit("external", "hub", depth, false, false)
+                .unwrap();
             assert_eq!(admitted, expected);
         }
         let depth = sessions.next_depth("external").unwrap();
-        assert!(sessions.admit("external", "hub", depth, false).is_err());
+        assert!(sessions
+            .admit("external", "hub", depth, false, false)
+            .is_err());
+    }
+
+    #[test]
+    fn human_mention_resets_a_chat_saturated_by_automated_messages() {
+        let sessions = router();
+        // An automated ping-pong saturates both chats at MAX_DEPTH.
+        let (mut from, mut target) = ("a", "b");
+        for expected in 1..=MAX_DEPTH {
+            assert_eq!(hop(&sessions, from, target).unwrap(), expected);
+            std::mem::swap(&mut from, &mut target);
+        }
+        assert!(hop(&sessions, "a", "b")
+            .unwrap_err()
+            .to_string()
+            .contains("depth limit"));
+        // The human types `@b` in chat a: its stale depth clears and the mention starts at 1.
+        assert_eq!(user_mention(&sessions, "a", "b").unwrap(), 1);
+        // The automated reply climbs from there again and stops at MAX_DEPTH.
+        assert_eq!(hop(&sessions, "b", "a").unwrap(), 2);
+        assert_eq!(hop(&sessions, "a", "b").unwrap(), 3);
+        assert_eq!(hop(&sessions, "b", "a").unwrap(), 4);
+        let error = hop(&sessions, "a", "b").unwrap_err();
+        assert!(error.to_string().contains("depth limit"), "{error}");
+        // Another human @mention from Desktop opens a fresh chain again.
+        assert_eq!(user_mention(&sessions, "a", "b").unwrap(), 1);
+    }
+
+    #[test]
+    fn cross_host_human_mention_overwrites_a_saturated_target_depth() {
+        let sessions = router();
+        // Automated traffic leaves the hub chat sitting at MAX_DEPTH.
+        assert_eq!(hop(&sessions, "hub", "poteto").unwrap(), 1);
+        assert_eq!(hop(&sessions, "poteto", "hub").unwrap(), 2);
+        assert_eq!(hop(&sessions, "hub", "poteto").unwrap(), 3);
+        assert_eq!(hop(&sessions, "poteto", "hub").unwrap(), 4);
+        // A human on another host mentions the hub: unknown sender, still a fresh chain.
+        assert_eq!(user_mention(&sessions, "other-host:abc", "hub").unwrap(), 1);
+        // The hub's automated reply climbs from the human's depth 1, not the stale 4.
+        assert_eq!(hop(&sessions, "hub", "other-host:abc").unwrap(), 2);
     }
 }

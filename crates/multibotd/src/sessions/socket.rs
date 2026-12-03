@@ -55,6 +55,11 @@ pub(crate) enum Request {
         text: String,
         #[serde(default)]
         depth: Option<u8>,
+        /// A human typed this mention in Desktop or Android: the receiving daemon opens a
+        /// fresh chain at depth 1 instead of stacking on its target. Defaults to an
+        /// automated agent-to-agent send so older peers stay wire-compatible.
+        #[serde(default)]
+        from_user: bool,
     },
 }
 #[derive(Serialize, Deserialize)]
@@ -332,6 +337,7 @@ impl Sessions {
                                     target,
                                     text,
                                     depth,
+                                    from_user,
                                 } => {
                                     let detail = if let Some(depth) = depth {
                                         let sessions = router.list().await?;
@@ -345,6 +351,7 @@ impl Sessions {
                                                 )?,
                                                 &text,
                                                 depth,
+                                                from_user,
                                             )
                                             .await?
                                     } else {
@@ -431,6 +438,7 @@ impl Sessions {
         target: &str,
         text: &str,
         depth: u8,
+        from_user: bool,
     ) -> Result<Option<String>> {
         if self.manager.connected_session_ids().contains(target) {
             return Ok(None);
@@ -445,6 +453,7 @@ impl Sessions {
                 target: target.into(),
                 text: text.into(),
                 depth: Some(depth),
+                from_user,
             },
         )
         .await?
@@ -554,6 +563,7 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                             target: target.id.clone(),
                             text: args[2].clone(),
                             depth: None,
+                            from_user: false,
                         },
                     )
                     .await?
@@ -738,7 +748,7 @@ mod tests {
         );
         assert!(
             router
-                .forward_to_owner("sender", "unknown", "hello", 1)
+                .forward_to_owner("sender", "unknown", "hello", 1, false)
                 .await
                 .is_err()
         );
@@ -763,7 +773,7 @@ mod tests {
         drop(UnixListener::bind(&path).unwrap());
         assert!(
             router
-                .forward_to_owner("sender", "unknown", "hello", 1)
+                .forward_to_owner("sender", "unknown", "hello", 1, false)
                 .await
                 .unwrap()
                 .is_none()
