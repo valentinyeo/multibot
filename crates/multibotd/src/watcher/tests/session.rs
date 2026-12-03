@@ -4,59 +4,115 @@ use super::*;
 async fn antigravity_watch_follows_first_native_transcript_without_polling() {
     use crate::providers::antigravity::{append_history_record, hosted_history_path};
     use serde_json::json;
-    let home = temp_home("agy-source-switch");
-    let cid = "4d5d5535-249c-4f10-90d9-7ec49c2eeb53";
-    let mirror = hosted_history_path(&home, "new-chat");
-    append_history_record(
-        &mirror,
-        &json!({"type":"multibot_meta", "session_id":"new-chat"}),
-    )
-    .unwrap();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let pm = ProcessManager::new(home.clone(), tx.clone());
-    let mut wm = WatchManager::new(home.clone(), tx, pm);
-    wm.watch_session(
-        wm.out_tx.clone(),
-        "new-chat".into(),
-        mirror.clone(),
-        AgentKind::Antigravity,
-    )
-    .await
-    .unwrap();
-    assert!(matches!(rx.recv().await, Some(ServerEvent::History { .. })));
-    append_history_record(
-        &mirror,
-        &json!({"type":"multibot_meta", "session_id":"new-chat", "conversation_id":cid}),
-    )
-    .unwrap();
-    // A ping through the watcher is not available, so wait for the metadata update.
-    assert!(
-        recv_matching(&mut rx, Duration::from_secs(3), |ev| matches!(
-            ev,
-            ServerEvent::SessionUpdated { .. }
-        ))
+    for filename in ["transcript.jsonl", "transcript_full.jsonl"] {
+        let home = temp_home("agy-source-switch");
+        let cid = "4d5d5535-249c-4f10-90d9-7ec49c2eeb53";
+        let mirror = hosted_history_path(&home, "new-chat");
+        append_history_record(
+            &mirror,
+            &json!({"type":"multibot_meta", "session_id":"new-chat"}),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pm = ProcessManager::new(home.clone(), tx.clone());
+        let mut wm = WatchManager::new(home.clone(), tx, pm);
+        wm.watch_session(
+            wm.out_tx.clone(),
+            "new-chat".into(),
+            mirror.clone(),
+            AgentKind::Antigravity,
+        )
         .await
-        .is_some()
-    );
-    let native = home
-        .join(".gemini/antigravity-cli/brain")
-        .join(cid)
-        .join(".system_generated/logs/transcript.jsonl");
-    fs::create_dir_all(native.parent().unwrap()).unwrap();
-    append_history_record(
-        &native,
-        &json!({"type":"PLANNER_RESPONSE", "content":"First native reply"}),
-    )
-    .unwrap();
-    assert!(recv_matching(&mut rx, Duration::from_secs(3), |ev| matches!(ev, ServerEvent::History { session_id, messages, .. } if session_id == "new-chat" && messages.iter().any(|m| m.text == "First native reply"))).await.is_some());
-    append_history_record(
-        &native,
-        &json!({"type":"PLANNER_RESPONSE", "content":"Next native reply"}),
-    )
-    .unwrap();
-    assert!(recv_matching(&mut rx, Duration::from_secs(3), |ev| matches!(ev, ServerEvent::HistoryAppend { messages, .. } if messages.iter().any(|m| m.text == "Next native reply"))).await.is_some());
-    wm.shutdown().await;
-    fs::remove_dir_all(home).unwrap();
+        .unwrap();
+        assert!(matches!(rx.recv().await, Some(ServerEvent::History { .. })));
+        append_history_record(
+            &mirror,
+            &json!({"type":"multibot_meta", "session_id":"new-chat", "conversation_id":cid}),
+        )
+        .unwrap();
+        // A ping through the watcher is not available, so wait for the metadata update.
+        assert!(
+            recv_matching(&mut rx, Duration::from_secs(3), |ev| matches!(
+                ev,
+                ServerEvent::SessionUpdated { .. }
+            ))
+            .await
+            .is_some()
+        );
+        let native = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(cid)
+            .join(".system_generated/logs")
+            .join(filename);
+        fs::create_dir_all(native.parent().unwrap()).unwrap();
+        append_history_record(
+            &native,
+            &json!({"type":"PLANNER_RESPONSE", "content":"First native reply"}),
+        )
+        .unwrap();
+        assert!(recv_matching(&mut rx, Duration::from_secs(3), |ev| matches!(ev, ServerEvent::History { session_id, messages, .. } if session_id == "new-chat" && messages.iter().any(|m| m.text == "First native reply"))).await.is_some());
+        append_history_record(
+            &native,
+            &json!({"type":"PLANNER_RESPONSE", "content":"Next native reply"}),
+        )
+        .unwrap();
+        assert!(recv_matching(&mut rx, Duration::from_secs(3), |ev| matches!(ev, ServerEvent::HistoryAppend { messages, .. } if messages.iter().any(|m| m.text == "Next native reply"))).await.is_some());
+        wm.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn antigravity_cached_compact_watch_upgrades_when_full_transcript_appears() {
+    use crate::providers::antigravity::append_history_record;
+    use serde_json::json;
+    for full_exists in [false, true] {
+        let home = temp_home("agy-full-upgrade");
+        let cid = "4d5d5535-249c-4f10-90d9-7ec49c2eeb53";
+        let compact = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(cid)
+            .join(".system_generated/logs/transcript.jsonl");
+        let full = compact.with_file_name("transcript_full.jsonl");
+        let truncated = "[Title](https://example.com/\n<truncated 129 bytes>\n**After**";
+        let text = "[Title](https://example.com/unbroken)\n\n**After**";
+        append_history_record(
+            &compact,
+            &json!({"type":"PLANNER_RESPONSE", "content":truncated}),
+        )
+        .unwrap();
+        let payload = format!("{}\n", json!({"type":"PLANNER_RESPONSE", "content":text}));
+        if full_exists {
+            fs::write(&full, &payload).unwrap();
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pm = ProcessManager::new(home.clone(), tx.clone());
+        let mut wm = WatchManager::new(home.clone(), tx, pm);
+        wm.watch_session(
+            wm.out_tx.clone(),
+            cid.into(),
+            compact,
+            AgentKind::Antigravity,
+        )
+        .await
+        .unwrap();
+        let expected = if full_exists { text } else { truncated };
+        assert!(
+            matches!(rx.recv().await, Some(ServerEvent::History { messages, .. }) if messages.last().is_some_and(|m| m.text == expected))
+        );
+        if !full_exists {
+            fs::write(&full, payload).unwrap();
+            assert!(recv_matching(&mut rx, Duration::from_secs(3), |ev| matches!(ev, ServerEvent::History { messages, .. } if messages.last().is_some_and(|m| m.text == text))).await.is_some());
+        }
+        append_history_record(
+            &full,
+            &json!({"type":"PLANNER_RESPONSE", "content":"Next full reply"}),
+        )
+        .unwrap();
+        assert!(recv_matching(&mut rx, Duration::from_secs(3), |ev| matches!(ev, ServerEvent::HistoryAppend { messages, .. } if messages.iter().any(|m| m.text == "Next full reply"))).await.is_some());
+        wm.shutdown().await;
+        fs::remove_dir_all(home).unwrap();
+    }
 }
 
 #[tokio::test]

@@ -131,6 +131,9 @@ pub(super) fn session_watch_targets(
     let mut targets = vec![source.to_path_buf()];
     if agent == AgentKind::Antigravity {
         let native = crate::providers::antigravity::transcript_target(home, id, source);
+        if native.ends_with(".system_generated/logs/transcript.jsonl") {
+            targets.push(native.with_file_name("transcript_full.jsonl"));
+        }
         if native != source {
             targets.push(native);
         }

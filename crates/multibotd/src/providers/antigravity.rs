@@ -150,12 +150,23 @@ pub fn native_brain_transcript(home: &Path, conversation_id: &str) -> Option<Pat
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl");
-        path.is_file().then_some(path)
+        full_transcript_sibling(&path).or_else(|| path.is_file().then_some(path))
     })
+}
+
+fn full_transcript_sibling(source: &Path) -> Option<PathBuf> {
+    if !source.ends_with(".system_generated/logs/transcript.jsonl") {
+        return None;
+    }
+    let full = source.with_file_name("transcript_full.jsonl");
+    full.is_file().then_some(full)
 }
 
 /// Also returns the future native path, so an event-driven watcher can follow its creation.
 pub fn transcript_target(home: &Path, session_id: &str, source: &Path) -> PathBuf {
+    if let Some(full) = full_transcript_sibling(source) {
+        return full;
+    }
     let metadata = super::MetadataStore::load(home);
     let recorded = metadata
         .get(session_id)
@@ -433,7 +444,9 @@ impl AgentProvider for AntigravityProvider {
         for (priority, root) in antigravity_discovery_roots(home).into_iter().enumerate() {
             for entry in WalkDir::new(&root).max_depth(5).into_iter().flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                if path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                    || full_transcript_sibling(path).is_some()
+                {
                     continue;
                 }
                 if let Ok(meta) = fs::metadata(path)
