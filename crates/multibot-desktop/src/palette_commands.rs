@@ -1112,18 +1112,9 @@ impl MultibotView {
                     "pal-cmd-ws-browser-profile" => {
                         if let Some(workspace) = self.browser_profile_workspace() {
                             let id = workspace.id.clone();
-                            let name = workspace.name.clone();
                             let own = !workspace.own_browser_profile;
-                            if self
-                                .sidebar_state
-                                .workspace_store
-                                .set_workspace_own_browser_profile(&id, own)
-                                .is_some()
+                            if let Some(name) = self.set_workspace_own_browser_profile(&id, own, cx)
                             {
-                                #[cfg(any(windows, test))]
-                                self.close_workspace_browsers(&id);
-                                self.persist_workspace_store_if_enabled();
-                                self.sync_workspace_to_shared(cx);
                                 let profile = if own { "its own" } else { "the shared" };
                                 self.notice = Some(format!(
                                     "{name} now uses {profile} browser profile. Reopen the browser or run Browser: Sign in to Google."

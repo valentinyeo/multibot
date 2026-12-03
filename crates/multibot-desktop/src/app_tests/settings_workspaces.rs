@@ -3,6 +3,7 @@ use super::*;
 use crate::settings::SettingsTab;
 use crate::settings::workspaces::{WORKSPACE_MENU_MAX_HEIGHT, should_open_workspace_menu_upward};
 use crate::state::MainSurface;
+use multibot_core::browser_pane::BrowserProfileSpec;
 use multibot_core::workspaces::{
     ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, FREQUENT_SPLIT_ID, InboxSplit, STARRED_WORKSPACE_ID,
     WorkspaceAssignmentSource, WorkspaceView,
@@ -923,6 +924,175 @@ fn settings_hibernate_workspace_until_woken_and_wake_returns_all_chats(cx: &mut 
         assert_eq!(lifecycle_of(&view, 1, cx), SessionLifecycle::Active);
         assert!(window.try_find(format!("settings-ws-tag-{sleepy}")).is_none());
         assert!(window.try_find("settings-ws-hibernate").is_some());
+    })
+    .unwrap();
+}
+
+/// MBRU-369: an `inne` session in workspace `inne` and a `work` session in workspace
+/// `work`, both with a docked browser open. Returns the workspace ids and session keys.
+fn browser_profile_fixture(
+    view: &Entity<MultibotView>,
+    cx: &mut gpui_kit::App,
+) -> (String, String, String, String) {
+    use multibot_proto::{AgentKind, SessionSummary};
+    view.update(cx, |v, cx| {
+        let session = |id: &str| SessionSummary {
+            id: id.into(),
+            title: format!("{id} chat"),
+            agent: AgentKind::Claude,
+            ..Default::default()
+        };
+        let (inne, work) = (session("inne-chat"), session("work-chat"));
+        v.connection.sessions = vec![inne.clone(), work.clone()];
+        let store = &mut v.sidebar_state.workspace_store;
+        let inne_id = store.create_workspace("inne", None).unwrap().id;
+        let work_id = store.create_workspace("work", None).unwrap().id;
+        let (inne_key, work_key) = (v.session_key_for(&inne), v.session_key_for(&work));
+        let store = &mut v.sidebar_state.workspace_store;
+        store.assign_session_workspace(&inne_key, &inne_id);
+        store.assign_session_workspace(&work_key, &work_id);
+        v.open_session_with_tracking(work, false, cx);
+        v.browser.model.toggle(&inne_key);
+        v.browser.model.toggle(&work_key);
+        (inne_id, work_id, inne_key, work_key)
+    })
+}
+
+fn write_profile_email(root: &std::path::Path, spec: &BrowserProfileSpec, email: &str) {
+    let default = spec.profile_path(root).join("Default");
+    std::fs::create_dir_all(&default).unwrap();
+    std::fs::write(
+        default.join("Preferences"),
+        format!(r#"{{"account_info":[{{"email":"{email}","full_name":"Valentin"}}]}}"#),
+    )
+    .unwrap();
+}
+
+/// The Browser profile card's status line for `workspace_id`, as last rendered.
+fn browser_profile_status(view: &Entity<MultibotView>, workspace_id: &str, cx: &gpui_kit::App) -> String {
+    let v = view.read(cx);
+    let ws = v.sidebar_state.workspace_store.workspace_by_id(workspace_id).unwrap();
+    v.settings_browser_profile_status(ws)
+}
+
+#[gpui_kit::test]
+fn settings_browser_profile_card_toggles_dedicated_profile_and_shows_account(
+    cx: &mut TestAppContext,
+) {
+    use multibot_core::workspaces::WorkspaceStore;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("browser-profile");
+    write_profile_email(&root, &BrowserProfileSpec::Shared, "valentin.yeo@gmail.com");
+    write_profile_email(
+        &root,
+        &BrowserProfileSpec::Workspace("inne".into()),
+        "valentin@inne.io",
+    );
+    let path = dir.path().join("workspaces.json");
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (inne_id, _, inne_key, work_key) = browser_profile_fixture(&view, cx);
+        view.update(cx, |v, _| {
+            v.sidebar_state.persist_to_disk = true;
+            v.sidebar_state.workspace_path_override = Some(path.clone());
+            v.settings_workspaces.browser_profile_root_override = Some(root.clone());
+        });
+        open_settings_workspaces(window, cx);
+        window.click(row(&inne_id), cx);
+        window.render_frame(cx);
+        assert!(window.find("settings-ws-browser-profile").visible());
+        assert!(window.find("settings-ws-browser-profile-status").visible());
+        assert_eq!(browser_profile_status(&view, &inne_id, cx), "Shared profile · Signed in as valentin.yeo@gmail.com");
+
+        // The flag must agree in the view, the shared store and workspaces.json.
+        let own = |cx: &gpui_kit::App| {
+            let own = |store: &WorkspaceStore| {
+                store.workspace_by_id(&inne_id).unwrap().own_browser_profile
+            };
+            let local = own(&view.read(cx).sidebar_state.workspace_store);
+            assert_eq!(local, own(&cx.global::<SharedAppStore>().workspace_store));
+            assert_eq!(local, own(&WorkspaceStore::load_from(&path).unwrap()));
+            local
+        };
+
+        window.click("settings-ws-browser-profile-toggle", cx);
+        window.render_frame(cx);
+        assert!(own(&*cx));
+        {
+            let v = view.read(cx);
+            assert!(!v.browser.model.is_open(&inne_key));
+            assert!(v.browser.model.is_open(&work_key));
+            assert_eq!(
+                v.browser_profile_for_session(&inne_key),
+                BrowserProfileSpec::Workspace("inne".into())
+            );
+        }
+        assert_eq!(browser_profile_status(&view, &inne_id, cx), "Dedicated profile · Signed in as valentin@inne.io");
+
+        window.click("settings-ws-browser-profile-toggle", cx);
+        window.render_frame(cx);
+        assert!(!own(&*cx));
+        assert_eq!(
+            view.read(cx).browser_profile_for_session(&inne_key),
+            BrowserProfileSpec::Shared
+        );
+        assert_eq!(browser_profile_status(&view, &inne_id, cx), "Shared profile · Signed in as valentin.yeo@gmail.com");
+
+        // System views keep their own cards.
+        for system in [DEFAULT_WORKSPACE_ID, ALL_WORKSPACES_ID] {
+            window.click(row(system), cx);
+            window.render_frame(cx);
+            assert!(window.try_find("settings-ws-browser-profile").is_none());
+        }
+        assert_eq!(view.read(cx).main_surface, MainSurface::Settings);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_browser_signin_targets_the_inspected_workspace_not_the_open_chat(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (inne_id, work_id, _, work_key) = browser_profile_fixture(&view, cx);
+        view.update(cx, |v, _| {
+            v.sidebar_state
+                .workspace_store
+                .set_workspace_own_browser_profile(&work_id, true);
+            // The open chat belongs to `work`, which has its own profile.
+            assert_eq!(
+                v.browser_profile_for_session(&work_key),
+                BrowserProfileSpec::Workspace("work".into())
+            );
+        });
+        open_settings_workspaces(window, cx);
+        window.click(row(&inne_id), cx);
+        window.render_frame(cx);
+        assert_eq!(browser_profile_status(&view, &inne_id, cx), "Shared profile · Uses your default Multibot browser");
+
+        window.click("settings-ws-browser-signin", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).settings_workspaces.last_browser_signin_spec,
+            Some(BrowserProfileSpec::Shared)
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            view.read(cx).notice.as_deref(),
+            Some("Browser profile sign-in is available on Windows.")
+        );
+
+        window.click("settings-ws-browser-profile-toggle", cx);
+        window.render_frame(cx);
+        assert_eq!(browser_profile_status(&view, &inne_id, cx), "Dedicated profile · Not signed in yet");
+        window.click("settings-ws-browser-signin", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).settings_workspaces.last_browser_signin_spec,
+            Some(BrowserProfileSpec::Workspace("inne".into()))
+        );
+        assert_eq!(view.read(cx).main_surface, MainSurface::Settings);
     })
     .unwrap();
 }

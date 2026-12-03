@@ -801,6 +801,7 @@ impl Render for MultibotView {
         self.sync_list_order_context(cx);
         self.apply_pending_draft(window, cx);
         self.sync_settings_workspace_inputs(window, cx);
+        self.sync_settings_browser_profile_cache();
         self.sync_room_placeholder(window, cx);
         self.sync_busy_dots_timer(cx);
         if window.is_window_active() {
