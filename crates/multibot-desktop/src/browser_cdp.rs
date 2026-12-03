@@ -1182,6 +1182,7 @@ mod tests {
             ])),
             window_of(8),
             window_of(8),
+            window_of(9),
             json!({"result":{}}),
             json!({"result":{"targetId":"tab-2"}}),
             window_of(8),
@@ -1197,6 +1198,19 @@ mod tests {
         assert_eq!(
             pane.controller.active_target.lock().await.as_deref(),
             Some("tab-2")
+        );
+        assert_eq!(
+            *pane.received.lock().await,
+            [
+                json!({"method":"Target.getTargets","params":{}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"beacon"}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"beacon"}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"other"}}),
+                json!({"method":"Target.activateTarget","params":{"targetId":"beacon"}}),
+                json!({"method":"Target.createTarget","params":{"url":url}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"tab-2"}}),
+                json!({"method":"Target.activateTarget","params":{"targetId":"tab-2"}}),
+            ]
         );
     }
 
