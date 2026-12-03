@@ -15,6 +15,9 @@ pub(crate) struct DraftSession {
     /// Real workspace the draft was started in, so the spawned chat lands there.
     pub workspace_id: Option<String>,
     pub return_session: Option<SessionSummary>,
+    /// Ctrl+K's previous item before the draft replaced it with the chat or room the draft
+    /// left; Esc puts it back once it returns to that chat.
+    pub previous_before_draft: Option<String>,
     pub open_picker: Option<DraftPicker>,
 }
 

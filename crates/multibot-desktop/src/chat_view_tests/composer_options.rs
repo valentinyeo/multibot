@@ -681,6 +681,7 @@ fn draft_claude_permission_policy_is_scoped_to_its_host_and_provider(cx: &mut Te
                 host: "restricted".into(),
                 workspace_id: None,
                 return_session: None,
+                previous_before_draft: None,
                 open_picker: None,
             });
             v.chat_state.composer_menu_open = true;

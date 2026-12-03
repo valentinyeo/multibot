@@ -169,6 +169,8 @@ fn assert_computer_view_unmounted(window: &mut gpui_kit::Window) {
 mod composer;
 #[path = "app_tests/computer_view.rs"]
 mod computer_view;
+#[path = "app_tests/ctrl_k_toggle.rs"]
+mod ctrl_k_toggle;
 #[path = "app_tests/daemon.rs"]
 mod daemon;
 #[path = "app_tests/dictation.rs"]

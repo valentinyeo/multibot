@@ -1191,6 +1191,28 @@ impl WorkspaceStore {
         });
     }
 
+    /// Workspace name of `key` when it may appear under Ctrl+K `Recent sessions`:
+    /// active, not waiting, and in a workspace that is neither archived nor snoozed.
+    pub fn recent_session_workspace_name(
+        &self,
+        key: &str,
+        summary: &SessionSummary,
+        now_ms: i64,
+    ) -> Option<String> {
+        if self.waiting_sessions.contains_key(key)
+            || summary.archived
+            || self.session_lifecycle(key, summary, now_ms) != SessionLifecycle::Active
+        {
+            return None;
+        }
+        let ws_id = self.effective_workspace_id(key);
+        match self.workspace_by_id(&ws_id) {
+            Some(ws) if ws.archived || ws.is_snoozed_at(now_ms) => None,
+            Some(ws) => Some(ws.name.clone()),
+            None => Some(DEFAULT_WORKSPACE_NAME.to_string()),
+        }
+    }
+
     pub fn session_lifecycle(
         &self,
         key: &str,
@@ -4296,11 +4318,6 @@ pub fn rank_palette(
         }
         PaletteMode::Global if q_trimmed.is_empty() => {
             let mut out = Vec::new();
-            let ws_map: HashMap<&str, &Workspace> = store
-                .workspaces
-                .iter()
-                .map(|w| (w.id.as_str(), w))
-                .collect();
             let session_map: HashMap<&str, &SessionInput<'_>> =
                 sessions.iter().map(|s| (s.key.as_str(), s)).collect();
 
@@ -4308,26 +4325,8 @@ pub fn rank_palette(
                 if current_session_key == Some(key) {
                     return None;
                 }
-                if store.waiting_sessions.contains_key(key) {
-                    return None;
-                }
                 let input = *session_map.get(key)?;
-                if input.summary.archived
-                    || store.session_lifecycle(key, input.summary, now_ms)
-                        != SessionLifecycle::Active
-                {
-                    return None;
-                }
-                let ws_id = store.effective_workspace_id(key);
-                let ws_name = match ws_map.get(ws_id.as_str()) {
-                    Some(ws) => {
-                        if ws.archived || ws.is_snoozed_at(now_ms) {
-                            return None;
-                        }
-                        ws.name.clone()
-                    }
-                    None => DEFAULT_WORKSPACE_NAME.to_string(),
-                };
+                let ws_name = store.recent_session_workspace_name(key, input.summary, now_ms)?;
                 Some((input, ws_name))
             };
 
