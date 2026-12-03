@@ -5125,6 +5125,81 @@ fn timed_workspace_wake_leaves_no_dismiss_rows_and_keeps_future_reminders() {
 }
 
 #[test]
+fn due_reminders_never_enter_or_outrank_frequent_but_stay_pinned_in_all() {
+    let mut store = WorkspaceStore::new();
+    let now = 100_000_000_i64;
+    let minute = 60_000;
+    let sessions = [
+        make_session("stale", AgentKind::Claude, "Stale", now - 20 * 60 * minute, false, false),
+        make_session("recent", AgentKind::Claude, "Recent", now - 40 * minute, false, false),
+        make_session("typed", AgentKind::Claude, "Typed", now - 30 * minute, false, false),
+    ];
+    let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
+    let k = |i: usize| inputs[i].key.clone();
+    store.record_session_view(&k(1), now - minute);
+    store.record_session_input(&k(2), now - 30 * minute);
+    store.set_reminder(&k(0), Some(now - 2 * minute), None);
+    store.set_reminder(&k(2), Some(now - 2 * minute), None);
+
+    let frequent = store.query_inbox(&InboxSplit::Frequent, &inputs, false, "", now);
+    let ids: Vec<_> = frequent.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(ids, ["recent", "typed"]);
+    assert!(frequent[1].due_reminder);
+
+    let all = store.query_inbox(&InboxSplit::All, &inputs, false, "", now);
+    let ids: Vec<_> = all.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(ids, ["typed", "stale", "recent"]);
+    assert!(all[0].due_reminder && all[1].due_reminder && !all[2].due_reminder);
+}
+
+#[test]
+fn stale_workspace_wake_batches_clear_and_explicit_reminders_stay() {
+    let mut store = WorkspaceStore::new();
+    let inne = store.create_workspace("inne", None).unwrap().id;
+    let asleep = store.create_workspace("Asleep", None).unwrap().id;
+    let now = LEGACY_WORKSPACE_WAKE_CUTOFF_MS + 60_000;
+    let legacy_wake = 5_000;
+    let post_cutoff = LEGACY_WORKSPACE_WAKE_CUTOFF_MS + 1_000;
+    let remind = |store: &mut WorkspaceStore, key: &str, ws: Option<&str>, at, note| {
+        if let Some(ws) = ws {
+            store.assign_session_workspace(key, ws);
+        }
+        store.set_reminder(key, Some(at), note);
+    };
+    // The legacy batch: two note-less chats in an awake workspace sharing one past wake.
+    remind(&mut store, "batch-a", Some(inne.as_str()), legacy_wake, None);
+    remind(&mut store, "batch-b", Some(inne.as_str()), legacy_wake, None);
+    store.session_meta.get_mut("batch-a").unwrap().hibernate_wake_on_reply = true;
+    // Kept: a lone chat reminder, a reminder with a note, future reminders, reminders
+    // in a still-snoozed workspace or General, and batches due after the cutoff.
+    remind(&mut store, "lone", Some(inne.as_str()), 4_000, None);
+    remind(&mut store, "noted", Some(inne.as_str()), legacy_wake, Some("Ask again"));
+    remind(&mut store, "future-a", Some(inne.as_str()), now + 60_000, None);
+    remind(&mut store, "future-b", Some(inne.as_str()), now + 60_000, None);
+    remind(&mut store, "general-a", None, legacy_wake, None);
+    remind(&mut store, "general-b", None, legacy_wake, None);
+    remind(&mut store, "preset-a", Some(inne.as_str()), post_cutoff, None);
+    remind(&mut store, "preset-b", Some(inne.as_str()), post_cutoff, None);
+    remind(&mut store, "asleep-a", Some(asleep.as_str()), legacy_wake, None);
+    remind(&mut store, "asleep-b", Some(asleep.as_str()), legacy_wake, None);
+    store.snooze_workspace(&asleep, now + 3_600_000, now).unwrap();
+
+    assert_eq!(store.clear_stale_workspace_wake_reminders(now), 2);
+    for key in ["batch-a", "batch-b"] {
+        let meta = &store.session_meta[key];
+        assert_eq!(meta.remind_at_ms, None);
+        assert!(!meta.hibernated_indefinitely && !meta.hibernate_wake_on_reply);
+    }
+    for key in [
+        "lone", "noted", "future-a", "future-b", "general-a", "general-b", "preset-a",
+        "preset-b", "asleep-a", "asleep-b",
+    ] {
+        assert!(store.session_meta[key].remind_at_ms.is_some(), "{key} lost its reminder");
+    }
+    assert_eq!(store.clear_stale_workspace_wake_reminders(now), 0);
+}
+
+#[test]
 fn indefinite_session_hibernation_stays_hidden_until_moved_back() {
     let mut store = WorkspaceStore::new();
     let mut session = make_session("solo-hib", AgentKind::Claude, "Chat", 100, false, false);

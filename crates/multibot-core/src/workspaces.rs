@@ -28,6 +28,9 @@ pub const FREQUENT_VISIT_WINDOW_MS: i64 = 6 * 60 * 60 * 1000;
 pub const FREQUENT_DWELL_MS: i64 = 10 * 1000;
 pub const FREQUENT_MAX_VISITS: usize = 128;
 pub const SIDEBAR_FREQUENT_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+/// 2026-12-03T12:10Z, just after v0.1.512 shipped. Builds from v0.1.511 on clear a timed
+/// workspace's chat reminders when it wakes, so only wake times before this can be leftovers.
+pub const LEGACY_WORKSPACE_WAKE_CUTOFF_MS: i64 = 1_796_299_800_000;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -2411,6 +2414,48 @@ impl WorkspaceStore {
         woken
     }
 
+    /// Clears due reminders that builds before v0.1.511 left behind when a timed workspace
+    /// hibernation woke: two or more note-less chats in one awake real workspace sharing
+    /// the same wake time before [`LEGACY_WORKSPACE_WAKE_CUTOFF_MS`]. A lone chat reminder,
+    /// a reminder with a note and a future reminder are kept. Returns how many chats were
+    /// cleared.
+    pub fn clear_stale_workspace_wake_reminders(&mut self, now_ms: i64) -> usize {
+        let mut batches: HashMap<(String, i64), Vec<String>> = HashMap::new();
+        for (key, meta) in &self.session_meta {
+            let Some(at) = meta.remind_at_ms else {
+                continue;
+            };
+            if at > now_ms
+                || at >= LEGACY_WORKSPACE_WAKE_CUTOFF_MS
+                || meta.reminder_note.is_some()
+                || meta.dissolved_at_ms.is_some()
+            {
+                continue;
+            }
+            let ws_id = self.effective_workspace_id(key);
+            let awake = self.is_real_workspace_id(&ws_id)
+                && self
+                    .workspace_by_id(&ws_id)
+                    .is_some_and(|ws| !ws.archived && !ws.is_snoozed_at(now_ms));
+            if awake {
+                batches.entry((ws_id, at)).or_default().push(key.clone());
+            }
+        }
+        let stale: Vec<String> = batches
+            .into_values()
+            .filter(|keys| keys.len() >= 2)
+            .flatten()
+            .collect();
+        for key in &stale {
+            self.set_reminder(key, None, None);
+            if let Some(meta) = self.session_meta.get_mut(key) {
+                meta.hibernated_indefinitely = false;
+                meta.hibernate_wake_on_reply = false;
+            }
+        }
+        stale.len()
+    }
+
     pub fn delete_workspace(
         &mut self,
         id: &str,
@@ -3882,10 +3927,9 @@ impl WorkspaceStore {
             let visits = meta.map(|m| m.frequent_visits_ms.as_slice()).unwrap_or(&[]);
             let last_input = meta.and_then(|m| m.last_input_ms);
 
+            // Due reminders surface in All, Favorites and their workspace, never in Frequent.
             let matches_split = match split {
-                InboxSplit::Frequent => {
-                    due_reminder || qualifies_for_frequent(visits, last_input, now_ms)
-                }
+                InboxSplit::Frequent => qualifies_for_frequent(visits, last_input, now_ms),
                 InboxSplit::All => true,
                 InboxSplit::Favorites => due_reminder || self.favorites.contains(&input.key),
                 InboxSplit::Workspace(wid) => eff_ws_id == *wid,
@@ -3969,11 +4013,11 @@ impl WorkspaceStore {
             let primary = if is_frequent {
                 b.frequent_key_ms.cmp(&a.frequent_key_ms)
             } else {
-                b.sort_ms.cmp(&a.sort_ms)
+                b.due_reminder
+                    .cmp(&a.due_reminder)
+                    .then(b.sort_ms.cmp(&a.sort_ms))
             };
-            b.due_reminder
-                .cmp(&a.due_reminder)
-                .then(primary)
+            primary
                 .then_with(|| b.unread.cmp(&a.unread))
                 .then_with(|| b.working.cmp(&a.working))
                 .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
