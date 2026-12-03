@@ -194,11 +194,15 @@ impl MultibotView {
                 daemon_version: None,
                 daemon_binary_hash: None,
                 daemon_upgrade_attempted: false,
+                daemon_upgrade_staged: false,
                 sessions: Vec::new(),
             });
         entry.connection_gen = entry.connection_gen.wrapping_add(1);
         let conn_gen = entry.connection_gen;
         entry.shutdown_tx = Some(shutdown_tx);
+        if entry.target != target {
+            entry.daemon_upgrade_staged = false;
+        }
         entry.target = target.clone();
         entry.status = format!("Connecting to {label}...");
         entry.connected = false;

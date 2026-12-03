@@ -117,6 +117,221 @@ fn hello_ack_remote_upgrade_is_strictly_one_shot_and_guards_connection_gen(
 }
 
 #[gpui_kit::test]
+fn staged_daemon_upgrade_names_host_and_clears_matching_notice_across_windows(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (other_handle, other_view) = open_test_view_with_entity(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("multibotd");
+    std::fs::write(&binary, b"staged daemon").unwrap();
+    let expected_hash = multibot_core::daemon_deploy::sha256_file_prefix_12(&binary).unwrap();
+    let (_rx, _shutdown) = cx.update(|cx| install_test_host(cx, "staged-host"));
+    cx.update(|cx| {
+        let entry = cx
+            .global_mut::<SharedAppStore>()
+            .host_connections
+            .get_mut("staged-host")
+            .unwrap();
+        entry.target = DaemonTarget::RemoteSsh {
+            host: multibot_core::SshHostConfig {
+                name: "staged-host".into(),
+                hostname: "staged.example.invalid".into(),
+                user: "ubuntu".into(),
+                port: 22,
+                identity_file: None,
+            },
+            bundled_linux_binary: Some(binary),
+        };
+        entry.daemon_upgrade_attempted = true;
+        entry.daemon_upgrade_staged = true;
+    });
+    for (version, hash, still_staged) in [
+        ("0.0.1", "old-hash", true),
+        (multibot_proto::build_version(), "wrong-hash", true),
+        (
+            multibot_proto::build_version(),
+            expected_hash.as_str(),
+            false,
+        ),
+    ] {
+        if !still_staged {
+            cx.update_window(other_handle, |_, _, cx| {
+                other_view.update(cx, |v, _| v.notice = Some("Unrelated user notice".into()));
+            })
+            .unwrap();
+        }
+        let seq = cx.update(|cx| {
+            let seq = cx.global::<SharedAppStore>().daemon_notice_seq;
+            let runtime = view.read(cx).runtime.clone();
+            MultibotView::apply_host_bridge_event_to_app(
+                "staged-host",
+                1,
+                UiBridgeEvent::Server(ServerEvent::HelloAck {
+                    protocol_version: 1,
+                    hostname: "internal-hostname".into(),
+                    daemon_version: version.into(),
+                    binary_hash: hash.into(),
+                    pid: 99,
+                }),
+                &runtime,
+                cx,
+            );
+            seq
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, _, cx| {
+            let store = cx.global::<SharedAppStore>();
+            assert_eq!(store.daemon_notice_seq, seq.wrapping_add(1));
+            assert_eq!(
+                store.host_connections["staged-host"].daemon_upgrade_staged,
+                still_staged
+            );
+            assert_eq!(store.daemon_notice.is_some(), still_staged);
+            if still_staged {
+                let notice = view.read(cx).notice.as_deref().unwrap();
+                assert_eq!(
+                    notice,
+                    format!(
+                        "staged-host daemon v{version} will finish switching to v{} when active chats go idle.",
+                        multibot_proto::build_version()
+                    )
+                );
+                assert!(!notice.contains("differs from desktop"));
+                assert_eq!(other_view.read(cx).notice.as_deref(), Some(notice));
+            } else {
+                assert!(view.read(cx).notice.is_none());
+                assert_eq!(
+                    other_view.read(cx).notice.as_deref(),
+                    Some("Unrelated user notice")
+                );
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn matching_daemon_preserves_other_hosts_upgrade_and_unrelated_shared_notices(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (_rx_a, _shutdown_a) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let (_rx_b, _shutdown_b) = cx.update(|cx| install_test_host(cx, "host-b"));
+    cx.update_window(handle, |_, _, cx| {
+        let runtime = view.read(cx).runtime.clone();
+        for host in ["host-a", "host-b"] {
+            MultibotView::apply_host_bridge_event_to_app(
+                host,
+                1,
+                UiBridgeEvent::Server(ServerEvent::HelloAck {
+                    protocol_version: 1,
+                    hostname: host.into(),
+                    daemon_version: "0.0.1".into(),
+                    binary_hash: "old-hash".into(),
+                    pid: 99,
+                }),
+                &runtime,
+                cx,
+            );
+        }
+        let drift = format!(
+            "Remote multibotd v0.0.1 differs from desktop v{}.",
+            multibot_proto::build_version()
+        );
+        assert_eq!(
+            cx.global::<SharedAppStore>().daemon_notice.as_deref(),
+            Some(drift.as_str())
+        );
+        for (host, expected) in [("host-a", Some(drift)), ("host-b", None)] {
+            MultibotView::apply_host_bridge_event_to_app(
+                host,
+                1,
+                UiBridgeEvent::Server(ServerEvent::HelloAck {
+                    protocol_version: 1,
+                    hostname: host.into(),
+                    daemon_version: multibot_proto::build_version().into(),
+                    binary_hash: "matching-hash".into(),
+                    pid: 100,
+                }),
+                &runtime,
+                cx,
+            );
+            view.update(cx, |v, cx| v.sync_from_shared_store(cx));
+            assert_eq!(cx.global::<SharedAppStore>().daemon_notice, expected);
+        }
+        MultibotView::apply_host_bridge_event_to_app(
+            "host-b",
+            1,
+            UiBridgeEvent::Server(ServerEvent::HelloAck {
+                protocol_version: 1,
+                hostname: "host-b".into(),
+                daemon_version: "0.0.1".into(),
+                binary_hash: "old-hash".into(),
+                pid: 99,
+            }),
+            &runtime,
+            cx,
+        );
+        let store = cx.global_mut::<SharedAppStore>();
+        store.daemon_notice = Some("Stopped chat".into());
+        store.daemon_notice_seq = store.daemon_notice_seq.wrapping_add(1);
+        store.bump_revision();
+        MultibotView::apply_host_bridge_event_to_app(
+            "host-b",
+            1,
+            UiBridgeEvent::Server(ServerEvent::HelloAck {
+                protocol_version: 1,
+                hostname: "host-b".into(),
+                daemon_version: multibot_proto::build_version().into(),
+                binary_hash: "matching-hash".into(),
+                pid: 100,
+            }),
+            &runtime,
+            cx,
+        );
+        view.update(cx, |v, cx| v.sync_from_shared_store(cx));
+        assert_eq!(view.read(cx).notice.as_deref(), Some("Stopped chat"));
+        assert_eq!(
+            cx.global::<SharedAppStore>().daemon_notice.as_deref(),
+            Some("Stopped chat")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn staged_daemon_upgrade_survives_reconnect_but_not_a_target_change(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (_rx, _shutdown) = cx.update(|cx| install_test_host(cx, "staged-host"));
+    cx.update_window(handle, |_, _, cx| {
+        let runtime = view.read(cx).runtime.clone();
+        let entry = cx
+            .global_mut::<SharedAppStore>()
+            .host_connections
+            .get_mut("staged-host")
+            .unwrap();
+        entry.daemon_upgrade_staged = true;
+        let target = entry.target.clone();
+        MultibotView::connect_host_on_app(runtime.clone(), "staged-host".into(), target, false, cx);
+        assert!(
+            cx.global::<SharedAppStore>().host_connections["staged-host"].daemon_upgrade_staged
+        );
+        MultibotView::connect_host_on_app(
+            runtime,
+            "staged-host".into(),
+            DaemonTarget::LocalBinary("/different-unused-test-daemon".into()),
+            true,
+            cx,
+        );
+        assert!(
+            !cx.global::<SharedAppStore>().host_connections["staged-host"].daemon_upgrade_staged
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn multi_window_daemon_event_fanout_and_unread_pill_sync(cx: &mut TestAppContext) {
     let (handle1, view1) = open_test_view_with_entity(cx);
     let (handle2, view2) = open_test_view_with_entity(cx);

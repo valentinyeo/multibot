@@ -572,6 +572,7 @@ impl MultibotView {
                     .map(|(host, entry)| (host.clone(), entry.connection_gen))
                     .collect(),
                 last_daemon_notice_seq: daemon_notice_seq,
+                last_daemon_notice: None,
             },
             _subscriptions: ViewSubscriptions {
                 _shared_store_sub,

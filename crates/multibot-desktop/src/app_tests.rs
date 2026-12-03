@@ -82,6 +82,7 @@ fn install_test_host(
             daemon_version: Some("0.1.0".into()),
             daemon_binary_hash: None,
             daemon_upgrade_attempted: false,
+            daemon_upgrade_staged: false,
             sessions: Vec::new(),
         },
     );
