@@ -280,6 +280,38 @@ fn browser_pane_web_routing_validates_urls_and_only_handles_the_active_chat(
 }
 
 #[gpui_kit::test]
+fn browser_pane_open_pane_never_falls_back_to_the_external_browser(cx: &mut TestAppContext) {
+    let (_, view) = crate::app::tests::open_test_view_with_entity(cx);
+    view.update(cx, |view, cx| {
+        crate::external_url::take_opened_urls();
+        view.main_surface = crate::state::MainSurface::Chat;
+        view.selection.selected_session = Some(multibot_proto::SessionSummary {
+            id: "link-chat".into(),
+            agent: multibot_proto::AgentKind::Claude,
+            ..Default::default()
+        });
+        let key = view.session_key_for(view.selection.selected_session.as_ref().unwrap());
+        assert!(view.browser.model.toggle(&key));
+        // An open pane owns the click; only a failed tab hands it to the system browser.
+        assert!(crate::app::MultibotView::link_stays_in_pane(true, false));
+        assert!(!crate::app::MultibotView::link_stays_in_pane(true, true));
+        assert!(!crate::app::MultibotView::link_stays_in_pane(false, false));
+        for url in [
+            "https://example.com/clicked",
+            "http://example.com/second",
+            "https://example.com/third?x=1",
+        ] {
+            assert!(view.open_web_url(url, cx));
+        }
+        assert!(crate::external_url::take_opened_urls().is_empty());
+        assert_eq!(
+            view.browser.model.tab(&key).unwrap().url.as_deref(),
+            Some("https://example.com/third?x=1")
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn browser_pane_drag_layout_clamps_resets_and_saves(cx: &mut TestAppContext) {
     let (_, view) = crate::app::tests::open_test_view_with_entity(cx);
     let window = cx.update(|cx| {

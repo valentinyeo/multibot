@@ -122,37 +122,68 @@ impl MultibotView {
         .map(|session| self.session_key_for(session))
     }
 
+    /// A docked pane that is open owns every clicked link. Only a closed pane, or a tab that
+    /// failed to start, sends the link to the system browser.
+    #[cfg(any(windows, test))]
+    pub(crate) fn link_stays_in_pane(pane_open: bool, tab_failed: bool) -> bool {
+        pane_open && !tab_failed
+    }
+
+    #[cfg(windows)]
+    fn browser_tab_failed(&self, key: &str) -> bool {
+        matches!(self.browser.tabs.get(key), Some(windows::Tab::Failed(_)))
+    }
+
+    #[cfg(all(test, not(windows)))]
+    fn browser_tab_failed(&self, _key: &str) -> bool {
+        false
+    }
+
     pub(crate) fn open_web_url(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
         if !crate::external_url::is_http_url(url) {
             return false;
         }
         #[cfg(any(windows, test))]
         {
-            let key = self
-                .browser_session()
-                .filter(|key| self.browser.model.is_open(key));
-            #[cfg(windows)]
-            let key = key
-                .filter(|key| !matches!(self.browser.tabs.get(key), Some(windows::Tab::Failed(_))));
+            let key = self.browser_session().filter(|key| {
+                Self::link_stays_in_pane(
+                    self.browser.model.is_open(key),
+                    self.browser_tab_failed(key),
+                )
+            });
             if let Some(key) = key {
                 self.browser.model.set_url(&key, url.to_string());
                 #[cfg(windows)]
                 if let Some(windows::Tab::Ready(_, browser, _)) = self.browser.tabs.get(&key) {
                     let cdp = browser.cdp.clone();
                     let url = url.to_string();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
                     self.runtime.spawn(async move {
-                        let result = tokio::time::timeout(
+                        let outcome = match tokio::time::timeout(
                             std::time::Duration::from_secs(15),
                             cdp.open_url(&url),
                         )
-                        .await;
-                        if !matches!(result, Ok(Ok(()))) {
-                            eprintln!("Could not open docked browser link: {result:?}");
-                            if let Err(error) = crate::external_url::open_external_url(&url) {
-                                eprintln!("Could not open browser link externally: {error}");
-                            }
-                        }
+                        .await
+                        {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(error)) => Err(error.to_string()),
+                            Err(_) => Err("Browser command timed out".to_string()),
+                        };
+                        let _ = tx.send(outcome);
                     });
+                    // An external browser must never pop up over an open pane: report instead.
+                    cx.spawn(async move |this, cx| {
+                        let Ok(Err(error)) = rx.await else {
+                            return;
+                        };
+                        eprintln!("Could not open docked browser link: {error}");
+                        let _ = this.update(cx, |view, cx| {
+                            view.notice =
+                                Some("Could not open link in the docked browser pane.".into());
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                 }
                 cx.notify();
                 return true;

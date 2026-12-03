@@ -15,6 +15,8 @@ pub(crate) struct BrowserController {
     profile: PathBuf,
     active_target: Arc<Mutex<Option<String>>>,
     window_id: Arc<Mutex<Option<i64>>>,
+    // Lets a later click find this pane's Chrome window again after a slow first bind.
+    bind_nonce: Arc<Mutex<Option<String>>>,
 }
 
 impl BrowserController {
@@ -23,6 +25,7 @@ impl BrowserController {
             profile,
             active_target: Arc::new(Mutex::new(None)),
             window_id: Arc::new(Mutex::new(None)),
+            bind_nonce: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -55,7 +58,10 @@ impl BrowserController {
         };
         validate_url(url)?;
         let mut active = self.active_target.lock().await;
-        tokio::time::timeout(Duration::from_secs(4), async {
+        *self.bind_nonce.lock().await = Some(nonce.to_owned());
+        // Windows cold starts spend several seconds writing DevToolsActivePort and drawing
+        // the beacon, so a click can arrive long after this bind began.
+        tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 if let Ok(mut cdp) = self.connect().await
                     && let Ok(targets) = cdp.call("Target.getTargets", json!({}), None).await
@@ -106,50 +112,117 @@ impl BrowserController {
             crate::external_url::is_http_url(url),
             "Only HTTP and HTTPS links can be opened"
         );
+        // Holding this lock is also what makes a click during the initial bind wait for it.
         let mut active = self.active_target.lock().await;
-        let target_id = active
-            .as_ref()
-            .context("This pane's browser tab is not bound yet")?;
         let mut cdp = self.connect().await?;
-        let target = cdp
-            .call("Target.getTargetInfo", json!({"targetId": target_id}), None)
-            .await?;
-        let current_url = target["targetInfo"]["url"].as_str().unwrap_or_default();
-        if !matches!(current_url, "" | "about:blank")
-            && let Some(window_id) = *self.window_id.lock().await
-            && let Ok(created) = cdp
-                .call(
-                    "Target.createTarget",
-                    json!({"url": url, "windowId": window_id}),
-                    None,
-                )
-                .await
+        let (window_id, window_pages) = self.ensure_bound_window(&mut cdp).await?;
+        let mut visible_id = None;
+        if window_pages.len() > 1 {
+            for page in &window_pages {
+                if let Some(id) = page["targetId"].as_str()
+                    && self.page_visible(id).await
+                {
+                    visible_id = Some(id.to_owned());
+                    break;
+                }
+            }
+        }
+        let resolved_id = visible_id
+            .or_else(|| {
+                active.as_ref().filter(|id| {
+                    window_pages
+                        .iter()
+                        .any(|page| page["targetId"].as_str() == Some(id.as_str()))
+                })
+                .cloned()
+            })
+            .or_else(|| {
+                window_pages
+                    .first()?
+                    .get("targetId")?
+                    .as_str()
+                    .map(str::to_owned)
+            });
+        let current_url = resolved_id
+            .as_ref()
+            .and_then(|id| {
+                window_pages
+                    .iter()
+                    .find(|page| page["targetId"].as_str() == Some(id.as_str()))
+            })
+            .and_then(|page| page["url"].as_str())
+            .unwrap_or_default();
+        if matches!(
+            current_url,
+            "" | "about:blank" | "chrome://newtab/" | "edge://newtab/"
+        ) && let Some(target_id) = resolved_id.clone()
         {
-            let id = created["targetId"]
-                .as_str()
-                .context("Missing new target ID")?;
-            cdp.call("Target.activateTarget", json!({"targetId": id}), None)
-                .await?;
-            *active = Some(id.to_owned());
+            navigate(&mut cdp, &target_id, url).await?;
+            *active = Some(target_id);
             return Ok(());
         }
-        let attached = cdp
-            .call(
-                "Target.attachToTarget",
-                json!({"targetId": target_id, "flatten": true}),
-                None,
-            )
-            .await?;
-        let session = attached["sessionId"]
-            .as_str()
-            .context("Missing CDP session")?;
-        let result = cdp
-            .call("Page.navigate", json!({"url": url}), Some(session))
-            .await?;
-        if let Some(error) = result["errorText"].as_str() {
-            bail!("Navigation failed: {error}");
+        if let Some(target_id) = resolved_id.as_ref() {
+            // `Target.createTarget` has no window parameter: Windows puts the new tab in the
+            // profile's last active window, so make this pane's window that window first.
+            let _ = cdp
+                .call("Target.activateTarget", json!({"targetId": target_id}), None)
+                .await;
         }
+        if let Ok(created) = cdp.call("Target.createTarget", json!({"url": url}), None).await
+            && let Some(new_id) = created["targetId"].as_str()
+        {
+            if window_of(&mut cdp, new_id).await == Some(window_id) {
+                cdp.call("Target.activateTarget", json!({"targetId": new_id}), None)
+                    .await?;
+                *active = Some(new_id.to_owned());
+                return Ok(());
+            }
+            // A tab in another window would be invisible to this pane: close it and reuse ours.
+            let _ = cdp
+                .call("Target.closeTarget", json!({"targetId": new_id}), None)
+                .await;
+        }
+        let target_id = resolved_id.context("No page in this session's browser")?;
+        navigate(&mut cdp, &target_id, url).await?;
+        *active = Some(target_id);
         Ok(())
+    }
+
+    /// Returns this pane's window and its live pages, re-binding when the first bind timed out
+    /// or its tab no longer exists. A stale `window_id` or `active_target` must never fail a click.
+    async fn ensure_bound_window(&self, cdp: &mut Cdp) -> Result<(i64, Vec<Value>)> {
+        let pages = page_targets(cdp).await?;
+        if let Some(window_id) = *self.window_id.lock().await {
+            let window_pages = pages_in_window(cdp, &pages, window_id).await;
+            if !window_pages.is_empty() {
+                return Ok((window_id, window_pages));
+            }
+        }
+        let nonce = self.bind_nonce.lock().await.clone().unwrap_or_default();
+        if let Some(id) = beacon_target(&pages, &nonce).and_then(|page| page["targetId"].as_str())
+            && let Some(window_id) = window_of(cdp, id).await
+        {
+            *self.window_id.lock().await = Some(window_id);
+            return Ok((window_id, pages_in_window(cdp, &pages, window_id).await));
+        }
+        let mut owners = Vec::with_capacity(pages.len());
+        for page in &pages {
+            if let Some(id) = page["targetId"].as_str()
+                && let Some(owner) = window_of(cdp, id).await
+            {
+                owners.push(owner);
+            }
+        }
+        // This profile belongs to this pane alone, so a single browser window is this window.
+        if let Some(window_id) = owners
+            .first()
+            .filter(|owner| owners.iter().all(|other| other == *owner))
+            .copied()
+        {
+            *self.window_id.lock().await = Some(window_id);
+            return Ok((window_id, pages_in_window(cdp, &pages, window_id).await));
+        }
+        bail!("This pane's browser tab is not bound yet")
     }
 
     pub(crate) async fn execute(&self, command: BrowserCommand) -> BrowserResponse {
@@ -205,28 +278,7 @@ impl BrowserController {
         // Serializing requests also makes tab activation deterministic for this pane only.
         let mut active = self.active_target.lock().await;
         let mut cdp = self.connect().await?;
-        let targets = cdp.call("Target.getTargets", json!({}), None).await?;
-        let pages = targets["targetInfos"]
-            .as_array()
-            .context("Missing CDP targets")?;
-        let window_id = self
-            .window_id
-            .lock()
-            .await
-            .context("This pane's browser tab is not bound yet")?;
-        let mut window_pages = Vec::new();
-        for page in pages.iter().filter(|page| page["type"] == "page") {
-            let owner = cdp
-                .call(
-                    "Browser.getWindowForTarget",
-                    json!({"targetId": page["targetId"]}),
-                    None,
-                )
-                .await;
-            if owner.is_ok_and(|owner| owner["windowId"].as_i64() == Some(window_id)) {
-                window_pages.push(page.clone());
-            }
-        }
+        let (_, window_pages) = self.ensure_bound_window(&mut cdp).await?;
         let mut resolved_active_id = None;
         if window_pages.len() > 1 {
             for page in &window_pages {
@@ -351,6 +403,63 @@ impl BrowserController {
         };
         Ok(BrowserResponse::Value { value })
     }
+}
+
+/// CDP `Target.getTargets` reduced to real pages, never workers or browser internals.
+async fn page_targets(cdp: &mut Cdp) -> Result<Vec<Value>> {
+    let targets = cdp.call("Target.getTargets", json!({}), None).await?;
+    let pages = targets["targetInfos"]
+        .as_array()
+        .context("Missing CDP targets")?;
+    Ok(pages
+        .iter()
+        .filter(|page| page["type"] == "page")
+        .cloned()
+        .collect())
+}
+
+async fn window_of(cdp: &mut Cdp, target_id: &str) -> Option<i64> {
+    cdp.call(
+        "Browser.getWindowForTarget",
+        json!({"targetId": target_id}),
+        None,
+    )
+    .await
+    .ok()
+    .and_then(|window| window["windowId"].as_i64())
+}
+
+async fn pages_in_window(cdp: &mut Cdp, pages: &[Value], window_id: i64) -> Vec<Value> {
+    let mut window_pages = Vec::new();
+    for page in pages {
+        let Some(id) = page["targetId"].as_str() else {
+            continue;
+        };
+        if window_of(cdp, id).await == Some(window_id) {
+            window_pages.push(page.clone());
+        }
+    }
+    window_pages
+}
+
+async fn navigate(cdp: &mut Cdp, target_id: &str, url: &str) -> Result<()> {
+    let attached = cdp
+        .call(
+            "Target.attachToTarget",
+            json!({"targetId": target_id, "flatten": true}),
+            None,
+        )
+        .await?;
+    let session = attached["sessionId"]
+        .as_str()
+        .context("Missing CDP session")?;
+    let result = cdp
+        .call("Page.navigate", json!({"url": url}), Some(session))
+        .await?;
+    if let Some(error) = result["errorText"].as_str() {
+        bail!("Navigation failed: {error}");
+    }
+    Ok(())
 }
 
 fn beacon_target<'a>(pages: &'a [Value], nonce: &str) -> Option<&'a Value> {
@@ -802,81 +911,307 @@ mod tests {
         }
     }
 
+    /// Scripted CDP endpoint: answers each request from the script in order and records what the
+    /// pane asked for. A pane opens extra connections for visibility probes, so it keeps
+    /// accepting connections.
+    struct ScriptedPane {
+        _dir: tempfile::TempDir,
+        controller: BrowserController,
+        received: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn scripted_pane(responses: Vec<Value>) -> ScriptedPane {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/test-open\n"),
+        )
+        .unwrap();
+        let controller = BrowserController::new(dir.path().to_owned());
+        let responses = Arc::new(Mutex::new(responses));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let server_received = received.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let responses = responses.clone();
+                let received = server_received.clone();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let mut request: Value = serde_json::from_str(&text).unwrap();
+                        let id = request.as_object_mut().unwrap().remove("id").unwrap();
+                        received.lock().await.push(request);
+                        let mut response = {
+                            let mut queue = responses.lock().await;
+                            if queue.is_empty() {
+                                json!({"error":{"message":"unscripted CDP call"}})
+                            } else {
+                                queue.remove(0)
+                            }
+                        };
+                        response["id"] = id;
+                        ws.send(Message::Text(response.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        ScriptedPane {
+            _dir: dir,
+            controller,
+            received,
+        }
+    }
+
+    fn get_targets(urls: Value) -> Value {
+        json!({"result":{"targetInfos":urls}})
+    }
+
+    fn window_of(window_id: i64) -> Value {
+        json!({"result":{"windowId":window_id}})
+    }
+
     #[tokio::test]
     async fn open_url_reuses_blank_tabs_preserves_pages_and_falls_back() {
-        for (current_url, window_id, create_fails) in [
-            ("about:blank", Some(7), false),
-            ("", Some(7), false),
-            ("https://existing.example", Some(7), false),
-            ("https://existing.example", Some(7), true),
-            ("https://existing.example", None, false),
+        let url = "https://example.com/clicked?x=1&y=2";
+        for (current_url, create_fails) in [
+            ("about:blank", false),
+            ("", false),
+            ("chrome://newtab/", false),
+            ("edge://newtab/", false),
+            ("https://existing.example", false),
+            ("https://existing.example", true),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(
-                dir.path().join("DevToolsActivePort"),
-                format!("{port}\n/devtools/browser/test-open\n"),
-            )
-            .unwrap();
-            let url = "https://example.com/clicked?x=1&y=2";
-            let create = !matches!(current_url, "" | "about:blank") && window_id.is_some();
-            let new_tab = create && !create_fails;
-            let mut script = vec![(
-                json!({"method":"Target.getTargetInfo", "params":{"targetId":"page-a"}}),
-                json!({"result":{"targetInfo":{"targetId":"page-a", "type":"page", "url":current_url}}}),
-            )];
-            if create {
-                script.push((
-                    json!({"method":"Target.createTarget", "params":{"url":url, "windowId":7}}),
-                    if create_fails {
-                        json!({"error":{"message":"windowId unsupported"}})
-                    } else {
-                        json!({"result":{"targetId":"page-new"}})
-                    },
-                ));
-            }
-            if new_tab {
-                script.push((
-                    json!({"method":"Target.activateTarget", "params":{"targetId":"page-new"}}),
-                    json!({"result":{}}),
-                ));
-            } else {
-                script.extend([
-                    (json!({"method":"Target.attachToTarget", "params":{"targetId":"page-a", "flatten":true}}),
-                     json!({"result":{"sessionId":"attached-a"}})),
-                    (json!({"method":"Page.navigate", "params":{"url":url}, "sessionId":"attached-a"}),
-                     json!({"result":{"frameId":"frame-a"}})),
+            let blank = matches!(
+                current_url,
+                "" | "about:blank" | "chrome://newtab/" | "edge://newtab/"
+            );
+            let mut responses = vec![
+                get_targets(json!([{"targetId":"page-a","type":"page","url":current_url}])),
+                window_of(7),
+            ];
+            let mut expected = vec![
+                json!({"method":"Target.getTargets","params":{}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"page-a"}}),
+            ];
+            if blank {
+                responses.extend([
+                    json!({"result":{"sessionId":"attached-a"}}),
+                    json!({"result":{"frameId":"frame-a"}}),
                 ]);
-            }
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                for (expected, mut response) in script {
-                    let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
-                        panic!("Expected CDP request")
-                    };
-                    let mut request: Value = serde_json::from_str(&text).unwrap();
-                    response["id"] = request.as_object_mut().unwrap().remove("id").unwrap();
-                    assert_eq!(request, expected);
-                    ws.send(Message::Text(response.to_string().into()))
-                        .await
-                        .unwrap();
+                expected.extend([
+                    json!({"method":"Target.attachToTarget","params":{"targetId":"page-a","flatten":true}}),
+                    json!({"method":"Page.navigate","params":{"url":url},"sessionId":"attached-a"}),
+                ]);
+            } else {
+                expected.push(json!({"method":"Target.activateTarget","params":{"targetId":"page-a"}}));
+                responses.push(json!({"result":{}}));
+                expected.push(json!({"method":"Target.createTarget","params":{"url":url}}));
+                if create_fails {
+                    responses.push(json!({"error":{"message":"no tab available"}}));
+                    responses.extend([
+                        json!({"result":{"sessionId":"attached-a"}}),
+                        json!({"result":{"frameId":"frame-a"}}),
+                    ]);
+                    expected.extend([
+                        json!({"method":"Target.attachToTarget","params":{"targetId":"page-a","flatten":true}}),
+                        json!({"method":"Page.navigate","params":{"url":url},"sessionId":"attached-a"}),
+                    ]);
+                } else {
+                    responses.extend([
+                        json!({"result":{"targetId":"page-new"}}),
+                        window_of(7),
+                        json!({"result":{}}),
+                    ]);
+                    expected.extend([
+                        json!({"method":"Browser.getWindowForTarget","params":{"targetId":"page-new"}}),
+                        json!({"method":"Target.activateTarget","params":{"targetId":"page-new"}}),
+                    ]);
                 }
-            });
-            let controller = BrowserController::new(dir.path().to_owned());
-            *controller.active_target.lock().await = Some("page-a".into());
-            *controller.window_id.lock().await = window_id;
-            tokio::time::timeout(Duration::from_secs(2), controller.open_url(url))
+            }
+            let pane = scripted_pane(responses).await;
+            *pane.controller.active_target.lock().await = Some("page-a".into());
+            *pane.controller.window_id.lock().await = Some(7);
+            tokio::time::timeout(Duration::from_secs(2), pane.controller.open_url(url))
                 .await
                 .unwrap()
                 .unwrap();
+            assert_eq!(*pane.received.lock().await, expected, "{current_url}");
             assert_eq!(
-                controller.active_target.lock().await.as_deref(),
-                Some(if new_tab { "page-new" } else { "page-a" })
+                pane.controller.active_target.lock().await.as_deref(),
+                Some(if blank || create_fails {
+                    "page-a"
+                } else {
+                    "page-new"
+                }),
+                "{current_url}"
             );
-            server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn open_url_recovers_from_a_closed_active_tab() {
+        let url = "https://example.com/clicked";
+        let pane = scripted_pane(vec![
+            get_targets(json!([
+                {"targetId":"tab-2","type":"page","url":"https://existing.example"},
+                {"targetId":"outside","type":"page","url":"https://outside.example"}
+            ])),
+            window_of(4),
+            window_of(9),
+            json!({"result":{}}),
+            json!({"result":{"targetId":"tab-3"}}),
+            window_of(4),
+            json!({"result":{}}),
+        ])
+        .await;
+        *pane.controller.active_target.lock().await = Some("closed-tab".into());
+        *pane.controller.window_id.lock().await = Some(4);
+        tokio::time::timeout(Duration::from_secs(2), pane.controller.open_url(url))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            *pane.received.lock().await,
+            [
+                json!({"method":"Target.getTargets","params":{}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"tab-2"}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"outside"}}),
+                json!({"method":"Target.activateTarget","params":{"targetId":"tab-2"}}),
+                json!({"method":"Target.createTarget","params":{"url":url}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"tab-3"}}),
+                json!({"method":"Target.activateTarget","params":{"targetId":"tab-3"}}),
+            ]
+        );
+        assert_eq!(
+            pane.controller.active_target.lock().await.as_deref(),
+            Some("tab-3")
+        );
+    }
+
+    #[tokio::test]
+    async fn open_url_closes_a_tab_that_lands_in_another_window() {
+        let url = "https://example.com/clicked";
+        let pane = scripted_pane(vec![
+            get_targets(json!([
+                {"targetId":"tab-2","type":"page","url":"https://existing.example"}
+            ])),
+            window_of(5),
+            json!({"result":{}}),
+            json!({"result":{"targetId":"stray"}}),
+            window_of(6),
+            json!({"result":{}}),
+            json!({"result":{"sessionId":"attached-2"}}),
+            json!({"result":{"frameId":"frame-2"}}),
+        ])
+        .await;
+        *pane.controller.active_target.lock().await = Some("tab-2".into());
+        *pane.controller.window_id.lock().await = Some(5);
+        tokio::time::timeout(Duration::from_secs(2), pane.controller.open_url(url))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            *pane.received.lock().await,
+            [
+                json!({"method":"Target.getTargets","params":{}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"tab-2"}}),
+                json!({"method":"Target.activateTarget","params":{"targetId":"tab-2"}}),
+                json!({"method":"Target.createTarget","params":{"url":url}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"stray"}}),
+                json!({"method":"Target.closeTarget","params":{"targetId":"stray"}}),
+                json!({"method":"Target.attachToTarget","params":{"targetId":"tab-2","flatten":true}}),
+                json!({"method":"Page.navigate","params":{"url":url},"sessionId":"attached-2"}),
+            ]
+        );
+        assert_eq!(
+            pane.controller.active_target.lock().await.as_deref(),
+            Some("tab-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn open_url_binds_the_only_window_when_the_initial_bind_timed_out() {
+        let url = "https://example.com/clicked";
+        let pane = scripted_pane(vec![
+            get_targets(json!([
+                {"targetId":"worker","type":"service_worker","url":"https://worker.example"},
+                {"targetId":"tab-1","type":"page","url":"https://existing.example"}
+            ])),
+            window_of(3),
+            window_of(3),
+            json!({"result":{}}),
+            json!({"result":{"targetId":"tab-2"}}),
+            window_of(3),
+            json!({"result":{}}),
+        ])
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), pane.controller.open_url(url))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*pane.controller.window_id.lock().await, Some(3));
+        assert_eq!(
+            pane.controller.active_target.lock().await.as_deref(),
+            Some("tab-2")
+        );
+        assert_eq!(
+            *pane.received.lock().await,
+            [
+                json!({"method":"Target.getTargets","params":{}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"tab-1"}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"tab-1"}}),
+                json!({"method":"Target.activateTarget","params":{"targetId":"tab-1"}}),
+                json!({"method":"Target.createTarget","params":{"url":url}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"tab-2"}}),
+                json!({"method":"Target.activateTarget","params":{"targetId":"tab-2"}}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn open_url_finds_the_beacon_tab_after_a_slow_bind() {
+        let url = "https://example.com/clicked";
+        let pane = scripted_pane(vec![
+            get_targets(json!([
+                {"targetId":"beacon","type":"page","url":"https://beacon.example/MBPANE-x"},
+                {"targetId":"other","type":"page","url":"https://other.example"}
+            ])),
+            window_of(8),
+            window_of(8),
+            window_of(9),
+            json!({"result":{}}),
+            json!({"result":{"targetId":"tab-2"}}),
+            window_of(8),
+            json!({"result":{}}),
+        ])
+        .await;
+        *pane.controller.bind_nonce.lock().await = Some("MBPANE-x".into());
+        tokio::time::timeout(Duration::from_secs(2), pane.controller.open_url(url))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*pane.controller.window_id.lock().await, Some(8));
+        assert_eq!(
+            pane.controller.active_target.lock().await.as_deref(),
+            Some("tab-2")
+        );
+        assert_eq!(
+            *pane.received.lock().await,
+            [
+                json!({"method":"Target.getTargets","params":{}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"beacon"}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"beacon"}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"other"}}),
+                json!({"method":"Target.activateTarget","params":{"targetId":"beacon"}}),
+                json!({"method":"Target.createTarget","params":{"url":url}}),
+                json!({"method":"Browser.getWindowForTarget","params":{"targetId":"tab-2"}}),
+                json!({"method":"Target.activateTarget","params":{"targetId":"tab-2"}}),
+            ]
+        );
     }
 
     #[test]
