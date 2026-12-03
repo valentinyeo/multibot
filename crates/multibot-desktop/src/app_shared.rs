@@ -179,6 +179,7 @@ impl MultibotView {
         }
         let mut changed = false;
         let mut sidebar_changed = false;
+        let mut ready_hosts = Vec::new();
 
         let (
             rev,
@@ -279,6 +280,19 @@ impl MultibotView {
             changed |=
                 active_changed || self.connection.host_statuses != store.host_status_snapshots();
             sidebar_changed |= background_changed;
+            ready_hosts = store
+                .host_connections
+                .iter()
+                .filter(|(host, entry)| {
+                    entry.daemon_tx.is_some()
+                        && self
+                            .connection
+                            .host_txs
+                            .get(*host)
+                            .is_none_or(|tx| tx.is_closed())
+                })
+                .map(|(host, _)| host.clone())
+                .collect();
             self.connection.host_txs = store
                 .host_connections
                 .iter()
@@ -485,6 +499,9 @@ impl MultibotView {
             && self.active_session_tx().is_none_or(|tx| tx.is_closed())
         {
             self.chat_state.pending_harness_switch = None;
+        }
+        for host in ready_hosts {
+            self.refresh_startup_selection(&host);
         }
         self.sync_busy_dots_timer(cx);
         if sidebar_changed {

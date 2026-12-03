@@ -422,10 +422,13 @@ impl MultibotView {
         // Only when the LAST window closes (`window_count == 0`) do we tear down the shared
         // App-scoped updater worker AND App-scoped daemon connection (`connection_shutdown_tx`
         // + `daemon_tx`) so closing Window 1 while Window 2 stays open keeps the connection live.
-        cx.on_release(|_view, cx| {
+        cx.on_release(|view, cx| {
             crate::workspace_persistence::flush();
             if cx.has_global::<SharedAppStore>() {
+                view.capture_startup_view(cx);
                 let store = cx.global_mut::<SharedAppStore>();
+                store.save_startup_snapshot();
+                store.flush_startup_snapshot();
                 store.window_count = store.window_count.saturating_sub(1);
                 if store.window_count == 0 {
                     store.update_action_tx = None;
@@ -604,6 +607,7 @@ impl MultibotView {
             rooms: Default::default(),
             notice: None,
         };
+        view.restore_startup_view(cx);
         view.refresh_favicon_paths(cx);
         view.start_account_once(cx);
         view
@@ -799,6 +803,9 @@ impl Render for MultibotView {
         self.sync_settings_workspace_inputs(window, cx);
         self.sync_room_placeholder(window, cx);
         self.sync_busy_dots_timer(cx);
+        if window.is_window_active() {
+            self.capture_startup_view(cx);
+        }
         if self.active_modal == ActiveModal::None
             && (self.sidebar_state.rename.is_some()
                 || self.sidebar_state.new_workspace_draft.is_some())

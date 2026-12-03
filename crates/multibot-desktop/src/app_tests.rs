@@ -201,6 +201,8 @@ mod shell_layout;
 mod shortcuts_1;
 #[path = "app_tests/shortcuts_2.rs"]
 mod shortcuts_2;
+#[path = "app_tests/startup_snapshot.rs"]
+mod startup_snapshot;
 #[path = "app_tests/terminal.rs"]
 mod terminal;
 #[path = "app_tests/updates.rs"]

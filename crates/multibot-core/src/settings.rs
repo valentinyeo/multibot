@@ -221,6 +221,10 @@ impl MultibotSettings {
         Self::data_dir().join("chat-outbox.json")
     }
 
+    pub fn startup_snapshot_path() -> PathBuf {
+        Self::config_dir().join("startup-snapshot.json")
+    }
+
     pub fn chat_cache_dir() -> PathBuf {
         Self::data_dir().join("chatcache")
     }

@@ -1,3 +1,4 @@
+use crate::startup_snapshot::StartupViewTarget;
 use gpui_kit::{App, Global, Task};
 use multibot_core::outbox::ChatOutbox;
 use multibot_core::workspaces::{PaletteStats, WorkspaceStore, canonical_session_key, now_unix_ms};
@@ -242,6 +243,11 @@ pub(crate) struct SharedAppStore {
     pub update_settings_path_override: Option<PathBuf>,
     pub account: crate::account::AccountUi,
     pub persist_to_disk: bool,
+    pub startup_view_target: Option<StartupViewTarget>,
+    pub last_startup_view: StartupViewTarget,
+    pub startup_snapshot_path_override: Option<PathBuf>,
+    pub startup_chat_cache_dir_override: Option<PathBuf>,
+    pub startup_snapshot_writer: Option<crate::startup_snapshot_writer::StartupSnapshotWriter>,
     pub window_count: usize,
     pub revision: u64,
 }
@@ -251,6 +257,7 @@ impl Global for SharedAppStore {}
 impl Drop for SharedAppStore {
     fn drop(&mut self) {
         if self.persist_to_disk {
+            self.flush_startup_snapshot();
             crate::workspace_persistence::flush();
         }
     }
@@ -331,6 +338,11 @@ impl SharedAppStore {
             update_settings_path_override: None,
             account: crate::account::AccountUi::default(),
             persist_to_disk: false,
+            startup_view_target: None,
+            last_startup_view: StartupViewTarget::default(),
+            startup_snapshot_path_override: None,
+            startup_chat_cache_dir_override: None,
+            startup_snapshot_writer: None,
             window_count: 0,
             revision: 0,
         }
@@ -341,7 +353,7 @@ impl SharedAppStore {
         preserved_cli_args: Vec<String>,
     ) -> Self {
         let (daemon_event_tx, _) = broadcast::channel(256);
-        Self {
+        let mut store = Self {
             host_connections: HashMap::new(),
             host_sessions: Vec::new(),
             host_rooms: HashMap::new(),
@@ -380,9 +392,20 @@ impl SharedAppStore {
             update_settings_path_override: None,
             account: crate::account::AccountUi::default(),
             persist_to_disk: true,
+            startup_view_target: None,
+            last_startup_view: StartupViewTarget::default(),
+            startup_snapshot_path_override: None,
+            startup_chat_cache_dir_override: None,
+            startup_snapshot_writer: None,
             window_count: 0,
             revision: 0,
+        };
+        if let Some(snapshot) = multibot_core::startup_snapshot::load_from_path(
+            &MultibotSettings::startup_snapshot_path(),
+        ) {
+            store.hydrate_startup_snapshot(snapshot);
         }
+        store
     }
 
     pub(crate) fn init(cx: &mut App, settings: MultibotSettings) {
@@ -521,7 +544,7 @@ impl SharedAppStore {
         self.host_sessions = self
             .host_connections
             .values()
-            .filter(|host| host.connected)
+            .filter(|host| !host.manually_disconnected)
             .flat_map(|host| {
                 host.sessions
                     .iter()

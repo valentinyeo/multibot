@@ -72,7 +72,10 @@ impl MultibotView {
                     shared.outbox.clear_dispatch_for_host(host_label);
                 }
                 store.clear_host_permissions(host_label);
-                store.clear_host_rooms(host_label);
+                let was_connected = store.host_connections[host_label].connected;
+                if was_connected {
+                    store.clear_host_rooms(host_label);
+                }
                 store
                     .repo_favicon_requests
                     .retain(|_, request| request.host != host_label);
@@ -84,7 +87,9 @@ impl MultibotView {
                 entry.shutdown_tx = None;
                 entry.connected = false;
                 entry.status = reason;
-                entry.sessions.clear();
+                if was_connected {
+                    entry.sessions.clear();
+                }
                 let delay = [5, 10, 30, 60][(entry.reconnect_attempt as usize).min(3)];
                 entry.reconnect_attempt = entry.reconnect_attempt.saturating_add(1);
                 let target = entry.target.clone();
@@ -531,6 +536,20 @@ impl MultibotView {
                     let store = cx.global_mut::<SharedAppStore>();
                     store.rebuild_merged_sessions();
                     store.refresh_connection_summary();
+                    if matches!(
+                        server_ev,
+                        ServerEvent::Sessions { .. }
+                            | ServerEvent::Rooms { .. }
+                            | ServerEvent::SessionUpdated { .. }
+                            | ServerEvent::SessionSpawned { .. }
+                            | ServerEvent::SessionArchived { .. }
+                            | ServerEvent::HarnessSwitched { .. }
+                            | ServerEvent::RoomCreated { .. }
+                            | ServerEvent::RoomUpdated { .. }
+                            | ServerEvent::RoomDeleted { .. }
+                    ) {
+                        store.save_startup_snapshot();
+                    }
                 }
 
                 // Match & consume App-scoped `pending_older_page_before` for `ServerEvent::History`

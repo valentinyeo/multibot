@@ -175,7 +175,6 @@ impl MultibotView {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let store = cx.global_mut::<SharedAppStore>();
         store.clear_host_permissions(&label);
-        store.clear_host_rooms(&label);
         if let Ok(mut shared) = store.shared_chat_outbox.lock() {
             shared.outbox.clear_dispatch_for_host(&label);
         }
@@ -207,7 +206,6 @@ impl MultibotView {
         entry.daemon_tx = None;
         entry.daemon_version = None;
         entry.daemon_binary_hash = None;
-        entry.sessions.clear();
         if reset_upgrade_guard {
             entry.daemon_upgrade_attempted = false;
             entry.reconnect_attempt = 0;
