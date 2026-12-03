@@ -832,3 +832,13 @@ fn verdict_recovery_handles_metadata_only_tails_and_large_prose_records() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn reply_noise_drops_code_spans_and_urls_without_a_regex() {
+    use super::super::summary::strip_reply_noise;
+    assert_eq!(strip_reply_noise("use `echo Ready?` now"), "use  now");
+    assert_eq!(strip_reply_noise("see https://example.com/?q=1 ok"), "see  ok");
+    assert_eq!(strip_reply_noise("``a`b`` tail"), "b`` tail");
+    assert_eq!(strip_reply_noise("should we deploy?"), "should we deploy?");
+    assert_eq!(strip_reply_noise("no noise here"), "no noise here");
+}

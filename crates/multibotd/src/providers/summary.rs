@@ -273,10 +273,6 @@ pub(super) fn turn_attention(
     }
     let escalates = reply.is_some_and(|(_, msg)| {
         let text = strip_system_reminders(&msg.text).to_ascii_lowercase();
-        static NOISE_RE: OnceLock<Regex> = OnceLock::new();
-        let noise = NOISE_RE.get_or_init(|| {
-            Regex::new(r"`+[^`\n]*`+|https?://\S+").expect("valid escalation noise regex")
-        });
         let mut in_code = false;
         text.lines().any(|line| {
             let line = line.trim();
@@ -284,7 +280,7 @@ pub(super) fn turn_attention(
                 in_code = !in_code;
                 return false;
             }
-            let prose = noise.replace_all(line, "");
+            let prose = strip_reply_noise(line);
             !in_code
                 && (prose.contains('?')
                     || [
@@ -302,6 +298,59 @@ pub(super) fn turn_attention(
         origin,
         completed && (origin == TurnOrigin::Human || escalates),
     )
+}
+
+/// Drop inline code spans and bare URLs, so a `?` inside them never reads as a question.
+///
+/// A plain scanner, so no Unicode `\S` tables are compiled while listing sessions.
+fn strip_reply_noise(line: &str) -> Cow<'_, str> {
+    if !line.contains('`') && !line.contains("http") {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < line.len() {
+        let rest = &line[index..];
+        if let Some(span) = code_span_len(rest).or_else(|| url_len(rest)) {
+            out.push_str(&line[copied..index]);
+            copied = index + span;
+            index = copied;
+            continue;
+        }
+        index += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    if copied == 0 {
+        return Cow::Borrowed(line);
+    }
+    out.push_str(&line[copied..]);
+    Cow::Owned(out)
+}
+
+/// Length of the `` `code` `` span starting at `rest`, when one closes on this line.
+fn code_span_len(rest: &str) -> Option<usize> {
+    let opening = rest.len() - rest.trim_start_matches('`').len();
+    if opening == 0 {
+        return None;
+    }
+    let body = &rest[opening..];
+    let close = body.find('`')?;
+    let closing = body[close..].len() - body[close..].trim_start_matches('`').len();
+    Some(opening + close + closing)
+}
+
+/// Length of the `http://` or `https://` token starting at `rest`.
+fn url_len(rest: &str) -> Option<usize> {
+    let scheme = if rest.starts_with("https://") {
+        "https://"
+    } else if rest.starts_with("http://") {
+        "http://"
+    } else {
+        return None;
+    };
+    let body = &rest[scheme.len()..];
+    let token = body.find(char::is_whitespace).unwrap_or(body.len());
+    (token > 0).then_some(scheme.len() + token)
 }
 
 pub(super) fn reported_effort(value: Option<&str>) -> Option<EffortLevel> {
