@@ -237,6 +237,9 @@
         "own_browser_profile": {
           "type": "boolean",
           "default": false
+        },
+        "own_browser_profile_overridden": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -421,6 +424,19 @@
           "anyOf": [
             {
               "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "woke_at_ms": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
             },
             {
               "type": "null"

@@ -172,12 +172,20 @@ tag = "v1"
 new_sqlite_classes = ["SidebarSync"]
 ```
 
-The sole integration seam is `AUTH.fetch` in the exported handler. The example
-uses `GET /oauth/userinfo` on that **internal service binding**, forwarding the
-bearer token. That account service must validate token issuer, audience, expiry
-and signature (or opaque-token session), then return `200 {"sub":"stable-id"}`.
-Adapt that internal path to the deployed account service if needed; never replace
-it with unverified JWT decoding. Auth failures become `401`, auth outages `503`.
+[wrangler.sync.jsonc](wrangler.sync.jsonc) is the checked-in config: `multibot-sync` on
+`account.multiprompt.dev/v1/multibot/*`, bound to the `multiprompt-account`
+service as `AUTH` and to the `SidebarSync` Durable Object as `SYNC`. It sets
+`AUTH_PATH=/v1/me`; no account ID, key or secret lives in the file.
+
+The sole integration seam is `AUTH.fetch` in the exported handler, forwarding the
+bearer token to the internal path named by the `AUTH_PATH` var. With the default
+`/oauth/userinfo` it needs `200 {"sub":"stable-id"}`. With `/v1/me` it needs
+`200 {"account":"stable-id","device_id":"..."}`; a token with no `device_id`
+(browser session or service key) gets `403 device_required`, so only a signed-in
+device reads or writes a sidebar. That account service must validate token issuer,
+audience, expiry and signature (or opaque-token session). Adapt that internal path
+to the deployed account service if needed; never replace it with unverified JWT
+decoding. Auth failures become `401`, auth outages `503`.
 No AUTH binding or no valid stable subject fails closed. The Durable Object class
 must not have a separate public route. Add account-service rate limits and approved
 storage quotas before production provisioning.

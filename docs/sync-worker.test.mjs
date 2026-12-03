@@ -328,3 +328,69 @@ test("indefinite hibernation round-trips, defaults older session metadata to tim
     assert.deepEqual(await (await call(instance)).json(), state);
   }
 });
+
+test("AUTH_PATH /v1/me uses the device identity, isolates accounts and refuses device-less tokens", async () => {
+  const objects = new Map();
+  const seen = [];
+  const env = {
+    AUTH_PATH: "/v1/me",
+    AUTH: { fetch: async (url, options) => {
+      seen.push(url);
+      const token = options.headers.Authorization;
+      if (token === "Bearer expired") return new Response(null, { status: 401 });
+      if (token === "Bearer service") return new Response(JSON.stringify({ account: "acc-service", device_id: null }), { status: 200 });
+      return new Response(JSON.stringify({ account: token === "Bearer a" ? "acc-a" : "acc-b", device_id: "device-1" }), { status: 200 });
+    } },
+    SYNC: {
+      idFromName: sub => sub,
+      get: sub => { if (!objects.has(sub)) objects.set(sub, object()); return objects.get(sub); },
+    },
+  };
+  const request = (token, method = "GET", body) => new Request("https://sync.example/v1/multibot/sync", {
+    method, headers: { Authorization: `Bearer ${token}` }, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const snapshot = empty(); snapshot.hosts.a = entity("a", host("a"));
+  assert.equal((await worker.fetch(request("a", "PUT", snapshot), env)).status, 200);
+  assert.equal((await worker.fetch(request("a"), env)).status, 200);
+  assert.equal(Object.keys((await (await worker.fetch(request("a"), env)).json()).hosts).length, 1);
+  assert.equal(Object.keys((await (await worker.fetch(request("b"), env)).json()).hosts).length, 0);
+  assert.deepEqual([...objects.keys()].sort(), ["acc-a", "acc-b"]);
+  assert.equal((await worker.fetch(request("service"), env)).status, 403);
+  assert.equal((await worker.fetch(request("expired"), env)).status, 401);
+  assert.ok(seen.every(url => url === "https://account.internal/v1/me"));
+});
+
+test("workspace profile override omits false, round-trips true and rejects non-booleans", async () => {
+  const instance = object();
+  const snapshot = empty();
+  snapshot.workspaces.plain = entity("plain", { id: "plain", name: "Plain" });
+  snapshot.workspaces.shared = entity("shared", { id: "shared", name: "Shared", own_browser_profile: true, own_browser_profile_overridden: false });
+  snapshot.workspaces.dedicated = entity("dedicated", { id: "dedicated", name: "Dedicated", own_browser_profile_overridden: true }, 200);
+  assert.equal((await call(instance, undefined, "PUT", snapshot)).status, 200);
+  const state = await (await call(instance)).json();
+  assert.equal(Object.hasOwn(state.workspaces.plain.value, "own_browser_profile_overridden"), false);
+  assert.equal(Object.hasOwn(state.workspaces.shared.value, "own_browser_profile_overridden"), false);
+  assert.equal(state.workspaces.shared.value.own_browser_profile, true);
+  assert.equal(state.workspaces.dedicated.value.own_browser_profile_overridden, true);
+  for (const value of ["true", 1, null]) {
+    snapshot.workspaces.dedicated.value.own_browser_profile_overridden = value;
+    assert.equal((await call(instance, undefined, "PUT", snapshot)).status, 400);
+    assert.deepEqual(await (await call(instance)).json(), state);
+  }
+});
+
+test("woke_at_ms defaults to null, round-trips a Unix ms timestamp and rejects non-integers", async () => {
+  const instance = object();
+  const snapshot = empty();
+  snapshot.session_meta.never = entity("never", { pinned: true });
+  snapshot.session_meta.woke = entity("woke", { woke_at_ms: 1723456789012 });
+  assert.equal((await call(instance, undefined, "PUT", snapshot)).status, 200);
+  const state = await (await call(instance)).json();
+  assert.equal(state.session_meta.never.value.woke_at_ms, null);
+  assert.equal(state.session_meta.woke.value.woke_at_ms, 1723456789012);
+  for (const value of [-1, 1.5, "1723456789012"]) {
+    snapshot.session_meta.woke.value.woke_at_ms = value;
+    assert.equal((await call(instance, undefined, "PUT", snapshot)).status, 400);
+    assert.deepEqual(await (await call(instance)).json(), state);
+  }
+});
