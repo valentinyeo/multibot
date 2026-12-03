@@ -143,6 +143,7 @@ impl BrowserBridge {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
         prune_dead_sockets(&root);
         let _ = install_browser_shim(home);
+        let _ = install_browser_skill(home);
         let path = root.join(format!("{}.sock", std::process::id()));
         let listener =
             UnixListener::bind(&path).context("Could not bind browser control socket")?;
@@ -333,9 +334,7 @@ fn socket_refused(path: &Path) -> bool {
 fn install_browser_shim(home: &Path) -> Result<()> {
     use std::io::{Read, Write};
     let bin = home.join(".local/bin");
-    if !bin.is_dir() {
-        return Ok(());
-    }
+    std::fs::create_dir_all(&bin)?;
     let path = bin.join("multibot-browser");
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) => {
@@ -378,6 +377,113 @@ fn install_browser_shim(home: &Path) -> Result<()> {
         let _ = std::fs::remove_file(temp);
     }
     result
+}
+
+const BROWSER_SKILL: &str = r#"---
+name: multibot-browser
+description: Use whenever the user asks to look at, read, screenshot, click, fill, navigate, or drive their docked Chrome browser pane in Multibot. NEVER use legacy multiprompt-browser or zsb for Multibot sessions.
+---
+<!-- multibot-browser-skill -->
+
+# Multibot browser
+
+Control this Multibot session's docked Chrome browser pane with `multibot-browser`.
+NEVER use legacy `multiprompt-browser` or `zsb` for Multibot sessions.
+The current session is auto-targeted through $MULTIBOT_SESSION_ID.
+
+Start with `multibot-browser status` and `multibot-browser tabs`.
+If no docked browser is bound, ask the user to press `Alt+A` to open the pane.
+If several tabs are open, use their target IDs from `tabs` with `activate`.
+
+```bash
+multibot-browser status
+multibot-browser tabs
+multibot-browser activate <target_id>
+multibot-browser text
+multibot-browser screenshot -o /tmp/pane.png
+multibot-browser navigate "<url>"
+multibot-browser click "<selector>"
+multibot-browser type "<selector>" "<text>"
+multibot-browser eval "<js>"
+multibot-browser cdp <Method> '<json>'
+```
+
+Replace angle-bracket placeholders with real values. Use CSS selectors for click
+and type, a JavaScript expression for eval, and a CDP method plus a JSON object
+for cdp (for example `multibot-browser cdp Page.getFrameTree '{}'`).
+Use `navigate`, not `open`. Results are JSON; `screenshot -o` saves the image
+on this server at the requested path.
+
+If `~/.local/bin` is not on PATH, replace `multibot-browser` with
+`"${MULTIBOT_BIN:-$HOME/.multibot/multibotd}" browser`, for example:
+
+```bash
+"${MULTIBOT_BIN:-$HOME/.multibot/multibotd}" browser tabs
+```
+"#;
+
+fn install_browser_skill(home: &Path) -> Result<()> {
+    use std::io::Write;
+    let mut outcome = Ok(());
+    for root in [".claude", ".codex", ".gemini/antigravity-cli", ".agents"] {
+        let root = home.join(root);
+        if !root.is_dir() {
+            continue;
+        }
+        let result = (|| -> Result<()> {
+            let directory = root.join("skills/multibot-browser");
+            match std::fs::symlink_metadata(&directory) {
+                Ok(metadata) if !metadata.is_dir() => return Ok(()),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            let path = directory.join("SKILL.md");
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    if !metadata.is_file() {
+                        return Ok(());
+                    }
+                    let current = std::fs::read_to_string(&path)?;
+                    if !current.contains("<!-- multibot-browser-skill -->")
+                        || current == BROWSER_SKILL
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            std::fs::create_dir_all(&directory)?;
+            let temp = directory.join(format!(
+                ".SKILL.md-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            ));
+            let result = (|| -> Result<()> {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o644)
+                    .open(&temp)?;
+                file.write_all(BROWSER_SKILL.as_bytes())?;
+                file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+                drop(file);
+                std::fs::rename(&temp, &path)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(temp);
+            }
+            result
+        })();
+        if let Err(error) = result {
+            outcome = Err(error);
+        }
+    }
+    outcome
 }
 
 async fn exchange(path: &Path, request: &LocalRequest) -> Result<BrowserResponse> {
@@ -731,12 +837,10 @@ mod tests {
     #[test]
     fn shim_install_updates_only_managed_files() {
         let home = temp_dir("shim");
-        install_browser_shim(&home).unwrap();
         assert!(!home.join(".local/bin").exists());
-        let bin = home.join(".local/bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let path = bin.join("multibot-browser");
         install_browser_shim(&home).unwrap();
+        let bin = home.join(".local/bin");
+        let path = bin.join("multibot-browser");
         let expected = std::fs::read_to_string(&path).unwrap();
         assert!(
             expected.contains("exec \"${MULTIBOT_BIN:-$HOME/.multibot/multibotd}\" browser \"$@\"")
@@ -760,6 +864,183 @@ mod tests {
         std::os::unix::fs::symlink(bin.join("missing-custom"), &path).unwrap();
         install_browser_shim(&home).unwrap();
         assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        std::fs::remove_file(&path).unwrap();
+        let custom = bin.join("custom-shim");
+        let contents = "# multibot-browser-shim\ncustom symlink target\n";
+        std::fs::write(&custom, contents).unwrap();
+        std::os::unix::fs::symlink(&custom, &path).unwrap();
+        install_browser_shim(&home).unwrap();
+        assert_eq!(std::fs::read_link(&path).unwrap(), custom);
+        assert_eq!(std::fs::read_to_string(&custom).unwrap(), contents);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn skill_install_uses_only_existing_harness_roots() {
+        let home = temp_dir("skill-roots");
+        let roots = [".claude", ".codex", ".gemini/antigravity-cli", ".agents"];
+        install_browser_skill(&home).unwrap();
+        for root in roots {
+            assert!(!home.join(root).exists());
+        }
+        assert!(!home.join(".gemini").exists());
+        for root in roots {
+            std::fs::create_dir_all(home.join(root)).unwrap();
+        }
+        install_browser_skill(&home).unwrap();
+        for root in roots {
+            let path = home.join(root).join("skills/multibot-browser/SKILL.md");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), BROWSER_SKILL);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn skill_install_updates_only_changed_managed_files() {
+        use std::os::unix::fs::MetadataExt;
+        let home = temp_dir("skill-update");
+        let directory = home.join(".claude/skills/multibot-browser");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("SKILL.md");
+        std::fs::write(&path, "<!-- multibot-browser-skill -->\nold skill\n").unwrap();
+        install_browser_skill(&home).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), BROWSER_SKILL);
+        let before = std::fs::metadata(&path).unwrap();
+        install_browser_skill(&home).unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(before.ino(), after.ino());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        std::fs::write(&path, "my custom browser skill\n").unwrap();
+        install_browser_skill(&home).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "my custom browser skill\n"
+        );
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn skill_install_preserves_directory_and_file_symlinks() {
+        let home = temp_dir("skill-symlinks");
+        let custom = home.join("custom-skill");
+        std::fs::create_dir_all(&custom).unwrap();
+        let contents = "<!-- multibot-browser-skill -->\nuser symlink target\n";
+        std::fs::write(custom.join("SKILL.md"), contents).unwrap();
+        for root in [".claude", ".codex"] {
+            let skills = home.join(root).join("skills");
+            std::fs::create_dir_all(&skills).unwrap();
+            let directory = skills.join("multibot-browser");
+            std::os::unix::fs::symlink(&custom, &directory).unwrap();
+            install_browser_skill(&home).unwrap();
+            assert_eq!(std::fs::read_link(&directory).unwrap(), custom);
+            assert_eq!(
+                std::fs::read_to_string(custom.join("SKILL.md")).unwrap(),
+                contents
+            );
+        }
+        for (root, target) in [
+            (".agents", custom.join("SKILL.md")),
+            (".gemini/antigravity-cli", home.join("missing-skill")),
+        ] {
+            let directory = home.join(root).join("skills/multibot-browser");
+            std::fs::create_dir_all(&directory).unwrap();
+            let path = directory.join("SKILL.md");
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            install_browser_skill(&home).unwrap();
+            assert_eq!(std::fs::read_link(&path).unwrap(), target);
+        }
+        assert_eq!(
+            std::fs::read_to_string(custom.join("SKILL.md")).unwrap(),
+            contents
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn skill_install_preserves_dangling_directory_symlinks() {
+        let home = temp_dir("skill-dangling-directory");
+        let skills = home.join(".claude/skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        let directory = skills.join("multibot-browser");
+        let target = home.join("missing-custom-directory");
+        std::os::unix::fs::symlink(&target, &directory).unwrap();
+        install_browser_skill(&home).unwrap();
+        assert_eq!(std::fs::read_link(&directory).unwrap(), target);
+        assert!(!target.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn embedded_skill_documents_supported_browser_commands() {
+        assert!(BROWSER_SKILL.starts_with("---\nname: multibot-browser\ndescription: "));
+        assert!(BROWSER_SKILL.contains("\n---\n<!-- multibot-browser-skill -->\n"));
+        for command in [
+            "status",
+            "tabs",
+            "activate <target_id>",
+            "text",
+            "screenshot -o /tmp/pane.png",
+            "navigate \"<url>\"",
+            "click \"<selector>\"",
+            "type \"<selector>\" \"<text>\"",
+            "eval \"<js>\"",
+            "cdp <Method> '<json>'",
+        ] {
+            assert!(BROWSER_SKILL.contains(&format!("multibot-browser {command}\n")));
+        }
+        for args in [
+            vec!["status"],
+            vec!["tabs"],
+            vec!["activate", "target"],
+            vec!["text"],
+            vec!["screenshot", "-o", "/tmp/pane.png"],
+            vec!["navigate", "https://example.com"],
+            vec!["click", "#button"],
+            vec!["type", "#input", "text"],
+            vec!["eval", "document.title"],
+            vec!["cdp", "Page.getFrameTree", "{}"],
+        ] {
+            assert!(
+                parse_args_with_session(
+                    &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+                    Some("session".into())
+                )
+                .is_ok()
+            );
+        }
+        for required in [
+            "$MULTIBOT_SESSION_ID",
+            "\"${MULTIBOT_BIN:-$HOME/.multibot/multibotd}\" browser",
+            "Alt+A",
+            "NEVER use legacy `multiprompt-browser` or `zsb`",
+        ] {
+            assert!(BROWSER_SKILL.contains(required));
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_installs_skills_despite_individual_install_failures() {
+        let home = temp_dir("skill-startup");
+        std::fs::write(home.join(".local"), "not a directory").unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/skills"), "not a directory").unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let (out, _rx) = mpsc::unbounded_channel();
+        let guard = BrowserBridge::default().listen(&home, out).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join(".codex/skills/multibot-browser/SKILL.md")).unwrap(),
+            BROWSER_SKILL
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude/skills")).unwrap(),
+            "not a directory"
+        );
+        drop(guard);
         std::fs::remove_dir_all(home).unwrap();
     }
 
