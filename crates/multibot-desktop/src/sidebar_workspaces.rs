@@ -211,10 +211,29 @@ impl MultibotView {
         self.follow_session_workspace(next_key);
 
         let unread_visit = self.unread_visit_for(next_key, summary);
+        let now = now_unix_ms();
         let store = &mut self.sidebar_state.workspace_store;
-        store.record_session_view(next_key, now_unix_ms());
+        // Opening a chat whose reminder fired answers it, like Dismiss.
+        if store.reminder_due(next_key, now) {
+            store.set_reminder(next_key, None, None);
+        }
+        store.record_session_view(next_key, now);
         store.mark_session_read(next_key, summary);
         unread_visit
+    }
+
+    /// Wakes timed workspace hibernations that are due, then saves and syncs when any woke.
+    pub(crate) fn wake_due_workspaces_now(&mut self, cx: &mut Context<Self>) -> bool {
+        let woke = !self
+            .sidebar_state
+            .workspace_store
+            .wake_due_workspaces(now_unix_ms())
+            .is_empty();
+        if woke {
+            self.persist_workspace_store_if_enabled();
+            self.sync_workspace_to_shared(cx);
+        }
+        woke
     }
 
     /// Snapshots the read boundary of an unread chat before anything marks it read, so the
@@ -473,20 +492,11 @@ impl MultibotView {
     }
 
     pub(crate) fn switch_workspace_digit(&mut self, digit: u8, cx: &mut Context<Self>) {
-        let now = now_unix_ms();
-        let woke = !self
-            .sidebar_state
-            .workspace_store
-            .wake_due_workspaces(now)
-            .is_empty();
-        if woke {
-            self.persist_workspace_store_if_enabled();
-            self.sync_workspace_to_shared(cx);
-        }
+        let woke = self.wake_due_workspaces_now(cx);
         if let Some(ws_id) = self
             .sidebar_state
             .workspace_store
-            .resolve_alt_digit(digit, now)
+            .resolve_alt_digit(digit, now_unix_ms())
         {
             self.switch_to_workspace_and_select(ws_id, WorkspaceView::All, cx);
         } else if woke {
@@ -496,20 +506,11 @@ impl MultibotView {
     }
 
     pub(crate) fn cycle_workspace(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let now = now_unix_ms();
-        if !self
-            .sidebar_state
-            .workspace_store
-            .wake_due_workspaces(now)
-            .is_empty()
-        {
-            self.persist_workspace_store_if_enabled();
-            self.sync_workspace_to_shared(cx);
-        }
+        self.wake_due_workspaces_now(cx);
         let next = self.sidebar_state.workspace_store.cycle_workspace_id(
             &self.sidebar_state.active_workspace_id,
             delta,
-            now,
+            now_unix_ms(),
         );
         self.switch_to_workspace_and_select(next, WorkspaceView::All, cx);
     }

@@ -2413,11 +2413,17 @@ fn frequent_24h_input_and_6h_dwell_exact_boundaries() {
     // Emits only once per period
     assert_eq!(tracker.poll_visit(30_000), None);
 
-    // 3 visits exact 6h boundary
-    let ok_visits = [now - FREQUENT_VISIT_WINDOW_MS, now - 2, now - 1];
-    let old_visits = [now - FREQUENT_VISIT_WINDOW_MS - 1, now - 2, now - 1];
-    assert!(qualifies_for_frequent(&ok_visits, None, now));
-    assert!(!qualifies_for_frequent(&old_visits, None, now));
+    // One visit at the exact 6h boundary qualifies; one just outside does not.
+    assert!(qualifies_for_frequent(
+        &[now - FREQUENT_VISIT_WINDOW_MS],
+        None,
+        now
+    ));
+    assert!(!qualifies_for_frequent(
+        &[now - FREQUENT_VISIT_WINDOW_MS - 1],
+        None,
+        now
+    ));
 
     // History stays bounded, evicting oldest visits first.
     let mut store = WorkspaceStore::new();
@@ -2430,22 +2436,68 @@ fn frequent_24h_input_and_6h_dwell_exact_boundaries() {
     assert_eq!(visits[0], 300);
     assert_eq!(*visits.last().unwrap(), total * 100);
 
-    // frequent_order_key prefers recent input even if a visit is newer
+    // frequent_order_key is the latest interaction, typed or opened.
     let recent_input = now - 5_000;
     let newer_visit = now - 1_000;
     assert_eq!(
-        frequent_order_key(&[newer_visit], Some(recent_input), now),
-        recent_input
-    );
-    // Once input expires, falls back to newest visit
-    assert_eq!(
-        frequent_order_key(
-            &[newer_visit],
-            Some(now - FREQUENT_INPUT_WINDOW_MS - 1),
-            now
-        ),
+        frequent_order_key(&[newer_visit], Some(recent_input)),
         newer_visit
     );
+    assert_eq!(
+        frequent_order_key(&[recent_input], Some(newer_visit)),
+        newer_visit
+    );
+    assert_eq!(frequent_order_key(&[], None), 0);
+}
+
+#[test]
+fn frequent_ranks_by_latest_open_or_message_and_ignores_bot_replies() {
+    let mut store = WorkspaceStore::new();
+    let now = 100_000_000_i64;
+    let minute = 60_000;
+    let sessions = [
+        make_session("a", AgentKind::Claude, "A", now - 20 * minute, false, false),
+        make_session("b", AgentKind::Claude, "B", now - 3 * 60 * minute, false, false),
+        make_session("c", AgentKind::Claude, "C", now - 30 * minute, false, false),
+    ];
+    let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
+    let k = |i: usize| inputs[i].key.clone();
+
+    store.record_session_input(&k(0), now - 20 * minute);
+    store.record_session_input(&k(1), now - 3 * 60 * minute);
+    store.record_session_input(&k(2), now - 30 * minute);
+    fn ids(store: &WorkspaceStore, split: &InboxSplit, inputs: &[SessionInput<'_>]) -> Vec<String> {
+        store
+            .query_inbox(split, inputs, false, "", 100_000_000)
+            .into_iter()
+            .map(|r| r.session_id)
+            .collect()
+    }
+    assert_eq!(ids(&store, &InboxSplit::Frequent, &inputs), ["a", "c", "b"]);
+
+    // A single open a minute ago lifts B to the top, above A's newer typing.
+    store.record_session_view(&k(1), now - minute);
+    assert_eq!(ids(&store, &InboxSplit::Frequent, &inputs), ["b", "a", "c"]);
+
+    // A bot reply on C rises in All but never in Frequent.
+    let mut replied = sessions.clone();
+    replied[2].updated_at_ms = now;
+    replied[2].last_assistant_ms = Some(now);
+    let replied_inputs: Vec<_> = replied.iter().map(|s| make_input("h", s)).collect();
+    assert_eq!(
+        ids(&store, &InboxSplit::Frequent, &replied_inputs),
+        ["b", "a", "c"]
+    );
+    assert_eq!(ids(&store, &InboxSplit::All, &replied_inputs)[0], "c");
+
+    // A chat opened once within 6h qualifies with no typing at all.
+    let fresh = make_session("d", AgentKind::Claude, "D", now - minute, false, false);
+    let fresh_input = [make_input("h", &fresh)];
+    assert!(store
+        .query_inbox(&InboxSplit::Frequent, &fresh_input, false, "", now)
+        .is_empty());
+    store.record_session_view(&fresh_input[0].key, now - 5 * minute);
+    assert_eq!(ids(&store, &InboxSplit::Frequent, &fresh_input), ["d"]);
 }
 
 #[test]
@@ -5023,8 +5075,53 @@ fn timed_workspace_hibernation_wakes_chats_with_the_workspace() {
     assert_eq!(store.session_lifecycle(&key, &session, now), SessionLifecycle::Hibernated);
     assert_eq!(store.next_deadline_ms(now), Some(5_000));
     assert_eq!(store.wake_due_workspaces(5_000), vec![workspace.clone()]);
-    assert!(store.wake_due_sessions(5_000));
+    assert!(!store.reminder_due(&key, 5_000));
+    assert!(!store.wake_due_sessions(5_000));
     assert_eq!(store.session_lifecycle(&key, &session, 5_000), SessionLifecycle::Active);
+}
+
+#[test]
+fn timed_workspace_wake_leaves_no_dismiss_rows_and_keeps_future_reminders() {
+    let mut store = WorkspaceStore::new();
+    let workspace = store.create_workspace("Later", None).unwrap().id;
+    store.create_workspace("Now", None).unwrap();
+    let sessions: Vec<_> = (0..3)
+        .map(|i| make_session(&format!("ws-{i}"), AgentKind::Claude, "Chat", 100, false, false))
+        .collect();
+    let other = make_session("elsewhere", AgentKind::Claude, "Other", 100, false, false);
+    let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
+    for input in &inputs {
+        store.assign_session_workspace(&input.key, &workspace);
+    }
+    let until = 5_000;
+    store
+        .hibernate_workspace(&workspace, &inputs, Some(until), false, 1_000)
+        .unwrap();
+    // A chat reminder set after the workspace hibernated, due after the wake, stays.
+    store.set_reminder(&inputs[2].key, Some(until + 10_000), None);
+    // A due reminder outside the woken workspace is not touched.
+    let other_key = make_input("h", &other).key;
+    store.set_reminder(&other_key, Some(until - 1), None);
+
+    assert_eq!(store.wake_due_workspaces(until), vec![workspace.clone()]);
+    for input in &inputs[..2] {
+        assert!(!store.reminder_due(&input.key, until));
+        assert_eq!(store.session_meta[&input.key].remind_at_ms, None);
+    }
+    assert_eq!(
+        store.session_meta[&inputs[2].key].remind_at_ms,
+        Some(until + 10_000)
+    );
+    assert!(store.reminder_due(&other_key, until));
+    for split in [InboxSplit::All, InboxSplit::Frequent, InboxSplit::Favorites] {
+        assert!(
+            store
+                .query_inbox(&split, &inputs, false, "", until)
+                .iter()
+                .all(|row| !row.due_reminder),
+            "{split:?} still shows a Dismiss row"
+        );
+    }
 }
 
 #[test]
