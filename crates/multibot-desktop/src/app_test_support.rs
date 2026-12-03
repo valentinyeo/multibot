@@ -82,8 +82,9 @@ impl MultibotView {
                     binding_id,
                     command,
                 } => {
+                    let host = self.current_host_label().to_owned();
                     self.handle_browser_command(
-                        self.current_host_label(),
+                        &host,
                         &session_id,
                         &binding_id,
                         request_id,
