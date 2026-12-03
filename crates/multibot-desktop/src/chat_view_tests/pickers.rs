@@ -1106,3 +1106,79 @@ fn session_mentions_show_delivery_feedback_without_normal_send_notices(cx: &mut 
         });
     }).unwrap();
 }
+
+#[gpui_kit::test]
+fn composer_pickers_overlay_the_chat_without_moving_it(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let sender = SessionSummary {
+                id: "overlay-sender".into(),
+                agent: AgentKind::Claude,
+                title: "Sender".into(),
+                ..Default::default()
+            };
+            let target = SessionSummary {
+                id: "overlay-target".into(),
+                title: "Target".into(),
+                ..Default::default()
+            };
+            v.connection.sessions = vec![sender.clone(), target];
+            v.selection.selected_session = Some(sender);
+            v.history.messages = (0..12)
+                .map(|i| ChatMessage {
+                    id: format!("overlay-msg-{i}"),
+                    role: if i % 2 == 0 {
+                        MessageRole::User
+                    } else {
+                        MessageRole::Assistant
+                    },
+                    text: format!("overlay message {i}"),
+                    ..Default::default()
+                })
+                .collect();
+            cx.notify();
+        });
+        for (keys, picker, item, expected) in [
+            (&["/", "p", "l"][..], "slash-picker", "slash-item-0", "/plan "),
+            (&["@", "t", "a"][..], "mention-picker", "mention-item-0", "@Target "),
+        ] {
+            view.update(cx, |v, cx| {
+                v.inputs.prompt_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                    input.focus(window, cx);
+                });
+                cx.notify();
+            });
+            // The composer height is measured during paint, so settle it before reading.
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let composer_height = view.read(cx).chat_state.composer_height;
+            let scroll = window.find("chat-scroll").bounds();
+            let pill = window.find("chat-composer-pill").bounds();
+            for key in keys {
+                window.press(key, cx);
+            }
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let popup = window.find(picker);
+            assert!(popup.visible(), "{picker}");
+            let popup = popup.bounds();
+            assert!(popup.bottom() <= pill.top(), "{picker} floats above the composer");
+            assert_eq!((popup.left(), popup.right()), (pill.left(), pill.right()), "{picker}");
+            assert_eq!(
+                view.read(cx).chat_state.composer_height,
+                composer_height,
+                "{picker} must not grow the composer and push the chat up"
+            );
+            assert_eq!(window.find("chat-scroll").bounds(), scroll, "{picker}");
+            assert_eq!(window.find("chat-composer-pill").bounds(), pill, "{picker}");
+            window.click(item, cx);
+            window.render_frame(cx);
+            let v = view.read(cx);
+            assert!(!v.slash_picker_state.is_open() && !v.mention_picker_state.is_open());
+            assert_eq!(v.inputs.prompt_input.read(cx).value().as_ref(), expected);
+        }
+    })
+    .unwrap();
+}

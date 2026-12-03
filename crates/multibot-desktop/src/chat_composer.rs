@@ -959,8 +959,6 @@ impl MultibotView {
                         })))
             ))
             .when(!queued_previews.is_empty() || !queued_entries.is_empty(), |el| el.child(div().w_full().px_5().pt_2().child(queue_bar)))
-            .when_some(self.render_slash_picker(cx), |el, picker| el.child(picker))
-            .when_some(self.render_mention_picker(cx), |el, picker| el.child(picker))
             .child(
                 div().w_full().flex_shrink_0().px_5().pb_4().pt_2().child(
                     div().relative().w_full()
@@ -970,6 +968,8 @@ impl MultibotView {
                             gpui_kit::deferred(div().absolute().bottom_full().left_0().pb(px(8.0))
                                 .child(self.render_composer_options(cx)))
                         ))
+                        .when_some(self.render_slash_picker(cx), |el, picker| el.child(crate::slash_picker::composer_popup(picker)))
+                        .when_some(self.render_mention_picker(cx), |el, picker| el.child(crate::slash_picker::composer_popup(picker)))
                         .when_some(self.render_draft_session_bar(cx), |el, bar| el.child(bar))
                         .child(v_flex()
                         .id("chat-composer-pill")

@@ -696,15 +696,15 @@ impl MultibotView {
                 .id("mention-picker")
                 .test_support()
                 .w_full()
-                .when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0)))
-                .mx_auto()
-                .px_5()
                 .child(
                     v_flex()
+                        .id("mention-picker-popover")
                         .rounded(RADIUS_MODAL)
                         .bg(theme::bg_surface())
                         .border_1()
                         .border_color(theme::border_subtle())
+                        .shadow_lg()
+                        .occlude()
                         .child(
                             div()
                                 .px_3()

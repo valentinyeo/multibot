@@ -1,6 +1,7 @@
 //! Rooms UI: the shared multi-bot thread.
 use crate::app::MultibotView;
 use crate::icons::{self, lucide_icon};
+use crate::slash_picker::composer_popup;
 use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_ROW};
 use gpui_kit::base::TestTextExt;
 use gpui_kit::{
@@ -380,49 +381,60 @@ impl MultibotView {
     }
 
     fn render_room_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pill = h_flex()
+            .id("room-composer-pill")
+            .test_support()
+            .w_full()
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .items_center()
+            .rounded(px(20.0))
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .child(
+                div()
+                    .id("room-prompt-input")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Textarea::new(&self.inputs.prompt_input).appearance(false)),
+            )
+            .child(
+                Button::new("room-send")
+                    .small()
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .foreground(theme::control_fg())
+                            .hover(theme::control_hover())
+                            .active(theme::control_hover()),
+                    )
+                    .size(px(32.0))
+                    .rounded(RADIUS_CHIP)
+                    .bg(theme::control_bg())
+                    .text_color(theme::control_fg())
+                    .icon(lucide_icon(icons::ARROW_UP, 16.0))
+                    .accessibility_label("Send to room")
+                    .tooltip("Send to room")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.send_room_message(window, cx);
+                    })),
+            );
+        // Pickers float above the pill so opening one never shrinks `#room-thread`.
         div().w_full().flex_shrink_0().px_5().pb_4().pt_2().child(
-            h_flex()
-                .id("room-composer-pill")
-                .test_support()
+            div()
+                .relative()
                 .w_full()
                 .when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0)))
                 .mx_auto()
-                .px_3()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .rounded(px(20.0))
-                .bg(theme::bg_surface())
-                .border_1()
-                .border_color(theme::border_subtle())
-                .child(
-                    div()
-                        .id("room-prompt-input")
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Textarea::new(&self.inputs.prompt_input).appearance(false)),
-                )
-                .child(
-                    Button::new("room-send")
-                        .small()
-                        .custom(
-                            ButtonCustomVariant::new(cx)
-                                .foreground(theme::control_fg())
-                                .hover(theme::control_hover())
-                                .active(theme::control_hover()),
-                        )
-                        .size(px(32.0))
-                        .rounded(RADIUS_CHIP)
-                        .bg(theme::control_bg())
-                        .text_color(theme::control_fg())
-                        .icon(lucide_icon(icons::ARROW_UP, 16.0))
-                        .accessibility_label("Send to room")
-                        .tooltip("Send to room")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.send_room_message(window, cx);
-                        })),
-                ),
+                .when_some(self.render_slash_picker(cx), |el, picker| {
+                    el.child(composer_popup(picker))
+                })
+                .when_some(self.render_mention_picker(cx), |el, picker| {
+                    el.child(composer_popup(picker))
+                })
+                .child(pill),
         )
     }
 
@@ -484,10 +496,6 @@ impl MultibotView {
                     .track_scroll(&self.rooms.scroll_handle)
                     .child(thread),
             )
-            .when_some(self.render_slash_picker(cx), |el, picker| el.child(picker))
-            .when_some(self.render_mention_picker(cx), |el, picker| {
-                el.child(picker)
-            })
             .child(self.render_room_composer(cx))
     }
 }
