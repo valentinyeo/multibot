@@ -213,7 +213,7 @@ impl MultibotView {
         let unread_visit = self.unread_visit_for(next_key, summary);
         let now = now_unix_ms();
         let store = &mut self.sidebar_state.workspace_store;
-        // Opening a chat whose reminder fired answers it, like Dismiss.
+        // Opening a chat whose reminder fired answers it.
         if store.reminder_due(next_key, now) {
             store.set_reminder(next_key, None, None);
         }

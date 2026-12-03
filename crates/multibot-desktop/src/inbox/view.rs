@@ -395,7 +395,6 @@ impl MultibotView {
             for (idx, row) in filtered_rows.into_iter().enumerate() {
                 let is_selected = idx == selected_idx;
                 let key_click = row.session_key.clone();
-                let key_dismiss = row.session_key.clone();
                 let keys_for_step = all_keys.clone();
                 let age = if self.inbox_state.lifecycle == SessionLifecycle::Hibernated {
                     let meta = &self.sidebar_state.workspace_store.session_meta[&row.session_key];
@@ -586,31 +585,6 @@ impl MultibotView {
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap_1p5()
-                                .when(row.due_reminder, |el| {
-                                    el.child(
-                                        div()
-                                            .id(format!("dismiss-reminder-{idx}"))
-                                            .role(Role::Button)
-                                            .test_support()
-                                            .px_2()
-                                            .rounded(RADIUS_CHIP)
-                                            .text_xs()
-                                            .text_color(theme::accent_amber())
-                                            .child("Dismiss")
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.sidebar_state
-                                                        .workspace_store
-                                                        .set_reminder(&key_dismiss, None, None);
-                                                    this.persist_workspace_store_if_enabled();
-                                                    this.sync_workspace_to_shared(cx);
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                    )
-                                })
                                 .when(row.waiting_for_permission, |el| {
                                     el.child(
                                         div()

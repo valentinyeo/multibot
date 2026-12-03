@@ -993,9 +993,9 @@ fn compact_inbox_keeps_triage_keys_and_top_right_scope_interactions(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn compact_inbox_dismiss_reminder_does_not_open_the_row(cx: &mut TestAppContext) {
+fn compact_inbox_woken_row_shows_its_note_without_a_dismiss_pill(cx: &mut TestAppContext) {
     let (handle, view) =
-        super::layout::render_inbox_rows(cx, &[("dismiss", "Due session", 0)], |v| {
+        super::layout::render_inbox_rows(cx, &[("woken", "Due session", 0)], |v| {
             let key = v.session_key_for(&v.connection.sessions[0]);
             v.sidebar_state.workspace_store.set_reminder(
                 &key,
@@ -1005,7 +1005,7 @@ fn compact_inbox_dismiss_reminder_does_not_open_the_row(cx: &mut TestAppContext)
         });
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.find("dismiss-reminder-0").visible());
+        assert!(window.try_find("dismiss-reminder-0").is_none());
         assert_eq!(window.find("inbox-row-0").bounds().size.height, px(38.0));
         let preview_id = gpui_kit::ElementId::from("inbox-row-preview-0");
         assert!(
@@ -1013,9 +1013,6 @@ fn compact_inbox_dismiss_reminder_does_not_open_the_row(cx: &mut TestAppContext)
                 .iter()
                 .any(|text| text.text() == "Check the build" && text.path().contains(&preview_id))
         );
-        window.click("dismiss-reminder-0", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("dismiss-reminder-0").is_none());
         assert_eq!(view.read(cx).main_surface, MainSurface::Inbox);
         assert!(view.read(cx).selection.selected_session.is_none());
     })
@@ -1023,7 +1020,7 @@ fn compact_inbox_dismiss_reminder_does_not_open_the_row(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-fn opening_a_chat_with_a_due_reminder_clears_its_dismiss_pill(cx: &mut TestAppContext) {
+fn opening_a_woken_chat_clears_its_due_reminder(cx: &mut TestAppContext) {
     let hour = 3_600_000;
     let (handle, view) = super::layout::render_inbox_rows(
         cx,
@@ -1038,7 +1035,7 @@ fn opening_a_chat_with_a_due_reminder_clears_its_dismiss_pill(cx: &mut TestAppCo
         },
     );
     cx.update_window(handle, |_, window, cx| {
-        assert!(window.find("dismiss-reminder-0").visible());
+        assert!(window.try_find("dismiss-reminder-0").is_none());
         view.update(cx, |v, cx| {
             let due = v.connection.sessions[0].clone();
             let later = v.connection.sessions[1].clone();
@@ -1048,7 +1045,6 @@ fn opening_a_chat_with_a_due_reminder_clears_its_dismiss_pill(cx: &mut TestAppCo
         });
         window.press("alt-i", cx);
         window.render_frame(cx);
-        assert!(window.try_find("dismiss-reminder-0").is_none());
         let v = view.read(cx);
         let due = v.session_key_for(&v.connection.sessions[0]);
         let later = v.session_key_for(&v.connection.sessions[1]);
