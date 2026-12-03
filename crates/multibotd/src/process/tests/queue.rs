@@ -1231,6 +1231,26 @@ async fn busy_force_send_is_not_queued_or_stopped_and_drains_after_pending_inter
                 saved["force"][0].forcing,
                 "force-send state survives persistence"
             );
+            let (_, normal_id) = mgr
+                .send_prompt(
+                    "force",
+                    AgentKind::Claude,
+                    None,
+                    "normal arrival",
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let saved = queue_store::load_all(&home);
+            assert_eq!(
+                saved["force"]
+                    .iter()
+                    .map(|prompt| prompt.message_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["urgent", normal_id.as_deref().unwrap(), "older"],
+                "a normal arrival during interrupt must stay behind force-sent work"
+            );
             child.kill().await.unwrap();
         }
         tokio::time::timeout(Duration::from_secs(3), child.wait())

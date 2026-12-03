@@ -808,7 +808,8 @@ impl ProcessManager {
             state.active.remove(sid);
             if !interrupted {
                 let prompt = QueuedPrompt {
-                    forcing: false,
+                    // This prompt already left the tray before the ACP launch.
+                    forcing: true,
                     room: state.room_turns.remove(sid).map(|capture| capture.turn),
                     message_id: format!("q-{}-{}", now_ms(), self.next_seq()),
                     agent: AgentKind::Antigravity,
