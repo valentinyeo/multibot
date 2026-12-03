@@ -114,6 +114,88 @@ fn capability_probe_never_runs_scripts() {
 }
 
 #[test]
+fn fallback_stays_forcing_in_persisted_queue_and_reconnect_snapshots() {
+    let home = std::env::temp_dir().join(format!("multibotd-acp-fallback-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.enable_queue_snapshots();
+    let sid = "fallback";
+    let launch = AcpLaunch {
+        session_id: sid.into(),
+        pid: 999_999,
+        bin: home.join("agy"),
+        cwd: None,
+        acp_cwd: home.clone(),
+        conversation: None,
+        model: None,
+        options: SessionOptions::default(),
+        history_path: hosted_history_path(&home, sid),
+        text: "already handed over".into(),
+    };
+    {
+        let mut state = mgr.state.lock().unwrap();
+        state.active.insert(
+            sid.into(),
+            ActiveSlot::Running(ActiveProcess {
+                options: launch.options.clone(),
+                pid: launch.pid,
+                cwd: None,
+                source_path: launch.history_path.clone(),
+                stdin_tx: None,
+                busy: true,
+                awaiting_result: false,
+                interrupted: false,
+                acp: true,
+            }),
+        );
+        // Hold the drain so persistence and reconnect replay see the fallback awaiting launch.
+        state
+            .watchdogs
+            .entry(sid.into())
+            .or_default()
+            .blocked_reason = Some("paused".into());
+        state
+            .queues
+            .entry(sid.into())
+            .or_default()
+            .push_back(QueuedPrompt {
+                forcing: false,
+                message_id: "waiting".into(),
+                agent: AgentKind::Antigravity,
+                cwd: None,
+                text: "still queued".into(),
+                options: None,
+                room: None,
+            });
+    }
+    mgr.fall_back_to_stream_json(&launch, "handshake failed");
+    let saved = queue_store::load_all(&home);
+    assert_eq!(saved[sid].len(), 2);
+    assert!(saved[sid][0].forcing);
+    assert_eq!(saved[sid][0].text, "already handed over");
+    let restarted = ProcessManager::new(home.clone(), mgr.out_tx.clone());
+    restarted.enable_queue_snapshots();
+    restarted.replay_queued_prompts(sid);
+    let snapshots: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            ServerEvent::PromptQueueSnapshot { items, .. } => Some(items),
+            _ => None,
+        })
+        .collect();
+    assert!(!snapshots.is_empty());
+    assert!(
+        snapshots.iter().all(|items| {
+            items.len() == 1
+                && items[0].message_id == "waiting"
+                && items[0].preview == "still queued"
+        }),
+        "fallback must never return to the tray: {snapshots:?}"
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn a_failed_chat_keeps_stream_json_without_disabling_the_binary() {
     let bin = std::env::temp_dir().join(format!("multibotd-acp-known-{}", std::process::id()));
     support().failed_sessions.insert("broken-chat".into());

@@ -482,6 +482,9 @@ impl MultibotView {
             });
             queue.push((message_id.to_string(), preview));
         } else if matches!(status, "sent" | "cancelled" | "failed" | "not_found") {
+            self.chat_state
+                .pruned_queued_ids
+                .insert((key.clone(), message_id.into()));
             let forced = self
                 .chat_state
                 .forcing_prompts

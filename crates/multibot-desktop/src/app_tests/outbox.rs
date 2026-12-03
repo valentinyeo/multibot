@@ -1632,7 +1632,7 @@ fn empty_composer_force_send_promotes_server_row_instantly_and_ignores_late_queu
             assert_eq!(v.history.messages.len(), 1);
             assert_eq!(v.history.messages[0].text, "urgent queued text");
             assert!(v.notice.is_none());
-            for status in ["queued", "forcing", "queued"] {
+            for status in ["queued", "forcing", "queued", "sent", "queued"] {
                 v.handle_daemon_server_event(ServerEvent::PromptStatus {
                     session_id: session.id.clone(), message_id: "urgent".into(),
                     status: status.into(), detail: "interrupting active turn".into(),

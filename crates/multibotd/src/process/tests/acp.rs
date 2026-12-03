@@ -410,7 +410,8 @@ done
     .replace("@LOG@", &log.to_string_lossy());
     fs::write(&bin, script).unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-    let (mgr, _rx) = acp_manager(&home, &bin);
+    let (mgr, mut rx) = acp_manager(&home, &bin);
+    mgr.enable_queue_snapshots();
     let sid = "acp-fallback";
     let hosted = hosted_history_path(&home, sid);
 
@@ -439,6 +440,21 @@ done
             .filter(|m| m.text == "first message")
             .count(),
         1
+    );
+
+    let snapshots: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            ServerEvent::PromptQueueSnapshot { items, .. } => Some(items),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !snapshots.is_empty(),
+        "fallback must publish queue snapshots"
+    );
+    assert!(
+        snapshots.iter().all(Vec::is_empty),
+        "an already-dispatched prompt must never return to the tray: {snapshots:?}"
     );
 
     // The binary is now known not to speak ACP; later chats skip the attempt.

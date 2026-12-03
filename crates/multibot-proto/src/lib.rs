@@ -1010,7 +1010,8 @@ pub const QUEUED_PREVIEW_MAX_CHARS: usize = 160;
 ///
 /// Whitespace collapses to single spaces and long text ends in `…`. A cross-session envelope
 /// (`[Message from X (id)]: body` plus the `[Multibot cross-session …]` footer) reads `From X: body`,
-/// and a reply that opens with a `> quote` block and a blank line shows only the reply.
+/// Room envelopes read `Room X: new human message`, and a reply that opens with a `> quote`
+/// block and a blank line shows only the reply.
 pub fn queued_prompt_preview(text: &str) -> String {
     let text = strip_reply_quote(text.trim()).trim();
     let envelope = text.strip_prefix("[Message from ").and_then(|rest| {
@@ -1023,6 +1024,18 @@ pub fn queued_prompt_preview(text: &str) -> String {
             .and_then(|s| s.rsplit_once(" ("))
             .map_or(sender, |(name, _)| name);
         Some(format!("From {}: {body}", name.trim()))
+    });
+    let envelope = envelope.or_else(|| {
+        let rest = text.strip_prefix("Room \"")?;
+        let (header, body) = rest.split_once("\n\nNew human message:\n")?;
+        let name = header
+            .split_once("\" recent messages:\n")
+            .map(|(name, _)| name)
+            .or_else(|| header.strip_suffix('"'))?;
+        let body = body
+            .strip_suffix("\n\nReply to the human. Do not send messages to other agents.")
+            .unwrap_or(body);
+        Some(format!("Room {name}: {body}"))
     });
     let collapsed = envelope
         .as_deref()
@@ -2375,6 +2388,55 @@ mod correlation_tests {
             queued_prompt_preview("mention [Multibot cross-session depth] inline"),
             "mention [Multibot cross-session depth] inline"
         );
+    }
+
+    #[test]
+    fn queued_prompt_preview_shows_new_room_message_not_recent_bot_replies() {
+        let context = "HT Flags Lead: old flags reply\n\nHT Support: old support reply";
+        for (body, expected) in [
+            (
+                "Check the\n  new flags",
+                "Room product lead: Check the new flags",
+            ),
+            ("Now check support", "Room product lead: Now check support"),
+        ] {
+            let envelope = format!(
+                "Room \"product lead\" recent messages:\n{context}\n\nNew human message:\n{body}\n\nReply to the human. Do not send messages to other agents."
+            );
+            assert_eq!(queued_prompt_preview(&envelope), expected);
+        }
+    }
+
+    #[test]
+    fn queued_prompt_preview_unwraps_room_without_context_or_footer() {
+        for header in [
+            "Room \"product lead\" recent messages:\n",
+            "Room \"product lead\"",
+        ] {
+            for footer in [
+                "",
+                "\n\nReply to the human. Do not send messages to other agents.",
+            ] {
+                let envelope = format!("{header}\n\nNew human message:\nA new\n  request{footer}");
+                assert_eq!(
+                    queued_prompt_preview(&envelope),
+                    "Room product lead: A new request"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn queued_prompt_preview_truncates_room_body_not_context() {
+        let envelope = format!(
+            "Room \"équipe\" recent messages:\nBot: stale reply\n\nNew human message:\n{}\n\nReply to the human. Do not send messages to other agents.",
+            "é".repeat(200)
+        );
+        let preview = queued_prompt_preview(&envelope);
+        assert!(preview.starts_with("Room équipe: é"));
+        assert_eq!(preview.chars().count(), QUEUED_PREVIEW_MAX_CHARS);
+        assert!(preview.ends_with('…'));
+        assert!(!preview.contains("stale"));
     }
 
     #[test]

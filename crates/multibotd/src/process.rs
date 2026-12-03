@@ -693,7 +693,8 @@ impl ProcessManager {
                         room,
                     };
                     if interrupted {
-                        queue.push_front(prompt);
+                        let at = queue.iter().take_while(|p| p.forcing).count();
+                        queue.insert(at, prompt);
                     } else {
                         queue.push_back(prompt);
                     }
