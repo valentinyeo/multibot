@@ -1037,3 +1037,28 @@ fn stop_snapshot_recovers_orphaned_agy_but_not_its_agy_subworker() {
         HashSet::from([20, 21])
     );
 }
+
+#[test]
+fn ticket_keys_scan_without_a_unicode_regex() {
+    for (text, key) in [
+        ("MBRU-123", Some("MBRU-123")),
+        ("feat(daemon): MBRU-394 do it", Some("MBRU-394")),
+        ("lease HTPR-9958 run", Some("HTPR-9958")),
+        ("V2-42 fixed", Some("V2-42")),
+        ("/home/valentin/projects/mbru-394", None),
+        ("plan-pick --run MBRU-7", Some("MBRU-7")),
+        ("MBRU-7.", Some("MBRU-7")),
+        ("MBRU-12-3", Some("MBRU-12")),
+        ("A-MBRU-11", Some("MBRU-11")),
+        ("café MBRU-7", Some("MBRU-7")),
+        ("FOO_MBRU-1", None),
+        ("MBRU-", None),
+        ("MBRU-1x", None),
+        ("MBRU-1_B", None),
+        ("MBRU", None),
+        ("-394", None),
+        ("", None),
+    ] {
+        assert_eq!(super::ticket(text).as_deref(), key, "{text}");
+    }
+}

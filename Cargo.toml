@@ -73,6 +73,30 @@ opt-level = "s"
 [profile.dev.package.serde_json]
 opt-level = "s"
 
+[profile.dev.package.regex]
+opt-level = "s"
+
+[profile.dev.package.serde]
+opt-level = "s"
+
+[profile.dev.package.aho-corasick]
+opt-level = "s"
+
+[profile.dev.package.memchr]
+opt-level = "s"
+
+[profile.dev.package.mio]
+opt-level = "s"
+
+[profile.dev.package.base64]
+opt-level = "s"
+
+[profile.dev.package.bytes]
+opt-level = "s"
+
+[profile.dev.package.inotify]
+opt-level = "s"
+
 [profile.dev.package.sha2]
 opt-level = 3
 

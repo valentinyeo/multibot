@@ -1,9 +1,7 @@
 use crate::providers::MetadataStore;
 use multibot_proto::{AgentKind, SessionSummary, SubworkerInfo};
-use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ProcInfo {
@@ -220,11 +218,46 @@ fn launcher_pids(snapshot: &[ProcInfo]) -> HashSet<u32> {
         .collect()
 }
 
+/// Counts as a word character at a ticket key boundary, as the Unicode `\w` class did.
+fn word_char(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+/// First `[A-Z][A-Z0-9]+-[0-9]+` key bounded by non-word characters.
+///
+/// A plain ASCII scan, so listing sessions never compiles Unicode tables for `\b`.
 fn ticket(text: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b[A-Z][A-Z0-9]+-[0-9]+\b").unwrap())
-        .find(text)
-        .map(|m| m.as_str().to_string())
+    let bytes = text.as_bytes();
+    let mut cursor = 0;
+    while let Some(offset) = bytes[cursor..].iter().position(|byte| byte.is_ascii_uppercase()) {
+        let start = cursor + offset;
+        cursor = start + 1;
+        if start > 0 && text[..start].chars().next_back().is_some_and(word_char) {
+            continue;
+        }
+        let mut end = start + 1;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit())
+        {
+            end += 1;
+        }
+        // The key needs one more `[A-Z0-9]` after its first letter, then a `-`.
+        if end < start + 2 || bytes.get(end) != Some(&b'-') {
+            continue;
+        }
+        let digits = end + 1;
+        let mut key_end = digits;
+        while key_end < bytes.len() && bytes[key_end].is_ascii_digit() {
+            key_end += 1;
+        }
+        if key_end == digits {
+            continue;
+        }
+        if text[key_end..].chars().next().is_none_or(|c| !word_char(c)) {
+            return Some(text[start..key_end].to_string());
+        }
+    }
+    None
 }
 
 struct ProcessTree<'a> {

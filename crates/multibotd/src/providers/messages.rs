@@ -403,7 +403,7 @@ pub fn format_tool_summary(name: &str, raw_args: &Value) -> String {
 pub fn append_diff_counts_to_summary(summary: &str, diff: &DiffBlock) -> String {
     static TRAILING_COUNTS_RE: OnceLock<Regex> = OnceLock::new();
     let re = TRAILING_COUNTS_RE
-        .get_or_init(|| Regex::new(r" \+\d+ -\d+$").expect("valid diff count regex"));
+        .get_or_init(|| Regex::new(r"(?-u) \+\d+ -\d+$").expect("valid diff count regex"));
     let base = re.replace(summary, "");
     cap_chars(
         &format!("{base} +{} -{}", diff.added, diff.removed),
@@ -664,8 +664,9 @@ pub fn strip_system_reminders(text: &str) -> String {
 
 pub fn strip_tracking_suffix(text: &str) -> (String, Option<String>) {
     static TRACK_RE: OnceLock<Regex> = OnceLock::new();
-    let re = TRACK_RE
-        .get_or_init(|| Regex::new(r"\n\[mp:([0-9a-f]{16})\]\s*$").expect("valid tracking regex"));
+    let re = TRACK_RE.get_or_init(|| {
+        Regex::new(r"(?-u)\n\[mp:([0-9a-f]{16})\]\s*$").expect("valid tracking regex")
+    });
     if let Some(cap) = re.captures(text) {
         let id = cap.get(1).map(|m| m.as_str().to_string());
         let cleaned = re.replace(text, "").into_owned();

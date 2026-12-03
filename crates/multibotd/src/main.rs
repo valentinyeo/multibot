@@ -82,6 +82,7 @@ fn main() -> Result<()> {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerEvent>();
     let stdout_handle = std::thread::Builder::new()
         .name("stdout-writer".into())
+        .stack_size(512 * 1024)
         .spawn(move || {
             let stdout = std::io::stdout();
             let mut writer = BufWriter::with_capacity(16 * 1024, stdout.lock());
@@ -101,6 +102,7 @@ fn main() -> Result<()> {
     let (disk_tx, disk_rx) = std::sync::mpsc::channel::<DiskJob>();
     let disk_handle = std::thread::Builder::new()
         .name("disk-worker".into())
+        .stack_size(1024 * 1024)
         .spawn(move || {
             while let Ok(job) = disk_rx.recv() {
                 job();
@@ -151,6 +153,7 @@ async fn async_main(
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<String>();
     let stdin_handle = std::thread::Builder::new()
         .name("stdin-reader".into())
+        .stack_size(512 * 1024)
         .spawn(move || {
             let stdin = std::io::stdin();
             let mut reader = BufReader::with_capacity(8 * 1024, stdin.lock());
