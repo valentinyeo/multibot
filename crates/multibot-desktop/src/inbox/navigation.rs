@@ -40,6 +40,26 @@ impl MultibotView {
         rows
     }
 
+    /// Marked Inbox rows in on-screen order. Marks on rows that left the list are skipped.
+    pub(crate) fn marked_inbox_session_keys(&self) -> Vec<String> {
+        if self.inbox_state.marked_keys.is_empty() {
+            return Vec::new();
+        }
+        self.inbox_row_keys()
+            .into_iter()
+            .filter(|key| self.inbox_state.marked_keys.contains(key))
+            .collect()
+    }
+
+    fn marked_inbox_session_keys_or(&self, focused: String) -> Vec<String> {
+        let marked = self.marked_inbox_session_keys();
+        if marked.is_empty() {
+            vec![focused]
+        } else {
+            marked
+        }
+    }
+
     pub(crate) fn inbox_row_keys(&self) -> Vec<String> {
         self.compute_inbox_rows(now_unix_ms())
             .into_iter()
@@ -144,6 +164,7 @@ impl MultibotView {
             };
             self.inbox_state.active_split = splits[next].clone();
             self.inbox_state.selected_row = 0;
+            self.inbox_state.clear_marks();
             cx.notify();
         }
     }
@@ -192,6 +213,7 @@ impl MultibotView {
         let rows = self.compute_inbox_rows(now);
         let keys: Vec<String> = rows.iter().map(|r| r.session_key.clone()).collect();
         self.inbox_state.anchor_selection(&keys);
+        let split_before = self.inbox_state.active_split.clone();
 
         let outcome = self.inbox_state.handle_key(
             &ev.keystroke.key,
@@ -201,6 +223,9 @@ impl MultibotView {
             &splits,
             &keys,
         );
+        if self.inbox_state.active_split != split_before {
+            self.inbox_state.clear_marks();
+        }
 
         match outcome {
             InboxKeyOutcome::Ignored => return,
@@ -214,10 +239,14 @@ impl MultibotView {
                 self.set_main_surface(MainSurface::Chat);
             }
             InboxKeyOutcome::MarkWaiting(key) => {
-                self.mark_done_or_inbox(&key, cx);
+                let keys = self.marked_inbox_session_keys_or(key);
+                self.mark_done_or_inbox_batch(&keys, cx);
             }
             InboxKeyOutcome::Hibernate(key) => {
-                self.open_reminder_picker(crate::palette::ReminderTarget::Session(key), window, cx);
+                let keys = self.marked_inbox_session_keys_or(key);
+                if let Some(target) = crate::palette::ReminderTarget::sessions(keys) {
+                    self.open_reminder_picker(target, window, cx);
+                }
             }
             InboxKeyOutcome::UndoWaiting => {
                 if let Some(key) = self.sidebar_state.workspace_store.undo_last_waiting() {
@@ -227,14 +256,8 @@ impl MultibotView {
                 }
             }
             InboxKeyOutcome::ToggleUnread(key) => {
-                if let Some(sess) = self.find_session_by_key(&key) {
-                    self.sidebar_state
-                        .workspace_store
-                        .toggle_session_unread(&key, &sess);
-                    self.cleanup_unmounted_surface_state();
-                    self.persist_workspace_store_if_enabled();
-                    self.sync_workspace_to_shared(cx);
-                }
+                let keys = self.marked_inbox_session_keys_or(key);
+                self.toggle_unread_batch(&keys, cx);
             }
             InboxKeyOutcome::ToggleUnreadOnly => {
                 self.toggle_unread_only(cx);
@@ -259,6 +282,7 @@ impl MultibotView {
         }
         let keys = self.inbox_row_keys();
         self.inbox_state.anchor_selection(&keys);
+        self.inbox_state.marked_keys.retain(|key| keys.contains(key));
 
         cx.stop_propagation();
         cx.notify();

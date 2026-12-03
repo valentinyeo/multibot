@@ -169,9 +169,10 @@ impl MultibotView {
             if self.active_modal == ActiveModal::Palette {
                 self.close_palette();
             }
-            // Every Inbox visit starts from a fresh row order.
+            // Every Inbox visit starts from a fresh row order with no marked rows.
             self.list_order.sidebar_order.replace(None);
             self.inbox_state.order.replace(None);
+            self.inbox_state.clear_marks();
             self.list_order.last_sort = None;
             self.list_order.pending_list_resort = false;
             self.list_order.timer = None;

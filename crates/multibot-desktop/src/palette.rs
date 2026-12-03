@@ -81,8 +81,15 @@ pub(crate) struct SessionHostPicker {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReminderTarget {
-    Session(String),
+    /// One chat, or every marked Inbox chat.
+    Sessions(Vec<String>),
     Workspace(String),
+}
+
+impl ReminderTarget {
+    pub(crate) fn sessions(keys: Vec<String>) -> Option<Self> {
+        (!keys.is_empty()).then_some(Self::Sessions(keys))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1076,12 +1083,12 @@ impl MultibotView {
                 ..
             } => {
                 let clear = match target {
-                    ReminderTarget::Session(_) => "Move to Inbox",
+                    ReminderTarget::Sessions(_) => "Move to Inbox",
                     ReminderTarget::Workspace(_) => "Wake workspace",
                 };
                 // General and the system views only take a timed snooze.
                 let indefinite = match target {
-                    ReminderTarget::Session(_) => Some(false),
+                    ReminderTarget::Sessions(_) => Some(false),
                     ReminderTarget::Workspace(id) => self
                         .sidebar_state
                         .workspace_store
@@ -1901,9 +1908,16 @@ impl MultibotView {
                 "Up/Down · Enter · Backspace",
             ),
             PaletteMode::Reminder {
-                target: ReminderTarget::Session(_),
+                target: ReminderTarget::Sessions(keys),
                 ..
-            } => ("Hibernate".into(), "Tab toggles · Up/Down · Enter"),
+            } => (
+                if keys.len() > 1 {
+                    format!("Hibernate {} chats", keys.len())
+                } else {
+                    "Hibernate".into()
+                },
+                "Tab toggles · Up/Down · Enter",
+            ),
             PaletteMode::Reminder {
                 target: ReminderTarget::Workspace(_),
                 ..

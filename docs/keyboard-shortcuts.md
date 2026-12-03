@@ -219,10 +219,13 @@ The search bar stays hidden so the Inbox opens clean. Ctrl+F or / opens and focu
 | j/k or Up/Down or Alt+J/K; gg; Shift+G; 1-9 | Move / top / bottom / jump row |
 | Tab / Shift+Tab / Left / Right | Switch workspace split (visible non-empty splits only) |
 | e or Alt+E / z or Alt+Z / u | Done (or Move to Inbox in Done) / undo Done / toggle read-unread |
+| x / Shift+J/K or Shift+Up/Down | Mark the focused row / mark a range from the anchor (reversing shrinks it); marked rows get a blue border |
+| Ctrl+Click / Shift+Click | Mark one row / mark a range without opening it; a plain click clears the marks and opens the row |
+| With rows marked | e, Alt+E, Ctrl+Shift+E, h, Alt+H, Ctrl+H, Ctrl+Shift+W, u and Ctrl+K -&gt; Move to workspace act on every marked row, then clear the marks. Ctrl+Shift+W asks for a second press when a live shell is marked. Marks clear on a split or view change and when the Inbox closes |
 | Ctrl+K -&gt; Copy chat ID | Copy the chosen chat identity |
 | Ctrl+Shift+U | Toggle unread-only filter (global) |
 | Alt+I (inside) | Jump back to the first visible split of the Active Inbox |
-| q / Esc | Esc closes the search bar first (clearing the query and keeping Inbox open), then closes Inbox |
+| q / Esc | Esc closes the search bar first (clearing the query and keeping Inbox open), then clears marked rows, then closes Inbox |
 
 ### View
 
