@@ -2635,7 +2635,9 @@ Host after-match
         store.assign_session_workspace("vps:claude:session", &inne.id);
 
         let stats = merge_zigshel_bundle(&mut store, &bundle);
-        assert_eq!(stats.browser_profiles_enabled, 2);
+        // A brand-new workspace takes the flag directly; only an existing one counts as enabled.
+        assert_eq!(stats.workspaces_added, 1);
+        assert_eq!(stats.browser_profiles_enabled, 1);
         assert!(store.workspace_by_id(&inne.id).unwrap().own_browser_profile);
         assert!(store.workspace_by_id("fresh").unwrap().own_browser_profile);
         let general = store
