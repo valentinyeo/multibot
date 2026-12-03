@@ -17,6 +17,7 @@ use multibot_core::workspaces::{
     InboxRow, InboxSplit, ReorderDirection, SessionLifecycle, now_unix_ms,
 };
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 const DOUBLE_G_WINDOW_MS: i64 = 600;
 
@@ -53,6 +54,11 @@ pub(crate) struct InboxState {
     pub lifecycle: SessionLifecycle,
     pub lifecycle_menu_open: bool,
     pub selected_row: usize,
+    /// Rows marked for batch triage (`x`, `Shift+J/K`, `Ctrl+Click`, `Shift+Click`). Marks
+    /// only live while the same rows are on screen.
+    pub marked_keys: HashSet<String>,
+    /// Row index a `Shift` range grows from.
+    pub selection_anchor: Option<usize>,
     pub filter_query: String,
     pub filter_focused: bool,
     /// The Inbox search bar starts hidden and opens on `Ctrl+F` / `/`.
@@ -130,6 +136,38 @@ impl InboxState {
         }
     }
 
+    pub(crate) fn clear_marks(&mut self) {
+        self.marked_keys.clear();
+        self.selection_anchor = None;
+    }
+
+    /// Toggles the mark on row `idx` and makes it the anchor of the next `Shift` range.
+    pub(crate) fn toggle_mark(&mut self, idx: usize, keys: &[String]) {
+        let Some(key) = keys.get(idx) else {
+            return;
+        };
+        if !self.marked_keys.remove(key) {
+            self.marked_keys.insert(key.clone());
+        }
+        self.selection_anchor = Some(idx);
+    }
+
+    /// Marks exactly the rows between the anchor and `idx`, so reversing direction shrinks
+    /// the range, as in Windows Explorer.
+    pub(crate) fn mark_range_to(&mut self, idx: usize, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        let max_idx = keys.len() - 1;
+        let anchor = self
+            .selection_anchor
+            .unwrap_or_else(|| self.selected_index(keys))
+            .min(max_idx);
+        let idx = idx.min(max_idx);
+        self.selection_anchor = Some(anchor);
+        self.marked_keys = keys[anchor.min(idx)..=anchor.max(idx)].iter().cloned().collect();
+    }
+
     /// `true` when the Inbox search bar is open, focused, or holding a query.
     pub(crate) fn is_search_visible(&self) -> bool {
         self.inbox_search_open || self.filter_focused || !self.filter_query.is_empty()
@@ -171,6 +209,7 @@ impl InboxState {
         };
         self.selected_row = 0;
         self.last_g_press_ms = None;
+        self.clear_marks();
         true
     }
 
@@ -179,6 +218,7 @@ impl InboxState {
         self.selected_row = 0;
         self.last_g_press_ms = None;
         self.rename = None;
+        self.clear_marks();
     }
 
     #[cfg(test)]
@@ -293,6 +333,31 @@ impl InboxState {
             || (no_mods && (key == "/" || key_char == Some("/")))
         {
             self.open_search();
+            return InboxKeyOutcome::Handled;
+        }
+
+        // `x` -> mark or unmark the focused row for batch triage
+        if no_mods && key_low == "x" {
+            self.toggle_mark(self.selected_row.min(max_idx), visible_session_keys);
+            return InboxKeyOutcome::Handled;
+        }
+
+        // Shift+J / Shift+Down / Shift+K / Shift+Up -> grow or shrink the marked range
+        let shift_only =
+            modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform;
+        if shift_only && matches!(key_low.as_str(), "j" | "down" | "k" | "up") {
+            if !visible_session_keys.is_empty() {
+                let current = self.selected_row.min(max_idx);
+                if self.marked_keys.is_empty() || self.selection_anchor.is_none() {
+                    self.selection_anchor = Some(current);
+                }
+                self.selected_row = if matches!(key_low.as_str(), "j" | "down") {
+                    current.saturating_add(1).min(max_idx)
+                } else {
+                    current.saturating_sub(1)
+                };
+                self.mark_range_to(self.selected_row, visible_session_keys);
+            }
             return InboxKeyOutcome::Handled;
         }
 
@@ -414,6 +479,12 @@ impl InboxState {
         // `Esc` closes the search bar first when it is open; then it closes Inbox
         if no_mods && key_low == "escape" && self.is_search_visible() {
             self.close_search();
+            return InboxKeyOutcome::Handled;
+        }
+
+        // Then `Esc` clears the marked rows; the Inbox stays open
+        if no_mods && key_low == "escape" && !self.marked_keys.is_empty() {
+            self.clear_marks();
             return InboxKeyOutcome::Handled;
         }
 

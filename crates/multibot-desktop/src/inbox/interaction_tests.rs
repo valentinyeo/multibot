@@ -1252,3 +1252,263 @@ fn done_working_pill_shows_live_done_jobs_and_opens_done(cx: &mut TestAppContext
     })
     .unwrap();
 }
+
+const BATCH_ROWS: &[(&str, &str, i64)] = &[
+    ("a", "Alpha", 0),
+    ("b", "Bravo", 1_000),
+    ("c", "Charlie", 2_000),
+    ("d", "Delta", 3_000),
+];
+
+fn marked_ids(view: &Entity<MultibotView>, cx: &gpui_kit::App) -> Vec<String> {
+    let v = view.read(cx);
+    v.compute_inbox_rows(now_unix_ms())
+        .into_iter()
+        .filter(|row| v.inbox_state.marked_keys.contains(&row.session_key))
+        .map(|row| row.session_id)
+        .collect()
+}
+
+fn lifecycle_of(view: &Entity<MultibotView>, cx: &gpui_kit::App, id: &str) -> SessionLifecycle {
+    let v = view.read(cx);
+    let session = v.connection.sessions.iter().find(|s| s.id == id).unwrap();
+    v.sidebar_state.workspace_store.session_lifecycle(
+        &v.session_key_for(session),
+        session,
+        now_unix_ms(),
+    )
+}
+
+fn ctrl() -> Modifiers {
+    Modifiers {
+        control: true,
+        ..Default::default()
+    }
+}
+
+fn shift() -> Modifiers {
+    Modifiers {
+        shift: true,
+        ..Default::default()
+    }
+}
+
+#[gpui_kit::test]
+fn x_and_shift_ranges_mark_rows_by_border_only_and_esc_clears_marks_first(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = super::layout::render_inbox_rows(cx, BATCH_ROWS, |_| {});
+    cx.update_window(handle, |_, window, cx| {
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        let row = window.find("inbox-row-0").bounds();
+        let preview = window.find("inbox-row-preview-0").bounds();
+        let age = window.find("inbox-row-age-0").bounds();
+
+        window.press("x", cx);
+        window.render_frame(cx);
+        assert_eq!(marked_ids(&view, cx), ["a"]);
+        // Marking only recolors the 1px border: the row, its preview and its age never move.
+        assert_eq!(window.find("inbox-row-0").bounds(), row);
+        assert_eq!(window.find("inbox-row-preview-0").bounds(), preview);
+        assert_eq!(window.find("inbox-row-age-0").bounds(), age);
+        window.press("x", cx);
+        assert!(marked_ids(&view, cx).is_empty());
+
+        window.press("shift-j", cx);
+        window.press("shift-down", cx);
+        window.render_frame(cx);
+        assert_eq!(marked_ids(&view, cx), ["a", "b", "c"]);
+        assert_eq!(view.read(cx).inbox_state.selected_row, 2);
+        // Reversing direction shrinks the range back toward the anchor.
+        window.press("shift-k", cx);
+        window.press("shift-up", cx);
+        window.render_frame(cx);
+        assert_eq!(marked_ids(&view, cx), ["a"]);
+        window.press("shift-j", cx);
+        window.press("j", cx);
+        window.render_frame(cx);
+        assert_eq!(marked_ids(&view, cx), ["a", "b"]);
+        assert_eq!(view.read(cx).inbox_state.selected_row, 2);
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(marked_ids(&view, cx).is_empty());
+        assert_eq!(view.read(cx).main_surface, MainSurface::Inbox);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).main_surface, MainSurface::Chat);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_and_shift_click_mark_rows_without_opening_and_plain_click_opens(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = super::layout::render_inbox_rows(cx, BATCH_ROWS, |_| {});
+    cx.update_window(handle, |_, window, cx| {
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        window.click_with_modifiers("inbox-row-1", ctrl(), cx);
+        window.render_frame(cx);
+        window.click_with_modifiers("inbox-row-3", ctrl(), cx);
+        window.render_frame(cx);
+        assert_eq!(marked_ids(&view, cx), ["b", "d"]);
+        assert_eq!(view.read(cx).main_surface, MainSurface::Inbox);
+        window.click_with_modifiers("inbox-row-1", ctrl(), cx);
+        window.render_frame(cx);
+        assert_eq!(marked_ids(&view, cx), ["d"]);
+        // Shift+Click marks the range from the last Ctrl+Click anchor (row 1).
+        window.click_with_modifiers("inbox-row-3", shift(), cx);
+        window.render_frame(cx);
+        assert_eq!(marked_ids(&view, cx), ["b", "c", "d"]);
+        assert_eq!(view.read(cx).main_surface, MainSurface::Inbox);
+        assert_eq!(view.read(cx).inbox_state.selected_row, 3);
+
+        window.click("inbox-row-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).main_surface, MainSurface::Chat);
+        assert!(view.read(cx).inbox_state.marked_keys.is_empty());
+        assert_eq!(
+            view.read(cx)
+                .selection
+                .selected_session
+                .as_ref()
+                .unwrap()
+                .id,
+            "a"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn batch_done_marks_every_marked_row_done_and_undo_walks_back_one_by_one(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = super::layout::render_inbox_rows(cx, BATCH_ROWS, |_| {});
+    cx.update_window(handle, |_, window, cx| {
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        window.click_with_modifiers("inbox-row-0", ctrl(), cx);
+        window.click_with_modifiers("inbox-row-2", ctrl(), cx);
+        window.render_frame(cx);
+        window.press("e", cx);
+        window.render_frame(cx);
+        assert_eq!(inbox_row_ids(&view, cx), ["b", "d"]);
+        assert_eq!(lifecycle_of(&view, cx, "a"), SessionLifecycle::Done);
+        assert_eq!(lifecycle_of(&view, cx, "c"), SessionLifecycle::Done);
+        assert!(view.read(cx).inbox_state.marked_keys.is_empty());
+        assert_eq!(view.read(cx).notice.as_deref(), Some("Marked 2 chats Done"));
+
+        window.press("z", cx);
+        window.render_frame(cx);
+        assert_eq!(lifecycle_of(&view, cx, "c"), SessionLifecycle::Active);
+        assert_eq!(lifecycle_of(&view, cx, "a"), SessionLifecycle::Done);
+
+        window.press("1", cx);
+        window.press("x", cx);
+        window.press("shift-j", cx);
+        window.press("shift-j", cx);
+        window.render_frame(cx);
+        assert_eq!(marked_ids(&view, cx).len(), 3);
+        window.press("alt-e", cx);
+        window.render_frame(cx);
+        assert!(inbox_row_ids(&view, cx).is_empty());
+        assert!(view.read(cx).inbox_state.marked_keys.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn batch_hibernate_applies_one_picker_choice_to_every_marked_row(cx: &mut TestAppContext) {
+    let (handle, view) = super::layout::render_inbox_rows(cx, BATCH_ROWS, |_| {});
+    cx.update_window(handle, |_, window, cx| {
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        window.press("x", cx);
+        window.press("shift-j", cx);
+        window.render_frame(cx);
+        window.press("h", cx);
+        window.render_frame(cx);
+        assert!(has_text(window, "Hibernate 2 chats"));
+        window.click("pal-reminder-0", cx);
+        window.render_frame(cx);
+        assert_eq!(lifecycle_of(&view, cx, "a"), SessionLifecycle::Hibernated);
+        assert_eq!(lifecycle_of(&view, cx, "b"), SessionLifecycle::Hibernated);
+        assert_eq!(lifecycle_of(&view, cx, "c"), SessionLifecycle::Active);
+        assert_eq!(inbox_row_ids(&view, cx), ["c", "d"]);
+        assert!(view.read(cx).inbox_state.marked_keys.is_empty());
+
+        // With nothing marked, the picker keeps its single-chat title.
+        window.press("alt-h", cx);
+        window.render_frame(cx);
+        assert!(has_text(window, "Hibernate"));
+        assert!(matches!(
+            &view.read(cx).palette_state.mode,
+            crate::palette::PaletteMode::Reminder {
+                target: crate::palette::ReminderTarget::Sessions(keys),
+                ..
+            } if keys.len() == 1
+        ));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn batch_dissolve_stops_every_marked_agent_and_clears_marks(cx: &mut TestAppContext) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (handle, view) = super::layout::render_inbox_rows(cx, BATCH_ROWS, |v| {
+        v.connection.daemon_tx = Some(tx);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        window.click_with_modifiers("inbox-row-1", ctrl(), cx);
+        window.click_with_modifiers("inbox-row-3", ctrl(), cx);
+        window.render_frame(cx);
+        while rx.try_recv().is_ok() {}
+        window.press("ctrl-shift-w", cx);
+        window.render_frame(cx);
+        let mut archived = Vec::new();
+        while let Ok(request) = rx.try_recv() {
+            if let multibot_proto::ClientRequest::ArchiveSession {
+                session_id,
+                kill_process: true,
+                ..
+            } = request
+            {
+                archived.push(session_id);
+            }
+        }
+        assert_eq!(archived, ["b", "d"]);
+        assert_eq!(lifecycle_of(&view, cx, "b"), SessionLifecycle::Dissolved);
+        assert_eq!(lifecycle_of(&view, cx, "d"), SessionLifecycle::Dissolved);
+        assert_eq!(inbox_row_ids(&view, cx), ["a", "c"]);
+        assert!(view.read(cx).inbox_state.marked_keys.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn marks_clear_when_the_split_or_view_changes(cx: &mut TestAppContext) {
+    let (handle, view) = super::layout::render_inbox_rows(cx, BATCH_ROWS, |_| {});
+    cx.update_window(handle, |_, window, cx| {
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        window.press("x", cx);
+        window.press("alt-shift-e", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).inbox_state.marked_keys.is_empty());
+        window.press("alt-i", cx);
+        window.press("x", cx);
+        window.render_frame(cx);
+        assert_eq!(marked_ids(&view, cx), ["a"]);
+        window.press("q", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).main_surface, MainSurface::Chat);
+        assert!(view.read(cx).inbox_state.marked_keys.is_empty());
+    })
+    .unwrap();
+}

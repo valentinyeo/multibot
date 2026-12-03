@@ -411,6 +411,11 @@ impl MultibotView {
             {
                 // 11. Inbox search bar: close + clear + keep Inbox open
                 this.inbox_state.close_search();
+            } else if this.main_surface == MainSurface::Inbox
+                && !this.inbox_state.marked_keys.is_empty()
+            {
+                // 11b. Marked Inbox rows: clear the marks + keep Inbox open
+                this.inbox_state.clear_marks();
             } else if this.main_surface != MainSurface::Chat {
                 // 12. Return from Inbox / Settings surface to Chat
                 this.set_main_surface(MainSurface::Chat);
@@ -488,14 +493,12 @@ impl MultibotView {
             this.open_blank_draft_chat(window, cx);
         }))
         .on_action(cx.listener(|this, _: &DeleteSession, _, cx| {
-            if let Some(key) = this.target_triage_session_key() {
-                this.dissolve_session_key(&key, cx);
-            }
+            let keys = this.target_triage_session_keys();
+            this.dissolve_session_keys(&keys, cx);
         }))
         .on_action(cx.listener(|this, _: &ArchiveSession, _, cx| {
-            if let Some(key) = this.target_triage_session_key() {
-                this.mark_done_or_inbox(&key, cx);
-            }
+            let keys = this.target_triage_session_keys();
+            this.mark_done_or_inbox_batch(&keys, cx);
         }))
         .on_action(cx.listener(|this, _: &ReopenClosedSession, _, cx| {
             this.reactivate_last_dissolved(cx);
@@ -652,23 +655,16 @@ impl MultibotView {
             {
                 return;
             }
-            if let Some(key) = this.target_triage_session_key()
-                && let Some(sess) = this.find_session_by_key(&key)
-            {
-                this.sidebar_state
-                    .workspace_store
-                    .toggle_session_unread(&key, &sess);
-                this.persist_workspace_store_if_enabled();
-                this.sync_workspace_to_shared(cx);
-                cx.notify();
-            }
+            let keys = this.target_triage_session_keys();
+            this.toggle_unread_batch(&keys, cx);
         }))
         .on_action(cx.listener(|this, _: &RemindSession, window, cx| {
             if this.active_modal == ActiveModal::None
                 && !this.table_modal_state.is_open()
-                && let Some(key) = this.target_triage_session_key()
+                && let Some(target) =
+                    crate::palette::ReminderTarget::sessions(this.target_triage_session_keys())
             {
-                this.open_reminder_picker(crate::palette::ReminderTarget::Session(key), window, cx);
+                this.open_reminder_picker(target, window, cx);
             }
         }))
         .on_action(cx.listener(|this, _: &MoveSessionWaiting, _, cx| {
@@ -679,9 +675,8 @@ impl MultibotView {
             {
                 return;
             }
-            if let Some(key) = this.target_triage_session_key() {
-                this.mark_done_or_inbox(&key, cx);
-            }
+            let keys = this.target_triage_session_keys();
+            this.mark_done_or_inbox_batch(&keys, cx);
         }))
         .on_action(cx.listener(|this, _: &UndoWaiting, _, cx| {
             if this.table_modal_state.is_open()

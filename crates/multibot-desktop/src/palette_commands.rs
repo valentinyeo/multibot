@@ -656,14 +656,17 @@ impl MultibotView {
                 };
                 let indefinite = id == HIBERNATE_INDEFINITE_ID;
                 match target {
-                    ReminderTarget::Session(key) => {
+                    ReminderTarget::Sessions(keys) => {
                         let query = self.inputs.palette_input.read(cx).value().to_string();
                         let note = if id.starts_with("pal-reminder-custom:") {
                             None
                         } else {
                             Some(query.as_str())
                         };
-                        if let Some(session) = self.find_session_by_key(&key) {
+                        for key in keys {
+                            let Some(session) = self.find_session_by_key(&key) else {
+                                continue;
+                            };
                             if session.archived {
                                 self.reactivate_session_key(&key, cx);
                             }
@@ -699,6 +702,7 @@ impl MultibotView {
                             }
                             self.cleanup_unmounted_surface_state();
                         }
+                        self.inbox_state.clear_marks();
                     }
                     ReminderTarget::Workspace(id) => {
                         self.close_palette();
@@ -816,6 +820,18 @@ impl MultibotView {
         let target_key = explicit_tab_target
             .clone()
             .or_else(|| self.target_triage_session_key());
+        // Marked Inbox rows take over the session commands unless a tab context names one.
+        let marked_keys =
+            if explicit_tab_target.is_none() && self.main_surface == MainSurface::Inbox {
+                self.marked_inbox_session_keys()
+            } else {
+                Vec::new()
+            };
+        let target_keys: Vec<String> = if marked_keys.is_empty() {
+            target_key.iter().cloned().collect()
+        } else {
+            marked_keys.clone()
+        };
 
         let favicon_session = explicit_tab_target
             .clone()
@@ -1077,14 +1093,24 @@ impl MultibotView {
                 }
 
                 if let Some(ws_id) = id.strip_prefix("pal-cmd-move-ws:") {
-                    if let Some(key) = explicit_tab_target
-                        .as_ref()
-                        .or(favicon_session.as_ref())
-                        .or(target_key.as_ref())
-                    {
-                        self.sidebar_state
-                            .workspace_store
-                            .assign_session_workspace(key, ws_id);
+                    let keys: Vec<String> = if marked_keys.is_empty() {
+                        explicit_tab_target
+                            .iter()
+                            .chain(&favicon_session)
+                            .chain(&target_key)
+                            .take(1)
+                            .cloned()
+                            .collect()
+                    } else {
+                        marked_keys
+                    };
+                    if !keys.is_empty() {
+                        for key in &keys {
+                            self.sidebar_state
+                                .workspace_store
+                                .assign_session_workspace(key, ws_id);
+                        }
+                        self.inbox_state.clear_marks();
                         self.cleanup_unmounted_surface_state();
                         self.persist_workspace_store_if_enabled();
                         self.sync_workspace_to_shared(cx);
@@ -1321,8 +1347,10 @@ impl MultibotView {
                         }
                     }
                     "pal-cmd-remind" => {
-                        if let (Some(key), Some(window)) = (target_key, window) {
-                            self.open_reminder_picker(ReminderTarget::Session(key), window, cx);
+                        if let (Some(target), Some(window)) =
+                            (ReminderTarget::sessions(target_keys), window)
+                        {
+                            self.open_reminder_picker(target, window, cx);
                         }
                         return;
                     }
@@ -1496,20 +1524,10 @@ impl MultibotView {
                         }
                     }
                     "pal-cmd-mark-unread" => {
-                        if let Some(ref key) = target_key
-                            && let Some(sess) = self.find_session_by_key(key)
-                        {
-                            self.sidebar_state
-                                .workspace_store
-                                .toggle_session_unread(key, &sess);
-                            self.cleanup_unmounted_surface_state();
-                            self.persist_workspace_store_if_enabled();
-                        }
+                        self.toggle_unread_batch(&target_keys, cx);
                     }
                     "pal-cmd-waiting" => {
-                        if let Some(ref key) = target_key {
-                            self.mark_done_or_inbox(key, cx);
-                        }
+                        self.mark_done_or_inbox_batch(&target_keys, cx);
                     }
                     "pal-cmd-undo-waiting" => {
                         if let Some(key) = self.sidebar_state.workspace_store.undo_last_waiting() {
@@ -1527,9 +1545,7 @@ impl MultibotView {
                         }
                     }
                     "session.delete" => {
-                        if let Some(ref key) = target_key {
-                            self.dissolve_session_key(key, cx);
-                        }
+                        self.dissolve_session_keys(&target_keys, cx);
                     }
                     "pal-cmd-archive-session" => {
                         if let Some(ref key) = target_key {

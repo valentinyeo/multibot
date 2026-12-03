@@ -221,6 +221,7 @@ impl MultibotView {
                             this.inbox_state.active_split = split_clone.clone();
                             this.inbox_state.selected_row = 0;
                             this.inbox_state.rename = None;
+                            this.inbox_state.clear_marks();
                             this.sidebar_state.rename = None;
                             this.sidebar_state.new_workspace_draft = None;
                             this.focus_inbox(window, cx);
@@ -394,6 +395,7 @@ impl MultibotView {
             };
             for (idx, row) in filtered_rows.into_iter().enumerate() {
                 let is_selected = idx == selected_idx;
+                let is_marked = self.inbox_state.marked_keys.contains(&row.session_key);
                 let key_click = row.session_key.clone();
                 let keys_for_step = all_keys.clone();
                 let age = if self.inbox_state.lifecycle == SessionLifecycle::Hibernated {
@@ -474,8 +476,11 @@ impl MultibotView {
                         } else {
                             gpui_kit::transparent_black()
                         })
+                        // A marked row only swaps its 1px border colour: no checkbox, no shift.
                         .border_1()
-                        .border_color(if is_selected {
+                        .border_color(if is_marked {
+                            theme::accent_blue()
+                        } else if is_selected {
                             theme::border_subtle()
                         } else {
                             gpui_kit::transparent_black()
@@ -484,8 +489,23 @@ impl MultibotView {
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
+                            cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
+                                let m = ev.modifiers;
+                                if m.control || m.platform || m.shift {
+                                    // Ctrl/Cmd+Click toggles one row, Shift+Click marks the
+                                    // range from the anchor; neither opens the chat.
+                                    if m.shift {
+                                        this.inbox_state.mark_range_to(idx, &keys_for_step);
+                                    } else {
+                                        this.inbox_state.toggle_mark(idx, &keys_for_step);
+                                    }
+                                    this.inbox_state.select_row(idx, &keys_for_step);
+                                    this.focus_inbox(window, cx);
+                                    cx.notify();
+                                    return;
+                                }
+                                this.inbox_state.clear_marks();
                                 this.inbox_state.select_row(idx, &keys_for_step);
                                 this.inbox_state.step_order = keys_for_step.clone();
                                 this.inbox_state.step_index = Some(idx);

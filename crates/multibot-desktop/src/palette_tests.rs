@@ -698,7 +698,7 @@ fn hibernate_presets_preview_filter_fallback_and_next_week(cx: &mut TestAppConte
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
-            v.open_reminder_picker(ReminderTarget::Session("test-session".into()), window, cx);
+            v.open_reminder_picker(ReminderTarget::Sessions(vec!["test-session".into()]), window, cx);
             let now = now_unix_ms();
             let presets = v.build_palette_rows("", now);
             assert_eq!(presets.len(), 7);
@@ -2356,7 +2356,7 @@ fn palette_escape_clears_every_submode_before_ctrl_k(cx: &mut TestAppContext) {
             PaletteMode::DissolveWorkspace { workspace_id: "workspace".into() },
             PaletteMode::HostPicker(SessionHostPicker { agent: AgentKind::Claude, hosts: vec!["a".into(), "b".into()] }),
             PaletteMode::DirectoryPicker(SessionDirectoryPicker { agent: AgentKind::Claude, host: "a".into(), directories: vec!["/repo".into()] }),
-            PaletteMode::Reminder { target: ReminderTarget::Session("chat".into()), wake_on_reply: true, query_clock: Some(("tomorrow".into(), 1)) },
+            PaletteMode::Reminder { target: ReminderTarget::Sessions(vec!["chat".into()]), wake_on_reply: true, query_clock: Some(("tomorrow".into(), 1)) },
         ] {
             view.update(cx, |v, cx| {
                 v.open_palette(window, cx);

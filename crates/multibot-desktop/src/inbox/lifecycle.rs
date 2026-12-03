@@ -3,6 +3,14 @@ use super::*;
 const DONE_NOTICE: &str = "Moved to Done · returns on reply or approval · Alt+Z undo";
 const TRANSIENT_NOTICE_MS: u64 = 5_000;
 
+fn chats(n: usize) -> String {
+    if n == 1 {
+        "1 chat".into()
+    } else {
+        format!("{n} chats")
+    }
+}
+
 impl MultibotView {
     /// Shows `note` under the composer and in the Inbox, then clears it after a few
     /// seconds unless something else replaced it.
@@ -38,6 +46,7 @@ impl MultibotView {
         self.sidebar_state.rename = None;
         self.sidebar_state.new_workspace_draft = None;
         self.inbox_state.rename = None;
+        self.inbox_state.clear_marks();
         self.inbox_state.lifecycle = lifecycle;
         if matches!(
             lifecycle,
@@ -94,6 +103,126 @@ impl MultibotView {
             self.sync_workspace_to_shared(cx);
             cx.notify();
         }
+    }
+
+    /// Done (or Move to Inbox in the Done view) for every key; one key keeps the single-chat
+    /// behavior and notice.
+    pub(crate) fn mark_done_or_inbox_batch(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        match keys {
+            [] => return,
+            [key] => self.mark_done_or_inbox(key, cx),
+            keys => {
+                self.reset_list_order(cx);
+                let in_done_view = self.main_surface == MainSurface::Inbox
+                    && self.inbox_state.lifecycle == SessionLifecycle::Done;
+                let (mut done, mut returned) = (0, 0);
+                for key in keys {
+                    let Some(session) = self.find_session_by_key(key) else {
+                        continue;
+                    };
+                    let now = now_unix_ms();
+                    let store = &mut self.sidebar_state.workspace_store;
+                    match store.session_lifecycle(key, &session, now) {
+                        SessionLifecycle::Active | SessionLifecycle::Hibernated => {
+                            store.archive_to_waiting_session(key, now, &session);
+                            done += 1;
+                        }
+                        SessionLifecycle::Done if in_done_view => {
+                            if self.reactivate_session_key(key, cx) {
+                                returned += 1;
+                            }
+                        }
+                        SessionLifecycle::Done | SessionLifecycle::Dissolved => {}
+                    }
+                }
+                if done > 0 {
+                    self.show_transient_notice(&format!("Marked {} Done", chats(done)), cx);
+                } else if returned > 0 {
+                    self.show_transient_notice(&format!("Moved {} to Inbox", chats(returned)), cx);
+                }
+                self.cleanup_unmounted_surface_state();
+                self.persist_workspace_store_if_enabled();
+                self.sync_workspace_to_shared(cx);
+            }
+        }
+        self.inbox_state.clear_marks();
+        cx.notify();
+    }
+
+    /// Dissolves every key. A live shell among them needs a second `Ctrl+Shift+W` within a
+    /// few seconds; the marks stay until then so that press acts on the same chats.
+    pub(crate) fn dissolve_session_keys(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        match keys {
+            [] => return,
+            [key] => self.dissolve_session_key(key, cx),
+            keys => {
+                let live_shell = keys.iter().any(|key| {
+                    self.find_session_by_key(key).is_some_and(|session| {
+                        session.agent == multibot_proto::AgentKind::Shell && !session.archived
+                    })
+                });
+                if live_shell
+                    && !self
+                        .sidebar_state
+                        .confirm_shell_dissolve(&keys.join("\n"), std::time::Instant::now())
+                {
+                    self.notice = Some(format!(
+                        "Press Ctrl+Shift+W again to kill {} selected sessions (includes live shell).",
+                        keys.len()
+                    ));
+                    cx.notify();
+                    return;
+                }
+                for key in keys {
+                    self.dissolve_session_key_confirmed(key, cx);
+                }
+                let dissolved = keys
+                    .iter()
+                    .filter(|key| {
+                        self.find_session_by_key(key).is_some_and(|session| {
+                            self.sidebar_state.workspace_store.session_lifecycle(
+                                key,
+                                &session,
+                                now_unix_ms(),
+                            ) == SessionLifecycle::Dissolved
+                        })
+                    })
+                    .count();
+                if dissolved > 0 {
+                    self.show_transient_notice(&format!("Dissolved {}", chats(dissolved)), cx);
+                }
+            }
+        }
+        if self.sidebar_state.pending_shell_dissolve.is_none() {
+            self.inbox_state.clear_marks();
+        }
+    }
+
+    /// Unread toggle for every key: any read chat makes them all unread, else all read.
+    pub(crate) fn toggle_unread_batch(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        let sessions: Vec<_> = keys
+            .iter()
+            .filter_map(|key| self.find_session_by_key(key).map(|s| (key, s)))
+            .collect();
+        if sessions.is_empty() {
+            return;
+        }
+        let store = &mut self.sidebar_state.workspace_store;
+        let mark_unread = sessions
+            .iter()
+            .any(|(key, session)| !store.is_session_unread(key, session));
+        for (key, session) in &sessions {
+            if mark_unread {
+                store.mark_session_unread(key);
+            } else {
+                store.mark_session_read(key, session);
+            }
+        }
+        self.inbox_state.clear_marks();
+        self.cleanup_unmounted_surface_state();
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+        cx.notify();
     }
 
     pub(crate) fn workspace_live_session_keys(&self, id: &str) -> Vec<String> {
@@ -424,16 +553,17 @@ impl MultibotView {
         } else if (m.alt && !m.control && !m.shift && !m.platform && key == "e")
             || (m.control && m.shift && !m.alt && key == "e")
         {
-            if let Some(key) = self.target_triage_session_key() {
-                self.mark_done_or_inbox(&key, cx);
-            }
+            let keys = self.target_triage_session_keys();
+            self.mark_done_or_inbox_batch(&keys, cx);
         } else if ((m.alt && !m.control) || (m.control && !m.alt))
             && !m.shift
             && !m.platform
             && key == "h"
         {
-            if let Some(key) = self.target_triage_session_key() {
-                self.open_reminder_picker(crate::palette::ReminderTarget::Session(key), window, cx);
+            if let Some(target) =
+                crate::palette::ReminderTarget::sessions(self.target_triage_session_keys())
+            {
+                self.open_reminder_picker(target, window, cx);
             }
         } else if m.alt && !m.control && !m.shift && !m.platform && key == "z" {
             if let Some(key) = self.sidebar_state.workspace_store.undo_last_waiting() {
@@ -443,9 +573,8 @@ impl MultibotView {
             self.sync_workspace_to_shared(cx);
             cx.notify();
         } else if m.control && m.shift && !m.alt && !m.platform && key == "w" {
-            if let Some(key) = self.target_triage_session_key() {
-                self.dissolve_session_key(&key, cx);
-            }
+            let keys = self.target_triage_session_keys();
+            self.dissolve_session_keys(&keys, cx);
         } else if m.control && m.shift && !m.alt && !m.platform && key == "t" {
             self.reactivate_last_dissolved(cx);
         } else {

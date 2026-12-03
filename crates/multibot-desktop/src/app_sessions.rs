@@ -741,6 +741,18 @@ impl MultibotView {
             self.active_sidebar_item_key()
         }
     }
+
+    /// Chats a triage action (Done, Hibernate, Dissolve, unread, move) applies to: the marked
+    /// Inbox rows in on-screen order, else the single triage target.
+    pub(crate) fn target_triage_session_keys(&self) -> Vec<String> {
+        if self.main_surface == MainSurface::Inbox {
+            let marked = self.marked_inbox_session_keys();
+            if !marked.is_empty() {
+                return marked;
+            }
+        }
+        self.target_triage_session_key().into_iter().collect()
+    }
 }
 
 #[cfg(test)]
