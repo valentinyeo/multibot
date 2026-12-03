@@ -299,6 +299,7 @@ impl MultibotView {
                     .is_some_and(|(h, name)| h == host && *name == room.name);
                 if mine {
                     self.rooms.pending_create = None;
+                    self.record_view_keeping_unread(&room_session_key(host, &room.id), cx);
                     self.open_room(host.to_string(), room.id.clone(), cx);
                 }
                 true
@@ -341,6 +342,7 @@ impl MultibotView {
 
     /// Shows a room in the main column and asks its server for the thread.
     pub(crate) fn open_room(&mut self, host: String, room_id: String, cx: &mut Context<Self>) {
+        self.remember_departed_item(Some(&room_session_key(&host, &room_id)));
         if !self.is_room_open(&host, &room_id) {
             self.clear_active_session_view(cx);
             self.rooms.messages.clear();

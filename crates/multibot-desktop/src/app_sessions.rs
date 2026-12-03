@@ -218,18 +218,14 @@ impl MultibotView {
             "session:switch:{}",
             session.agent.label()
         ));
-        let unread_visit = self.unread_visit_for(
-            &canonical_session_key(&host, session.agent, &session.id),
-            &session,
-        );
+        let next_key = canonical_session_key(&host, session.agent, &session.id);
+        self.remember_departed_item(Some(&next_key));
+        let unread_visit = self.unread_visit_for(&next_key, &session);
         self.close_room();
         self.chat_state.draft_session = None;
         self.chat_state.draft_upload_task = None;
         self.chat_state.draft_options = SessionOptions::default();
-        self.switch_session_draft(
-            Some(canonical_session_key(&host, session.agent, &session.id)),
-            cx,
-        );
+        self.switch_session_draft(Some(next_key), cx);
         self.sidebar_state.pending_shell_dissolve = None;
         if self.selection.selected_session_host.as_deref() != Some(host.as_str())
             || self
@@ -428,6 +424,8 @@ impl MultibotView {
             .then_some(active)
         };
         let return_session = self.selection.selected_session.clone();
+        let previous_before_draft = self.sidebar_state.previous_session_key.clone();
+        self.remember_departed_item(None);
         self.clear_active_session_view(cx);
         self.chat_state.pending_draft_content = None;
         self.selection.selected_session_host = Some(host.clone());
@@ -439,6 +437,7 @@ impl MultibotView {
             host,
             workspace_id,
             return_session,
+            previous_before_draft,
             open_picker: None,
         });
         self.request_draft_commands();
@@ -649,7 +648,6 @@ impl MultibotView {
         let is_room = room.is_some();
         if let Some((host, session)) = room.or_else(|| self.host_for_session_key(&order[next])) {
             if active_key.as_deref() != Some(order[next].as_str()) {
-                self.sidebar_state.previous_session_key = active_key;
                 // Frequent navigation must not change the ranking it is traversing.
                 if self.sidebar_state.active_workspace_view != WorkspaceView::Frequent {
                     self.sidebar_state

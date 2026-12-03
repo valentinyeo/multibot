@@ -1239,6 +1239,11 @@ impl MultibotView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        // Enter reaches here by key down, input action and input event; once the first one
+        // ran a row and closed the palette, the others must not run a row of a new list.
+        if self.active_modal != ActiveModal::Palette {
+            return;
+        }
         let query = self.inputs.palette_input.read(cx).value().to_string();
         let now = now_unix_ms();
         let rows = self.build_palette_rows(&query, now);

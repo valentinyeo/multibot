@@ -341,6 +341,7 @@ impl MultibotView {
                     })
                 {
                     this.select_session_on_host(draft.host, prev, cx);
+                    this.sidebar_state.previous_session_key = draft.previous_before_draft;
                 }
                 cx.notify();
                 return;

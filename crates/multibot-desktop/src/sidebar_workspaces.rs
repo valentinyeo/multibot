@@ -158,19 +158,44 @@ impl MultibotView {
         }
     }
 
-    /// Bookkeeping for opening a chat or a room: the previous key, per-workspace memory,
-    /// following its workspace, recents and read state. Returns the pre-open unread snapshot.
+    /// Remembers the chat or room on screen as `previous_session_key`, the row Ctrl+K
+    /// focuses first, before the main column leaves it for `next_key` (`None` for a draft).
+    /// An item Ctrl+K would hide (done, snoozed, archived) keeps the earlier one instead.
+    pub(crate) fn remember_departed_item(&mut self, next_key: Option<&str>) {
+        let Some(departed) = self.active_sidebar_item_key() else {
+            return;
+        };
+        if next_key == Some(departed.as_str()) {
+            return;
+        }
+        let eligible = self.find_sidebar_item(&departed).is_some_and(|summary| {
+            self.sidebar_state
+                .workspace_store
+                .recent_session_workspace_name(&departed, &summary, now_unix_ms())
+                .is_some()
+        });
+        if eligible {
+            self.sidebar_state.previous_session_key = Some(departed);
+        }
+    }
+
+    /// Puts `key` on top of Ctrl+K's recents without marking it read, for switches the user
+    /// did not aim at one row (a workspace jump, a newly created room).
+    pub(crate) fn record_view_keeping_unread(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.sidebar_state
+            .workspace_store
+            .record_session_view(key, now_unix_ms());
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+    }
+
+    /// Bookkeeping for opening a chat or a room: per-workspace memory, following its
+    /// workspace, recents and read state. Returns the pre-open unread snapshot.
     pub(crate) fn track_sidebar_open(
         &mut self,
         next_key: &str,
         summary: &SessionSummary,
     ) -> UnreadVisit {
-        if let Some(cur_key) = self.active_sidebar_item_key()
-            && cur_key != next_key
-        {
-            self.sidebar_state.previous_session_key = Some(cur_key);
-        }
-
         // Remember this item under its current scope and its own workspace, then
         // follow it when it lives outside the sidebar scope on screen.
         for ws_id in [
@@ -439,6 +464,7 @@ impl MultibotView {
         let Some(key) = remembered.or_else(|| order.first().cloned()) else {
             return;
         };
+        self.record_view_keeping_unread(&key, cx);
         if let Some(item) = self.room_sidebar_item(&key).cloned() {
             self.open_room(item.host, item.summary.id, cx);
         } else if let Some((host, session)) = self.host_for_session_key(&key) {
