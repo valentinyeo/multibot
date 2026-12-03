@@ -352,6 +352,26 @@ fn unique_alias_wins_over_duplicate_display_name_and_prose_is_not_an_explicit_id
 }
 
 #[test]
+fn explicit_id_routes_under_a_custom_renamed_title() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let sessions = sessions();
+    let created = room(&store, &sessions);
+    for (text, expected) in [
+        ("@Custom Renamed Title{session-2} ship it", vec!["session-2"]),
+        ("@HT Flags Lead{session-4} and @pi", vec!["session-3", "session-4"]),
+        ("@Gone Bot{not-a-member} @pi", vec!["session-3"]),
+        ("@code-review and @Code Review{session-1}", vec!["session-0", "session-1"]),
+    ] {
+        assert_eq!(
+            store.post(&created.id, text, &sessions).unwrap().0.targets,
+            expected,
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn queued_prompt_refreshes_context_and_rechecks_membership() {
     let fixture = Fixture::new();
     let store = fixture.store();

@@ -275,8 +275,8 @@ impl MultibotView {
         msg_idx: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let plain = crate::mention_picker::occurrences(&text, &self.mention_targets()).is_empty()
-            && crate::external_url::url_ranges(&text).is_empty()
+        // Every mention starts with `@`, so the `@` check already covers mention chips.
+        let plain = crate::external_url::url_ranges(&text).is_empty()
             && !text.contains(['@', '`'])
             && !text.contains("~~~")
             && crate::slash_picker::skill_ranges(&text).is_empty();
@@ -298,7 +298,7 @@ impl MultibotView {
         let weak_code = cx.entity().downgrade();
         let weak_table = cx.entity().downgrade();
 
-        let targets = text.contains('@').then(|| self.mention_targets());
+        let targets = text.contains('@').then(|| self.render_mention_targets(cx));
         let cached = self.chat_state.markdown_cache.borrow_mut().get(
             text,
             self.show_tool_calls(),
@@ -1203,6 +1203,7 @@ mod cache_tests {
             session_id: "friend".into(),
             detail: String::new(),
             workspace: String::new(),
+            aliases: Vec::new(),
         }];
         let resolved = cache.get("@Friend".into(), false, Some(&targets));
         assert_ne!(unresolved.markdown, resolved.markdown);

@@ -22,6 +22,9 @@ pub(crate) struct MentionTarget {
     pub session_id: String,
     pub detail: String,
     pub workspace: String,
+    /// Other names that also mention this session, matched case-insensitively,
+    /// such as a room member's daemon alias (`@ht-flags-lead`).
+    pub aliases: Vec<String>,
 }
 
 #[derive(Default)]
@@ -142,6 +145,7 @@ fn match_rank(target: &MentionTarget, query: &str) -> Option<u8> {
         (&target.session_id, false),
     ]
     .into_iter()
+    .chain(target.aliases.iter().map(|alias| (alias, false)))
     .filter(|(field, _)| !field.is_empty())
     .filter_map(|(field, fuzzy)| field_rank(field, query, &squashed, fuzzy))
     .min()
@@ -246,11 +250,9 @@ pub(crate) fn occurrences(text: &str, targets: &[MentionTarget]) -> Vec<MentionO
                     {
                         return None;
                     }
-                    Some((
-                        end + 2,
-                        format!("@{}", &rest[..open]),
-                        targets.iter().find(|t| t.session_id == sid).cloned(),
-                    ))
+                    let target = targets.iter().find(|t| t.session_id == sid).cloned();
+                    let name = target.as_ref().map_or(&rest[..open], |t| t.name.as_str());
+                    Some((end + 2, format!("@{name}"), target))
                 });
             let matched = explicit.or_else(|| {
                 let mut matching: Vec<_> = targets
@@ -267,6 +269,31 @@ pub(crate) fn occurrences(text: &str, targets: &[MentionTarget]) -> Vec<MentionO
                     format!("@{}", target.name),
                     Some((*target).clone()),
                 ))
+            });
+            // An alias renders under the session's name: `@ht-flags-lead` shows `@HT Flags Lead`.
+            let matched = matched.or_else(|| {
+                let mut matching: Vec<_> = targets
+                    .iter()
+                    .filter_map(|t| {
+                        t.aliases
+                            .iter()
+                            .filter(|a| {
+                                let head = rest.get(..a.len());
+                                !a.is_empty()
+                                    && head.is_some_and(|h| h.eq_ignore_ascii_case(a))
+                                    && boundary(rest, a.len())
+                            })
+                            .map(String::len)
+                            .max()
+                            .map(|len| (t, len))
+                    })
+                    .collect();
+                matching.sort_by_key(|(_, len)| std::cmp::Reverse(*len));
+                let (target, len) = *matching.first()?;
+                if matching.iter().filter(|(_, n)| *n == len).count() != 1 {
+                    return None;
+                }
+                Some((len + 1, format!("@{}", target.name), Some(target.clone())))
             });
             if let Some((length, label, target)) = matched {
                 found.push(MentionOccurrence {
@@ -374,45 +401,60 @@ pub(crate) fn bare_mention(
         .child(div().child(label.clone()).test_text(label))
 }
 
+/// The picker's grey detail line: agent, working directory and host.
+pub(crate) fn mention_detail(agent: AgentKind, cwd: Option<&str>, host: &str) -> String {
+    format!("{} · {} · {host}", agent.label(), cwd.unwrap_or(""))
+}
+
 impl MultibotView {
+    /// A session's `F2` title on one line, without the `{}` that delimit explicit IDs.
+    pub(crate) fn mention_name(&self, key: &str, title: &str) -> String {
+        self.sidebar_state
+            .workspace_store
+            .effective_title(key, title)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace(['{', '}'], "")
+    }
+
+    pub(crate) fn mention_workspace(&self, key: &str) -> Option<String> {
+        let store = &self.sidebar_state.workspace_store;
+        store
+            .workspace_by_id(&store.effective_workspace_id(key))
+            .map(|w| w.name.clone())
+    }
+
+    /// Chat targets plus the open room's members, so a room's `@alias` history renders as chips.
+    pub(crate) fn render_mention_targets(&self, cx: &gpui_kit::App) -> Vec<MentionTarget> {
+        let mut targets = self.mention_targets();
+        for member in self.room_mention_targets(cx).unwrap_or_default() {
+            match targets
+                .iter_mut()
+                .find(|t| t.session_key == member.session_key)
+            {
+                Some(target) => target.aliases = member.aliases,
+                None => targets.push(member),
+            }
+        }
+        targets
+    }
+
     pub(crate) fn mention_targets(&self) -> Vec<MentionTarget> {
         let mut targets: Vec<_> = self
             .session_inputs()
             .into_iter()
             .filter(|s| !s.summary.archived)
-            .map(|s| {
-                let name = self
-                    .sidebar_state
-                    .workspace_store
-                    .effective_title(&s.key, &s.summary.title);
-                let name = name
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .replace(['{', '}'], "");
-                MentionTarget {
-                    name,
-                    session_key: s.key.clone(),
-                    session_id: s.summary.id.clone(),
-                    detail: format!(
-                        "{} · {} · {}",
-                        s.summary.agent.label(),
-                        s.summary.cwd.as_deref().unwrap_or(""),
-                        s.host
-                    ),
-                    workspace: self
-                        .sidebar_state
-                        .workspace_store
-                        .workspace_by_id(
-                            &self
-                                .sidebar_state
-                                .workspace_store
-                                .effective_workspace_id(&s.key),
-                        )
-                        .map(|w| w.name.clone())
-                        .or_else(|| s.summary.workspace.clone())
-                        .unwrap_or_default(),
-                }
+            .map(|s| MentionTarget {
+                name: self.mention_name(&s.key, &s.summary.title),
+                session_key: s.key.clone(),
+                session_id: s.summary.id.clone(),
+                detail: mention_detail(s.summary.agent, s.summary.cwd.as_deref(), s.host),
+                workspace: self
+                    .mention_workspace(&s.key)
+                    .or_else(|| s.summary.workspace.clone())
+                    .unwrap_or_default(),
+                aliases: Vec::new(),
             })
             .filter(|t| !t.name.is_empty())
             .collect();
@@ -546,7 +588,10 @@ impl MultibotView {
     pub(crate) fn bound_mention_prompt(&self, cx: &gpui_kit::App) -> String {
         let input = self.inputs.prompt_input.read(cx);
         let mut content = input.content();
-        let targets = self.mention_targets();
+        // Inside a room only its members are mentionable, offline ones included.
+        let targets = self
+            .room_mention_targets(cx)
+            .unwrap_or_else(|| self.mention_targets());
         for mention in occurrences(&input.value(), &targets) {
             if !input.value()[mention.range.clone()].ends_with('}')
                 && !input.tokens().iter().any(|span| {
@@ -693,6 +738,7 @@ mod tests {
             session_key: format!("host:claude:{id}"),
             detail: "CL · /repo".into(),
             workspace: "Workspace".into(),
+            aliases: Vec::new(),
         }
     }
     #[test]
@@ -719,6 +765,7 @@ mod tests {
                 session_key: format!("host:claude:id-{i}"),
                 detail: String::new(),
                 workspace: String::new(),
+                aliases: Vec::new(),
             })
             .collect()
     }

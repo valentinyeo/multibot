@@ -10,7 +10,7 @@ use gpui_kit::{
         Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         h_flex,
-        input::Textarea,
+        input::{InlineToken, Textarea},
         v_flex,
     },
     div,
@@ -25,10 +25,11 @@ impl MultibotView {
         &self,
         host: &str,
         member: &multibot_proto::RoomMember,
+        room_name: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = canonical_session_key(host, member.agent, &member.session_id);
-        let alias = member.alias.clone();
+        let target = self.room_member_target(host, member, room_name);
+        let title = target.name.clone();
         h_flex()
             .id(SharedString::from(format!(
                 "room-member-{}",
@@ -47,31 +48,45 @@ impl MultibotView {
             .hover(|s| s.bg(theme::bg_hover()))
             .cursor_pointer()
             .tooltip({
-                let tip = format!("Mention {} (@{})", member.display_name, member.alias);
+                let tip = format!("Mention {title}");
                 move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                 }
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                let current = this.inputs.prompt_input.read(cx).value().to_string();
-                let sep = if current.is_empty() || current.ends_with(char::is_whitespace) {
-                    ""
-                } else {
-                    " "
-                };
-                let next = format!("{current}{sep}@{alias} ");
-                this.inputs.prompt_input.update(cx, |input, cx| {
-                    input.set_value(next, window, cx);
-                    input.focus(window, cx);
-                });
-                cx.notify();
-            }))
-            .child(self.render_session_favicon(&key, member.agent, "room-member"))
+            .on_click({
+                let key = target.session_key.clone();
+                let label = format!("@{}", target.name);
+                cx.listener(move |this, _, window, cx| {
+                    let token = InlineToken::new(key.clone(), label.clone());
+                    this.inputs.prompt_input.update(cx, |input, cx| {
+                        let value = input.value();
+                        input.set_selected_range(value.len()..value.len(), cx);
+                        if !value.is_empty() && !value.ends_with(char::is_whitespace) {
+                            input.replace(" ", window, cx);
+                        }
+                        let end = input.value().len();
+                        if input
+                            .replace_range_with_token(end..end, token, window, cx)
+                            .is_ok()
+                        {
+                            input.replace(" ", window, cx);
+                        }
+                        input.focus(window, cx);
+                    });
+                    this.mention_picker_state.close();
+                    cx.notify();
+                })
+            })
+            .child(self.render_session_favicon(
+                &target.session_key,
+                member.agent,
+                "room-member",
+            ))
             .child(
                 div()
                     .text_xs()
                     .text_color(theme::text_secondary())
-                    .child(member.display_name.clone()),
+                    .child(title),
             )
             .into_any_element()
     }
@@ -181,6 +196,7 @@ impl MultibotView {
                 )
         });
         let members = room.map(|r| r.members.clone()).unwrap_or_default();
+        let room_name = room.map(|r| r.name.clone()).unwrap_or_default();
         v_flex()
             .id("room-header")
             .test_support()
@@ -255,7 +271,7 @@ impl MultibotView {
                         .children(
                             members
                                 .iter()
-                                .map(|m| self.render_room_member_pill(host, m, cx))
+                                .map(|m| self.render_room_member_pill(host, m, &room_name, cx))
                                 .collect::<Vec<_>>(),
                         ),
                 )

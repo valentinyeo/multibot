@@ -12,7 +12,7 @@ mod editor;
 mod view;
 
 use crate::app::MultibotView;
-use crate::mention_picker::MentionTarget;
+use crate::mention_picker::{MentionTarget, mention_detail};
 use crate::state::{MainSurface, SharedAppStore};
 use editor::RoomCandidate;
 use gpui_kit::{Context, Entity, ScrollHandle, Window, component::input::InputState};
@@ -20,7 +20,8 @@ use multibot_core::workspaces::{
     PaletteCategory, PaletteCommandSpec, WorkspaceStore, canonical_session_key, room_session_key,
 };
 use multibot_proto::{
-    AgentKind, ClientRequest, RoomMessage, RoomSummary, ServerEvent, SessionSummary,
+    AgentKind, ClientRequest, RoomMember, RoomMessage, RoomSummary, ServerEvent,
+    SessionSummary,
 };
 use std::collections::HashMap;
 
@@ -469,7 +470,8 @@ impl MultibotView {
         let Some(open) = self.rooms.open.clone() else {
             return false;
         };
-        let text = self.inputs.prompt_input.read(cx).value().trim().to_string();
+        // Picked mentions go out as `@Name{session_id}`, like a normal chat send.
+        let text = self.bound_mention_prompt(cx).trim().to_string();
         if text.is_empty() {
             return true;
         }
@@ -484,6 +486,7 @@ impl MultibotView {
             self.inputs
                 .prompt_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
+            self.chat_state.quoted_snippets.clear();
             self.mention_picker_state.close();
             self.slash_picker_state.close();
         } else {
@@ -493,7 +496,7 @@ impl MultibotView {
         true
     }
 
-    /// `@mention` targets inside a room: only its members, keyed by their daemon alias.
+    /// `@mention` targets inside a room: only its members, shown like any chat mention.
     pub(crate) fn room_mention_targets(&self, cx: &gpui_kit::App) -> Option<Vec<MentionTarget>> {
         self.rooms.open.as_ref()?;
         let Some((host, room)) = self.open_room_summary(cx) else {
@@ -502,15 +505,46 @@ impl MultibotView {
         Some(
             room.members
                 .iter()
-                .map(|m| MentionTarget {
-                    name: m.alias.clone(),
-                    session_key: canonical_session_key(&host, m.agent, &m.session_id),
-                    session_id: m.session_id.clone(),
-                    detail: format!("{} · {}", m.display_name, m.agent.label()),
-                    workspace: room.name.clone(),
-                })
+                .map(|m| self.room_member_target(&host, m, &room.name))
                 .collect(),
         )
+    }
+
+    /// A room member as a mention: its `F2` title and chat detail line, with the daemon alias
+    /// and member name kept as aliases so older `@ht-flags-lead` text still resolves.
+    pub(crate) fn room_member_target(
+        &self,
+        host: &str,
+        member: &RoomMember,
+        room_name: &str,
+    ) -> MentionTarget {
+        let key = canonical_session_key(host, member.agent, &member.session_id);
+        let live = self.find_session_by_key(&key);
+        let title = live.as_ref().map_or(&member.display_name, |s| &s.title);
+        let mut name = self.mention_name(&key, title);
+        if name.is_empty() {
+            name = member.alias.clone();
+        }
+        let aliases = [&member.alias, &member.display_name]
+            .into_iter()
+            .filter(|a| !a.is_empty() && **a != name)
+            .cloned()
+            .collect();
+        MentionTarget {
+            detail: mention_detail(
+                member.agent,
+                live.as_ref().and_then(|s| s.cwd.as_deref()),
+                host,
+            ),
+            workspace: self
+                .mention_workspace(&key)
+                .or_else(|| live.and_then(|s| s.workspace))
+                .unwrap_or_else(|| room_name.to_string()),
+            name,
+            session_key: key,
+            session_id: member.session_id.clone(),
+            aliases,
+        }
     }
 
     pub(crate) fn delete_open_room(&mut self, cx: &mut Context<Self>) {
