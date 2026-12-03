@@ -3,7 +3,7 @@ set -euo pipefail
 
 if [[ "${GITHUB_ACTIONS:-}" != "true" && "${CI:-}" != "true" ]]; then
     echo "ERROR: Local builds and tests on this VPS are forbidden." >&2
-    echo "Fix: Commit small changes, push to GitHub (git push origin HEAD:main), and watch GitHub Actions (gh run watch)." >&2
+    echo "Fix: Commit small changes on a feature branch, open a PR with auto-merge (gh pr merge --squash --auto), and watch GitHub Actions via cached REST API." >&2
     exit 1
 fi
 
@@ -26,6 +26,92 @@ if [[ ! -L CLAUDE.md || "$(readlink CLAUDE.md)" != "AGENTS.md" ]]; then
 fi
 if [[ -e skills/verify-multibot || -L skills/verify-multibot ]]; then
     echo "FAIL: Remove duplicate skills/verify-multibot; use .claude/skills/verify-multibot/SKILL.md as the single source of truth." >&2
+    exit 1
+fi
+
+echo "==> Checking mechanical repo invariants (theme tokens, dependency floors, legacy isolation)..."
+static_fail=0
+
+# Check A: desktop views must take colors from theme.rs, never hardcode an opaque hex.
+rgb_hits="$(grep -rnE --exclude='theme.rs' --exclude='*_tests.rs' --exclude='tests.rs' --exclude-dir='*_tests' --exclude-dir='tests' 'rgb\(0x[0-9a-fA-F]+\)' crates/multibot-desktop/src/ || true)"
+if [[ -n "${rgb_hits}" ]]; then
+    echo "${rgb_hits}" >&2
+    echo "FAIL: Hardcoded rgb(0x...) literal found in desktop view. Move the color into crates/multibot-desktop/src/theme.rs with both Night and Day values." >&2
+    static_fail=1
+fi
+
+# Check B: gpui-kit stays lean (no default features, no assets or tree-sitter).
+gpui_kit_lines="$(grep -nE '^[[:space:]]*gpui-kit[[:space:]]*[.=]' crates/multibot-desktop/Cargo.toml || true)"
+if [[ -z "${gpui_kit_lines}" ]]; then
+    echo "FAIL: crates/multibot-desktop/Cargo.toml lost its gpui-kit dependency. Restore gpui-kit = { version = \"0.11.0\", default-features = false, features = [\"component\", \"syntect\"] }." >&2
+    static_fail=1
+else
+    while IFS= read -r line; do
+        if [[ "${line}" != *"default-features = false"* ]]; then
+            echo "${line}" >&2
+            echo "FAIL: gpui-kit must keep default-features = false in crates/multibot-desktop/Cargo.toml. Add default-features = false to that dependency line." >&2
+            static_fail=1
+        fi
+    done <<< "${gpui_kit_lines}"
+fi
+gpui_kit_heavy="$(grep -nE 'gpui-kit-assets|tree-sitter' crates/multibot-desktop/Cargo.toml || true)"
+if [[ -n "${gpui_kit_heavy}" ]]; then
+    echo "${gpui_kit_heavy}" >&2
+    echo "FAIL: gpui-kit must not enable gpui-kit-assets or tree-sitter. Remove those features and keep gpui-kit = { version = \"0.11.0\", default-features = false, features = [\"component\", \"syntect\"] }." >&2
+    static_fail=1
+fi
+
+# Check C: multibotd stays under 10 MB RSS, so no heavy HTTP/TLS/WebSocket/DB crates.
+heavy_hits="$(grep -nE '^[[:space:]]*(reqwest|rustls|tokio-tungstenite|hyper|sqlx)[[:space:]]*[.=]' crates/multibotd/Cargo.toml || true)"
+if [[ -n "${heavy_hits}" ]]; then
+    echo "${heavy_hits}" >&2
+    echo "FAIL: multibotd must stay lean (peak RSS < 10 MB). Remove the heavy HTTP/TLS/WebSocket/DB dependency from crates/multibotd/Cargo.toml and use the plain tokio transport multibot-proto already provides." >&2
+    static_fail=1
+fi
+
+# Check D: legacy ZigShell data is read-only, so only these files may mention it.
+zigshel_allowlist="crates/multibot-core/src/zigshel_import.rs
+crates/multibot-core/src/browser_pane.rs
+crates/multibot-core/src/settings.rs
+crates/multibot-core/src/voice.rs
+crates/multibot-core/src/workspaces.rs
+crates/multibot-desktop/src/browser_pane_windows.rs
+crates/multibot-desktop/src/computer_view.rs
+crates/multibot-desktop/src/palette_catalog.rs
+crates/multibot-desktop/src/settings.rs
+crates/multibotd/src/providers/activity.rs"
+zigshel_files="$(grep -rlF --exclude='*_tests.rs' --exclude='tests.rs' --exclude-dir='*_tests' --exclude-dir='tests' 'ZigShell' crates/ || true)"
+while IFS= read -r file; do
+    if [[ -z "${file}" ]]; then
+        continue
+    fi
+    # Skips `#[cfg(test)]` blocks, so only production mentions are policed.
+    zigshel_hits="$(awk -v file="${file}" '
+        {
+            if (in_test || $0 ~ /^#\[cfg\(test\)\]/) {
+                if (!in_test) { in_test = 1; started = 0; depth = 0 }
+                buf = $0
+                opens = gsub(/\{/, "", buf)
+                closes = gsub(/\}/, "", buf)
+                if (opens > 0) { started = 1 }
+                depth += opens - closes
+                if (started ? depth <= 0 : ($0 ~ /;[[:space:]]*$/)) { in_test = 0 }
+                next
+            }
+            if ($0 ~ /ZigShell/) { printf "%s:%d: %s\n", file, FNR, $0 }
+        }
+    ' "${file}")"
+    if [[ -z "${zigshel_hits}" ]]; then
+        continue
+    fi
+    if ! grep -qxF "${file}" <<< "${zigshel_allowlist}"; then
+        echo "${zigshel_hits}" >&2
+        echo "FAIL: Legacy ZigShell path mentioned outside the read-only allowlist. Read legacy data without writing it (see crates/multibot-core/src/zigshel_import.rs); if the new mention is strictly read-only, add \"${file}\" to zigshel_allowlist in scripts/verify.sh." >&2
+        static_fail=1
+    fi
+done <<< "${zigshel_files}"
+
+if (( static_fail != 0 )); then
     exit 1
 fi
 

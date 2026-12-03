@@ -46,7 +46,8 @@ pub struct ShortcutSpec {
 }
 
 /// Single source of truth for preserved Multibot keyboard shortcuts.
-/// Canonical contract: `docs/keyboard-shortcuts.md`.
+/// `docs/keyboard-shortcuts.md` is the human-readable mirror; tests assert
+/// against this registry, never against the Markdown.
 pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         id: "chat.send",
@@ -1508,7 +1509,7 @@ mod tests {
 }
 
 #[test]
-fn force_send_contract_is_wired_and_documented() {
+fn force_send_contract_is_wired_and_published() {
     let shortcut = by_id("chat.force_send").unwrap();
     assert_eq!(shortcut.display, "Ctrl+Enter");
     assert_eq!(shortcut.gpui_key, "ctrl-enter");
@@ -1518,14 +1519,25 @@ fn force_send_contract_is_wired_and_documented() {
         "Force send next queued message immediately (interrupts current turn)"
     );
     assert!(shortcut.wired);
-    assert!(include_str!("../../../docs/keyboard-shortcuts.md").contains(shortcut.display));
+    assert_eq!(by_gpui_key("ctrl-enter").map(|s| s.id), Some("chat.force_send"));
+    assert_eq!(
+        SHORTCUTS.iter().filter(|s| s.display == "Ctrl+Enter").count(),
+        1,
+        "Ctrl+Enter must be published exactly once in SHORTCUTS"
+    );
 }
 
 #[cfg(test)]
 #[test]
-fn approval_shortcut_is_wired_and_documented() {
+fn approval_shortcut_is_wired_and_published() {
     let shortcut = by_id("chat.perm_allow").unwrap();
     assert_eq!(shortcut.gpui_key, "alt-y");
+    assert_eq!(shortcut.display, "Alt+Y");
     assert!(shortcut.wired);
-    assert!(include_str!("../../../docs/keyboard-shortcuts.md").contains("Alt+Y"));
+    assert_eq!(by_gpui_key("alt-y").map(|s| s.id), Some("chat.perm_allow"));
+    assert_eq!(
+        SHORTCUTS.iter().filter(|s| s.display == "Alt+Y").count(),
+        1,
+        "Alt+Y must be published exactly once in SHORTCUTS"
+    );
 }

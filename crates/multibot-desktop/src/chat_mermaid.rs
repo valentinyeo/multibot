@@ -14,7 +14,7 @@ use crate::mermaid::{
 };
 use gpui_kit::base::TestTextExt;
 use gpui_kit::component::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast};
-use gpui_kit::{App, Hsla, PathBuilder, WeakEntity, canvas, point, rgb};
+use gpui_kit::{App, Hsla, PathBuilder, WeakEntity, canvas, point};
 use std::sync::Arc;
 
 const PLUGIN_NAME: &str = "multibot-mermaid";
@@ -374,10 +374,10 @@ fn node_tone(status: Option<NodeStatus>) -> NodeTone {
             dot: Some(theme::accent_blue()),
         },
         Some(NodeStatus::Blocked) => NodeTone {
-            border: blocked_red().alpha(0.6),
-            fill: blocked_red().alpha(0.08),
+            border: theme::accent_red().alpha(0.6),
+            fill: theme::accent_red().alpha(0.08),
             text: theme::text_primary(),
-            dot: Some(blocked_red()),
+            dot: Some(theme::accent_red()),
         },
         Some(NodeStatus::Next) => NodeTone {
             border: plain,
@@ -392,10 +392,6 @@ fn node_tone(status: Option<NodeStatus>) -> NodeTone {
             dot: None,
         },
     }
-}
-
-fn blocked_red() -> Hsla {
-    rgb(0xEF4444).into()
 }
 
 fn edge_color() -> Hsla {
