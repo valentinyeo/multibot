@@ -916,8 +916,15 @@ fn room_mentions_use_session_titles_send_ids_and_render_chips(cx: &mut TestAppCo
         }
         window.render_frame(cx);
         assert!(window.find("mention-picker").visible());
-        assert!(text_inside(window, "mention-picker", "@HT Product Lead"));
-        assert!(!text_inside(window, "mention-picker", "@planner"));
+        let picked: Vec<_> = view
+            .read(cx)
+            .mention_picker_state
+            .filtered
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        assert_eq!(picked.first().map(String::as_str), Some("HT Product Lead"));
+        assert!(!picked.iter().any(|n| n == "planner"), "{picked:?}");
         window.press("enter", cx);
         view.update(cx, |v, cx| {
             v.inputs

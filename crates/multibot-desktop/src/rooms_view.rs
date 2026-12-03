@@ -86,7 +86,8 @@ impl MultibotView {
                 div()
                     .text_xs()
                     .text_color(theme::text_secondary())
-                    .child(title),
+                    .child(title.clone())
+                    .test_text(title),
             )
             .into_any_element()
     }
