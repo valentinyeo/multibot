@@ -2021,11 +2021,13 @@ async fn sessions_cli_lists_routes_names_ids_shells_and_stops_agent_ping_pong() 
         "{}",
         String::from_utf8_lossy(&sent.stderr)
     );
-    for (from, target, succeeds) in [
-        ("target", "sender", true),
-        ("sender", "target", true),
-        ("target", "sender", true),
-        ("sender", "target", false),
+    // Desktop and Android send this only when a human clicks Send, so every one is a fresh
+    // user turn at depth 1: a chat already sitting at depth 4 still delivers.
+    for (from, target) in [
+        ("target", "sender"),
+        ("sender", "target"),
+        ("target", "sender"),
+        ("sender", "target"),
     ] {
         daemon
             .send(ClientRequest::SendCrossSession {
@@ -2035,16 +2037,7 @@ async fn sessions_cli_lists_routes_names_ids_shells_and_stops_agent_ping_pong() 
             })
             .await;
         let event = daemon.reply().await;
-        assert_eq!(
-            matches!(event, ServerEvent::SendAccepted { .. }),
-            succeeds,
-            "{event:?}"
-        );
-        if !succeeds {
-            assert!(
-                matches!(event, ServerEvent::Error { code, message } if code == "cross_session_failed" && message.contains("depth"))
-            );
-        }
+        assert!(matches!(event, ServerEvent::SendAccepted { .. }), "{event:?}");
     }
     for name in ["Same", "missing"] {
         let result = cli(vec!["send".into(), name.into(), "No delivery".into()])

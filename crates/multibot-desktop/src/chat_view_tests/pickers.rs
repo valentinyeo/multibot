@@ -121,24 +121,25 @@ fn session_mentions_picker_binds_duplicate_names_and_sends_exact_id(cx: &mut Tes
         );
         window.press("enter", cx);
         window.render_frame(cx);
-        let mut saw_prompt = false;
-        let mut saw_delivery = false;
+        // The active chat's own prompt goes out before its mentions, so the daemon clears
+        // that chat's stale automated depth before the depth-1 mention hops arrive.
+        let mut order = Vec::new();
         while let Ok(request) = rx.try_recv() {
             match request {
                 ClientRequest::SendPrompt { text, .. } => {
                     assert_eq!(text, "@Same Name{dup-b}");
-                    saw_prompt = true;
+                    order.push("prompt");
                 }
                 ClientRequest::SendCrossSession {
                     target_session_id, ..
                 } => {
                     assert_eq!(target_session_id, "dup-b");
-                    saw_delivery = true;
+                    order.push("mention");
                 }
                 _ => {}
             }
         }
-        assert!(saw_prompt && saw_delivery);
+        assert_eq!(order, vec!["prompt", "mention"]);
         window.press("@", cx);
         window.render_frame(cx);
         assert!(view.read(cx).mention_picker_state.is_open());

@@ -554,8 +554,9 @@ impl Daemon {
                 target_session_id,
                 text,
             } => {
+                // Only Desktop and Android send this, when a human clicks Send: a fresh user turn.
                 match sessions
-                    .send(&from_session_id, &target_session_id, &text)
+                    .send_from_user(&from_session_id, &target_session_id, &text)
                     .await
                 {
                     Ok(detail) => {
