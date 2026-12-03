@@ -1022,6 +1022,93 @@ fn compact_inbox_dismiss_reminder_does_not_open_the_row(cx: &mut TestAppContext)
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn opening_a_chat_with_a_due_reminder_clears_its_dismiss_pill(cx: &mut TestAppContext) {
+    let hour = 3_600_000;
+    let (handle, view) = super::layout::render_inbox_rows(
+        cx,
+        &[("due", "Due chat", 0), ("later", "Later chat", 1_000)],
+        |v| {
+            let now = now_unix_ms();
+            let due = v.session_key_for(&v.connection.sessions[0]);
+            let later = v.session_key_for(&v.connection.sessions[1]);
+            let store = &mut v.sidebar_state.workspace_store;
+            store.set_reminder(&due, Some(now - 1_000), None);
+            store.set_reminder(&later, Some(now + hour), None);
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.find("dismiss-reminder-0").visible());
+        view.update(cx, |v, cx| {
+            let due = v.connection.sessions[0].clone();
+            let later = v.connection.sessions[1].clone();
+            v.open_session_with_tracking(due, true, cx);
+            v.open_session_with_tracking(later, false, cx);
+            v.set_main_surface(MainSurface::Chat);
+        });
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("dismiss-reminder-0").is_none());
+        let v = view.read(cx);
+        let due = v.session_key_for(&v.connection.sessions[0]);
+        let later = v.session_key_for(&v.connection.sessions[1]);
+        let store = &v.sidebar_state.workspace_store;
+        let now = now_unix_ms();
+        assert!(!store.reminder_due(&due, now + 2 * hour));
+        // A reminder still in the future survives the open.
+        assert!(!store.reminder_due(&later, now));
+        assert!(store.reminder_due(&later, now + 2 * hour));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn alt_i_frequent_lists_latest_opened_chats_first_and_stays_frozen_while_open(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = super::layout::render_inbox_rows(
+        cx,
+        &[("a", "Chat A", 0), ("b", "Chat B", 3_000), ("c", "Bot reply", 0)],
+        |v| {
+            let a = v.session_key_for(&v.connection.sessions[0]);
+            v.sidebar_state
+                .workspace_store
+                .record_session_view(&a, now_unix_ms() - 120_000);
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let b = v.connection.sessions[1].clone();
+            v.open_session_with_tracking(b, false, cx);
+            v.set_main_surface(MainSurface::Chat);
+        });
+        window.render_frame(cx);
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).inbox_state.active_split, InboxSplit::Frequent);
+        // C only got a bot reply, so it stays out of Frequent.
+        assert_eq!(inbox_row_ids(&view, cx), ["b", "a"]);
+
+        // A newer open of A while the Inbox stays open does not move the rows.
+        view.update(cx, |v, cx| {
+            let a = v.session_key_for(&v.connection.sessions[0]);
+            v.sidebar_state
+                .workspace_store
+                .record_session_view(&a, now_unix_ms() + 1_000);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(inbox_row_ids(&view, cx), ["b", "a"]);
+
+        // The next Alt+I ranks fresh.
+        view.update(cx, |v, _| v.set_main_surface(MainSurface::Chat));
+        window.press("alt-i", cx);
+        window.render_frame(cx);
+        assert_eq!(inbox_row_ids(&view, cx), ["a", "b"]);
+    })
+    .unwrap();
+}
+
 fn inbox_row_ids(view: &Entity<MultibotView>, cx: &gpui_kit::App) -> Vec<String> {
     view.read(cx)
         .compute_inbox_rows(now_unix_ms())

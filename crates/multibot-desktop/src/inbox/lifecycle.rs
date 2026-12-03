@@ -31,6 +31,7 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         self.reset_list_order(cx);
+        self.wake_due_workspaces_now(cx);
         self.inbox_state.lifecycle_menu_open = false;
         self.table_modal_state.close();
         self.close_palette();

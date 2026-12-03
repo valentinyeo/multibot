@@ -25,7 +25,6 @@ pub const MAX_RECENT_VIEWS: usize = 64;
 
 pub const FREQUENT_INPUT_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 pub const FREQUENT_VISIT_WINDOW_MS: i64 = 6 * 60 * 60 * 1000;
-pub const FREQUENT_MIN_VISITS: usize = 3;
 pub const FREQUENT_DWELL_MS: i64 = 10 * 1000;
 pub const FREQUENT_MAX_VISITS: usize = 128;
 pub const SIDEBAR_FREQUENT_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
@@ -891,22 +890,16 @@ pub fn is_frequent_input_recent(last_input_ms: Option<i64>, now_ms: i64) -> bool
     last_input_ms.is_some_and(|t| t >= cutoff)
 }
 
-/// Qualifies for Frequent split if user typed within 24h OR has `>= 3` focused 10s visits in 6h.
+/// Qualifies for Frequent split if the user typed within 24h OR opened it within 6h.
 pub fn qualifies_for_frequent(visits: &[i64], last_input_ms: Option<i64>, now_ms: i64) -> bool {
-    if is_frequent_input_recent(last_input_ms, now_ms) {
-        return true;
-    }
     let cutoff = now_ms.saturating_sub(FREQUENT_VISIT_WINDOW_MS);
-    visits.iter().filter(|&&v| v >= cutoff).count() >= FREQUENT_MIN_VISITS
+    is_frequent_input_recent(last_input_ms, now_ms) || visits.iter().any(|&v| v >= cutoff)
 }
 
-/// Order key for the Frequent split: recent input timestamp if input is within 24h,
-/// otherwise newest visit timestamp (even if a visit is newer than a recent input).
-pub fn frequent_order_key(visits: &[i64], last_input_ms: Option<i64>, now_ms: i64) -> i64 {
-    if is_frequent_input_recent(last_input_ms, now_ms) {
-        return last_input_ms.unwrap_or(0);
-    }
-    visits.iter().copied().max().unwrap_or(0)
+/// Order key for the Frequent split: the user's latest interaction, typed or opened.
+pub fn frequent_order_key(visits: &[i64], last_input_ms: Option<i64>) -> i64 {
+    let visit_ms = visits.iter().copied().max().unwrap_or(0);
+    last_input_ms.unwrap_or(0).max(visit_ms)
 }
 
 // =============================================================================
@@ -2384,7 +2377,9 @@ impl WorkspaceStore {
             .is_some_and(|w| !w.archived && w.snoozed && w.snoozed_until_ms.is_none())
     }
 
-    /// Wakes all snoozed workspaces whose `snoozed_until_ms <= now_ms` (inclusive boundary).
+    /// Wakes all snoozed workspaces whose `snoozed_until_ms <= now_ms` (inclusive boundary)
+    /// and returns their chats to the Inbox without a due reminder. Chat reminders still
+    /// in the future stay.
     pub fn wake_due_workspaces(&mut self, now_ms: i64) -> Vec<String> {
         let mut woken = Vec::new();
         for ws in &mut self.workspaces {
@@ -2395,6 +2390,23 @@ impl WorkspaceStore {
                 ws.snoozed_until_ms = None;
                 woken.push(ws.id.clone());
             }
+        }
+        if woken.is_empty() {
+            return woken;
+        }
+        let keys: Vec<String> = self
+            .session_meta
+            .iter()
+            .filter(|(_, m)| {
+                m.dissolved_at_ms.is_none()
+                    && (m.hibernated_indefinitely
+                        || m.remind_at_ms.is_some_and(|at| at <= now_ms))
+            })
+            .filter(|(key, _)| woken.contains(&self.effective_workspace_id(key)))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keys {
+            self.move_to_inbox(key);
         }
         woken
     }
@@ -3924,7 +3936,7 @@ impl WorkspaceStore {
                 .max(meta.map(|m| m.last_used_ms).unwrap_or(0))
                 .max(visits.iter().copied().max().unwrap_or(0));
             let sort_ms = last_activity_ms.max(last_visit_ms);
-            let frequent_key_ms = frequent_order_key(visits, last_input, now_ms);
+            let frequent_key_ms = frequent_order_key(visits, last_input).max(last_visit_ms);
 
             rows.push(InboxRow {
                 due_reminder,
