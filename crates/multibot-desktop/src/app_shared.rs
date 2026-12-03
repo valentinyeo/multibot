@@ -8,13 +8,21 @@ pub(super) fn backfill_zigshel_workspaces(
         return false;
     }
     let mut bundle = import_zigshel_bundle_readonly(Some(dir));
-    let has_browser_opt_ins = bundle.own_browser_profile_contents.is_some()
-        || bundle.workspaces.iter().any(|ws| ws.own_browser_profile);
     if store
         .session_meta
         .values()
         .any(|m| m.workspace_id.is_some())
     {
+        // An existing install already imported its legacy workspaces, so a deleted one must stay
+        // deleted. Keep only the ones the user still has (the same id/name lookup
+        // `merge_zigshel_bundle` uses) so shell backfills still remap and the one-time browser
+        // opt-in still applies.
+        bundle.workspaces.retain(|ws| {
+            store.workspaces.iter().any(|existing| {
+                existing.id.eq_ignore_ascii_case(&ws.id)
+                    || existing.name.eq_ignore_ascii_case(&ws.name)
+            })
+        });
         // Existing installs already imported chats, but older builds misclassified tmux tabs.
         let is_shell = |key: &str| {
             multibot_core::workspaces::parse_session_key(key)
@@ -29,6 +37,8 @@ pub(super) fn backfill_zigshel_workspaces(
                 .iter()
                 .any(|session| session.session_key == s.session_key)
         });
+        let has_browser_opt_ins = bundle.own_browser_profile_contents.is_some()
+            || bundle.workspaces.iter().any(|ws| ws.own_browser_profile);
         if bundle.sessions.is_empty() && !has_browser_opt_ins {
             return false;
         }

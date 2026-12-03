@@ -180,6 +180,39 @@ fn startup_backfill_enables_legacy_browser_opt_ins_once() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn startup_backfill_never_reimports_deleted_legacy_workspaces() {
+    let seq = APP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "multibot-backfill-deleted-ws-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("session.json"),
+        r#"{"workspaces":[{"wid":"inne","name":"inne"},{"wid":"yeo-ux","name":"Yeo UX"},{"wid":"ht-product","name":"HT Product"},{"wid":"wazig","name":"Wazig"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("browser-own-profile.txt"), "inne\n").unwrap();
+
+    // Already-imported install: the user kept `inne` and deleted the other legacy workspaces.
+    let mut store = WorkspaceStore::new();
+    let inne = store.create_workspace("inne", None).unwrap();
+    store.assign_session_workspace("vps0:claude:existing", &inne.id);
+    assert!(!store.workspace_by_id(&inne.id).unwrap().own_browser_profile);
+
+    assert!(backfill_zigshel_workspaces(&mut store, &root));
+    assert!(store.workspace_by_id(&inne.id).unwrap().own_browser_profile);
+    let names: Vec<&str> = store.workspaces.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(names, vec!["General", "inne"]);
+
+    let before = store.clone();
+    assert!(!backfill_zigshel_workspaces(&mut store, &root));
+    assert_eq!(store, before);
+    assert_eq!(store.workspaces.len(), 2);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[gpui_kit::test]
 fn session_lists_reconcile_imported_keys_in_app_and_view_paths(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
