@@ -14,6 +14,40 @@ use tokio::{
 
 const MAX_WIRE_BYTES: u64 = 512 * 1024;
 const MAX_REQUEST_BYTES: u64 = MAX_WIRE_BYTES;
+/// Ceiling on one request handler. A wave of finishing workers queues behind the daemon's single
+/// disk worker (~1.7s per session scan), so the ceiling has to outlast the whole queue.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+/// Connections handled at once. Four dropped the fifth ping of a simultaneous worker wave.
+const MAX_CONCURRENT_REQUESTS: usize = 16;
+/// Accepted connections allowed to wait for a slot; keeps RSS bounded under a flood.
+const MAX_QUEUED_CONNECTIONS: usize = 64;
+/// How long an accepted connection waits for a free slot before it is refused.
+const SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a client waits for each reply.
+///
+/// The discovery-backed requests scan sessions and queue behind one another on the daemon, so
+/// their wait sits above the server's own handler ceiling: a client must never give up on work
+/// the daemon is still finishing.
+fn rpc_timeout(request: &Request) -> Duration {
+    match request {
+        Request::List | Request::Send { .. } => Duration::from_secs(50),
+        _ => Duration::from_secs(5),
+    }
+}
+
+/// Reserves a handler slot for one accepted connection, waiting briefly instead of dropping it.
+async fn reserve_slot(
+    slots: &Arc<tokio::sync::Semaphore>,
+    queued: &Arc<tokio::sync::Semaphore>,
+) -> Option<(tokio::sync::OwnedSemaphorePermit, tokio::sync::OwnedSemaphorePermit)> {
+    let queued_permit = queued.clone().try_acquire_owned().ok()?;
+    let slot = tokio::time::timeout(SLOT_WAIT, slots.clone().acquire_owned())
+        .await
+        .ok()?
+        .ok()?;
+    Some((slot, queued_permit))
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -154,10 +188,7 @@ impl std::fmt::Display for StaleSocket {
 impl std::error::Error for StaleSocket {}
 
 async fn rpc(path: &Path, request: &Request) -> Result<Reply> {
-    let timeout = match request {
-        Request::List => Duration::from_secs(10),
-        _ => Duration::from_secs(5),
-    };
+    let timeout = rpc_timeout(request);
     tokio::time::timeout(timeout, async {
         let mut stream = connect(path).await.map_err(|e| {
             if matches!(
@@ -208,19 +239,20 @@ impl Sessions {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         let router = self.clone();
         tokio::spawn(async move {
-            let slots = Arc::new(tokio::sync::Semaphore::new(4));
+            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
+            let queued = Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_CONNECTIONS));
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
-                let Ok(slot) = slots.clone().try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
-                let router = router.clone();
+                let (slots, queued, router) = (slots.clone(), queued.clone(), router.clone());
+                // Accepting never blocks and never drops a live burst: each connection waits for
+                // its slot in its own task, and the queue permit keeps that bounded.
                 tokio::spawn(async move {
-                    let _slot = slot;
-                    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+                    let Some((_slot, _queued)) = reserve_slot(&slots, &queued).await else {
+                        return;
+                    };
+                    let _ = tokio::time::timeout(REQUEST_TIMEOUT, async {
                         let (reader, mut writer) = stream.into_split();
                         let mut line = Vec::new();
                         BufReader::new(reader)
@@ -341,17 +373,15 @@ impl Sessions {
                                 } => {
                                     let detail = if let Some(depth) = depth {
                                         let sessions = router.list().await?;
+                                        let target = resolve(
+                                            &sessions,
+                                            &target,
+                                            &providers::MetadataStore::load(&router.home),
+                                        )?;
                                         router
-                                            .deliver(
-                                                &from,
-                                                resolve(
-                                                    &sessions,
-                                                    &target,
-                                                    &providers::MetadataStore::load(&router.home),
-                                                )?,
-                                                &text,
-                                                depth,
-                                                from_user,
+                                            .deliver_with_sessions(
+                                                &from, target, &text, depth, from_user,
+                                                &sessions,
                                             )
                                             .await?
                                     } else {
@@ -582,6 +612,90 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn send_request() -> Request {
+        Request::Send {
+            from: "first".into(),
+            target: "second".into(),
+            text: "ping".into(),
+            depth: None,
+            from_user: false,
+        }
+    }
+
+    #[test]
+    fn discovery_clients_outwait_the_server_handler_that_serves_them() {
+        for request in [send_request(), Request::List] {
+            assert!(rpc_timeout(&request) >= Duration::from_secs(15));
+            assert!(
+                rpc_timeout(&request) > REQUEST_TIMEOUT,
+                "a client must never abandon work the daemon is still finishing"
+            );
+        }
+        // Ownership probes stay fast so a stale peer cannot stall a send.
+        assert_eq!(rpc_timeout(&Request::Owned), Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_full_burst_of_connections_queues_for_a_slot_instead_of_being_dropped() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
+        let queued = Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_CONNECTIONS));
+        let mut held: Vec<_> = (0..MAX_CONCURRENT_REQUESTS)
+            .map(|_| slots.clone().try_acquire_owned().unwrap())
+            .collect();
+        let mut waiting = Box::pin(reserve_slot(&slots, &queued));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), waiting.as_mut())
+                .await
+                .is_err(),
+            "a connection with no free slot must wait, not fail"
+        );
+        drop(held.pop());
+        let admitted = tokio::time::timeout(Duration::from_secs(1), waiting.as_mut())
+            .await
+            .expect("a freed slot must go to the waiting connection");
+        assert!(admitted.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_flood_past_the_queue_cap_is_refused_instead_of_growing() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
+        let queued = Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_CONNECTIONS));
+        let _held: Vec<_> = (0..MAX_QUEUED_CONNECTIONS)
+            .map(|_| queued.clone().try_acquire_owned().unwrap())
+            .collect();
+        assert!(reserve_slot(&slots, &queued).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn eight_simultaneous_connections_all_get_a_reply() {
+        let home = std::env::temp_dir().join(format!(
+            "multibot-socket-burst-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let queues = home.join(".multibot/queues");
+        std::fs::create_dir_all(&queues).unwrap();
+        let (out, _) = tokio::sync::mpsc::unbounded_channel();
+        let (disk, _jobs) = std::sync::mpsc::channel();
+        let router = Sessions::new(home.clone(), ProcessManager::new(home.clone(), out), disk);
+        let guard = router.listen().await.unwrap();
+        let burst: Vec<_> = (0..8)
+            .map(|_| {
+                let path = guard.0.clone();
+                tokio::spawn(async move { rpc(&path, &Request::Owned).await })
+            })
+            .collect();
+        for reply in burst {
+            let reply = reply.await.unwrap().expect("no burst connection may be dropped");
+            assert!(matches!(reply, Reply::Owned { .. }));
+        }
+        drop(guard);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[tokio::test]
     async fn owned_reply_matches_connected_sessions_without_discovery() {

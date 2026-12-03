@@ -246,16 +246,22 @@ impl Sessions {
         {
             return Ok(reply);
         }
-        self.deliver(from, target, text, depth, from_user).await
+        self.deliver_with_sessions(from, target, text, depth, from_user, &sessions)
+            .await
     }
 
-    async fn deliver(
+    /// Delivers a message using a session list the caller already scanned.
+    ///
+    /// One full discovery sweep costs up to ~1.7s on a busy host, so `send` hands its own list
+    /// in here instead of scanning a second time for the sender's title and depth bookkeeping.
+    async fn deliver_with_sessions(
         &self,
         from: &str,
         target: &SessionSummary,
         text: &str,
         depth: u8,
         from_user: bool,
+        sessions: &[SessionSummary],
     ) -> Result<String> {
         ensure!(
             (1..=MAX_DEPTH).contains(&depth),
@@ -275,29 +281,9 @@ impl Sessions {
                 || self.manager.connected_session_ids().contains(&target.id),
             "Antigravity session is busy outside this daemon; reconnect its owning Multibot session before sending"
         );
-        let sessions = self.list().await?;
         let known_sender = sessions.iter().any(|s| s.id == from);
         let depth = self.admit(from, &target.id, depth, known_sender, from_user)?;
-        let sender = sessions
-            .iter()
-            .find(|s| s.id == from)
-            .map(|s| {
-                format!(
-                    "{} ({})",
-                    s.title
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .collect::<String>(),
-                    s.id
-                )
-            })
-            .unwrap_or_else(|| {
-                if from.is_empty() {
-                    "CLI".into()
-                } else {
-                    from.into()
-                }
-            });
+        let sender = sender_label(from, sessions);
         let envelope = cross_session_envelope(&sender, text, depth, from);
         if target.agent == AgentKind::Shell {
             #[cfg(unix)]
@@ -344,6 +330,31 @@ impl Sessions {
             .await
             .map(|(detail, _)| detail)
     }
+}
+
+/// The sender name a receiver reads: the session's title and id, or the raw handle of a
+/// caller that is not a session at all (a CLI invocation, a cron job).
+fn sender_label(from: &str, sessions: &[SessionSummary]) -> String {
+    sessions
+        .iter()
+        .find(|s| s.id == from)
+        .map(|s| {
+            format!(
+                "{} ({})",
+                s.title
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect::<String>(),
+                s.id
+            )
+        })
+        .unwrap_or_else(|| {
+            if from.is_empty() {
+                "CLI".into()
+            } else {
+                from.into()
+            }
+        })
 }
 
 /// Builds the envelope a receiving agent reads, including the exact command it replies with.
@@ -480,12 +491,67 @@ mod tests {
             ..Default::default()
         };
         let error = sessions
-            .deliver("sender", &target, "Hello", 1, false)
+            .deliver_with_sessions("sender", &target, "Hello", 1, false, &[])
             .await
             .unwrap_err();
         assert!(error.to_string().contains("busy outside this daemon"));
         assert!(manager.connected_session_ids().is_empty());
         assert!(sessions.depths.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sender_label_reads_the_title_from_the_supplied_sessions() {
+        let sessions = vec![SessionSummary {
+            id: "sender".into(),
+            title: "Postbox\u{7}".into(),
+            ..Default::default()
+        }];
+        assert_eq!(sender_label("sender", &sessions), "Postbox (sender)");
+        // A caller that is not a session keeps its own handle, and an empty one is the CLI.
+        assert_eq!(sender_label("cron-job", &sessions), "cron-job");
+        assert_eq!(sender_label("", &sessions), "CLI");
+    }
+
+    #[tokio::test]
+    async fn delivery_reuses_the_caller_session_list_instead_of_rescanning() {
+        let (out, _) = tokio::sync::mpsc::unbounded_channel();
+        let (disk, jobs) = std::sync::mpsc::channel();
+        let sessions = Sessions::new(
+            PathBuf::new(),
+            ProcessManager::new(PathBuf::new(), out),
+            disk,
+        );
+        let scanned = vec![SessionSummary {
+            id: "sender".into(),
+            title: "Postbox".into(),
+            ..Default::default()
+        }];
+        let target = SessionSummary {
+            id: "target".into(),
+            agent: AgentKind::Shell,
+            ..Default::default()
+        };
+        // A known sender keeps the depth it arrived with; an unknown one would stack on the target.
+        sessions
+            .depths
+            .lock()
+            .unwrap()
+            .insert("target".into(), (1, Instant::now()));
+        let _ = sessions
+            .deliver_with_sessions("sender", &target, "Hello", 1, false, &scanned)
+            .await;
+        assert_eq!(
+            sessions.depths.lock().unwrap().get("target").unwrap().0,
+            1,
+            "the sender must be resolved from the supplied list"
+        );
+        assert!(
+            matches!(
+                jobs.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "delivery must not trigger a second discovery scan"
+        );
     }
 
     fn router() -> Sessions {
