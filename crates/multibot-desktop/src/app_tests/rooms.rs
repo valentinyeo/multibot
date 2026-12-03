@@ -211,9 +211,26 @@ fn workspace_id_named(view: &Entity<MultibotView>, name: &str, cx: &gpui_kit::Ap
         .unwrap_or_else(|| panic!("workspace {name} exists"))
 }
 
+/// A server hint only routes a chat into a workspace that already exists, so a test that needs
+/// the split seeds it here.
+fn seed_workspaces(view: &Entity<MultibotView>, names: &[&str], cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        view.update(cx, |v, cx| {
+            for name in names {
+                v.sidebar_state
+                    .workspace_store
+                    .create_workspace(name, None)
+                    .unwrap();
+            }
+            v.sync_workspace_to_shared(cx);
+        });
+    });
+}
+
 #[gpui_kit::test]
 fn room_of_hypertask_bots_lands_in_hypertask_and_never_in_multi_bot(cx: &mut TestAppContext) {
     let (handle, view, rt, _rx, _shutdown) = setup(cx);
+    seed_workspaces(&view, &["Hypertask", "Multi Bot"], cx);
     // Rooms arrive before their bots are placed: the room must follow them later.
     push(
         cx,
@@ -256,6 +273,7 @@ fn room_of_hypertask_bots_lands_in_hypertask_and_never_in_multi_bot(cx: &mut Tes
 #[gpui_kit::test]
 fn ctrl_tab_and_ctrl_digits_step_onto_and_off_a_room(cx: &mut TestAppContext) {
     let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    seed_workspaces(&view, &["Hypertask"], cx);
     push(
         cx,
         &rt,
@@ -1275,6 +1293,7 @@ fn rooms_show_the_group_icon_by_default_and_take_a_custom_icon(cx: &mut TestAppC
     view.update(cx, |v, _| {
         v.sidebar_state.favicon_dir_override = Some(dir.path().join("cache"));
     });
+    seed_workspaces(&view, &["Hypertask"], cx);
     push(
         cx,
         &rt,

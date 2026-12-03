@@ -22,6 +22,19 @@ fn setup(cx: &mut TestAppContext) -> Setup {
     let rt = view.read_with(cx, |v, _| v.runtime.clone());
     let (rx, shutdown) = cx.update(|cx| install_test_host(cx, HOST));
     cx.run_until_parked();
+    // A server hint only routes a chat into a workspace the user already has, so seed the
+    // workspace splits this suite walks.
+    cx.update(|cx| {
+        view.update(cx, |v, cx| {
+            for name in ["Hypertask", "Multi Bot"] {
+                v.sidebar_state
+                    .workspace_store
+                    .create_workspace(name, None)
+                    .unwrap();
+            }
+            v.sync_workspace_to_shared(cx);
+        });
+    });
     let sessions = [("z", "Hypertask"), ("a", "Hypertask"), ("b", "Multi Bot")]
         .into_iter()
         .map(|(id, workspace)| SessionSummary {
