@@ -107,6 +107,7 @@ async fn failed_interrupt_drains_queued_prompts_for_zero_and_dead_pids() {
                 interrupted: false,
                 acp: false,
                 cancelling: None,
+                prompt_delivered: true,
             }),
         );
         let (_, queued) = mgr
@@ -227,6 +228,7 @@ async fn cancelled_promotion_reaps_child_without_removing_replacement_slot() {
             interrupted: false,
             acp: false,
             cancelling: None,
+            prompt_delivered: true,
         },
         child,
     );
@@ -246,4 +248,109 @@ async fn cancelled_promotion_reaps_child_without_removing_replacement_slot() {
     .await
     .expect("cancelled child must be killed and reaped");
     fs::remove_dir_all(home).unwrap();
+}
+
+/// Force Sends that land while the previous forced prompt is still launching wait for it: the
+/// launch is never cancelled, and every prompt reaches the agent in the order it was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consecutive_force_sends_during_starting_slot_never_drop_first_forced_prompt() {
+    let home = temp_home("force-during-launch");
+    let log = home.join("agy.log");
+    let bin = home.join("agy");
+    // `agy` stream-json: `init` at boot, then a `user_input` step once it read a prompt. A prompt
+    // mentioning `hold` keeps its turn open until the process is stopped.
+    fs::write(
+        &bin,
+        format!(
+            r#"#!/bin/sh
+printf 'ARGV\n' >> '{log}'
+printf '{{"event":"init","conversation_id":"fake-conv"}}\n'
+while IFS= read -r line; do
+  printf 'STDIN %s\n' "$line" >> '{log}'
+  printf '{{"event":"step_update","step_update":{{"step_type":"user_input","step_index":0,"state":"DONE","text":"ok"}}}}\n'
+  case "$line" in *hold*) while :; do sleep 0.02; done ;; esac
+  printf '{{"event":"step_update","step_update":{{"step_type":"agent_response","step_index":1,"state":"DONE","text_delta":"reply"}}}}\n'
+  printf '{{"event":"result","result":{{"status":"SUCCESS"}}}}\n'
+done
+"#,
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let (out, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), out);
+    mgr.set_test_bin_override(Some(bin));
+    let sid = "force-during-launch";
+
+    let (entered, release) = pause_launch(&mgr);
+    let first_mgr = mgr.clone();
+    let first = tokio::spawn(async move {
+        first_mgr
+            .steer_session(sid.into(), AgentKind::Antigravity, None, "hold alpha".into(), None)
+            .await
+    });
+    entered.wait();
+    let mut expected = Vec::new();
+    for text in ["bravo", "charlie"] {
+        match mgr
+            .steer_session(sid.into(), AgentKind::Antigravity, None, text.into(), None)
+            .await
+        {
+            ServerEvent::PromptStatus {
+                message_id, status, ..
+            } if status == "forcing" => expected.push(message_id),
+            other => panic!("expected forcing, got {other:?}"),
+        }
+    }
+    assert!(
+        matches!(
+            mgr.state.lock().unwrap().active.get(sid),
+            Some(ActiveSlot::Starting { .. })
+        ),
+        "Force Send must not cancel the launch in flight"
+    );
+    release.wait();
+    let ServerEvent::PromptStatus {
+        message_id, status, detail, ..
+    } = first.await.unwrap()
+    else {
+        panic!("expected prompt status");
+    };
+    assert_eq!(status, "sent", "{detail}");
+    expected.insert(0, message_id);
+
+    let mut sent = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while sent.len() < 3 {
+            match rx.recv().await.expect("prompt events") {
+                ServerEvent::PromptStatus {
+                    message_id,
+                    status,
+                    detail,
+                    ..
+                } => {
+                    assert_ne!(status, "failed", "{detail}");
+                    if status == "sent" {
+                        sent.push(message_id);
+                    }
+                }
+                ServerEvent::SessionInterrupted { .. } => panic!("Force Send announced Stop"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("all three forced prompts dispatch");
+    assert_eq!(sent, expected);
+    wait_for_log_line(&log, "charlie").await;
+    let body = fs::read_to_string(&log).unwrap();
+    let at = |needle: &str| {
+        body.find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} missing from {body}"))
+    };
+    assert!(at("hold alpha") < at("bravo"), "{body}");
+    assert!(at("bravo") < at("charlie"), "{body}");
+    mgr.stop_session(sid).await;
+    let _ = fs::remove_dir_all(home);
 }

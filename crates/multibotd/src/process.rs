@@ -76,6 +76,9 @@ struct ActiveProcess {
     /// Force Send asked this ACP host to cancel its turn in process. The token tells one steer's
     /// fallback timer from a later one on the same warm host.
     cancelling: Option<u64>,
+    /// The agent has taken this turn's prompt: it came in argv, reached a stdin the agent reads
+    /// from boot, or the host answered after reading it. Stopping the turn earlier loses it.
+    prompt_delivered: bool,
 }
 
 enum ActiveSlot {
@@ -117,6 +120,18 @@ impl ActiveSlot {
             Self::Running(p) => p.busy || p.awaiting_result || p.interrupted,
         }
     }
+
+    /// A turn Force Send may still stop: open, and not already stopping.
+    fn steerable(&self) -> bool {
+        self.busy()
+            && !self
+                .running()
+                .is_some_and(|p| p.interrupted || p.cancelling.is_some())
+    }
+
+    fn prompt_delivered(&self) -> bool {
+        self.running().is_some_and(|p| p.prompt_delivered)
+    }
 }
 
 enum PreparedDispatch {
@@ -154,6 +169,8 @@ struct ProcessState {
     queues: HashMap<String, VecDeque<QueuedPrompt>>,
     /// In-flight prompts reserve the drain but are no longer persisted as waiting work.
     dispatching: HashMap<String, QueuedPrompt>,
+    /// Force Sends waiting for their target turn to take its prompt before stopping it.
+    deferred_steers: HashMap<String, interrupt::DeferredSteer>,
     room_turns: HashMap<String, rooms::RoomCapture>,
     watchdogs: HashMap<String, watchdog::AuthQuotaWatchdog>,
 }
@@ -193,6 +210,7 @@ impl ProcessManager {
                 active: HashMap::new(),
                 queues,
                 dispatching: HashMap::new(),
+                deferred_steers: HashMap::new(),
                 room_turns: HashMap::new(),
                 watchdogs: HashMap::new(),
             })),
@@ -593,6 +611,9 @@ impl ProcessManager {
                         return None;
                     }
                     p.busy = true;
+                    p.prompt_delivered = false;
+                    // A new turn on the same pid: a steer aimed at the last one is stale.
+                    state.deferred_steers.remove(session_id);
                     state
                         .watchdogs
                         .entry(session_id.into())
@@ -620,6 +641,7 @@ impl ProcessManager {
         let watchdog = state.watchdogs.entry(session_id.into()).or_default();
         watchdog.completed_turn = None;
         watchdog.agent = Some(agent);
+        state.deferred_steers.remove(session_id);
         let token = self.next_seq();
         let previous = state
             .active
@@ -924,24 +946,42 @@ impl ProcessManager {
     }
 
     fn promote_child(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         token: u64,
         process: ActiveProcess,
         mut child: Child,
     ) -> Result<Child> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(state.active.get(session_id), Some(ActiveSlot::Starting { token: current }) if *current == token)
-        {
-            let _ = child.start_kill();
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-            });
-            return Err(anyhow!("session stopped during launch"));
+        let steer = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(state.active.get(session_id), Some(ActiveSlot::Starting { token: current }) if *current == token)
+            {
+                let _ = child.start_kill();
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+                return Err(anyhow!("session stopped during launch"));
+            }
+            let (pid, delivered) = (process.pid, process.prompt_delivered);
+            state
+                .active
+                .insert(session_id.into(), ActiveSlot::Running(process));
+            if let Some(steer) = state
+                .deferred_steers
+                .get_mut(session_id)
+                .filter(|steer| steer.turn == ActiveTurn::Starting(token))
+            {
+                steer.turn = ActiveTurn::Running(pid);
+            }
+            if delivered {
+                interrupt::take_deferred_steer(&mut state, session_id, pid)
+            } else {
+                None
+            }
+        };
+        if let Some(steer) = steer {
+            self.spawn_steer(session_id, steer);
         }
-        state
-            .active
-            .insert(session_id.into(), ActiveSlot::Running(process));
         Ok(child)
     }
 
@@ -968,6 +1008,8 @@ impl ProcessManager {
                 interrupted: false,
                 acp: false,
                 cancelling: None,
+                // One-shot agents take their prompt in argv.
+                prompt_delivered: true,
             },
             child,
         )?;
@@ -1285,16 +1327,20 @@ impl ProcessManager {
                     "interrupting active turn".into(),
                     Some(preview),
                 ));
-                let interrupt = guard
+                let target = guard
                     .active
                     .get(&session_id)
-                    .filter(|slot| {
-                        slot.busy()
-                            && !slot
-                                .running()
-                                .is_some_and(|p| p.interrupted || p.cancelling.is_some())
-                    })
-                    .map(ActiveSlot::turn);
+                    .filter(|slot| slot.steerable())
+                    .map(|slot| (slot.turn(), slot.prompt_delivered()));
+                // Stopping a turn before it took its prompt would lose that prompt.
+                let interrupt = match target {
+                    Some((turn, true)) => Some(turn),
+                    Some((turn, false)) => {
+                        self.defer_steer(&mut guard, &session_id, agent, turn);
+                        None
+                    }
+                    None => None,
+                };
                 (None, None, Some((agent, queued, interrupt)))
             } else {
                 let prepared = self

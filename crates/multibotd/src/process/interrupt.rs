@@ -58,8 +58,112 @@ impl KillTarget {
 /// How long Force Send waits for `agy acp` to end a cancelled turn before stopping the host. A
 /// steer during the handshake is only read once it finishes, so this covers a cold boot (4-5 s).
 const STEER_CANCEL_GRACE: Duration = Duration::from_secs(10);
+/// How long Force Send waits for a stream-json turn to show it took its prompt before stopping
+/// it anyway, so a hung boot cannot hold the forced prompt back. `agy acp` needs no such cap:
+/// its handshake either sends the prompt or gives up on its own timeouts.
+const DELIVERY_GRACE: Duration = Duration::from_secs(10);
+
+/// A Force Send waiting for its target turn to take its prompt before stopping that turn.
+pub(super) struct DeferredSteer {
+    id: u64,
+    /// `Starting` until the launch promotes, then the launched pid.
+    pub(super) turn: ActiveTurn,
+    agent: AgentKind,
+}
+
+/// Takes the steer waiting on `pid`'s turn. A turn that already ended or is stopping drops it.
+pub(super) fn take_deferred_steer(
+    state: &mut ProcessState,
+    session_id: &str,
+    pid: u32,
+) -> Option<DeferredSteer> {
+    if state.deferred_steers.get(session_id)?.turn != ActiveTurn::Running(pid) {
+        return None;
+    }
+    let steer = state.deferred_steers.remove(session_id)?;
+    state
+        .active
+        .get(session_id)
+        .filter(|slot| slot.turn() == ActiveTurn::Running(pid) && slot.steerable())
+        .map(|_| steer)
+}
 
 impl ProcessManager {
+    /// Force Send hit a turn that has not taken its prompt yet. Stopping it now would lose that
+    /// prompt, so the steer waits until the turn shows delivery, or the grace runs out.
+    pub(super) fn defer_steer(
+        self: &Arc<Self>,
+        state: &mut ProcessState,
+        session_id: &str,
+        agent: AgentKind,
+        turn: ActiveTurn,
+    ) {
+        if state
+            .deferred_steers
+            .get(session_id)
+            .is_some_and(|steer| steer.turn == turn)
+        {
+            return;
+        }
+        let id = self.next_seq();
+        state
+            .deferred_steers
+            .insert(session_id.into(), DeferredSteer { id, turn, agent });
+        let mgr = Arc::clone(self);
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(DELIVERY_GRACE).await;
+            let steer = {
+                let mut state = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+                let due = state
+                    .deferred_steers
+                    .get(&session_id)
+                    .and_then(|steer| match steer.turn {
+                        ActiveTurn::Running(pid) if steer.id == id => Some(pid),
+                        _ => None,
+                    })
+                    .filter(|pid| {
+                        state
+                            .active
+                            .get(&session_id)
+                            .and_then(ActiveSlot::running)
+                            .is_some_and(|p| p.pid == *pid && !p.acp)
+                    });
+                due.and_then(|pid| take_deferred_steer(&mut state, &session_id, pid))
+            };
+            if let Some(steer) = steer {
+                mgr.steer_turn(session_id, steer.agent, steer.turn).await;
+            }
+        });
+    }
+
+    /// `pid`'s turn took its prompt, so a Force Send waiting on it stops it now.
+    pub(super) fn prompt_delivered(self: &Arc<Self>, session_id: &str, pid: u32) {
+        let steer = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state
+                .active
+                .get_mut(session_id)
+                .and_then(ActiveSlot::running_mut)
+            {
+                Some(p) if p.pid == pid && !p.prompt_delivered => p.prompt_delivered = true,
+                _ => return,
+            }
+            take_deferred_steer(&mut state, session_id, pid)
+        };
+        if let Some(steer) = steer {
+            self.spawn_steer(session_id, steer);
+        }
+    }
+
+    pub(super) fn spawn_steer(self: &Arc<Self>, session_id: &str, steer: DeferredSteer) {
+        let mgr = Arc::clone(self);
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            mgr.steer_turn(session_id, steer.agent, steer.turn).await;
+        });
+    }
+
     pub async fn interrupt_session(
         self: &Arc<Self>,
         session_id: String,

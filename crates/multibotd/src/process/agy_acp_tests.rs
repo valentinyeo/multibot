@@ -149,6 +149,7 @@ fn fallback_stays_forcing_in_persisted_queue_and_reconnect_snapshots() {
                 interrupted: false,
                 acp: true,
                 cancelling: None,
+                prompt_delivered: true,
             }),
         );
         // Hold the drain so persistence and reconnect replay see the fallback awaiting launch.

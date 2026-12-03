@@ -514,6 +514,7 @@ impl ProcessManager {
                 interrupted: false,
                 acp: true,
                 cancelling: None,
+                prompt_delivered: false,
             },
             child,
         )?;
@@ -604,11 +605,15 @@ impl ProcessManager {
         let mut last_error = None;
         let mut cancel_by: Option<Instant> = None;
         let mut cancel_ignored = false;
+        // The handshake is done once `session/prompt` goes out, so the prompt is delivered.
         let mut in_flight = match link
             .send_request("session/prompt", prompt_params(&session, &launch.text))
             .await
         {
-            Ok(id) => Some(id),
+            Ok(id) => {
+                self.prompt_delivered(sid, pid);
+                Some(id)
+            }
             Err(err) => {
                 last_error = Some(format!("{err:#}"));
                 None
@@ -673,7 +678,10 @@ impl ProcessManager {
                                 .send_request("session/prompt", prompt_params(&session, &text))
                                 .await
                             {
-                                Ok(id) => in_flight = Some(id),
+                                Ok(id) => {
+                                    in_flight = Some(id);
+                                    self.prompt_delivered(sid, pid);
+                                }
                                 Err(err) => {
                                     last_error = Some(format!("{err:#}"));
                                     break;

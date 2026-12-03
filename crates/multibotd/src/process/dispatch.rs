@@ -89,10 +89,13 @@ impl ProcessManager {
                         interrupted: false,
                         acp: false,
                         cancelling: None,
+                        prompt_delivered: false,
                     },
                     child,
                 )?;
                 self.attach_claude_remote_control(session_id, &bin_path, cwd, Some(pid));
+                let mgr_stdin = Arc::clone(self);
+                let sid_stdin = session_id.to_string();
                 tokio::spawn(async move {
                     while let Some(line) = stdin_rx.recv().await {
                         if stdin.write_all(line.as_bytes()).await.is_err()
@@ -100,6 +103,8 @@ impl ProcessManager {
                         {
                             break;
                         }
+                        // Claude reads stream-json stdin from the moment it starts.
+                        mgr_stdin.prompt_delivered(&sid_stdin, pid);
                     }
                 });
                 let mgr = Arc::clone(self);
@@ -187,6 +192,7 @@ impl ProcessManager {
                             interrupted: false,
                             acp: false,
                             cancelling: None,
+                            prompt_delivered: true,
                         },
                         child,
                     )?;
@@ -349,6 +355,7 @@ impl ProcessManager {
                             interrupted: false,
                             acp: false,
                             cancelling: None,
+                            prompt_delivered: true,
                         },
                         child,
                     )?;
@@ -477,6 +484,7 @@ impl ProcessManager {
                         interrupted: false,
                         acp: false,
                         cancelling: None,
+                        prompt_delivered: false,
                     },
                     child,
                 )?;
@@ -544,6 +552,10 @@ impl ProcessManager {
                             last_error = Some(trimmed.chars().take(2048).collect());
                             continue;
                         };
+                        // `agy` prints `init` as it boots, before it reads stdin.
+                        if val.get("event").and_then(serde_json::Value::as_str) != Some("init") {
+                            mgr_stdout.prompt_delivered(&sid_stdout, pid);
+                        }
                         if let Some(error) = stream::output_error(&val) {
                             last_error = Some(error);
                         }
