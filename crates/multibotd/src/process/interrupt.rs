@@ -81,8 +81,8 @@ impl ProcessManager {
         let token = self.next_seq();
         let cancelled = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            // On a warm host the pid outlives the turn: if the turn already ended, the drain
-            // may have sent the forced prompt over it, and that turn must not be cancelled.
+            // On a warm host the pid outlives the turn. An idle host or a non-forced queue front
+            // means the turn already ended and the drain has or will send the forced prompt.
             let forced_waiting = state
                 .queues
                 .get(&session_id)
@@ -95,7 +95,7 @@ impl ProcessManager {
                 .and_then(ActiveSlot::running_mut)
             {
                 Some(p) if p.acp && !p.interrupted => {
-                    if !forced_waiting {
+                    if !p.busy || !forced_waiting {
                         return;
                     }
                     let sent = p

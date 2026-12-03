@@ -526,6 +526,54 @@ async fn acp_rapid_double_steer_delivers_both_without_dropping_on_warm_host() {
     let _ = fs::remove_dir_all(&home);
 }
 
+/// The turn ended between Force Send's check and its cancel: the drain owns the forced prompt
+/// now, so no cancel goes out and no fallback timer can kill the forced turn later.
+#[tokio::test]
+async fn acp_steer_after_turn_ended_sends_no_cancel() {
+    let home = temp_home("acp-steer-ended");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel();
+    let sid = "acp-steer-ended";
+    let pid = 999_997;
+    {
+        let mut state = mgr.state.lock().unwrap();
+        state.active.insert(
+            sid.into(),
+            ActiveSlot::Running(ActiveProcess {
+                options: SessionOptions::default(),
+                pid,
+                cwd: None,
+                source_path: hosted_history_path(&home, sid),
+                stdin_tx: Some(stdin_tx),
+                busy: false,
+                awaiting_result: false,
+                interrupted: false,
+                acp: true,
+                cancelling: None,
+            }),
+        );
+        state.queues.entry(sid.into()).or_default().push_back(QueuedPrompt {
+            forcing: true,
+            message_id: "forced".into(),
+            agent: AgentKind::Antigravity,
+            cwd: None,
+            text: "urgent steer".into(),
+            options: None,
+            room: None,
+        });
+    }
+    mgr.steer_turn(sid.into(), AgentKind::Antigravity, ActiveTurn::Running(pid))
+        .await;
+    assert!(stdin_rx.try_recv().is_err());
+    let state = mgr.state.lock().unwrap();
+    let process = state.active[sid].running().unwrap();
+    assert!(process.cancelling.is_none());
+    assert!(!process.interrupted);
+    drop(state);
+    fs::remove_dir_all(home).unwrap();
+}
+
 /// An `agy` without a working `acp` subcommand falls back to stream-json for the same prompt,
 /// and records the prompt once.
 #[cfg(unix)]
