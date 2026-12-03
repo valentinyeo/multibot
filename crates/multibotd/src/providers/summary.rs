@@ -303,7 +303,7 @@ pub(super) fn turn_attention(
 /// Drop inline code spans and bare URLs, so a `?` inside them never reads as a question.
 ///
 /// A plain scanner, so no Unicode `\S` tables are compiled while listing sessions.
-fn strip_reply_noise(line: &str) -> Cow<'_, str> {
+pub(super) fn strip_reply_noise(line: &str) -> Cow<'_, str> {
     if !line.contains('`') && !line.contains("http") {
         return Cow::Borrowed(line);
     }
