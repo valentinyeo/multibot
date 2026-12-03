@@ -43,6 +43,10 @@ pub fn split_ratio_from_pointer_x(
 pub const DEFAULT_URL: &str = "about:blank";
 pub const GOOGLE_SIGNIN_URL: &str = "https://accounts.google.com";
 
+/// How long a hidden pane may sit idle before its Chrome is closed. Long on purpose: a
+/// session switch must not cost the user their docked browser.
+pub const DEFAULT_HIBERNATE_AFTER_MS: u64 = 60 * 60 * 1_000;
+
 #[derive(Debug, Default)]
 pub struct BrowserTab {
     pub open: bool,
@@ -65,7 +69,7 @@ impl Default for BrowserPaneState {
             tabs: HashMap::new(),
             visible: None,
             split_ratio: DEFAULT_SPLIT_RATIO,
-            hibernated_after_ms: 5 * 60 * 1_000,
+            hibernated_after_ms: DEFAULT_HIBERNATE_AFTER_MS,
         }
     }
 }
@@ -140,17 +144,41 @@ impl BrowserPaneState {
             .min()
     }
 
+    /// Restarts the idle window of a hidden tab that is still doing work, so an agent
+    /// driving a background session's browser never loses it to hibernation.
+    pub fn touch_activity(&mut self, session: &str, now_ms: u64) {
+        if let Some(tab) = self.tabs.get_mut(session)
+            && tab.hidden_since_ms.is_some()
+        {
+            tab.hidden_since_ms = Some(now_ms);
+        }
+    }
+
     pub fn hibernate_idle(&mut self, now_ms: u64) -> impl Iterator<Item = &str> {
+        self.hibernate_idle_where(now_ms, |_| false)
+    }
+
+    /// Hibernates hidden tabs whose idle window elapsed, except the ones `keep_alive`
+    /// protects. A protected tab restarts its window now, so it gets the full idle window
+    /// measured from the last moment it was busy.
+    pub fn hibernate_idle_where(
+        &mut self,
+        now_ms: u64,
+        keep_alive: impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = &str> {
         let timeout = self.hibernated_after_ms;
         self.tabs.iter_mut().filter_map(move |(key, tab)| {
-            let expired = tab
-                .hidden_since_ms
-                .is_some_and(|hidden| now_ms.saturating_sub(hidden) >= timeout);
-            if expired {
-                tab.hidden_since_ms = None;
-                tab.hibernated = true;
+            let hidden = tab.hidden_since_ms?;
+            if keep_alive(key) {
+                tab.hidden_since_ms = Some(now_ms);
+                return None;
             }
-            expired.then_some(key.as_str())
+            if now_ms.saturating_sub(hidden) < timeout {
+                return None;
+            }
+            tab.hidden_since_ms = None;
+            tab.hibernated = true;
+            Some(key.as_str())
         })
     }
 }
@@ -1189,6 +1217,61 @@ mod tests {
             state.tab("host-a/chat").unwrap().url.as_deref(),
             Some("https://example.com")
         );
+    }
+
+    #[test]
+    fn default_hibernation_window_is_an_hour() {
+        assert_eq!(DEFAULT_HIBERNATE_AFTER_MS, 3_600_000);
+        assert_eq!(
+            BrowserPaneState::default().hibernated_after_ms,
+            DEFAULT_HIBERNATE_AFTER_MS
+        );
+    }
+
+    #[test]
+    fn working_sessions_keep_their_browser_and_get_a_fresh_idle_window() {
+        let mut state = BrowserPaneState::default();
+        state.hibernated_after_ms = 100;
+        state.toggle("working");
+        state.toggle("idle");
+        state.toggle("visible");
+        state.select_visible(Some("working"), 0);
+        state.select_visible(Some("idle"), 10);
+        state.select_visible(Some("visible"), 20);
+
+        let expired: Vec<String> = state
+            .hibernate_idle_where(105, |key| key == "working")
+            .map(str::to_owned)
+            .collect();
+        assert!(expired.is_empty(), "hibernated {expired:?}");
+        assert!(!state.tab("working").unwrap().hibernated);
+        assert_eq!(state.next_hibernation_ms(), Some(110));
+
+        assert_eq!(state.hibernate_idle(120).collect::<Vec<_>>(), ["idle"]);
+        assert!(!state.tab("working").unwrap().hibernated);
+
+        // Work stopped, so the refreshed window runs out and the pane hibernates.
+        assert_eq!(state.hibernate_idle(204).count(), 0);
+        assert_eq!(state.hibernate_idle(205).collect::<Vec<_>>(), ["working"]);
+        assert!(state.tab("working").unwrap().hibernated);
+    }
+
+    #[test]
+    fn browser_commands_from_a_background_session_push_hibernation_back() {
+        let mut state = BrowserPaneState::default();
+        state.hibernated_after_ms = 100;
+        state.toggle("background");
+        state.toggle("visible");
+        state.select_visible(Some("background"), 0);
+        state.select_visible(Some("visible"), 10);
+
+        state.touch_activity("background", 90);
+        assert_eq!(state.hibernate_idle(150).count(), 0);
+        state.touch_activity("background", 150);
+        assert_eq!(state.hibernate_idle(249).count(), 0);
+        assert!(!state.tab("background").unwrap().hibernated);
+        assert_eq!(state.hibernate_idle(250).collect::<Vec<_>>(), ["background"]);
+        assert!(state.tab("background").unwrap().hibernated);
     }
 
     #[test]

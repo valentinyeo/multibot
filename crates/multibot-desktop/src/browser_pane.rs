@@ -214,7 +214,7 @@ mod windows {
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -310,54 +310,68 @@ mod windows {
 
     impl MultibotView {
         pub(crate) fn handle_browser_command(
-            &self,
+            &mut self,
             host: &str,
             session: &str,
             binding_id: &str,
             request_id: u64,
             command: multibot_proto::BrowserCommand,
         ) {
-            for tab in self.browser.tabs.values() {
+            let bound = self.browser.tabs.iter().find_map(|(key, tab)| {
                 let (Tab::Starting(_, browser, _) | Tab::Ready(_, browser, _)) = tab else {
-                    continue;
+                    return None;
                 };
-                let Some((bound_host, bound_session, tx)) = &browser.bridge else {
-                    continue;
-                };
-                if bound_host != host
-                    || bound_session != session
-                    || browser.binding_id != binding_id
-                {
-                    continue;
-                }
-                let controller = browser.cdp.clone();
-                let tx = tx.clone();
-                let binding_id = binding_id.to_owned();
-                self.runtime.spawn(async move {
-                    let response = controller.execute(command).await;
-                    let _ = tx.send(multibot_proto::ClientRequest::BrowserResult {
-                        request_id,
-                        binding_id,
-                        response,
-                    });
-                });
+                let (bound_host, bound_session, tx) = browser.bridge.as_ref()?;
+                (bound_host == host
+                    && bound_session == session
+                    && browser.binding_id == binding_id)
+                    .then(|| (key.clone(), browser.cdp.clone(), tx.clone()))
+            });
+            let Some((key, controller, tx)) = bound else {
                 return;
-            }
+            };
+            // A background session that is driving its browser keeps the pane alive.
+            let now = self.browser.now_ms();
+            self.browser.model.touch_activity(&key, now);
+            let binding_id = binding_id.to_owned();
+            self.runtime.spawn(async move {
+                let response = controller.execute(command).await;
+                let _ = tx.send(multibot_proto::ClientRequest::BrowserResult {
+                    request_id,
+                    binding_id,
+                    response,
+                });
+            });
         }
 
         pub(crate) fn rebind_browsers(&mut self, host: &str) {
             let Some(tx) = self.tx_for_host(host).cloned() else {
                 return;
             };
-            for tab in self.browser.tabs.values_mut() {
+            let mut binds: Vec<(String, String)> = Vec::new();
+            for (key, tab) in &self.browser.tabs {
                 let (Tab::Starting(_, browser, _) | Tab::Ready(_, browser, _)) = tab else {
                     continue;
                 };
-                let Some((bound_host, session, _)) = &browser.bridge else {
+                if let Some((bound_host, session, _)) = &browser.bridge {
+                    if bound_host == host {
+                        binds.push((key.clone(), session.clone()));
+                    }
+                    continue;
+                }
+                // Chrome started before this host connected, so bind it by its own session.
+                let Some((key_host, summary)) = self.host_for_session_key(key) else {
                     continue;
                 };
-                if bound_host == host {
-                    browser.bind(host.to_owned(), session.clone(), tx.clone());
+                if key_host == host {
+                    binds.push((key.clone(), summary.id));
+                }
+            }
+            for (key, session) in binds {
+                if let Some(Tab::Starting(_, browser, _) | Tab::Ready(_, browser, _)) =
+                    self.browser.tabs.get_mut(&key)
+                {
+                    browser.bind(host.to_owned(), session, tx.clone());
                 }
             }
         }
@@ -644,11 +658,12 @@ mod windows {
                     return;
                 }
             };
-            if let Some(session) = &self.selection.selected_session {
-                let host = self.active_session_host().to_owned();
-                if let Some(tx) = self.tx_for_host(&host) {
-                    browser.bind(host, session.id.clone(), tx.clone());
-                }
+            let binding = self.host_for_session_key(&key).and_then(|(host, session)| {
+                let tx = self.tx_for_host(&host)?.clone();
+                Some((host, session.id, tx))
+            });
+            if let Some((host, session_id, tx)) = binding {
+                browser.bind(host, session_id, tx);
             }
             self.browser.generation += 1;
             let generation = self.browser.generation;
@@ -714,17 +729,30 @@ mod windows {
                 let _ = exit_rx.await;
                 {
                     let _ = this.update(cx, |view, cx| {
-                        match view.browser.tabs.get(&key) {
-                            Some(Tab::Stopping(id)) if *id == generation => {
+                        let stale = match view.browser.tabs.get(&key) {
+                            Some(Tab::Stopping(id)) => (*id == generation).then_some(true),
+                            Some(Tab::Ready(id, _, _)) => (*id == generation).then_some(false),
+                            _ => None,
+                        };
+                        let repaint = match stale {
+                            Some(true) => {
                                 view.browser.tabs.remove(&key);
+                                // The pane is still open for this session, so repaint at once
+                                // and let the pane relaunch it instead of going blank.
+                                view.browser.model.is_open(&key)
                             }
-                            Some(Tab::Ready(id, _, _)) if *id == generation => {
+                            Some(false) => {
                                 view.browser.place(&key, None);
-                                view.browser.tabs.insert(key, Tab::Failed("Chrome closed.".into()));
+                                view.browser
+                                    .tabs
+                                    .insert(key, Tab::Failed("Chrome closed.".into()));
+                                true
                             }
-                            _ => return,
+                            None => false,
+                        };
+                        if repaint {
+                            cx.notify();
                         }
-                        cx.notify();
                     });
                 }
             }).detach();
@@ -732,10 +760,16 @@ mod windows {
 
         fn hibernate_browser_tabs(&mut self, cx: &mut Context<Self>) {
             let now = self.browser.now_ms();
+            let working: HashSet<String> = self
+                .session_inputs()
+                .into_iter()
+                .filter(|input| input.summary.working)
+                .map(|input| input.key)
+                .collect();
             let expired = self
                 .browser
                 .model
-                .hibernate_idle(now)
+                .hibernate_idle_where(now, |key| working.contains(key))
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             for key in expired {
@@ -903,7 +937,7 @@ pub(crate) use windows::DesktopBrowserPane;
 #[cfg(not(windows))]
 impl MultibotView {
     pub(crate) fn handle_browser_command(
-        &self,
+        &mut self,
         _host: &str,
         _session: &str,
         _binding_id: &str,
