@@ -1245,7 +1245,8 @@ mod tests {
             .collect();
         assert!(expired.is_empty(), "hibernated {expired:?}");
         assert!(!state.tab("working").unwrap().hibernated);
-        assert_eq!(state.next_hibernation_ms(), Some(110));
+        // The working tab restarted at the sweep (105 + 100 = 205), so idle is next at 120.
+        assert_eq!(state.next_hibernation_ms(), Some(120));
 
         assert_eq!(state.hibernate_idle(120).collect::<Vec<_>>(), ["idle"]);
         assert!(!state.tab("working").unwrap().hibernated);
