@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod browser_bridge;
 mod commands;
+#[cfg(unix)]
+mod computer_browser;
 mod continuity;
 mod crash;
 mod feedback;
@@ -846,6 +848,12 @@ impl Daemon {
                         }
                     }
                 }
+                // Free the session's VPS Computer Chrome tabs; a no-op unless it leased any.
+                #[cfg(unix)]
+                tokio::spawn(computer_browser::close_archived_session_tabs(
+                    home.clone(),
+                    session_id.clone(),
+                ));
                 process_mgr
                     .archive_session(&out_tx, session_id, agent, source_path, kill_process)
                     .await;

@@ -29,6 +29,14 @@ pub enum BrowserCommand {
         method: String,
         params: serde_json::Value,
     },
+    /// Opens a tab (default `about:blank`) and makes it the session's active tab.
+    NewTab {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+    CloseTab {
+        target_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +46,10 @@ pub struct BrowserTarget {
     pub title: String,
     #[serde(default)]
     pub active: bool,
+    /// A tab a person opened in the shared VPS Computer Chrome. Agents may read it but never
+    /// close, evict or reap it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub human: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1997,6 +2009,13 @@ mod browser_tests {
                 method: "Runtime.evaluate".into(),
                 params: json!({"expression":"1"}),
             },
+            BrowserCommand::NewTab { url: None },
+            BrowserCommand::NewTab {
+                url: Some("https://example.com".into()),
+            },
+            BrowserCommand::CloseTab {
+                target_id: "page-a".into(),
+            },
         ];
         for command in commands {
             let event = ServerEvent::BrowserCommand {
@@ -2025,6 +2044,7 @@ mod browser_tests {
                     url: "about:blank".into(),
                     title: "A".into(),
                     active: true,
+                    human: false,
                 }],
             },
             BrowserResponse::Error {

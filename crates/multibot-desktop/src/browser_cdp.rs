@@ -278,7 +278,7 @@ impl BrowserController {
         // Serializing requests also makes tab activation deterministic for this pane only.
         let mut active = self.active_target.lock().await;
         let mut cdp = self.connect().await?;
-        let (_, window_pages) = self.ensure_bound_window(&mut cdp).await?;
+        let (window_id, window_pages) = self.ensure_bound_window(&mut cdp).await?;
         let mut resolved_active_id = None;
         if window_pages.len() > 1 {
             for page in &window_pages {
@@ -316,6 +316,7 @@ impl BrowserController {
                     url: p["url"].as_str().unwrap_or_default().into(),
                     title: p["title"].as_str().unwrap_or_default().into(),
                     active: p["targetId"].as_str() == resolved_active_id.as_deref(),
+                    human: false,
                 })
             })
             .collect();
@@ -336,6 +337,54 @@ impl BrowserController {
             *active = Some(target_id.clone());
             return Ok(BrowserResponse::Value {
                 value: json!({"target_id": target_id}),
+            });
+        }
+        if let BrowserCommand::NewTab { url } = &command {
+            let url = url.as_deref().unwrap_or("about:blank");
+            validate_url(url)?;
+            if let Some(target_id) = resolved_active_id.as_ref() {
+                // `Target.createTarget` opens in the last active window, so focus this pane's first.
+                let _ = cdp
+                    .call("Target.activateTarget", json!({"targetId": target_id}), None)
+                    .await;
+            }
+            let created = cdp
+                .call("Target.createTarget", json!({"url": url}), None)
+                .await?;
+            let new_id = created["targetId"]
+                .as_str()
+                .context("Missing new tab ID")?
+                .to_owned();
+            if window_of(&mut cdp, &new_id).await != Some(window_id) {
+                let _ = cdp
+                    .call("Target.closeTarget", json!({"targetId": new_id}), None)
+                    .await;
+                bail!("The new tab opened outside this session's browser window");
+            }
+            cdp.call("Target.activateTarget", json!({"targetId": new_id}), None)
+                .await?;
+            *active = Some(new_id.clone());
+            return Ok(BrowserResponse::Value {
+                value: json!({"target_id": new_id}),
+            });
+        }
+        if let BrowserCommand::CloseTab { target_id } = &command {
+            ensure!(
+                tabs.iter().any(|tab| tab.target_id == *target_id),
+                "Target does not belong to this session's browser"
+            );
+            // Closing the last tab would close the docked pane's whole window.
+            ensure!(
+                tabs.len() > 1,
+                "Cannot close the last tab of the docked browser pane"
+            );
+            cdp.call("Target.closeTarget", json!({"targetId": target_id}), None)
+                .await?;
+            if active.as_deref() == Some(target_id.as_str()) {
+                *active = None;
+            }
+            return Ok(BrowserResponse::Value {
+                value: json!({"closed": target_id}),
             });
         }
         let target_id = resolved_active_id.context("No page in this session's browser")?;
@@ -399,7 +448,10 @@ impl BrowserController {
                 validate_raw(&method, &params)?;
                 cdp.call(&method, params, Some(session)).await?
             }
-            BrowserCommand::Tabs | BrowserCommand::ActivateTab { .. } => unreachable!(),
+            BrowserCommand::Tabs
+            | BrowserCommand::ActivateTab { .. }
+            | BrowserCommand::NewTab { .. }
+            | BrowserCommand::CloseTab { .. } => unreachable!(),
         };
         Ok(BrowserResponse::Value { value })
     }
@@ -680,6 +732,7 @@ mod tests {
                     url: "about:blank".into(),
                     title: "MBPANE-test".into(),
                     active: true,
+                    human: false,
                 }]
             }
         );
@@ -730,6 +783,17 @@ mod tests {
                 .await,
             BrowserResponse::Error { .. }
         ));
+        // Another window's tab and the pane's last tab are both off limits for close-tab.
+        for target_id in ["page-b", "page-a"] {
+            assert!(matches!(
+                controller
+                    .execute(BrowserCommand::CloseTab {
+                        target_id: target_id.into()
+                    })
+                    .await,
+                BrowserResponse::Error { .. }
+            ));
+        }
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
     }
