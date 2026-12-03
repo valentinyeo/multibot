@@ -537,18 +537,25 @@ fn mentions(text: &str, members: &[RoomMember]) -> Result<HashSet<String>> {
                 // Explicit IDs disambiguate duplicate display names and never fall back to a name match.
                 let explicit = after.find('{').and_then(|start| {
                     let name = &after[..start];
+                    let end = after[start + 1..].find('}')? + start + 1;
+                    let id = &after[start + 1..end];
+                    // Any title works when the ID names a member: an `F2` rename has spaces.
+                    let titled = name.len() <= 256
+                        && name.trim() == name
+                        && !name.contains(['@', '\n', '[', ']', '}'])
+                        && members.iter().any(|m| m.session_id == id);
                     if name.is_empty()
-                        || (!members
-                            .iter()
-                            .any(|m| m.display_name.eq_ignore_ascii_case(name))
+                        || (!titled
+                            && !members
+                                .iter()
+                                .any(|m| m.display_name.eq_ignore_ascii_case(name))
                             && !name
                                 .chars()
                                 .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')))
                     {
                         return None;
                     }
-                    let end = after[start + 1..].find('}')? + start + 1;
-                    Some((&after[start + 1..end], end + 1))
+                    Some((id, end + 1))
                 });
                 if let Some((id, end)) = explicit {
                     if let Some(member) = members.iter().find(|m| m.session_id == id) {

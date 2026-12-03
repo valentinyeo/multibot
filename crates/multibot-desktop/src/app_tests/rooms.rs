@@ -820,7 +820,7 @@ fn room_composer_sends_room_message_with_mention_text(cx: &mut TestAppContext) {
         view.update(cx, |v, cx| {
             let targets = v.room_mention_targets(cx).unwrap();
             let names: Vec<_> = targets.iter().map(|t| t.name.as_str()).collect();
-            assert_eq!(names, ["planner", "coder"]);
+            assert_eq!(names, ["Planner", "Coder"]);
             v.inputs.prompt_input.update(cx, |input, cx| {
                 input.set_value("@coder ship it", window, cx)
             });
@@ -852,6 +852,145 @@ fn room_composer_sends_room_message_with_mention_text(cx: &mut TestAppContext) {
             .any(|r| matches!(r, ClientRequest::SendPrompt { .. })),
         "a room message never goes to a single session"
     );
+}
+
+/// Opens the sample room with `bot-a` live under the `F2` title "HT Product Lead".
+fn open_renamed_room(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    view: &Entity<MultibotView>,
+    rt: &Arc<tokio::runtime::Runtime>,
+    rx: &mut mpsc::UnboundedReceiver<ClientRequest>,
+) -> (String, String) {
+    use multibot_core::workspaces::canonical_session_key;
+    let planner = canonical_session_key(HOST, AgentKind::Claude, "bot-a");
+    let coder = canonical_session_key(HOST, AgentKind::Codex, "bot-b");
+    push(
+        cx,
+        rt,
+        ServerEvent::Sessions {
+            sessions: vec![make_session("bot-a", AgentKind::Claude, "Planner", false)],
+        },
+    );
+    view.update(cx, |v, cx| {
+        v.sidebar_state
+            .workspace_store
+            .apply_session_rename(&planner, "HT Product Lead")
+            .unwrap();
+        v.sync_workspace_to_shared(cx);
+    });
+    open_sample_room(cx, handle, rt, rx);
+    drain(rx);
+    (planner, coder)
+}
+
+#[gpui_kit::test]
+fn room_mentions_use_session_titles_send_ids_and_render_chips(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    let (planner, coder) = open_renamed_room(cx, handle, &view, &rt, &mut rx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            let targets = v.room_mention_targets(cx).unwrap();
+            let rows: Vec<_> = targets
+                .iter()
+                .map(|t| (t.name.as_str(), t.detail.as_str(), t.session_key.as_str()))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("HT Product Lead", "Claude · /srv/app · vps", planner.as_str()),
+                    ("Coder", "Codex ·  · vps", coder.as_str()),
+                ]
+            );
+            assert_eq!(targets[0].aliases, ["planner", "Planner"]);
+            assert_eq!(targets[1].aliases, ["coder"]);
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+        });
+        window.render_frame(cx);
+        for key in ["@", "h", "t"] {
+            window.press(key, cx);
+        }
+        window.render_frame(cx);
+        assert!(window.find("mention-picker").visible());
+        let picked: Vec<_> = view
+            .read(cx)
+            .mention_picker_state
+            .filtered
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        assert_eq!(picked.first().map(String::as_str), Some("HT Product Lead"));
+        assert!(!picked.iter().any(|n| n == "planner"), "{picked:?}");
+        window.press("enter", cx);
+        view.update(cx, |v, cx| {
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.replace("plan it", window, cx));
+            v.send_current_prompt(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let requests = drain(&mut rx);
+    assert!(
+        requests.iter().any(|r| matches!(
+            r,
+            ClientRequest::SendRoomMessage { room_id, text }
+                if room_id == ROOM && text == "@HT Product Lead{bot-a} plan it"
+        )),
+        "a picked room mention is sent bound to its session: {requests:?}"
+    );
+    // A fresh send and a legacy `@alias` both render as titled chips that jump to the session.
+    push(
+        cx,
+        &rt,
+        ServerEvent::RoomMessageAppend {
+            room_id: ROOM.into(),
+            message: room_message(
+                "m4",
+                4,
+                None,
+                "@HT Product Lead{bot-a} plan it, @coder ship",
+            ),
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(text_inside(window, "room-msg-m4", "@HT Product Lead"));
+        assert!(text_inside(window, "room-msg-m4", "@Coder"));
+        for key in [&planner, &coder] {
+            let url = crate::mention_picker::mention_url(key);
+            assert!(window.try_find(gpui_kit::SharedString::from(url)).is_some(), "{key}");
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn room_member_pill_inserts_an_atomic_titled_mention(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    open_renamed_room(cx, handle, &view, &rt, &mut rx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(text_inside(window, "room-member-bot-a", "HT Product Lead"));
+        window.click("room-member-bot-a", cx);
+        window.render_frame(cx);
+        window.click("room-member-bot-b", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        let input = v.inputs.prompt_input.read(cx);
+        assert_eq!(input.value().as_ref(), "@HT Product Lead @Coder ");
+        assert_eq!(input.tokens().len(), 2);
+        assert_eq!(
+            v.bound_mention_prompt(cx).trim(),
+            "@HT Product Lead{bot-a} @Coder{bot-b}"
+        );
+    })
+    .unwrap();
 }
 
 fn skill(name: &str) -> SlashCommandItem {
@@ -938,7 +1077,7 @@ fn opening_a_room_loads_its_member_harness_slash_commands(cx: &mut TestAppContex
         window.render_frame(cx);
         assert_eq!(
             view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
-            "@coder /"
+            "@Coder /"
         );
         let v = view.read(cx);
         assert!(v.slash_picker_state.is_open());
@@ -1002,7 +1141,7 @@ fn room_composer_autocompletes_skills_alongside_mentions(cx: &mut TestAppContext
         window.render_frame(cx);
         assert_eq!(
             view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
-            "/valentin-mode @planner ship it"
+            "/valentin-mode @Planner ship it"
         );
     })
     .unwrap();
@@ -1025,7 +1164,7 @@ fn room_composer_autocompletes_skills_alongside_mentions(cx: &mut TestAppContext
         requests.iter().any(|r| matches!(
             r,
             ClientRequest::SendRoomMessage { room_id, text }
-                if room_id == ROOM && text == "/valentin-mode @planner ship it"
+                if room_id == ROOM && text == "/valentin-mode @Planner{bot-a} ship it"
         )),
         "Enter sends the skill and mention to the room: {requests:?}"
     );
