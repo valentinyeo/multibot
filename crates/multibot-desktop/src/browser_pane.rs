@@ -56,7 +56,7 @@ impl MultibotView {
             self.settings_workspaces.last_browser_signin_spec = Some(spec.clone());
         }
         #[cfg(all(windows, not(test)))]
-        self.start_browser_google_signin_for(spec, window, cx);
+        self.start_browser_google_signin_for(spec, Some(workspace_id.to_owned()), window, cx);
         #[cfg(not(windows))]
         {
             let _ = (spec, window);
@@ -347,12 +347,23 @@ mod windows {
                             self.browser_profile_spec_for_workspace(&workspace.id)
                         })
                 });
-            self.start_browser_google_signin_for(profile_spec, window, cx);
+            let workspace_id = self
+                .selection
+                .selected_session
+                .as_ref()
+                .map(|session| {
+                    self.sidebar_state
+                        .workspace_store
+                        .effective_workspace_id(&self.session_key_for(session))
+                })
+                .or_else(|| self.browser_profile_workspace().map(|workspace| workspace.id.clone()));
+            self.start_browser_google_signin_for(profile_spec, workspace_id, window, cx);
         }
 
         pub(crate) fn start_browser_google_signin_for(
             &mut self,
             profile_spec: BrowserProfileSpec,
+            workspace_id: Option<String>,
             window: &mut Window,
             cx: &mut Context<Self>,
         ) {
@@ -374,7 +385,11 @@ mod windows {
             let spawn = std::thread::Builder::new()
                 .name("browser-google-signin".into())
                 .spawn(move || {
-                    let _ = tx.send(native::launch_google_signin(session, &profile_spec));
+                    let _ = tx.send(native::launch_google_signin(
+                        session,
+                        &profile_spec,
+                        workspace_id,
+                    ));
                 });
             if let Err(error) = spawn {
                 self.notice = Some(format!("Could not open Google sign-in: {error}"));
@@ -580,7 +595,16 @@ mod windows {
                 let parent = parent_handle(window)
                     .ok_or_else(|| anyhow::anyhow!("No Windows window handle"))?;
                 self.install_browser_shortcuts(parent, window, cx)?;
-                native::Browser::launch(parent, self.browser.pane_rect, &profile_spec)
+                let workspace_id = self
+                    .sidebar_state
+                    .workspace_store
+                    .effective_workspace_id(&key);
+                native::Browser::launch(
+                    parent,
+                    self.browser.pane_rect,
+                    &profile_spec,
+                    Some(workspace_id),
+                )
             })();
             let (mut browser, process) = match result {
                 Ok(result) => result,

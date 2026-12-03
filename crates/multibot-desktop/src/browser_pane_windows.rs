@@ -1,8 +1,9 @@
 use anyhow::{Context as _, Result, bail};
 use multibot_core::browser_pane::{
     BrowserPaneRect, BrowserProfileSpec, beacon_url, browser_placement_unchanged,
-    browser_profile_root, client_to_screen_rect, discover_browser, launch_args_with_bounds,
-    locked_popup_style, signin_launch_args, toolwindow_ex_style, window_matches_beacon,
+    browser_profile_root, client_to_screen_rect, clone_chrome_profile_if_empty, discover_browser,
+    discover_legacy_profile_source, launch_args_with_bounds, locked_popup_style,
+    signin_launch_args, toolwindow_ex_style, window_matches_beacon,
 };
 use std::{
     cell::RefCell,
@@ -105,6 +106,7 @@ impl Drop for SigninProcess {
 pub(super) fn launch_google_signin(
     mut session: SigninProcess,
     profile_spec: &BrowserProfileSpec,
+    workspace_id: Option<String>,
 ) -> Result<()> {
     let roots = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
         .into_iter()
@@ -114,6 +116,7 @@ pub(super) fn launch_google_signin(
     let program = discover_browser(&roots, Path::is_file)
         .context("Install Google Chrome or Microsoft Edge to sign in")?;
     let profile = profile_spec.profile_path(&isolated_root()?);
+    seed_profile_from_legacy_if_empty(profile_spec, workspace_id.as_deref(), &profile);
     real_directory(&profile)?;
     let job = shared_job()?;
     for hwnd in DOCKED_BY_BROWSER_HWND.lock().unwrap().keys() {
@@ -253,6 +256,49 @@ fn command_line(program: &Path, args: &[OsString]) -> Vec<u16> {
     command
 }
 
+/// One-time carry-over of a legacy ZigShell Chrome profile into this app's isolated folder.
+/// Best effort: a locked or missing legacy profile never blocks Chrome from launching.
+fn seed_profile_from_legacy_if_empty(
+    profile_spec: &BrowserProfileSpec,
+    workspace_id: Option<&str>,
+    dest: &Path,
+) {
+    let Some(roaming) = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    else {
+        return;
+    };
+    let Some(local) = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    else {
+        return;
+    };
+    let roaming_zigshel = roaming.join("ZigShell");
+    let local_zigshel = local.join("ZigShell");
+    if !roaming_zigshel.exists() || !local_zigshel.exists() {
+        return;
+    }
+    let Some(source) =
+        discover_legacy_profile_source(profile_spec, workspace_id, &roaming_zigshel, &local_zigshel)
+    else {
+        return;
+    };
+    match clone_chrome_profile_if_empty(&source, dest) {
+        Ok(true) => eprintln!(
+            "Imported legacy Chrome profile {} into {}",
+            source.display(),
+            dest.display()
+        ),
+        Ok(false) => {}
+        Err(error) => eprintln!(
+            "Could not import legacy Chrome profile {}: {error}",
+            source.display()
+        ),
+    }
+}
+
 fn real_directory(path: &Path) -> Result<()> {
     match std::fs::create_dir(path) {
         Ok(()) => Ok(()),
@@ -283,6 +329,7 @@ impl Browser {
         parent: usize,
         rect: Option<BrowserPaneRect>,
         profile_spec: &BrowserProfileSpec,
+        workspace_id: Option<String>,
     ) -> Result<(Self, Process)> {
         if signin_active() {
             bail!("Finish signing in and close the Google sign-in Chrome window first.");
@@ -295,6 +342,7 @@ impl Browser {
         let program = discover_browser(&roots, Path::is_file)
             .context("Install Google Chrome or Microsoft Edge to use the browser pane")?;
         let profile = profile_spec.profile_path(&isolated_root()?);
+        seed_profile_from_legacy_if_empty(profile_spec, workspace_id.as_deref(), &profile);
         real_directory(&profile)?;
         let generation = LAUNCH_GENERATION.fetch_add(1, Ordering::Relaxed);
         let nonce = format!("MBPANE-{}-{generation}", std::process::id());
