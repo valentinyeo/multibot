@@ -611,6 +611,17 @@ fn mentions(text: &str, members: &[RoomMember]) -> Result<HashSet<String>> {
     Ok(found)
 }
 
+fn format_room_timestamp(timestamp_ms: u64) -> String {
+    if timestamp_ms == 0 {
+        return String::new();
+    }
+    i64::try_from(timestamp_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|at| at.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_default()
+}
+
 fn room_prompt(room: &RoomSummary, history: &[RoomMessage], member: &str, text: &str) -> String {
     let since = history
         .iter()
@@ -625,7 +636,12 @@ fn room_prompt(room: &RoomSummary, history: &[RoomMessage], member: &str, text: 
         .filter(|m| m.seq > since && m.sender_kind == RoomSenderKind::Agent)
         .take(32)
     {
-        let entry = format!("{}: {}", message.sender_name, message.text);
+        let stamp = format_room_timestamp(message.timestamp_ms);
+        let entry = if stamp.is_empty() {
+            format!("{}: {}", message.sender_name, message.text)
+        } else {
+            format!("[{}] {}: {}", stamp, message.sender_name, message.text)
+        };
         if entry.len() > budget {
             break;
         }
