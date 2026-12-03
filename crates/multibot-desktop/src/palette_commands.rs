@@ -9,27 +9,79 @@ impl MultibotView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let active = self.active_session_host().to_string();
+        let mut hosts: Vec<String> = self
+            .connection
+            .host_txs
+            .iter()
+            .filter(|(_, tx)| !tx.is_closed())
+            .map(|(host, _)| host.clone())
+            .collect();
+        hosts.sort_by_key(|host| host.to_lowercase());
+        if let Some(pos) = hosts.iter().position(|host| *host == active) {
+            let current = hosts.remove(pos);
+            hosts.insert(0, current);
+        }
+        if hosts.len() <= 1 {
+            let host = hosts.into_iter().next().unwrap_or(active);
+            self.start_agent_session_on_host(host, agent, window, cx);
+            return;
+        }
+        self.open_spawn_picker(
+            PaletteMode::HostPicker(SessionHostPicker { agent, hosts }),
+            "Choose server…",
+            window,
+            cx,
+        );
+    }
+
+    fn start_agent_session_on_host(
+        &mut self,
+        host: String,
+        agent: AgentKind,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let directories = self.sidebar_state.workspace_store.workspace_directories(
             &self.sidebar_state.active_workspace_id,
-            self.active_session_host(),
+            &host,
             &self.session_inputs(),
         );
         if directories.len() <= 1 {
+            self.close_palette();
             let cwd = directories
                 .into_iter()
                 .next()
-                .unwrap_or_else(|| self.default_spawn_cwd());
-            self.spawn_new_session(agent, cwd, None, None, cx);
+                .unwrap_or_else(|| self.default_spawn_cwd_for_host(&host));
+            self.spawn_new_session_on_host(&host, agent, cwd, None, None, cx);
             return;
         }
-        self.active_modal = ActiveModal::Palette;
+        self.open_spawn_picker(
+            PaletteMode::DirectoryPicker(SessionDirectoryPicker {
+                agent,
+                host,
+                directories,
+            }),
+            "Choose directory…",
+            window,
+            cx,
+        );
+    }
 
-        self.palette_state.mode =
-            PaletteMode::DirectoryPicker(SessionDirectoryPicker { agent, directories });
+    fn open_spawn_picker(
+        &mut self,
+        mode: PaletteMode,
+        placeholder: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_modal = ActiveModal::Palette;
+        self.palette_state.mode = mode;
         self.palette_state.selected_index = 0;
         self.palette_state.scroll_handle.scroll_to_item(0);
         if let Some(window) = window {
             self.inputs.palette_input.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx);
                 state.set_value("", window, cx);
                 state.focus(window, cx);
             });
@@ -524,6 +576,19 @@ impl MultibotView {
                 cx.notify();
                 return;
             }
+            PaletteMode::HostPicker(picker) => {
+                if let PaletteRow::Command { id, .. } = row
+                    && let Some(idx) = id
+                        .strip_prefix("pal-spawn-host-")
+                        .and_then(|s| s.parse::<usize>().ok())
+                    && let Some(host) = picker.hosts.get(idx)
+                {
+                    self.start_agent_session_on_host(host.clone(), picker.agent, window, cx);
+                } else {
+                    self.close_palette();
+                }
+                return;
+            }
             PaletteMode::DirectoryPicker(picker) => {
                 self.close_palette();
                 if let PaletteRow::Command { id, .. } = row
@@ -532,7 +597,14 @@ impl MultibotView {
                         .and_then(|s| s.parse::<usize>().ok())
                     && let Some(cwd) = picker.directories.get(idx)
                 {
-                    self.spawn_new_session(picker.agent, cwd.clone(), None, None, cx);
+                    self.spawn_new_session_on_host(
+                        &picker.host,
+                        picker.agent,
+                        cwd.clone(),
+                        None,
+                        None,
+                        cx,
+                    );
                 }
                 return;
             }

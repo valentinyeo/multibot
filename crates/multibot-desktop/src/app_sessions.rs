@@ -496,6 +496,18 @@ impl MultibotView {
             .unwrap_or_else(|| ".".to_string())
     }
 
+    /// Starting directory for a new session on `host`: the selected chat's folder when it
+    /// lives there, else that host's most recent project folder, never another host's path.
+    pub(crate) fn default_spawn_cwd_for_host(&self, host: &str) -> String {
+        if host == self.active_session_host() {
+            return self.default_spawn_cwd();
+        }
+        self.draft_project_directories(host)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| ".".to_string())
+    }
+
     pub(crate) fn interrupt_active_session(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(ref sess) = self.selection.selected_session else {
             return false;
@@ -534,7 +546,20 @@ impl MultibotView {
         initial_prompt: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(tx) = self.active_session_tx().cloned() else {
+        let host = self.active_session_host().to_string();
+        self.spawn_new_session_on_host(&host, agent, cwd, title, initial_prompt, cx)
+    }
+
+    pub(crate) fn spawn_new_session_on_host(
+        &mut self,
+        host: &str,
+        agent: AgentKind,
+        cwd: String,
+        title: Option<String>,
+        initial_prompt: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tx) = self.tx_for_host(host).cloned() else {
             self.notice = Some("Connect to a host before starting a new session.".to_string());
             cx.notify();
             return false;
@@ -552,7 +577,7 @@ impl MultibotView {
         if ok {
             self.selection.pending_spawn_open = true;
             self.chat_state.pending_spawn_options = options;
-            self.selection.pending_spawn_host = Some(self.active_session_host().to_string());
+            self.selection.pending_spawn_host = Some(host.to_string());
             self.selection.pending_spawn_workspace_id =
                 self.pending_spawn_workspace_id_for_active_scope();
             self.notice = Some(format!("Starting new {} session...", agent.label()));

@@ -962,6 +962,167 @@ fn new_agent_sessions_launch_directly_with_zero_or_one_directory(cx: &mut TestAp
     }).unwrap();
 }
 
+const VPS: &str = "hypertask-vps";
+const HETZNER: &str = "valentin@hetzner";
+
+fn host_session(host: &str, id: &str, cwd: &str) -> (String, SessionSummary) {
+    (host.into(), SessionSummary { id: id.into(), cwd: Some(cwd.into()), ..Default::default() })
+}
+
+/// Every `SpawnSession` sent to one host as `(agent, cwd)`, ignoring unrelated requests.
+fn spawns(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientRequest>) -> Vec<(AgentKind, String)> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|request| match request {
+            ClientRequest::SpawnSession { agent, cwd, .. } => Some((agent, cwd)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn open_spawn_shell_from_palette(view: &Entity<MultibotView>, window: &mut Window, cx: &mut gpui_kit::App) {
+    window.render_frame(cx);
+    if view.read(cx).active_modal != ActiveModal::Palette {
+        window.press("ctrl-k", cx);
+    }
+    view.update(cx, |v, cx| {
+        v.inputs.palette_input.update(cx, |input, cx| input.set_value("new shell", window, cx));
+    });
+    window.render_frame(cx);
+    window.click("pal-cmd-spawn-shell", cx);
+    window.render_frame(cx);
+}
+
+#[gpui_kit::test]
+fn new_session_asks_which_server_when_several_are_connected(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    let (tx_vps, mut rx_vps) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_alpha, mut rx_alpha) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_hetzner, mut rx_hetzner) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.connection.host_txs.insert(VPS.into(), tx_vps);
+            v.connection.host_txs.insert("alpha-box".into(), tx_alpha);
+            v.connection.host_txs.insert(HETZNER.into(), tx_hetzner);
+            v.connection.host_sessions = vec![host_session(VPS, "vps-chat", "/home/valentin/projects/multibot")];
+            v.connection.sessions = vec![v.connection.host_sessions[0].1.clone()];
+            v.selection.selected_session = Some(v.connection.sessions[0].clone());
+            v.selection.selected_session_host = Some(VPS.into());
+        });
+        open_spawn_shell_from_palette(&view, window, cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::HostPicker(SessionHostPicker {
+                agent: AgentKind::Shell,
+                hosts: vec![VPS.into(), "alpha-box".into(), HETZNER.into()],
+            })
+        );
+        assert!(window.find("palette-context-banner").visible());
+        assert!(window.find("pal-spawn-host-0").visible());
+        assert!(window.find("pal-spawn-host-2").visible());
+        let rows = view.read(cx).build_palette_rows("", now_unix_ms());
+        assert!(matches!(&rows[0], PaletteRow::Command { label, chord, .. } if label == VPS && chord == "Current"));
+        assert!(matches!(&rows[2], PaletteRow::Command { label, chord, .. } if label == HETZNER && chord.is_empty()));
+        for rx in [&mut rx_vps, &mut rx_alpha, &mut rx_hetzner] {
+            assert!(spawns(rx).is_empty(), "spawned before choosing a server");
+        }
+
+        window.press("backspace", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::Global);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+
+        open_spawn_shell_from_palette(&view, window, cx);
+        view.update(cx, |v, cx| {
+            v.inputs.palette_input.update(cx, |input, cx| input.set_value("hetzner", window, cx));
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("pal-spawn-host-0").is_none());
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(spawns(&mut rx_hetzner), vec![(AgentKind::Shell, ".".to_string())]);
+        assert!(spawns(&mut rx_vps).is_empty());
+        assert!(spawns(&mut rx_alpha).is_empty());
+        assert_eq!(view.read(cx).selection.pending_spawn_host.as_deref(), Some(HETZNER));
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn chosen_server_with_several_directories_asks_for_one_of_its_own(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    let (tx_vps, mut rx_vps) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_hetzner, mut rx_hetzner) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.connection.host_txs.insert(VPS.into(), tx_vps);
+            v.connection.host_txs.insert(HETZNER.into(), tx_hetzner);
+            v.connection.host_sessions = vec![
+                host_session(VPS, "vps-chat", "/repo/vps"),
+                host_session(HETZNER, "h1", "/srv/a"),
+                host_session(HETZNER, "h2", "/srv/b"),
+            ];
+            v.connection.sessions = v.connection.host_sessions.iter().map(|(_, s)| s.clone()).collect();
+            v.selection.selected_session = Some(v.connection.sessions[0].clone());
+            v.selection.selected_session_host = Some(VPS.into());
+        });
+        open_spawn_shell_from_palette(&view, window, cx);
+        view.update(cx, |v, cx| {
+            v.inputs.palette_input.update(cx, |input, cx| input.set_value("hetzner", window, cx));
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::DirectoryPicker(SessionDirectoryPicker {
+                agent: AgentKind::Shell,
+                host: HETZNER.into(),
+                directories: vec!["/srv/a".into(), "/srv/b".into()],
+            })
+        );
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        assert!(window.find("pal-spawn-directory-1").visible());
+        assert!(window.try_find("pal-spawn-directory-2").is_none());
+        assert!(spawns(&mut rx_vps).is_empty() && spawns(&mut rx_hetzner).is_empty());
+        view.update(cx, |v, cx| {
+            v.inputs.palette_input.update(cx, |input, cx| input.set_value("/srv/b", window, cx));
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(spawns(&mut rx_hetzner), vec![(AgentKind::Shell, "/srv/b".to_string())]);
+        assert!(spawns(&mut rx_vps).is_empty());
+        assert_eq!(view.read(cx).selection.pending_spawn_host.as_deref(), Some(HETZNER));
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn single_live_server_spawns_without_asking(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    let (tx_vps, mut rx_vps) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_dead, rx_dead) = tokio::sync::mpsc::unbounded_channel::<ClientRequest>();
+    drop(rx_dead);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.connection.host_txs.insert(VPS.into(), tx_vps);
+            v.connection.host_txs.insert("dead-box".into(), tx_dead);
+            v.connection.host_sessions = vec![host_session(VPS, "vps-chat", "/repo/vps")];
+            v.connection.sessions = vec![v.connection.host_sessions[0].1.clone()];
+            v.selection.selected_session = Some(v.connection.sessions[0].clone());
+            v.selection.selected_session_host = Some(VPS.into());
+        });
+        open_spawn_shell_from_palette(&view, window, cx);
+        assert!(window.try_find("pal-spawn-host-0").is_none());
+        assert_eq!(spawns(&mut rx_vps), vec![(AgentKind::Shell, "/repo/vps".to_string())]);
+        assert_eq!(view.read(cx).selection.pending_spawn_host.as_deref(), Some(VPS));
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn directory_picker_cancels_without_spawning_and_ctrl_t_opens_draft(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
@@ -2193,7 +2354,8 @@ fn palette_escape_clears_every_submode_before_ctrl_k(cx: &mut TestAppContext) {
             PaletteMode::Workspaces,
             PaletteMode::TabContext { target_session_key: "chat".into() },
             PaletteMode::DissolveWorkspace { workspace_id: "workspace".into() },
-            PaletteMode::DirectoryPicker(SessionDirectoryPicker { agent: AgentKind::Claude, directories: vec!["/repo".into()] }),
+            PaletteMode::HostPicker(SessionHostPicker { agent: AgentKind::Claude, hosts: vec!["a".into(), "b".into()] }),
+            PaletteMode::DirectoryPicker(SessionDirectoryPicker { agent: AgentKind::Claude, host: "a".into(), directories: vec!["/repo".into()] }),
             PaletteMode::Reminder { target: ReminderTarget::Session("chat".into()), wake_on_reply: true, query_clock: Some(("tomorrow".into(), 1)) },
         ] {
             view.update(cx, |v, cx| {

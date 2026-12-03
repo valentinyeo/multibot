@@ -69,7 +69,14 @@ const PALETTE_LEAD_INSET: f32 = 20.0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionDirectoryPicker {
     agent: AgentKind,
+    host: String,
     directories: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionHostPicker {
+    agent: AgentKind,
+    hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +135,7 @@ pub(crate) enum PaletteMode {
     ConfirmDeleteWorkspace {
         workspace_id: String,
     },
+    HostPicker(SessionHostPicker),
     DirectoryPicker(SessionDirectoryPicker),
     Reminder {
         target: ReminderTarget,
@@ -1021,6 +1029,29 @@ impl MultibotView {
                     frecency: 0,
                 }];
             }
+            PaletteMode::HostPicker(picker) => {
+                let query = query.trim().to_lowercase();
+                let active = self.active_session_host();
+                return picker
+                    .hosts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, host)| host.to_lowercase().contains(&query))
+                    .map(|(idx, host)| PaletteRow::Command {
+                        id: format!("pal-spawn-host-{idx}"),
+                        label: host.clone(),
+                        chord: if host == active {
+                            "Current".into()
+                        } else {
+                            String::new()
+                        },
+                        category: PaletteCategory::Sessions,
+                        destructive: false,
+                        match_rank: 0,
+                        frecency: 0,
+                    })
+                    .collect();
+            }
             PaletteMode::DirectoryPicker(picker) => {
                 let query = query.trim().to_lowercase();
                 return picker
@@ -1322,6 +1353,7 @@ impl MultibotView {
                 | PaletteMode::PickArchivedWorkspaceToRestore
                 | PaletteMode::PickWorkspaceForDelete
                 | PaletteMode::ConfirmDeleteWorkspace { .. }
+                | PaletteMode::HostPicker(_)
                 | PaletteMode::DirectoryPicker(_)
                 | PaletteMode::Reminder { .. } => PaletteMode::Global,
             };
@@ -1860,6 +1892,10 @@ impl MultibotView {
                     "Enter to rename · Esc",
                 )
             }
+            PaletteMode::HostPicker(picker) => (
+                format!("Choose server for new {} session", picker.agent.label()),
+                "Up/Down · Enter · Backspace",
+            ),
             PaletteMode::DirectoryPicker(picker) => (
                 format!("New {} session directory", picker.agent.label()),
                 "Up/Down · Enter · Backspace",
