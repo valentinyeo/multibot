@@ -57,6 +57,7 @@ fn running(mgr: &ProcessManager, pid: u32) {
             awaiting_result: false,
             interrupted: false,
             acp: false,
+            cancelling: None,
         }),
     );
 }

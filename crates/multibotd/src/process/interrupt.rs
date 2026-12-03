@@ -55,6 +55,10 @@ impl KillTarget {
     }
 }
 
+/// How long Force Send waits for `agy acp` to end a cancelled turn before stopping the host. A
+/// steer during the handshake is only read once it finishes, so this covers a cold boot (4-5 s).
+const STEER_CANCEL_GRACE: Duration = Duration::from_secs(10);
+
 impl ProcessManager {
     pub async fn interrupt_session(
         self: &Arc<Self>,
@@ -62,6 +66,90 @@ impl ProcessManager {
         agent: AgentKind,
     ) -> ServerEvent {
         self.interrupt_turn(session_id, agent, None, true).await
+    }
+
+    /// Force Send. An `agy acp` host cancels the turn in process and stays warm: the turn's
+    /// `cancelled` answer runs `finish_acp_turn`, which drains the forced prompt over the same
+    /// host. A host still in that turn after the grace gets the hard stop, and the forced prompt
+    /// starts on a fresh one. Every other host is stopped right away.
+    pub(super) async fn steer_turn(
+        self: &Arc<Self>,
+        session_id: String,
+        agent: AgentKind,
+        turn: ActiveTurn,
+    ) {
+        let token = self.next_seq();
+        let cancelled = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // On a warm host the pid outlives the turn. An idle host or a non-forced queue front
+            // means the turn already ended and the drain has or will send the forced prompt.
+            let forced_waiting = state
+                .queues
+                .get(&session_id)
+                .and_then(VecDeque::front)
+                .is_some_and(|prompt| prompt.forcing);
+            match state
+                .active
+                .get_mut(&session_id)
+                .filter(|slot| slot.turn() == turn)
+                .and_then(ActiveSlot::running_mut)
+            {
+                Some(p) if p.acp && !p.interrupted => {
+                    if !p.busy || !forced_waiting {
+                        return;
+                    }
+                    let sent = p
+                        .stdin_tx
+                        .as_ref()
+                        .is_some_and(|tx| tx.send(agy_acp::CANCEL_TURN_FRAME.into()).is_ok());
+                    if sent {
+                        p.cancelling = Some(token);
+                    }
+                    sent
+                }
+                _ => false,
+            }
+        };
+        if !cancelled {
+            self.interrupt_turn(session_id, agent, Some(turn), false).await;
+            return;
+        }
+        let mgr = Arc::clone(self);
+        let grace = self.steer_cancel_grace();
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            let stuck = {
+                let mut state = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+                match state
+                    .active
+                    .get_mut(&session_id)
+                    .and_then(ActiveSlot::running_mut)
+                {
+                    // Interrupted first, so a late answer can no longer drain onto this host.
+                    Some(p) if p.cancelling == Some(token) => {
+                        p.cancelling = None;
+                        p.interrupted = true;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if stuck {
+                mgr.interrupt_turn(session_id, agent, Some(turn), false).await;
+            }
+        });
+    }
+
+    fn steer_cancel_grace(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(grace) = *self
+            .test_steer_cancel_grace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return grace;
+        }
+        STEER_CANCEL_GRACE
     }
 
     pub(super) async fn interrupt_turn(
@@ -98,6 +186,7 @@ impl ProcessManager {
                     let stop_workers = emit_interrupted_event
                         && (p.interrupted || (!p.busy && !p.awaiting_result));
                     p.interrupted = true;
+                    p.cancelling = None;
                     if p.acp
                         && let Some(tx) = &p.stdin_tx
                     {

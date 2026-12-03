@@ -73,6 +73,9 @@ struct ActiveProcess {
     /// An `agy acp` host. Its `stdin_tx` takes the same user frames, which the ACP driver sends
     /// as `session/prompt`; Stop also sends `session/cancel` before terminating the host.
     acp: bool,
+    /// Force Send asked this ACP host to cancel its turn in process. The token tells one steer's
+    /// fallback timer from a later one on the same warm host.
+    cancelling: Option<u64>,
 }
 
 enum ActiveSlot {
@@ -170,6 +173,9 @@ pub struct ProcessManager {
     /// `Some` forces the `agy acp` capability answer; `None` probes the binary as in production.
     #[cfg(test)]
     test_agy_acp: Mutex<Option<bool>>,
+    /// `Some` shortens how long a Force Send waits for `agy acp` to cancel its turn.
+    #[cfg(test)]
+    test_steer_cancel_grace: Mutex<Option<Duration>>,
 }
 
 impl ProcessManager {
@@ -208,6 +214,8 @@ impl ProcessManager {
             test_launch_hook: Mutex::new(None),
             #[cfg(test)]
             test_agy_acp: Mutex::new(None),
+            #[cfg(test)]
+            test_steer_cancel_grace: Mutex::new(None),
         })
     }
 
@@ -959,6 +967,7 @@ impl ProcessManager {
                 awaiting_result: false,
                 interrupted: false,
                 acp: false,
+                cancelling: None,
             },
             child,
         )?;
@@ -1279,7 +1288,12 @@ impl ProcessManager {
                 let interrupt = guard
                     .active
                     .get(&session_id)
-                    .filter(|slot| slot.busy() && !slot.running().is_some_and(|p| p.interrupted))
+                    .filter(|slot| {
+                        slot.busy()
+                            && !slot
+                                .running()
+                                .is_some_and(|p| p.interrupted || p.cancelling.is_some())
+                    })
                     .map(ActiveSlot::turn);
                 (None, None, Some((agent, queued, interrupt)))
             } else {
@@ -1305,8 +1319,7 @@ impl ProcessManager {
         };
         if let Some((agent, queued, interrupt)) = queued {
             if let Some(turn) = interrupt {
-                self.interrupt_turn(session_id.clone(), agent, Some(turn), false)
-                    .await;
+                self.steer_turn(session_id.clone(), agent, turn).await;
             }
             // A cancelled launch or an already exited process may have no reaper left.
             self.drain_next_queued(&session_id);
