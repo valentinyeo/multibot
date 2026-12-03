@@ -94,6 +94,8 @@ impl ProcessManager {
                     child,
                 )?;
                 self.attach_claude_remote_control(session_id, &bin_path, cwd, Some(pid));
+                let mgr_stdin = Arc::clone(self);
+                let sid_stdin = session_id.to_string();
                 tokio::spawn(async move {
                     while let Some(line) = stdin_rx.recv().await {
                         if stdin.write_all(line.as_bytes()).await.is_err()
@@ -101,6 +103,8 @@ impl ProcessManager {
                         {
                             break;
                         }
+                        // Claude reads stream-json stdin from the moment it starts.
+                        mgr_stdin.prompt_delivered(&sid_stdin, pid);
                     }
                 });
                 let mgr = Arc::clone(self);

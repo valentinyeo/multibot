@@ -76,8 +76,8 @@ struct ActiveProcess {
     /// Force Send asked this ACP host to cancel its turn in process. The token tells one steer's
     /// fallback timer from a later one on the same warm host.
     cancelling: Option<u64>,
-    /// The agent has taken this turn's prompt: it came in argv, or the host answered after
-    /// reading it. Stopping the turn before then would lose the prompt with it.
+    /// The agent has taken this turn's prompt: it came in argv, reached a stdin the agent reads
+    /// from boot, or the host answered after reading it. Stopping the turn earlier loses it.
     prompt_delivered: bool,
 }
 
