@@ -616,7 +616,7 @@ fn inbox_wide_splits_run_to_scope_slot_and_rows_center_at_1240px(cx: &mut TestAp
 
 /// Every title takes one fixed column so every inline preview starts on one straight
 /// gridline, and bookmarks, status dots and ages sit in fixed right-edge columns no
-/// matter which chips (Dismiss, Approval, worker count) a row carries.
+/// matter which chips (Approval, worker count) a row carries.
 #[gpui_kit::test]
 fn inbox_titles_previews_and_right_columns_share_gridlines(cx: &mut TestAppContext) {
     let (handle, view) = render_inbox_rows(

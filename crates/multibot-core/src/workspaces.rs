@@ -28,6 +28,9 @@ pub const FREQUENT_VISIT_WINDOW_MS: i64 = 6 * 60 * 60 * 1000;
 pub const FREQUENT_DWELL_MS: i64 = 10 * 1000;
 pub const FREQUENT_MAX_VISITS: usize = 128;
 pub const SIDEBAR_FREQUENT_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+/// 2026-12-03T12:10Z, just after v0.1.512 shipped. Builds from v0.1.511 on clear a timed
+/// workspace's chat reminders when it wakes, so only wake times before this can be leftovers.
+pub const LEGACY_WORKSPACE_WAKE_CUTOFF_MS: i64 = 1_796_299_800_000;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -395,6 +398,9 @@ pub struct SessionMeta {
     pub remind_at_ms: Option<i64>,
     #[serde(default)]
     pub reminder_note: Option<String>,
+    /// When a timed hibernation last woke this chat; it sorts like activity at that moment.
+    #[serde(default)]
+    pub woke_at_ms: Option<i64>,
     #[serde(default)]
     pub workspace_id: Option<String>,
     #[serde(default)]
@@ -439,6 +445,7 @@ impl Default for SessionMeta {
             color: None,
             remind_at_ms: None,
             reminder_note: None,
+            woke_at_ms: None,
             workspace_id: None,
             workspace_source: WorkspaceAssignmentSource::Manual,
             pinned: false,
@@ -794,7 +801,6 @@ pub fn session_needs_you(summary: &SessionSummary, unread: bool) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxRow {
-    pub due_reminder: bool,
     pub reminder_note: Option<String>,
     pub session_key: String,
     pub session_id: String,
@@ -1286,18 +1292,29 @@ impl WorkspaceStore {
     }
 
     pub fn wake_due_sessions(&mut self, now_ms: i64) -> bool {
-        let keys: Vec<String> = self
+        let due: Vec<(String, i64)> = self
             .session_meta
             .iter()
-            .filter(|(_, m)| {
-                m.dissolved_at_ms.is_none() && m.remind_at_ms.is_some_and(|at| at <= now_ms)
+            .filter(|(_, m)| m.dissolved_at_ms.is_none())
+            .filter_map(|(key, m)| {
+                m.remind_at_ms
+                    .filter(|&at| at <= now_ms)
+                    .map(|at| (key.clone(), at))
             })
-            .map(|(key, _)| key.clone())
             .collect();
-        for key in &keys {
-            self.move_to_inbox(key);
+        for (key, at) in &due {
+            self.wake_session_at(key, *at);
         }
-        !keys.is_empty()
+        !due.is_empty()
+    }
+
+    /// Returns a hibernated chat to the Inbox and stamps when it woke.
+    fn wake_session_at(&mut self, key: &str, woke_at_ms: i64) {
+        self.move_to_inbox(key);
+        self.session_meta
+            .entry(key.to_string())
+            .or_default()
+            .woke_at_ms = Some(woke_at_ms);
     }
 
     pub fn reminder_due(&self, key: &str, now_ms: i64) -> bool {
@@ -1307,7 +1324,7 @@ impl WorkspaceStore {
             .is_some_and(|at| at <= now_ms)
     }
 
-    /// Due reminders remain visible until dismissed; only future reminders need a timer.
+    /// Only future reminders need a timer; a due one already counts as woken.
     /// Overdue workspace snoozes still need one wake to clear their persisted flags.
     pub fn next_deadline_ms(&self, now_ms: i64) -> Option<i64> {
         self.session_meta
@@ -2378,23 +2395,23 @@ impl WorkspaceStore {
     }
 
     /// Wakes all snoozed workspaces whose `snoozed_until_ms <= now_ms` (inclusive boundary)
-    /// and returns their chats to the Inbox without a due reminder. Chat reminders still
-    /// in the future stay.
+    /// and returns their chats to the Inbox, stamped with the workspace's wake time. Chat
+    /// reminders still in the future stay.
     pub fn wake_due_workspaces(&mut self, now_ms: i64) -> Vec<String> {
-        let mut woken = Vec::new();
+        let mut woken: Vec<(String, i64)> = Vec::new();
         for ws in &mut self.workspaces {
             if let Some(until) = ws.snoozed_until_ms
                 && until <= now_ms
             {
                 ws.snoozed = false;
                 ws.snoozed_until_ms = None;
-                woken.push(ws.id.clone());
+                woken.push((ws.id.clone(), until));
             }
         }
         if woken.is_empty() {
-            return woken;
+            return Vec::new();
         }
-        let keys: Vec<String> = self
+        let due: Vec<(String, i64)> = self
             .session_meta
             .iter()
             .filter(|(_, m)| {
@@ -2402,13 +2419,60 @@ impl WorkspaceStore {
                     && (m.hibernated_indefinitely
                         || m.remind_at_ms.is_some_and(|at| at <= now_ms))
             })
-            .filter(|(key, _)| woken.contains(&self.effective_workspace_id(key)))
-            .map(|(key, _)| key.clone())
+            .filter_map(|(key, _)| {
+                let ws_id = self.effective_workspace_id(key);
+                woken
+                    .iter()
+                    .find(|(id, _)| *id == ws_id)
+                    .map(|&(_, until)| (key.clone(), until))
+            })
             .collect();
-        for key in &keys {
-            self.move_to_inbox(key);
+        for (key, until) in &due {
+            self.wake_session_at(key, *until);
         }
-        woken
+        woken.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Clears due reminders that builds before v0.1.511 left behind when a timed workspace
+    /// hibernation woke: two or more note-less chats in one awake real workspace sharing
+    /// the same wake time before [`LEGACY_WORKSPACE_WAKE_CUTOFF_MS`]. A lone chat reminder,
+    /// a reminder with a note and a future reminder are kept. Returns how many chats were
+    /// cleared.
+    pub fn clear_stale_workspace_wake_reminders(&mut self, now_ms: i64) -> usize {
+        let mut batches: HashMap<(String, i64), Vec<String>> = HashMap::new();
+        for (key, meta) in &self.session_meta {
+            let Some(at) = meta.remind_at_ms else {
+                continue;
+            };
+            if at > now_ms
+                || at >= LEGACY_WORKSPACE_WAKE_CUTOFF_MS
+                || meta.reminder_note.is_some()
+                || meta.dissolved_at_ms.is_some()
+            {
+                continue;
+            }
+            let ws_id = self.effective_workspace_id(key);
+            let awake = self.is_real_workspace_id(&ws_id)
+                && self
+                    .workspace_by_id(&ws_id)
+                    .is_some_and(|ws| !ws.archived && !ws.is_snoozed_at(now_ms));
+            if awake {
+                batches.entry((ws_id, at)).or_default().push(key.clone());
+            }
+        }
+        let stale: Vec<String> = batches
+            .into_values()
+            .filter(|keys| keys.len() >= 2)
+            .flatten()
+            .collect();
+        for key in &stale {
+            self.set_reminder(key, None, None);
+            if let Some(meta) = self.session_meta.get_mut(key) {
+                meta.hibernated_indefinitely = false;
+                meta.hibernate_wake_on_reply = false;
+            }
+        }
+        stale.len()
     }
 
     pub fn delete_workspace(
@@ -3779,18 +3843,15 @@ impl WorkspaceStore {
         sessions
             .iter()
             .filter(|input| {
-                let meta = self.session_meta.get(&input.key);
-                let due = self.reminder_due(&input.key, now_ms);
                 if self.session_lifecycle(&input.key, input.summary, now_ms)
                     != SessionLifecycle::Active
                 {
                     return false;
                 }
-                if !due
-                    && (input.summary.archived
-                        || self.inbox_excluded.contains(&input.key)
-                        || self.waiting_sessions.contains_key(&input.key)
-                        || meta.is_some_and(|m| m.muted || m.remind_at_ms.is_some()))
+                if input.summary.archived
+                    || self.inbox_excluded.contains(&input.key)
+                    || self.waiting_sessions.contains_key(&input.key)
+                    || self.session_meta.get(&input.key).is_some_and(|m| m.muted)
                 {
                     return false;
                 }
@@ -3801,7 +3862,7 @@ impl WorkspaceStore {
                 {
                     return false;
                 }
-                due || self.is_session_unread(&input.key, input.summary)
+                self.is_session_unread(&input.key, input.summary)
             })
             .count()
     }
@@ -3854,12 +3915,10 @@ impl WorkspaceStore {
 
         for input in sessions {
             let meta = self.session_meta.get(&input.key);
-            let due_reminder = self.reminder_due(&input.key, now_ms);
             if self.session_lifecycle(&input.key, input.summary, now_ms) != lifecycle {
                 continue;
             }
             if lifecycle == SessionLifecycle::Active
-                && !due_reminder
                 && (self.inbox_excluded.contains(&input.key) || meta.is_some_and(|m| m.muted))
             {
                 continue;
@@ -3883,11 +3942,9 @@ impl WorkspaceStore {
             let last_input = meta.and_then(|m| m.last_input_ms);
 
             let matches_split = match split {
-                InboxSplit::Frequent => {
-                    due_reminder || qualifies_for_frequent(visits, last_input, now_ms)
-                }
+                InboxSplit::Frequent => qualifies_for_frequent(visits, last_input, now_ms),
                 InboxSplit::All => true,
-                InboxSplit::Favorites => due_reminder || self.favorites.contains(&input.key),
+                InboxSplit::Favorites => self.favorites.contains(&input.key),
                 InboxSplit::Workspace(wid) => eff_ws_id == *wid,
             };
             if !matches_split {
@@ -3895,7 +3952,7 @@ impl WorkspaceStore {
             }
 
             let unread = self.is_session_unread(&input.key, input.summary);
-            if unread_only && !unread && !due_reminder {
+            if unread_only && !unread {
                 continue;
             }
 
@@ -3935,11 +3992,15 @@ impl WorkspaceStore {
                 .unwrap_or(0)
                 .max(meta.map(|m| m.last_used_ms).unwrap_or(0))
                 .max(visits.iter().copied().max().unwrap_or(0));
-            let sort_ms = last_activity_ms.max(last_visit_ms);
+            // A woken chat sorts as if it had activity at its wake time, so newer
+            // activity anywhere else moves above it.
+            let wake_ms = meta
+                .and_then(|m| m.remind_at_ms.filter(|&at| at <= now_ms).or(m.woke_at_ms))
+                .unwrap_or(0);
+            let sort_ms = last_activity_ms.max(last_visit_ms).max(wake_ms);
             let frequent_key_ms = frequent_order_key(visits, last_input).max(last_visit_ms);
 
             rows.push(InboxRow {
-                due_reminder,
                 reminder_note: meta.and_then(|m| m.reminder_note.clone()),
                 session_key: input.key.clone(),
                 session_id: input.summary.id.clone(),
@@ -3971,9 +4032,7 @@ impl WorkspaceStore {
             } else {
                 b.sort_ms.cmp(&a.sort_ms)
             };
-            b.due_reminder
-                .cmp(&a.due_reminder)
-                .then(primary)
+            primary
                 .then_with(|| b.unread.cmp(&a.unread))
                 .then_with(|| b.working.cmp(&a.working))
                 .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))

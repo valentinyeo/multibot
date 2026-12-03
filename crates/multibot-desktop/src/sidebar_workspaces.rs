@@ -213,7 +213,7 @@ impl MultibotView {
         let unread_visit = self.unread_visit_for(next_key, summary);
         let now = now_unix_ms();
         let store = &mut self.sidebar_state.workspace_store;
-        // Opening a chat whose reminder fired answers it, like Dismiss.
+        // Opening a chat whose reminder fired answers it.
         if store.reminder_due(next_key, now) {
             store.set_reminder(next_key, None, None);
         }
@@ -222,18 +222,19 @@ impl MultibotView {
         unread_visit
     }
 
-    /// Wakes timed workspace hibernations that are due, then saves and syncs when any woke.
+    /// Wakes timed workspace hibernations that are due and clears reminders older builds
+    /// left behind after such a wake, then saves and syncs when anything changed.
     pub(crate) fn wake_due_workspaces_now(&mut self, cx: &mut Context<Self>) -> bool {
-        let woke = !self
-            .sidebar_state
-            .workspace_store
-            .wake_due_workspaces(now_unix_ms())
-            .is_empty();
-        if woke {
+        let now = now_unix_ms();
+        let store = &mut self.sidebar_state.workspace_store;
+        let woke = !store.wake_due_workspaces(now).is_empty();
+        let cleared = store.clear_stale_workspace_wake_reminders(now) > 0;
+        let changed = woke || cleared;
+        if changed {
             self.persist_workspace_store_if_enabled();
             self.sync_workspace_to_shared(cx);
         }
-        woke
+        changed
     }
 
     /// Snapshots the read boundary of an unread chat before anything marks it read, so the

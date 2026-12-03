@@ -655,38 +655,140 @@ fn last_workspace_snooze_survives_restart() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+fn inbox_order(
+    store: &WorkspaceStore,
+    split: &InboxSplit,
+    inputs: &[SessionInput<'_>],
+    now_ms: i64,
+) -> Vec<String> {
+    store
+        .query_inbox(split, inputs, false, "", now_ms)
+        .into_iter()
+        .map(|row| row.session_key)
+        .collect()
+}
+
 #[test]
-fn reminder_resurfaces_above_newer_rows_until_dismissed() {
-    let mut store = WorkspaceStore::new();
-    let sessions = [
-        make_session("old", AgentKind::Claude, "Follow up", 100, false, false),
-        make_session("new", AgentKind::Claude, "Newer", 9_000, true, false),
+fn woken_chat_sorts_at_its_wake_time_then_drops_below_newer_activity() {
+    let woken = make_session("woken", AgentKind::Claude, "Follow up", 100, false, false);
+    let older = make_session("older", AgentKind::Claude, "Older", 500, false, false);
+    let busy = make_session("busy", AgentKind::Claude, "Busy", 900, false, false);
+    let inputs = [
+        make_input("h", &woken),
+        make_input("h", &older),
+        make_input("h", &busy),
     ];
-    let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
-    let key = &inputs[0].key;
-    store.archive_to_waiting_session(key, 500, &sessions[0]);
-    store.set_reminder(key, Some(1_000), Some("Ask again"));
+    let key = inputs[0].key.clone();
+    let ws = InboxSplit::Workspace(DEFAULT_WORKSPACE_ID.to_string());
+    let mut store = WorkspaceStore::new();
+    store.hibernate_session(&key, &woken, Some(1_000), Some("Ask again"), false);
+
     assert_eq!(
-        store
-            .query_inbox(&InboxSplit::All, &inputs, false, "", 999)
-            .len(),
-        1
+        store.session_lifecycle(&key, &woken, 999),
+        SessionLifecycle::Hibernated
     );
-    let rows = store.query_inbox(&InboxSplit::All, &inputs, true, "", 1_000);
-    assert_eq!(rows[0].session_key, *key);
-    assert!(rows[0].due_reminder);
-    assert_eq!(rows[0].reminder_note.as_deref(), Some("Ask again"));
-    assert_eq!(store.inbox_unread_count_at(&inputs, 1_000), 2);
-    assert_eq!(store.next_deadline_ms(1_000), None);
-    store.set_reminder(key, None, None);
-    assert!(!store.reminder_due(key, 1_000));
-    assert_eq!(store.session_meta[key].reminder_note, None);
-    assert_eq!(
+    assert!(!inbox_order(&store, &InboxSplit::All, &inputs, 999).contains(&key));
+
+    // Woke while the app was closed: the reminder is still set at startup.
+    assert_eq!(inbox_order(&store, &InboxSplit::All, &inputs, 1_000)[0], key);
+    // Woke by the live timer, which clears the reminder, and after a restart.
+    assert!(store.wake_due_sessions(1_000));
+    store = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+    for now in [1_000, 5_000] {
+        assert_eq!(
+            store.session_lifecycle(&key, &woken, now),
+            SessionLifecycle::Active
+        );
+        assert_eq!(inbox_order(&store, &InboxSplit::All, &inputs, now)[0], key);
+        assert_eq!(inbox_order(&store, &ws, &inputs, now)[0], key);
+        assert_eq!(
+            store.query_inbox(&InboxSplit::All, &inputs, false, "", now)[0].sort_ms,
+            1_000
+        );
+    }
+    // Waking alone is not an unread reply.
+    assert_eq!(store.inbox_unread_count_at(&inputs, 1_000), 0);
+    assert!(
         store
-            .query_inbox(&InboxSplit::All, &inputs, false, "", 1_000)
-            .len(),
-        1
+            .query_inbox(&InboxSplit::All, &inputs, true, "", 1_000)
+            .is_empty()
     );
+
+    // A newer reply or a newer visit anywhere else moves above the woken chat.
+    let busy_reply = make_session("busy", AgentKind::Claude, "Busy", 1_001, false, false);
+    let newer = [
+        make_input("h", &woken),
+        make_input("h", &older),
+        make_input("h", &busy_reply),
+    ];
+    store.record_session_view(&newer[1].key, 1_002);
+    let expected = vec![newer[1].key.clone(), newer[2].key.clone(), key.clone()];
+    assert_eq!(inbox_order(&store, &InboxSplit::All, &newer, 1_002), expected);
+    assert_eq!(inbox_order(&store, &ws, &newer, 1_002), expected);
+}
+
+#[test]
+fn woken_chat_never_joins_or_tops_frequent_or_favorites() {
+    let now = 10_000_000;
+    let woken = make_session("woken", AgentKind::Claude, "Woken", 100, true, false);
+    let desktop = make_session("mbd", AgentKind::Claude, "Multi Bot Desktop", 200, false, false);
+    let gate = make_session("gate", AgentKind::Claude, "inne x gate", 300, false, false);
+    let inputs = [
+        make_input("h", &woken),
+        make_input("h", &desktop),
+        make_input("h", &gate),
+    ];
+    let mut store = WorkspaceStore::new();
+    store.record_session_input(&inputs[1].key, now - 2_000);
+    store.record_session_view(&inputs[2].key, now - 1_000);
+    store.hibernate_session(&inputs[0].key, &woken, Some(now), None, false);
+    for timer_fired in [false, true] {
+        if timer_fired {
+            assert!(store.wake_due_sessions(now));
+        }
+        assert_eq!(
+            inbox_order(&store, &InboxSplit::Frequent, &inputs, now),
+            vec![inputs[2].key.clone(), inputs[1].key.clone()]
+        );
+        assert!(inbox_order(&store, &InboxSplit::Favorites, &inputs, now).is_empty());
+        assert_eq!(
+            inbox_order(&store, &InboxSplit::All, &inputs, now)[0],
+            inputs[0].key
+        );
+    }
+}
+
+#[test]
+fn marking_a_woken_chat_done_moves_it_to_done() {
+    let session = make_session("woken", AgentKind::Claude, "Woken", 100, true, false);
+    let inputs = [make_input("h", &session)];
+    let key = inputs[0].key.clone();
+    for timer_fired in [false, true] {
+        let mut store = WorkspaceStore::new();
+        store.hibernate_session(&key, &session, Some(1_000), None, false);
+        if timer_fired {
+            assert!(store.wake_due_sessions(1_000));
+        }
+        assert_eq!(
+            inbox_order(&store, &InboxSplit::All, &inputs, 1_200),
+            vec![key.clone()]
+        );
+        store.archive_to_waiting_session(&key, 1_500, &session);
+        assert_eq!(
+            store.session_lifecycle(&key, &session, 2_000),
+            SessionLifecycle::Done
+        );
+        assert!(inbox_order(&store, &InboxSplit::All, &inputs, 2_000).is_empty());
+        let done = store.query_lifecycle(
+            SessionLifecycle::Done,
+            &InboxSplit::All,
+            &inputs,
+            false,
+            "",
+            2_000,
+        );
+        assert_eq!(done.len(), 1);
+    }
 }
 
 #[test]
@@ -5081,7 +5183,7 @@ fn timed_workspace_hibernation_wakes_chats_with_the_workspace() {
 }
 
 #[test]
-fn timed_workspace_wake_leaves_no_dismiss_rows_and_keeps_future_reminders() {
+fn timed_workspace_wake_stamps_wake_time_and_keeps_future_reminders() {
     let mut store = WorkspaceStore::new();
     let workspace = store.create_workspace("Later", None).unwrap().id;
     store.create_workspace("Now", None).unwrap();
@@ -5113,15 +5215,92 @@ fn timed_workspace_wake_leaves_no_dismiss_rows_and_keeps_future_reminders() {
         Some(until + 10_000)
     );
     assert!(store.reminder_due(&other_key, until));
-    for split in [InboxSplit::All, InboxSplit::Frequent, InboxSplit::Favorites] {
+    for input in &inputs[..2] {
+        assert_eq!(store.session_meta[&input.key].woke_at_ms, Some(until));
+    }
+    let rows = store.query_inbox(&InboxSplit::All, &inputs, false, "", until + 1_000);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.sort_ms == until));
+    for split in [InboxSplit::Frequent, InboxSplit::Favorites] {
         assert!(
-            store
-                .query_inbox(&split, &inputs, false, "", until)
-                .iter()
-                .all(|row| !row.due_reminder),
-            "{split:?} still shows a Dismiss row"
+            store.query_inbox(&split, &inputs, false, "", until).is_empty(),
+            "{split:?} lists a chat only because it woke"
         );
     }
+}
+
+#[test]
+fn due_reminders_never_enter_or_outrank_frequent_and_sort_by_wake_time_in_all() {
+    let mut store = WorkspaceStore::new();
+    let now = 100_000_000_i64;
+    let minute = 60_000;
+    let sessions = [
+        make_session("stale", AgentKind::Claude, "Stale", now - 20 * 60 * minute, false, false),
+        make_session("recent", AgentKind::Claude, "Recent", now - 40 * minute, false, false),
+        make_session("typed", AgentKind::Claude, "Typed", now - 30 * minute, false, false),
+    ];
+    let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
+    let k = |i: usize| inputs[i].key.clone();
+    store.record_session_view(&k(1), now - minute);
+    store.record_session_input(&k(2), now - 30 * minute);
+    store.set_reminder(&k(0), Some(now - 2 * minute), None);
+    store.set_reminder(&k(2), Some(now - 2 * minute), None);
+
+    let frequent = store.query_inbox(&InboxSplit::Frequent, &inputs, false, "", now);
+    let ids: Vec<_> = frequent.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(ids, ["recent", "typed"]);
+
+    // Both reminders woke 2 minutes ago; the chat opened 1 minute ago stays above them.
+    let all = store.query_inbox(&InboxSplit::All, &inputs, false, "", now);
+    let ids: Vec<_> = all.iter().map(|r| r.session_id.as_str()).collect();
+    assert_eq!(ids, ["recent", "typed", "stale"]);
+}
+
+#[test]
+fn stale_workspace_wake_batches_clear_and_explicit_reminders_stay() {
+    let mut store = WorkspaceStore::new();
+    let inne = store.create_workspace("inne", None).unwrap().id;
+    let asleep = store.create_workspace("Asleep", None).unwrap().id;
+    let now = LEGACY_WORKSPACE_WAKE_CUTOFF_MS + 60_000;
+    let legacy_wake = 5_000;
+    let post_cutoff = LEGACY_WORKSPACE_WAKE_CUTOFF_MS + 1_000;
+    let remind = |store: &mut WorkspaceStore, key: &str, ws: Option<&str>, at, note| {
+        if let Some(ws) = ws {
+            store.assign_session_workspace(key, ws);
+        }
+        store.set_reminder(key, Some(at), note);
+    };
+    // The legacy batch: two note-less chats in an awake workspace sharing one past wake.
+    remind(&mut store, "batch-a", Some(inne.as_str()), legacy_wake, None);
+    remind(&mut store, "batch-b", Some(inne.as_str()), legacy_wake, None);
+    store.session_meta.get_mut("batch-a").unwrap().hibernate_wake_on_reply = true;
+    // Kept: a lone chat reminder, a reminder with a note, future reminders, reminders
+    // in a still-snoozed workspace or General, and batches due after the cutoff.
+    remind(&mut store, "lone", Some(inne.as_str()), 4_000, None);
+    remind(&mut store, "noted", Some(inne.as_str()), legacy_wake, Some("Ask again"));
+    remind(&mut store, "future-a", Some(inne.as_str()), now + 60_000, None);
+    remind(&mut store, "future-b", Some(inne.as_str()), now + 60_000, None);
+    remind(&mut store, "general-a", None, legacy_wake, None);
+    remind(&mut store, "general-b", None, legacy_wake, None);
+    remind(&mut store, "preset-a", Some(inne.as_str()), post_cutoff, None);
+    remind(&mut store, "preset-b", Some(inne.as_str()), post_cutoff, None);
+    remind(&mut store, "asleep-a", Some(asleep.as_str()), legacy_wake, None);
+    remind(&mut store, "asleep-b", Some(asleep.as_str()), legacy_wake, None);
+    store.snooze_workspace(&asleep, now + 3_600_000, now).unwrap();
+
+    assert_eq!(store.clear_stale_workspace_wake_reminders(now), 2);
+    for key in ["batch-a", "batch-b"] {
+        let meta = &store.session_meta[key];
+        assert_eq!(meta.remind_at_ms, None);
+        assert!(!meta.hibernated_indefinitely && !meta.hibernate_wake_on_reply);
+    }
+    for key in [
+        "lone", "noted", "future-a", "future-b", "general-a", "general-b", "preset-a",
+        "preset-b", "asleep-a", "asleep-b",
+    ] {
+        assert!(store.session_meta[key].remind_at_ms.is_some(), "{key} lost its reminder");
+    }
+    assert_eq!(store.clear_stale_workspace_wake_reminders(now), 0);
 }
 
 #[test]

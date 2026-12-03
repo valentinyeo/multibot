@@ -394,7 +394,7 @@ fn lifecycle_dissolved_peek_keeps_workspace_and_reactivates_exact_history(cx: &m
 }
 
 #[gpui_kit::test]
-fn reminder_and_snooze_shortcuts_presets_and_inbox_dismiss(cx: &mut TestAppContext) {
+fn reminder_and_snooze_shortcuts_presets_and_woken_inbox_row(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     cx.update_window(handle, |_, window, cx| {
         let key = view.update(cx, |v, cx| {
@@ -451,21 +451,19 @@ fn reminder_and_snooze_shortcuts_presets_and_inbox_dismiss(cx: &mut TestAppConte
             );
             v.main_surface = MainSurface::Inbox;
             v.inbox_state.select_all_split();
-            v.sidebar_state.unread_only = true;
             v.sync_workspace_to_shared(cx);
             cx.notify();
         });
         window.render_frame(cx);
-        assert!(window.find("dismiss-reminder-0").visible());
-        window.click("dismiss-reminder-0", cx);
-        window.render_frame(cx);
-        view.read_with(cx, |v, _| {
-            assert!(
-                !v.sidebar_state
-                    .workspace_store
-                    .reminder_due(&key, now_unix_ms())
-            );
+        // A woken chat is a plain Inbox row: no Dismiss pill, and waking is not unread.
+        assert!(window.find("inbox-row-0").visible());
+        assert!(window.try_find("dismiss-reminder-0").is_none());
+        view.update(cx, |v, cx| {
+            v.sidebar_state.unread_only = true;
+            cx.notify();
         });
+        window.render_frame(cx);
+        assert!(window.try_find("inbox-row-0").is_none());
     })
     .unwrap();
 }
