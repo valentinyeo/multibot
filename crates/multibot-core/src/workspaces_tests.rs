@@ -1192,41 +1192,42 @@ fn server_summary(id: &str, workspace: Option<&str>) -> SessionSummary {
 }
 
 #[test]
-fn server_workspace_hint_creates_and_reuses_the_named_workspace() {
+fn server_workspace_hint_reuses_only_an_existing_active_workspace() {
     let mut store = WorkspaceStore::new();
-    let yeo = store.apply_server_workspace_hints(&[("vps:claude:sid-1".into(), "Yeo UX")]);
-    assert_eq!(yeo, 1);
-    assert_eq!(store.workspaces.len(), 2); // General + Yeo UX
-    let created = store
-        .workspaces
-        .iter()
-        .find(|w| w.name == "Yeo UX")
-        .unwrap()
-        .id
-        .clone();
-    assert_eq!(
-        store.session_meta["vps:claude:sid-1"]
-            .workspace_id
-            .as_deref(),
-        Some(created.as_str())
-    );
+    let yeo = store.create_workspace("Yeo UX", None).unwrap().id;
 
-    // A second session in the same named workspace reuses it and keeps positions stable.
+    // An existing workspace matches by name, ASCII case-insensitively and past blanks.
     assert_eq!(
         store.apply_server_workspace_hints(&[
-            ("vps:claude:sid-2".into(), "  yeo ux  "),
-            ("vps:codex:sid-3".into(), "HT Product"),
+            ("vps:claude:sid-1".into(), "  yeo ux  "),
+            ("vps:codex:sid-2".into(), "Yeo UX"),
         ]),
         2
     );
+    for key in ["vps:claude:sid-1", "vps:codex:sid-2"] {
+        assert_eq!(
+            store.session_meta[key].workspace_id.as_deref(),
+            Some(yeo.as_str())
+        );
+        assert_eq!(
+            store.session_meta[key].workspace_source,
+            WorkspaceAssignmentSource::ServerHint
+        );
+    }
+
+    // A stale name the user never created - a deleted or outdated workspace - creates nothing
+    // and leaves the session in General.
     assert_eq!(
-        store.session_meta["vps:claude:sid-2"]
-            .workspace_id
-            .as_deref(),
-        Some(created.as_str())
+        store.apply_server_workspace_hints(&[("vps:claude:sid-3".into(), "HT Product")]),
+        0
     );
     let names: Vec<&str> = store.workspaces.iter().map(|w| w.name.as_str()).collect();
-    assert_eq!(names, vec!["General", "Yeo UX", "HT Product"]);
+    assert_eq!(names, vec!["General", "Yeo UX"]);
+    assert_eq!(
+        store.effective_workspace_id("vps:claude:sid-3"),
+        DEFAULT_WORKSPACE_ID
+    );
+
     // Idempotent on refresh.
     assert_eq!(
         store.apply_server_workspace_hints(&[("vps:claude:sid-1".into(), "Yeo UX")]),
@@ -1238,6 +1239,7 @@ fn server_workspace_hint_creates_and_reuses_the_named_workspace() {
 fn manual_workspace_move_beats_the_server_hint() {
     let mut store = WorkspaceStore::new();
     let mine = store.create_workspace("Mine", None).unwrap();
+    store.create_workspace("Yeo UX", None).unwrap();
     store.assign_session_workspace("vps:claude:sid-1", &mine.id);
     assert_eq!(
         store.apply_server_workspace_hints(&[("vps:claude:sid-1".into(), "Yeo UX")]),
@@ -1249,37 +1251,32 @@ fn manual_workspace_move_beats_the_server_hint() {
             .as_deref(),
         Some(mine.id.as_str())
     );
-    assert!(store.workspaces.iter().all(|w| w.name != "Yeo UX"));
 }
 
 #[test]
-fn server_hint_rejects_blank_names_and_recovers_from_dangling_ones() {
+fn server_hint_skips_blank_and_unknown_names_without_creating_workspaces() {
     let mut store = WorkspaceStore::new();
+    let before = store.workspaces.len();
     assert_eq!(
         store.apply_server_workspace_hints(&[("a:claude:sid-2".into(), "   ")]),
         0
     );
 
-    // `Other` is a real workspace in the legacy app, so the server name recreates it
-    // rather than silently dropping those chats into the catch-all bucket.
+    // `Other` is reserved for the user-facing create command, and a stale hint for it must
+    // not bring the legacy workspace back.
     assert_eq!(
         store.apply_server_workspace_hints(&[("a:claude:sid-1".into(), "Other")]),
-        1
+        0
     );
-    let other = store
-        .workspaces
-        .iter()
-        .find(|w| w.name == "Other")
-        .unwrap()
-        .id
-        .clone();
+    assert!(store.workspaces.iter().all(|w| w.name != "Other"));
     assert_eq!(
-        store.session_meta["a:claude:sid-1"].workspace_id.as_deref(),
-        Some(other.as_str())
+        store.effective_workspace_id("a:claude:sid-1"),
+        DEFAULT_WORKSPACE_ID
     );
 
     // A workspace the user deleted must not keep swallowing the session: a stale
-    // `workspace_id` is not an explicit choice, so the hint applies again.
+    // `workspace_id` is not an explicit choice, so a hint naming an active workspace applies.
+    store.create_workspace("Yeo UX", None).unwrap();
     store.session_meta.insert(
         "a:claude:sid-3".into(),
         SessionMeta {
@@ -1302,6 +1299,66 @@ fn server_hint_rejects_blank_names_and_recovers_from_dangling_ones() {
         store.session_meta["a:claude:sid-3"].workspace_id.as_deref(),
         Some(yeo.as_str())
     );
+    assert_eq!(store.workspaces.len(), before + 1);
+}
+
+#[test]
+fn archived_workspace_is_not_reactivated_by_a_server_hint() {
+    let mut store = WorkspaceStore::new();
+    let yeo = store.create_workspace("Yeo UX", None).unwrap().id;
+    store.archive_workspace(&yeo).unwrap();
+
+    assert_eq!(
+        store.apply_server_workspace_hints(&[("vps:claude:sid-1".into(), "Yeo UX")]),
+        0
+    );
+    assert_eq!(
+        store.effective_workspace_id("vps:claude:sid-1"),
+        DEFAULT_WORKSPACE_ID
+    );
+    assert!(store.workspace_by_id(&yeo).unwrap().archived);
+
+    // The single-session refresh follows the same rule.
+    let summary = server_summary("sid-archived", Some("Yeo UX"));
+    assert_eq!(store.reconcile_session("vps", &summary), 0);
+    let key = canonical_session_key("vps", AgentKind::Claude, &summary.id);
+    assert_eq!(store.effective_workspace_id(&key), DEFAULT_WORKSPACE_ID);
+    assert!(store.workspace_by_id(&yeo).unwrap().archived);
+    assert_eq!(store.workspaces.len(), 2);
+}
+
+#[test]
+fn server_hint_assignment_follows_a_newer_hint_to_general_or_another_workspace() {
+    let mut store = WorkspaceStore::new();
+    let work = store.create_workspace("Work", None).unwrap().id;
+    let keep = store.create_workspace("Keep", None).unwrap().id;
+    assert_eq!(
+        store.apply_server_workspace_hints(&[("vps:claude:sid-1".into(), "Work")]),
+        1
+    );
+    assert_eq!(
+        store.session_meta["vps:claude:sid-1"].workspace_id.as_deref(),
+        Some(work.as_str())
+    );
+
+    // A newer hint keeps moving the session while the source is still the server.
+    assert_eq!(
+        store.apply_server_workspace_hints(&[("vps:claude:sid-1".into(), "Keep")]),
+        1
+    );
+    assert_eq!(
+        store.session_meta["vps:claude:sid-1"].workspace_id.as_deref(),
+        Some(keep.as_str())
+    );
+    assert_eq!(
+        store.apply_server_workspace_hints(&[("vps:claude:sid-1".into(), "general")]),
+        1
+    );
+    assert_eq!(
+        store.effective_workspace_id("vps:claude:sid-1"),
+        DEFAULT_WORKSPACE_ID
+    );
+    assert_eq!(store.workspaces.len(), 3);
 }
 
 #[test]
@@ -1310,6 +1367,7 @@ fn reconcile_live_sessions_combines_legacy_import_with_server_hints() {
     let sid_server_only = "d1b90202-2345-5678-9abc-1234567890cd";
     let mut store = WorkspaceStore::new();
     let legacy = store.create_workspace("Legacy", None).unwrap();
+    let yeo_ux = store.create_workspace("Yeo UX", None).unwrap().id;
     store.assign_session_workspace(&format!("vps0:claude:{sid_imported}"), &legacy.id);
 
     let imported_live = server_summary(sid_imported, Some("Server Says"));
@@ -1329,16 +1387,9 @@ fn reconcile_live_sessions_combines_legacy_import_with_server_hints() {
         Some(legacy.id.as_str())
     );
     let server_key = canonical_session_key("VPS Hetzner", AgentKind::Claude, sid_server_only);
-    let yeo = store
-        .workspaces
-        .iter()
-        .find(|w| w.name == "Yeo UX")
-        .unwrap()
-        .id
-        .clone();
     assert_eq!(
         store.session_meta[&server_key].workspace_id.as_deref(),
-        Some(yeo.as_str())
+        Some(yeo_ux.as_str())
     );
     assert!(store.workspaces.iter().all(|w| w.name != "Server Says"));
 
@@ -1353,18 +1404,27 @@ fn reconcile_live_sessions_combines_legacy_import_with_server_hints() {
 }
 
 #[test]
-fn one_session_refresh_places_a_spawned_chat_without_a_full_list() {
+fn one_session_refresh_places_a_spawned_chat_in_an_existing_workspace() {
     let mut store = WorkspaceStore::new();
+    let vstack = store.create_workspace("Vstack", None).unwrap().id;
     let fresh = server_summary("51fe0c0d-2abc-4def-8abc-0123456789ab", Some("Vstack"));
 
     // A spawn/update event carries the resolved name, so the chat lands immediately.
     assert_eq!(store.reconcile_session("VPS Hetzner", &fresh), 1);
     let key = canonical_session_key("VPS Hetzner", AgentKind::Claude, &fresh.id);
-    let ws = store.workspace_by_id(store.session_meta[&key].workspace_id.as_deref().unwrap());
-    assert_eq!(ws.unwrap().name, "Vstack");
+    assert_eq!(
+        store.session_meta[&key].workspace_id.as_deref(),
+        Some(vstack.as_str())
+    );
+
+    // An outdated name the user never created stays in General and creates nothing.
+    let stale = server_summary("62fe0d0d-3abc-4def-8abc-0123456789ab", Some("HT Product"));
+    assert_eq!(store.reconcile_session("VPS Hetzner", &stale), 0);
+    let stale_key = canonical_session_key("VPS Hetzner", AgentKind::Claude, &stale.id);
+    assert_eq!(store.effective_workspace_id(&stale_key), DEFAULT_WORKSPACE_ID);
 
     // A plain chat with no recorded workspace stays put and creates nothing.
-    let unplaced = server_summary("62fe0d0d-3abc-4def-8abc-0123456789ab", None);
+    let unplaced = server_summary("72fe0e0e-3abc-4def-8abc-0123456789ab", None);
     assert_eq!(store.reconcile_session("VPS Hetzner", &unplaced), 0);
     assert_eq!(store.workspaces.len(), 2);
 }
@@ -1375,6 +1435,8 @@ fn inbox_groups_sessions_under_the_workspace_the_server_recorded() {
     let mut store = WorkspaceStore::new();
     let yeo = server_summary("sid-yeo", Some("Yeo UX"));
     let product = server_summary("sid-product", Some("HT Product"));
+    store.create_workspace("Yeo UX", None).unwrap();
+    store.create_workspace("HT Product", None).unwrap();
     store.reconcile_live_sessions([("vps", &yeo), ("vps", &product)]);
 
     let inputs = vec![
@@ -1585,6 +1647,15 @@ fn workspace_delete_empty_nonempty_and_last_keeps_general() {
 fn deleting_imported_workspaces_moves_all_lifecycles_to_general_and_survives_refresh() {
     for name in ["Other", "Project"] {
         let mut store = WorkspaceStore::new();
+        // The ZigShell import pushes legacy workspaces as-is, so `Other` arrives even though
+        // the user-facing create command rejects that reserved name.
+        let imported = Workspace {
+            id: format!("ws-{}", name.to_ascii_lowercase()),
+            name: name.to_string(),
+            position: store.workspaces.len(),
+            ..Default::default()
+        };
+        store.workspaces.push(imported);
         let mut sessions: Vec<_> = ["active", "done", "hibernated", "dissolved"]
             .map(|id| server_summary(id, Some(name)))
             .into();
@@ -4407,6 +4478,7 @@ fn folder_routing_reapplies_without_overriding_manual_moves_including_general() 
     assert_eq!(store.session_meta[&key].workspace_id, None);
     assert_eq!(store.effective_workspace_id(&key), DEFAULT_WORKSPACE_ID);
     session.workspace = Some("Server project".into());
+    store.create_workspace("Server project", None).unwrap();
     store.reconcile_session("VPS", &session);
     assert_eq!(
         store.session_meta[&key].workspace_source,

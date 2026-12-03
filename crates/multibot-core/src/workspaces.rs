@@ -1351,9 +1351,10 @@ impl WorkspaceStore {
     /// Applies the workspace names the legacy `multiprompt` server recorded for live sessions.
     ///
     /// `hints` pairs each live session key with the server-side workspace name for that chat.
-    /// The workspace is created (or matched by name) on first sight, so a session lands in the
-    /// workspace it belongs to instead of the catch-all bucket. Manual assignments and folder
-    /// matches take precedence; existing server-hint assignments may follow a newer hint.
+    /// A hint only ever places a session into a workspace the user already has. A name with no
+    /// active workspace is skipped, so a deleted or outdated legacy workspace stays gone and
+    /// never comes back on the next sync. Manual assignments and folder matches take precedence;
+    /// existing server-hint assignments may follow a newer hint.
     ///
     /// Returns the number of sessions whose workspace changed.
     pub fn apply_server_workspace_hints<S: AsRef<str>>(&mut self, hints: &[(String, S)]) -> usize {
@@ -1371,7 +1372,9 @@ impl WorkspaceStore {
             if explicit {
                 continue;
             }
-            let workspace_id = self.ensure_named_workspace(&name);
+            let Some(workspace_id) = self.active_workspace_id_by_name(&name) else {
+                continue;
+            };
             let meta = self.session_meta.entry(session_key.clone()).or_default();
             if meta.workspace_id.as_deref() != Some(workspace_id.as_str()) {
                 meta.workspace_id = Some(workspace_id);
@@ -1386,32 +1389,16 @@ impl WorkspaceStore {
         assigned
     }
 
-    /// Returns the id of the workspace named `name`, creating it when no name matches.
-    fn ensure_named_workspace(&mut self, name: &str) -> String {
-        if let Some(existing) = self
-            .workspaces
+    /// Returns the id of the non-archived workspace named `name`, if the user has one.
+    ///
+    /// Server hints only ever route a session into a workspace that already exists. Creating
+    /// one here would resurrect a workspace the user deleted, or re-add an outdated legacy
+    /// name, on every sync.
+    fn active_workspace_id_by_name(&self, name: &str) -> Option<String> {
+        self.workspaces
             .iter()
-            .find(|w| w.name.eq_ignore_ascii_case(name))
-        {
-            return existing.id.clone();
-        }
-        let position = self.workspaces.len();
-        let id = self.generate_unique_workspace_id(name);
-        self.workspaces.push(Workspace {
-            id: id.clone(),
-            name: truncate_chars(name, MAX_WORKSPACE_NAME_CHARS),
-            color: None,
-            archived: false,
-            snoozed: false,
-            snoozed_until_ms: None,
-            position,
-            last_active_session: None,
-            favicon: None,
-            folders: Vec::new(),
-            own_browser_profile: false,
-            own_browser_profile_overridden: false,
-        });
-        id
+            .find(|w| !w.archived && w.name.eq_ignore_ascii_case(name))
+            .map(|w| w.id.clone())
     }
 
     /// Restores legacy aliases before applying folder rules and server hints.
@@ -1447,8 +1434,9 @@ impl WorkspaceStore {
             .map(|id| (Some(id), WorkspaceAssignmentSource::Folder))
             .or_else(|| {
                 let name = canonical_workspace_name(summary.workspace.as_deref()?).ok()?;
+                let workspace_id = self.active_workspace_id_by_name(&name)?;
                 Some((
-                    Some(self.ensure_named_workspace(&name)),
+                    Some(workspace_id),
                     WorkspaceAssignmentSource::ServerHint,
                 ))
             });

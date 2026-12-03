@@ -277,8 +277,13 @@ fn server_workspace_hint_lands_in_app_and_view_paths_and_keeps_manual_moves(
             summary.workspace = Some("HT Product".into());
             v.connection.connected_host = Some("VPS Hetzner".into());
             for app_scoped in [false, true] {
-                // Fresh store per path so the second iteration starts unassigned.
+                // Fresh store per path so the second iteration starts unassigned. The workspace
+                // exists because the user has it: a hint only routes into an existing one.
                 v.sidebar_state.workspace_store = WorkspaceStore::new();
+                v.sidebar_state
+                    .workspace_store
+                    .create_workspace("HT Product", None)
+                    .unwrap();
                 v.sync_workspace_to_shared(cx);
                 let event = UiBridgeEvent::Server(ServerEvent::Sessions {
                     sessions: vec![summary.clone()],

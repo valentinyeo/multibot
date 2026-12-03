@@ -6,7 +6,7 @@ use crate::state::MainSurface;
 use multibot_core::browser_pane::BrowserProfileSpec;
 use multibot_core::workspaces::{
     ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, FREQUENT_SPLIT_ID, InboxSplit, STARRED_WORKSPACE_ID,
-    WorkspaceAssignmentSource, WorkspaceView,
+    Workspace, WorkspaceAssignmentSource, WorkspaceView,
 };
 
 fn open_settings_workspaces(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
@@ -41,6 +41,21 @@ fn create_workspaces<const N: usize>(
                 .id
         })
     })
+}
+
+/// The ZigShell import pushes legacy workspaces as-is, including reserved names such as
+/// `Other` that `create_workspace` rejects. A server hint then only routes a chat into a
+/// workspace that already exists, so a test that needs one seeds it here.
+fn push_imported_workspace(store: &mut WorkspaceStore, name: &str) -> String {
+    let id = format!("ws-{}", name.to_ascii_lowercase());
+    let position = store.workspaces.len();
+    store.workspaces.push(Workspace {
+        id: id.clone(),
+        name: name.to_string(),
+        position,
+        ..Default::default()
+    });
+    id
 }
 
 /// Input events reach their subscribers only when the window update ends, so Enter
@@ -465,6 +480,7 @@ fn settings_confirm_delete_moves_imported_chats_to_general_and_keeps_them_on_ref
             let workspace_id = view.update(cx, |v, cx| {
                 v.sidebar_state.workspace_store = WorkspaceStore::new();
                 v.connection.connected_host = Some("vps".into());
+                let imported = push_imported_workspace(&mut v.sidebar_state.workspace_store, name);
                 v.sync_workspace_to_shared(cx);
                 v.handle_bridge_event(
                     UiBridgeEvent::Server(ServerEvent::Sessions {
@@ -474,6 +490,7 @@ fn settings_confirm_delete_moves_imported_chats_to_general_and_keeps_them_on_ref
                 );
                 let store = &mut v.sidebar_state.workspace_store;
                 let id = store.effective_workspace_id(&key);
+                assert_eq!(id, imported, "the server hint must reuse the imported workspace");
                 store.create_workspace("Keep", None).unwrap();
                 if name == "Other" {
                     store.workspaces.retain(|w| w.id != DEFAULT_WORKSPACE_ID);
