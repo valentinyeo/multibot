@@ -23,7 +23,7 @@ impl AntigravityProvider {
             let top_type = val.get("type").and_then(Value::as_str).unwrap_or("");
             let generic = top_type.eq_ignore_ascii_case("GENERIC");
             let content = val.get("content").and_then(Value::as_str).unwrap_or("");
-            let human_request = content.contains("<USER_REQUEST>");
+            let human_request = has_top_level_user_request(content);
             let background_wake = !human_request
                 && (top_type.eq_ignore_ascii_case("SYSTEM_MESSAGE")
                     || (top_type.eq_ignore_ascii_case("USER_INPUT")

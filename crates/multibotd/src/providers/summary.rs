@@ -205,7 +205,7 @@ pub(super) fn classify_user_turn(text: &str) -> TurnOrigin {
                 .lines()
                 .next()
                 .is_some_and(|line| line.contains(" board:")))
-        || (text.starts_with("<SYSTEM_MESSAGE>") && !text.contains("<USER_REQUEST>"))
+        || (text.starts_with("<SYSTEM_MESSAGE>") && !antigravity::has_top_level_user_request(text))
     {
         TurnOrigin::Background
     } else {
