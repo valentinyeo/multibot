@@ -16,7 +16,6 @@ on:
       - 'patches/gpui-pre-windows/**'
       - 'scripts/verify-windows-ui.ps1'
       - '.github/workflows/verify-windows-ui.yml'
-      - 'skills/verify-multibot/SKILL.md'
 
 permissions:
   contents: read

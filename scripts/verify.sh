@@ -16,6 +16,10 @@ if git ls-files --error-unmatch brief.txt >/dev/null 2>&1; then
     echo "FAIL: brief.txt must not be tracked. Add brief.txt to .gitignore, run git rm --cached brief.txt, and rm -f brief.txt." >&2
     exit 1
 fi
+if git ls-files .audit | grep -q .; then
+    echo "FAIL: .audit/ planning files must not be tracked. Move scratch notes out of the repo and run git rm -r --cached .audit." >&2
+    exit 1
+fi
 if git ls-files --error-unmatch target >/dev/null 2>&1 || [[ -L target ]]; then
     echo "FAIL: target must be untracked and not a symlink. Remove it from the index with git rm -r --cached target; remove any symlink and use a real ./target directory. Symlinking target breaks current_exe == CARGO_BIN_EXE_multibotd." >&2
     exit 1
@@ -24,10 +28,12 @@ if [[ ! -L CLAUDE.md || "$(readlink CLAUDE.md)" != "AGENTS.md" ]]; then
     echo "FAIL: CLAUDE.md must be a relative symlink to AGENTS.md. Run rm -f CLAUDE.md && ln -s AGENTS.md CLAUDE.md." >&2
     exit 1
 fi
-if [[ -e skills/verify-multibot || -L skills/verify-multibot ]]; then
-    echo "FAIL: Remove duplicate skills/verify-multibot; use .claude/skills/verify-multibot/SKILL.md as the single source of truth." >&2
-    exit 1
-fi
+for dead_skill in skills/verify-multibot .claude/skills/verify-multibot; do
+    if [[ -e "${dead_skill}" || -L "${dead_skill}" ]]; then
+        echo "FAIL: ${dead_skill} is dead prose. scripts/verify.sh and .github/workflows/ci.yml are the only verification sources; delete that directory." >&2
+        exit 1
+    fi
+done
 
 echo "==> Checking mechanical repo invariants (theme tokens, dependency floors, legacy isolation)..."
 static_fail=0
@@ -85,7 +91,7 @@ while IFS= read -r file; do
     if [[ -z "${file}" ]]; then
         continue
     fi
-    # Skips `#[cfg(test)]` blocks, so only production mentions are policed.
+    # Skips `#[cfg(test)]` blocks and comment-only lines, so only production code mentions are policed.
     zigshel_hits="$(awk -v file="${file}" '
         {
             if (in_test || $0 ~ /^#\[cfg\(test\)\]/) {
@@ -98,6 +104,7 @@ while IFS= read -r file; do
                 if (started ? depth <= 0 : ($0 ~ /;[[:space:]]*$/)) { in_test = 0 }
                 next
             }
+            if ($0 ~ /^[[:space:]]*\/\//) { next }
             if ($0 ~ /ZigShell/) { printf "%s:%d: %s\n", file, FNR, $0 }
         }
     ' "${file}")"

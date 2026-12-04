@@ -1,5 +1,6 @@
 /target
 brief.txt
+.audit/
 **/*.rs.bk
 *.pdb
 .DS_Store
