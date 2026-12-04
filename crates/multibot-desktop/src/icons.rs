@@ -150,7 +150,7 @@ mod tests {
             assert!(source.contains("icons::BOOKMARK_FILLED"));
         }
         let inbox_row = inbox.split(".when(row.favorite, |el| {").nth(1).unwrap();
-        let inbox_row = inbox_row.split(".when(row.working").next().unwrap();
+        let inbox_row = inbox_row.split(".when(row.unread").next().unwrap();
         assert!(inbox_row.contains("icons::BOOKMARK_FILLED"));
         assert!(inbox_row.contains("theme::text_secondary()"));
         assert!(!inbox_row.contains("accent_amber"));

@@ -398,7 +398,7 @@ impl MultibotView {
                                         .text_color(theme::text_secondary()),
                                 )
                             })
-                            .when(row.working || row.unread, |el| {
+                            .when(row.unread, |el| {
                                 el.child(
                                     div()
                                         .id(SharedString::from(format!("{id}-status-dot")))
@@ -649,7 +649,7 @@ impl MultibotView {
             } else {
                 None
             };
-            let dot_color = if row.working || row.unread {
+            let dot_color = if row.unread {
                 Some(theme::accent_blue())
             } else if row.favorite {
                 Some(theme::text_secondary())
