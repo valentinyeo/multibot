@@ -282,6 +282,25 @@ impl MultibotView {
             .when_some(menu, |el, menu| el.child(gpui_kit::deferred(menu)))
     }
 
+    /// The live session behind a Room reply's sender badge, or `None` when that bot is gone.
+    /// The reply's own agent can be stale (no `sender_agent`, or the session switched
+    /// harness since), so fall back to matching the session id on the room's host.
+    fn resolve_room_sender_session_key(&self, host: &str, message: &RoomMessage) -> Option<String> {
+        let id = message.sender_session_id.as_deref()?;
+        if id.is_empty() {
+            return None;
+        }
+        let agent = message.sender_agent.unwrap_or(AgentKind::Claude);
+        let candidate = canonical_session_key(host, agent, id);
+        if self.host_for_session_key(&candidate).is_some() {
+            return Some(candidate);
+        }
+        self.session_inputs()
+            .into_iter()
+            .find(|s| s.host == host && s.summary.id == id)
+            .map(|s| s.key)
+    }
+
     fn render_room_message(
         &self,
         host: &str,
@@ -328,6 +347,7 @@ impl MultibotView {
             .as_deref()
             .map(|id| canonical_session_key(host, agent, id))
             .unwrap_or_default();
+        let target_key = self.resolve_room_sender_session_key(host, message);
         let sender = message.sender_name.clone();
         v_flex()
             .id(SharedString::from(format!("room-msg-{}", message.id)))
@@ -341,8 +361,25 @@ impl MultibotView {
                     .test_support()
                     .gap_1p5()
                     .items_center()
+                    // A bot with a live session opens it; a gone bot stays a plain badge.
+                    .when_some(target_key.clone(), |row, target| {
+                        let tip = format!("Open {sender}");
+                        row.role(Role::Button)
+                            .px_1()
+                            .py_0p5()
+                            .rounded(RADIUS_CHIP)
+                            .hover(|s| s.bg(theme::bg_hover()))
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_session_key_with_tracking(&target, false, cx)
+                            }))
+                    })
                     .child(self.render_session_favicon(
-                        &key,
+                        target_key.as_deref().unwrap_or(&key),
                         agent,
                         &format!("room-msg-{}", message.id),
                     ))

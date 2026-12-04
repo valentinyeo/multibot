@@ -144,6 +144,16 @@ fn open_sample_room(
     );
 }
 
+/// Re-opens the sample room through its sidebar row after a sender click closed it.
+fn reopen_sample_room(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(ROOM_ROW, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn rooms_render_as_plain_sidebar_rows_with_no_rooms_section(cx: &mut TestAppContext) {
     let (handle, view, rt, _rx, _shutdown) = setup(cx);
@@ -568,6 +578,93 @@ fn opening_a_room_loads_history_with_a_badge_per_bot(cx: &mut TestAppContext) {
         assert_eq!(v.rooms.messages.len(), 3);
         assert!(v.selection.selected_session.is_none());
         assert_eq!(v.main_surface, MainSurface::Chat);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn clicking_room_sender_badge_opens_that_session(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    push(
+        cx,
+        &rt,
+        ServerEvent::Sessions {
+            sessions: vec![
+                make_session("bot-a", AgentKind::Claude, "Planner", false),
+                make_session("bot-b", AgentKind::Codex, "Coder", false),
+            ],
+        },
+    );
+    open_sample_room(cx, handle, &rt, &mut rx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).rooms.open.is_some());
+        assert!(window.find("room-sender-m2").visible());
+        assert!(window.find("room-sender-m3").visible());
+        // A live sender badge jumps to its bot's chat and leaves the room.
+        window.click("room-sender-m2", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(
+            v.selection.selected_session.as_ref().map(|s| s.id.as_str()),
+            Some("bot-a")
+        );
+        assert!(v.rooms.open.is_none());
+    })
+    .unwrap();
+
+    // A harness switch makes the reply's agent stale, so the session id still resolves it.
+    reopen_sample_room(cx, handle);
+    push(
+        cx,
+        &rt,
+        ServerEvent::RoomMessageAppend {
+            room_id: ROOM.into(),
+            message: room_message(
+                "m4",
+                4,
+                Some(("bot-b", "Coder", AgentKind::Claude)),
+                "Switched to Codex.",
+            ),
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(text_inside(window, "room-sender-m4", "Coder"));
+        window.click("room-sender-m4", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(
+            v.selection.selected_session.as_ref().map(|s| s.id.as_str()),
+            Some("bot-b")
+        );
+        assert!(v.rooms.open.is_none());
+    })
+    .unwrap();
+
+    // A sender with no live session stays a plain badge: clicking it changes nothing.
+    reopen_sample_room(cx, handle);
+    push(
+        cx,
+        &rt,
+        ServerEvent::RoomMessageAppend {
+            room_id: ROOM.into(),
+            message: room_message(
+                "m5",
+                5,
+                Some(("bot-ghost", "Ghost", AgentKind::Claude)),
+                "Still here?",
+            ),
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(text_inside(window, "room-sender-m5", "Ghost"));
+        window.click("room-sender-m5", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.rooms.open.is_some());
+        assert!(v.selection.selected_session.is_none());
     })
     .unwrap();
 }
