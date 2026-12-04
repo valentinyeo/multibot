@@ -136,19 +136,34 @@ fn field_rank(field: &str, query: &str, squashed: &str, fuzzy: bool) -> Option<u
 
 /// Fuzzy subsequence matching only applies to names, and only for single-word
 /// queries, so prose after a mention closes the picker instead of matching.
-fn match_rank(target: &MentionTarget, query: &str) -> Option<u8> {
+/// Direct name matches always outrank room aliases, workspace names, fuzzy name
+/// subsequences, and raw session IDs.
+fn match_rank(target: &MentionTarget, query: &str) -> Option<(u8, u8)> {
     let squashed = squash(query);
     let fuzzy = !query.contains(char::is_whitespace);
-    [
-        (&target.name, fuzzy),
-        (&target.workspace, false),
-        (&target.session_id, false),
-    ]
-    .into_iter()
-    .chain(target.aliases.iter().map(|alias| (alias, false)))
-    .filter(|(field, _)| !field.is_empty())
-    .filter_map(|(field, fuzzy)| field_rank(field, query, &squashed, fuzzy))
-    .min()
+    let name_rank = (!target.name.is_empty())
+        .then(|| field_rank(&target.name, query, &squashed, fuzzy))
+        .flatten()
+        .map(|rank| (if rank <= 5 { 0 } else { 3 }, rank));
+    let alias_rank = target
+        .aliases
+        .iter()
+        .filter(|alias| !alias.is_empty())
+        .filter_map(|alias| field_rank(alias, query, &squashed, false))
+        .map(|rank| (1, rank))
+        .min();
+    let workspace_rank = (!target.workspace.is_empty())
+        .then(|| field_rank(&target.workspace, query, &squashed, false))
+        .flatten()
+        .map(|rank| (2, rank));
+    let id_rank = (!target.session_id.is_empty())
+        .then(|| field_rank(&target.session_id, query, &squashed, false))
+        .flatten()
+        .map(|rank| (4, rank));
+    [name_rank, alias_rank, workspace_rank, id_rank]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 /// Best matches first; ties keep the original order. An empty query keeps everything.
@@ -843,6 +858,48 @@ mod tests {
         assert_eq!(
             picked("@multibot", targets).unwrap(),
             ["Multibot Core", "Multi Bot Desktop", "Old Multibot Notes"]
+        );
+    }
+    #[test]
+    fn name_matches_outrank_workspace_matches() {
+        let vstack_targets: Vec<MentionTarget> = [
+            "Deepseek Price Researcher",
+            "Poteto",
+            "SF Board Police",
+            "Skill Housekeeping",
+            "VPS Admin Hetzner, Contabo",
+            "Vstack Maintainer",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| MentionTarget {
+            name: name.into(),
+            session_id: format!("id-{i}"),
+            session_key: format!("host:claude:id-{i}"),
+            detail: String::new(),
+            workspace: "Vstack".into(),
+            aliases: Vec::new(),
+        })
+        .collect();
+        let names = picked("@vstack", vstack_targets).unwrap();
+        assert_eq!(names[0], "Vstack Maintainer");
+        assert_eq!(names.len(), 6);
+
+        let multibot_targets: Vec<MentionTarget> = ["New Pi test", "Multi Bot Desktop"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| MentionTarget {
+                name: name.into(),
+                session_id: format!("mb-{i}"),
+                session_key: format!("host:claude:mb-{i}"),
+                detail: String::new(),
+                workspace: "Multi Bot".into(),
+                aliases: Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            picked("@multibot", multibot_targets).unwrap(),
+            ["Multi Bot Desktop", "New Pi test"]
         );
     }
     #[test]
