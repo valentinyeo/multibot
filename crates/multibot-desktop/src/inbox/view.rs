@@ -663,7 +663,7 @@ impl MultibotView {
                                         .w(px(INBOX_DOT_COLUMN))
                                         .h(px(INBOX_DOT_COLUMN))
                                         .rounded(RADIUS_CHIP)
-                                        .when(row.working || row.unread, |el| {
+                                        .when(row.unread, |el| {
                                             el.bg(theme::accent_blue())
                                         }),
                                 )

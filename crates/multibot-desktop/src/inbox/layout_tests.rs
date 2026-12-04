@@ -182,6 +182,64 @@ fn inbox_row_timestamps_share_one_fixed_right_aligned_column(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn inbox_row_dot_is_blue_only_for_unread_sessions(cx: &mut TestAppContext) {
+    let (handle, view) = render_inbox_rows(
+        cx,
+        &[
+            ("dot-idle-read", "Idle Read", 4 * 60_000),
+            ("dot-working-read", "Working Read", 3 * 60_000),
+            ("dot-idle-unread", "Idle Unread", 2 * 60_000),
+            ("dot-working-unread", "Working Unread", 60_000),
+        ],
+        |v| {
+            v.connection.sessions[1].working = true;
+            v.connection.sessions[2].needs_attention = true;
+            v.connection.sessions[2].last_assistant_id = Some("a2".into());
+            v.connection.sessions[3].working = true;
+            v.connection.sessions[3].needs_attention = true;
+            v.connection.sessions[3].last_assistant_id = Some("a3".into());
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let rows = view.read(cx).compute_inbox_rows(now_unix_ms());
+        assert_eq!(rows.len(), 4);
+        for (idx, row) in rows.iter().enumerate() {
+            let expect_blue = match row.session_id.as_str() {
+                "dot-idle-read" => false,
+                "dot-working-read" => {
+                    assert!(row.working && !row.unread, "row {idx} is working but read");
+                    false
+                }
+                "dot-idle-unread" => {
+                    assert!(row.unread && !row.working, "row {idx} is idle but unread");
+                    true
+                }
+                "dot-working-unread" => {
+                    assert!(row.working && row.unread, "row {idx} is working and unread");
+                    true
+                }
+                other => panic!("unexpected Inbox row {other}"),
+            };
+            let dot_bounds = window
+                .find(format!("inbox-row-dot-{idx}"))
+                .bounds()
+                .scale(window.scale_factor());
+            let is_blue = window.painted_quads().iter().any(|quad| {
+                quad.bounds == dot_bounds
+                    && quad.background == gpui_kit::Background::from(theme::accent_blue())
+            });
+            assert_eq!(
+                is_blue, expect_blue,
+                "Inbox row {idx} ({}) must paint blue only when unread",
+                row.session_id
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn inbox_content_reaches_1240px_on_wide_windows(cx: &mut TestAppContext) {
     let (handle, _view) = render_inbox_rows(cx, &[("wide", "Wide Inbox", 0)], |_| {});
     // The default 280px sidebar stays open, so both panels are wider than 1240px.
