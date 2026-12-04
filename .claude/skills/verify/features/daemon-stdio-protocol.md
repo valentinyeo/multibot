@@ -1,0 +1,86 @@
+# Daemon stdio protocol
+
+The daemon speaks JSON lines in both directions. A client sends one request object per line and gets one response object per line back, so any change to request parsing, error reporting, or the memory cost of an idle daemon is provable from a terminal without a desktop app attached.
+
+## Sub-features
+
+- `stdio-handshake` a disposable instance answers `{"op":"list_sessions"}` with one `sessions` line.
+- `stdio-bad-request` an unknown operation returns a structured `error` line naming the rejected variant, and the process keeps serving.
+- `stdio-version` the binary reports the version it was built from.
+- `stdio-memory` an idle live daemon stays under 10 MB of resident memory.
+
+## How to get to it (user POV)
+
+- Run the installed daemon with a disposable profile in a terminal.
+- Run `~/.multibot/multibotd --version`.
+- Anyone who runs the app gets this path: Multibot Desktop talks to the daemon over exactly these lines.
+
+## Driving it with multibotd
+
+Preconditions:
+
+- `~/.multibot/multibotd` is the installed release binary.
+- No Rust build happens in this check. The binary is already compiled.
+- A fresh `VERIFY_HOME` exists, so no write reaches the live profile.
+
+- **Handshake.** Ask for the session list. Run:
+
+  ```sh
+  VERIFY_HOME=$(mktemp -d /tmp/multibot-verify-XXXXXX)
+  printf '%s\n' '{"op":"list_sessions"}' | HOME="$VERIFY_HOME" timeout 5 ~/.multibot/multibotd --stdio
+  ```
+
+  Expected: exit code `0` and one line of stdout starting `{"event":"sessions","sessions":[`. Each element has `id`, `agent`, `title`, `cwd`, and `working`.
+
+- **Bad request.** Send an operation that does not exist. Run:
+
+  ```sh
+  printf '%s\n' '{"op":"bogus_op"}' | HOME="$VERIFY_HOME" timeout 5 ~/.multibot/multibotd --stdio
+  ```
+
+  Expected: one line starting `{"event":"error","code":"bad_request",` whose `message` names the expected variants, and no panic on stderr.
+
+- **Two requests, one process.** Send both lines into one instance. Run:
+
+  ```sh
+  printf '%s\n' '{"op":"list_sessions"}' '{"op":"bogus_op"}' | HOME="$VERIFY_HOME" timeout 5 ~/.multibot/multibotd --stdio
+  ```
+
+  Expected: two response lines and exit code `0`. The error line may arrive before the sessions line because responses are written as work completes.
+
+- **Version.** Run:
+
+  ```sh
+  ~/.multibot/multibotd --version
+  ```
+
+  Expected: `multibotd <semver>`, matching the release tag published by CI.
+
+- **Memory budget.** Run:
+
+  ```sh
+  sleep 30 && ps -o pid,rss,comm -C multibotd
+  ```
+
+  Expected: every `multibotd` row shows `rss` below `10240` KB. The idle live hub measured `5548` KB at `0.1.560`.
+
+- **Proof.** Save the transcript. Run:
+
+  ```sh
+  RUN_ID=$(date +%Y%m%d-%H%M%S)
+  mkdir -p "/tmp/multibot-proof-$RUN_ID"
+  printf '%s\n' '{"op":"list_sessions"}' | HOME="$VERIFY_HOME" \
+    timeout 5 ~/.multibot/multibotd --stdio > "/tmp/multibot-proof-$RUN_ID/stdio.jsonl" 2>&1
+  echo "exit=$?" >> "/tmp/multibot-proof-$RUN_ID/stdio.jsonl"
+  ```
+
+  Expected: the file holds the request output and the exit code line.
+
+## Gotchas
+
+- A disposable `HOME` isolates writes, not reads. Session discovery also walks host tmux panes, so `list_sessions` under `VERIFY_HOME` still lists Valentin's live sessions. Never act on an id you did not create.
+- The installed binary tries the shared hub socket before falling back to direct stdio and prints `Shared hub unavailable, using direct stdio` on stderr. That is the expected isolated path.
+- Response order is not request order. Match on `event`, never on line position.
+- `--stdio` is accepted but not required. Any unrecognized argument still lands in stdio mode, so a typo in a flag will not fail loudly.
+- `timeout 5` is the teardown. Without it the daemon waits on stdin forever and the run looks hung.
+- `ps -o rss` reports kilobytes. `10240` KB is the 10 MB budget; `10` would be the wrong unit.
