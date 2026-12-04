@@ -487,6 +487,50 @@ fn native_system_activity_stays_hidden_without_changing_preview_or_activity() {
 }
 
 #[test]
+fn native_system_message_quoting_a_user_request_tag_is_a_collapsed_system_block() {
+    // Real Antigravity shape: a background wake whose `<SYSTEM_MESSAGE>` quotes the stdout of
+    // a command that printed a transcript containing `<USER_REQUEST>`.
+    let system_content = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. Reply with a brief acknowledgement.\n\n<SYSTEM_MESSAGE>\n[Message] from system:\nCommand output:\nNone USER_INPUT <USER_REQUEST> /poteto-mode fix the sidebar\n=== ALL PROD DEPLOYS ===\n</SYSTEM_MESSAGE>";
+    let human_content = "<USER_REQUEST>\nkeep my chats responsive\n</USER_REQUEST>\n<SYSTEM_MESSAGE>\nreminder the agent must ignore\n</SYSTEM_MESSAGE>";
+    let payload = format!(
+        "{}\n{}\n",
+        json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":system_content}),
+        json!({"type":"USER_INPUT","source":"USER_EXPLICIT","content":human_content})
+    );
+    let parsed = AntigravityProvider.parse_slice(payload.as_bytes(), 0);
+    assert_eq!(parsed.messages.len(), 2);
+
+    let system = &parsed.messages[0];
+    assert_ne!(system.role, MessageRole::User);
+    assert!(
+        system.text.is_empty(),
+        "system row leaked user text: {:?}",
+        system.text
+    );
+    assert!(
+        matches!(&system.blocks[0], MessageBlock::ToolUse {name, detail, status: ToolStatus::Completed, ..} if name == "System" && detail.contains("=== ALL PROD DEPLOYS ===")),
+        "expected a collapsed system block, got {:?}",
+        system.blocks
+    );
+
+    let human = &parsed.messages[1];
+    assert_eq!(human.role, MessageRole::User);
+    assert_eq!(human.text, "keep my chats responsive");
+
+    // A prompt that itself quotes a `<SYSTEM_MESSAGE>` block is still the user's own words.
+    assert!(!has_top_level_user_request(system_content));
+    assert!(has_top_level_user_request(human_content));
+    let quoted = "<USER_REQUEST>quote <SYSTEM_MESSAGE>noise</SYSTEM_MESSAGE> please</USER_REQUEST>";
+    assert!(has_top_level_user_request(quoted));
+    assert_eq!(native_user_text(quoted), "quote  please");
+    let unclassified = native_user_text(system_content);
+    assert!(
+        !unclassified.contains("ALL PROD DEPLOYS") && !unclassified.contains("USER_REQUEST"),
+        "system row text must never carry command output: {unclassified:?}"
+    );
+}
+
+#[test]
 fn native_tools_pair_outputs_by_id_or_order_and_cap_hidden_details() {
     let long = "a long line 🚀 ".repeat(5000);
     let rows = [

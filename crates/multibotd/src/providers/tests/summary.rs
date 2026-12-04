@@ -66,6 +66,28 @@ fn antigravity_native_wakes_are_background_and_human_requests_rearm() {
 }
 
 #[test]
+fn system_message_quoting_a_user_request_tag_stays_background() {
+    // A wake row whose `<SYSTEM_MESSAGE>` quotes command output that happens to contain a
+    // `<USER_REQUEST>` tag stays background, not a human turn.
+    assert_eq!(
+        super::super::summary::classify_user_turn(
+            "<SYSTEM_MESSAGE>\nCommand output:\nNone USER_INPUT <USER_REQUEST> /poteto-mode\n=== ALL PROD DEPLOYS ===\n</SYSTEM_MESSAGE>"
+        ),
+        TurnOrigin::Background
+    );
+    assert_eq!(
+        super::super::summary::classify_user_turn(
+            "<SYSTEM_MESSAGE>quoted noise</SYSTEM_MESSAGE><USER_REQUEST>real ask</USER_REQUEST>"
+        ),
+        TurnOrigin::Human
+    );
+    assert_eq!(
+        super::super::summary::classify_user_turn("<SYSTEM_MESSAGE>Timer wake</SYSTEM_MESSAGE>"),
+        TurnOrigin::Background
+    );
+}
+
+#[test]
 fn native_wake_origin_and_escalation_survive_summary_tail_recovery() {
     let dir = unique_temp_dir("background-tail");
     let path = dir.join("agy.jsonl");

@@ -261,9 +261,18 @@ pub fn is_conversation_id(candidate: &str) -> bool {
 /// `agy` wraps the prompt in `<USER_REQUEST>`, then appends `<ADDITIONAL_METADATA>` and
 /// `<USER_SETTINGS_CHANGE>` blocks. Showing those raw makes the chat read like a log file.
 fn native_user_text(content: &str) -> String {
-    let mut body = content;
-    if let Some(start) = content.find("<USER_REQUEST>") {
-        let after = &content[start + "<USER_REQUEST>".len()..];
+    // A prompt that opens the row is the user's own words even when it quotes a
+    // `<SYSTEM_MESSAGE>` block inside it, so read `<USER_REQUEST>` before stripping.
+    let outside_system;
+    let haystack: &str = if content.trim_start().starts_with("<USER_REQUEST>") {
+        content
+    } else {
+        outside_system = strip_tag_block(content, "SYSTEM_MESSAGE");
+        &outside_system
+    };
+    let mut body = haystack;
+    if let Some(start) = haystack.find("<USER_REQUEST>") {
+        let after = &haystack[start + "<USER_REQUEST>".len()..];
         body = match after.find("</USER_REQUEST>") {
             Some(end) => &after[..end],
             None => after,
@@ -273,6 +282,18 @@ fn native_user_text(content: &str) -> String {
     cleaned = strip_tag_block(&cleaned, "USER_SETTINGS_CHANGE");
     cleaned = strip_tag_block(&cleaned, "SYSTEM_MESSAGE");
     cleaned.trim().to_string()
+}
+
+/// True when `<USER_REQUEST>` sits outside every `<SYSTEM_MESSAGE>` block.
+///
+/// `agy` logs a background wake whose `<SYSTEM_MESSAGE>` quotes raw command output, so a
+/// transcript grep that prints `<USER_REQUEST>` must not turn that row into a chat bubble.
+pub(super) fn has_top_level_user_request(content: &str) -> bool {
+    let outside = strip_tag_block(content, "SYSTEM_MESSAGE");
+    let Some(start) = outside.find("<USER_REQUEST>") else {
+        return false;
+    };
+    outside[start + "<USER_REQUEST>".len()..].contains("</USER_REQUEST>")
 }
 
 fn strip_tag_block(text: &str, tag: &str) -> String {
