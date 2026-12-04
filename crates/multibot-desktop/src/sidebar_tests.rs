@@ -866,6 +866,7 @@ fn sidebar_blue_dot_marks_unread_only(cx: &mut TestAppContext) {
             let (dot_id, dot_size) = match mode {
                 SidebarMode::Open => ("session-0-status-dot", px(7.0)),
                 SidebarMode::Collapsed => ("rail-session-0-status", px(8.0)),
+                SidebarMode::Hidden => unreachable!("the loop only renders Open and Collapsed"),
             };
             for (working, unread) in [(false, false), (true, false), (false, true), (true, true)] {
                 view.update(cx, |v, cx| {
