@@ -46,8 +46,7 @@ pub struct ShortcutSpec {
 }
 
 /// Single source of truth for preserved Multibot keyboard shortcuts.
-/// `docs/keyboard-shortcuts.md` is the human-readable mirror; tests assert
-/// against this registry, never against the Markdown.
+/// Its unit tests assert every preserved chord against this registry.
 pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         id: "chat.send",

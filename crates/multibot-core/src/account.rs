@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 pub const DEFAULT_ACCOUNT_ORIGIN: &str = "https://account.multiprompt.dev";
-/// Wire snapshot limit, shared with the Worker and Android contract in docs/sync-api.md.
+/// Wire snapshot limit, shared with the Worker and Android sync clients.
 pub const MAX_SYNC_BYTES: u64 = 4 * 1024 * 1024;
 
 pub fn validate_sidebar(state: &crate::sync_store::SyncedSidebarState) -> Result<()> {

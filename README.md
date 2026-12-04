@@ -1,23 +1,14 @@
 # Multibot
 
-Lean, native Rust + GPUI desktop workspace for running and monitoring multiple AI agents across local and remote VPS hosts, paired with a tiny compiled Linux daemon (`multibotd`).
+Native Rust + GPUI Kit workspace for running multiple AI agents on local and remote VPS hosts, plus a tiny Linux daemon (`multibotd`).
 
-## Design Pillars
-- **0% NVIDIA GPU by default on Windows:** Patched `gpui-pre-windows` DXGI adapter selection picks the integrated / low-power GPU (`DXGI_GPU_PREFERENCE_MINIMUM_POWER`), explicitly skips NVIDIA (`0x10DE`), never falls back to NVIDIA (uses Windows WARP software rendering if iGPU fails), and exposes an in-app GPU picker + active-GPU status badge.
-- **Lean footprint & low latency:** Single Rust process across multiple windows, `gpui-kit` compiled with `default-features = false`, demand-driven rendering, and a static Linux `multibotd` daemon using Linux `inotify` instead of Python polling.
-- **100% parallel coexistence with legacy Multiprompt:** Uses `%APPDATA%\Multibot` and `~/.multibot/multibotd` — never modifies `%APPDATA%\ZigShell` or existing VPS scripts.
+## Pillars
+- **0% NVIDIA GPU:** patched `gpui-pre-windows` DXGI selection picks the iGPU, skips NVIDIA, falls back to Windows WARP. Never enable `gpui-fast`.
+- **Lean:** one Rust process for all windows, `gpui-kit` with `default-features = false`, demand-driven rendering, `multibotd` under 10 MB RSS.
+- **Coexists with legacy Multiprompt:** data lives in `%APPDATA%\Multibot` and `~/.multibot/multibotd`; `%APPDATA%\ZigShell` stays read-only.
 
-## Workspace Crates
-- `crates/multibot-proto` — Shared typed JSONL protocol between desktop and `multibotd`.
-- `crates/multibot-gpu` — Cross-platform GPU selection policy, NVIDIA exclusion rules, and DXGI report parsing.
-- `crates/multibot-core` — Settings (`%APPDATA%\Multibot`), read-only `%APPDATA%\ZigShell` importer, SSH + auto-deploy client, and footprint telemetry.
-- `crates/multibotd` — Linux VPS daemon discovering and streaming Claude Code, Antigravity (`agy`), and Codex sessions over stdio/SSH.
-- `crates/multibot-desktop` — Windows/Linux GPUI Kit desktop application.
-- `patches/gpui-pre-windows` — Minimal DXGI GPU-selection patch on `gpui-pre-windows 0.3.14`.
+## Crates
+`multibot-proto` protocol, `multibot-gpu` GPU policy, `multibot-core` settings and legacy import, `multibotd` daemon, `multibot-desktop` GPUI app.
 
-## Quick Commands
-```bash
-cargo test --workspace
-cargo build --release -p multibotd
-cargo build --release -p multibot-desktop
-```
+## Builds, tests, releases
+GitHub Actions runs every build, test, and release (`.github/workflows/ci.yml`). Never build or test locally on a VPS.
