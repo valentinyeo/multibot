@@ -149,19 +149,18 @@ impl AgentKind {
         if !caps.model {
             carried.model = None;
         }
-        if !caps.effort || (!caps.max_effort && carried.effort == Some(EffortLevel::Max)) {
-            if carried.effort.take().is_some() {
-                dropped.push("Effort");
-            }
+        if (!caps.effort || (!caps.max_effort && carried.effort == Some(EffortLevel::Max)))
+            && carried.effort.take().is_some()
+        {
+            dropped.push("Effort");
         }
-        if !caps.permission {
-            if carried
+        if !caps.permission
+            && carried
                 .permission
                 .take()
                 .is_some_and(|p| p != PermissionLevel::FullAccess)
-            {
-                dropped.push("Permission");
-            }
+        {
+            dropped.push("Permission");
         }
         (carried, dropped)
     }
@@ -653,8 +652,10 @@ pub struct RoomMessage {
     pub timestamp_ms: u64,
 }
 
+// Wire protocol enum: boxing a variant would ripple through every caller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ClientRequest {
     ListRooms,
     CreateRoom {
@@ -839,8 +840,10 @@ pub enum ClientRequest {
     },
 }
 
+// Wire protocol enum: boxing a variant would ripple through every caller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ServerEvent {
     Rooms {
         rooms: Vec<RoomSummary>,
@@ -1071,25 +1074,25 @@ pub fn queued_prompt_preview(text: &str) -> String {
 pub fn normalize_queued_match_key(text: &str) -> String {
     let mut body = strip_reply_quote(text.trim()).trim();
     let lower = body.to_ascii_lowercase();
-    if lower.starts_with("[message from ") {
-        if let Some(end) = body.find("]:") {
-            body = body[end + 2..].trim_start();
-        }
-    } else if lower.starts_with("from ") {
-        if let Some(end) = body.find(':') {
-            body = body[end + 1..].trim_start();
-        }
+    if lower.starts_with("[message from ")
+        && let Some(end) = body.find("]:")
+    {
+        body = body[end + 2..].trim_start();
+    } else if lower.starts_with("from ")
+        && let Some(end) = body.find(':')
+    {
+        body = body[end + 1..].trim_start();
     }
     let lower = body.to_ascii_lowercase();
-    if body.ends_with(']') {
-        if let Some(footer) = lower.rfind("[multibot cross-session depth ") {
-            body = body[..footer].trim_end();
-        }
+    if body.ends_with(']')
+        && let Some(footer) = lower.rfind("[multibot cross-session depth ")
+    {
+        body = body[..footer].trim_end();
     }
-    if body.ends_with(')') {
-        if let Some(note) = body.rfind("\n\n(Valentin wrote this to you. It also mentions ") {
-            body = body[..note].trim_end();
-        }
+    if body.ends_with(')')
+        && let Some(note) = body.rfind("\n\n(Valentin wrote this to you. It also mentions ")
+    {
+        body = body[..note].trim_end();
     }
     let mut key = String::new();
     for word in body.split_whitespace() {
@@ -1097,18 +1100,16 @@ pub fn normalize_queued_match_key(text: &str) -> String {
             key.push(' ');
         }
         let mention = word.strip_prefix('@').and_then(|rest| rest.split_once('{'));
-        if let Some((name, rest)) = mention {
-            if let Some((id, suffix)) = rest.split_once('}') {
-                if !name.is_empty()
-                    && !id.is_empty()
-                    && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                {
-                    key.push('@');
-                    key.push_str(name);
-                    key.push_str(suffix);
-                    continue;
-                }
-            }
+        if let Some((name, rest)) = mention
+            && let Some((id, suffix)) = rest.split_once('}')
+            && !name.is_empty()
+            && !id.is_empty()
+            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            key.push('@');
+            key.push_str(name);
+            key.push_str(suffix);
+            continue;
         }
         key.push_str(word);
     }
