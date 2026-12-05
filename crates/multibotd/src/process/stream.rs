@@ -20,10 +20,7 @@ pub(super) async fn read_harness_output(
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     let mut oversized = false;
-    loop {
-        let Ok(bytes) = reader.fill_buf().await else {
-            break;
-        };
+    while let Ok(bytes) = reader.fill_buf().await {
         if bytes.is_empty() {
             break;
         }
@@ -73,15 +70,15 @@ pub(super) async fn read_harness_output(
                         summary.last_error = Some(message.chars().take(2048).collect());
                         turn_failed |= kind == Some("turn.failed");
                     }
-                    if kind == Some("item.completed") {
-                        if let Some(item) = value.get("item").filter(|i| {
+                    if kind == Some("item.completed")
+                        && let Some(item) = value.get("item").filter(|i| {
                             i.get("type").and_then(|v| v.as_str()) == Some("agent_message")
-                        }) {
-                            summary.wrote_reply |= append_history_record(
-                                sink,
-                                &json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "id":item.get("id"), "content":[{"type":"output_text", "text":item.get("text")} ]}}),
-                            ).is_ok();
-                        }
+                        })
+                    {
+                        summary.wrote_reply |= append_history_record(
+                            sink,
+                            &json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "id":item.get("id"), "content":[{"type":"output_text", "text":item.get("text")} ]}}),
+                        ).is_ok();
                     }
                 }
 
@@ -199,8 +196,7 @@ pub(super) async fn read_error_output(
     }
     text.lines()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("Reading additional input from stdin"))
-        .next_back()
+        .rfind(|s| !s.is_empty() && !s.starts_with("Reading additional input from stdin"))
         .map(|s| s.chars().take(2048).collect())
 }
 

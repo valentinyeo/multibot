@@ -412,11 +412,9 @@ impl MultibotView {
                         "queued" | "forcing" => {
                             changed = true;
                         }
-                        "not_found" => {
-                            if !detail.is_empty() {
-                                self.notice = Some(detail);
-                                changed = true;
-                            }
+                        "not_found" if !detail.is_empty() => {
+                            self.notice = Some(detail);
+                            changed = true;
                         }
                         _ => {}
                     }

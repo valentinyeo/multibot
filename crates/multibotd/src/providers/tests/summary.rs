@@ -277,9 +277,7 @@ fn summaries_forward_reported_effort_and_context() {
         "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.3-codex\",\"effort\":\"xhigh\"}}\n",
         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"model_context_window\":200000,\"last_token_usage\":{\"total_tokens\":42000},\"total_token_usage\":{\"total_tokens\":999999}}}}\n",
     )).unwrap();
-    fs::write(&claude, concat!(
-        "{\"type\":\"assistant\",\"uuid\":\"a1\",\"effort\":\"high\",\"message\":{\"model\":\"claude-opus-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}],\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":40000,\"cache_creation_input_tokens\":1000}}}\n",
-    )).unwrap();
+    fs::write(&claude, "{\"type\":\"assistant\",\"uuid\":\"a1\",\"effort\":\"high\",\"message\":{\"model\":\"claude-opus-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}],\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":40000,\"cache_creation_input_tokens\":1000}}}\n").unwrap();
     let none = HashSet::new();
     let metadata = MetadataStore::default();
     let archive = ArchiveStore::default();

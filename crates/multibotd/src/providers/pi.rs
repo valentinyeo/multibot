@@ -108,7 +108,7 @@ impl AgentProvider for PiProvider {
                 let ts = system_time_ms(modified);
                 if meta.is_file() && keep(path, ts) && is_safe_transcript_path(path, &root) {
                     files.push((path.to_path_buf(), ts));
-                    files.sort_by(|a, b| b.1.cmp(&a.1));
+                    files.sort_by_key(|a| std::cmp::Reverse(a.1));
                     files.truncate(limit);
                 }
             }

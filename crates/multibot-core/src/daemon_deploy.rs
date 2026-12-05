@@ -266,10 +266,8 @@ pub fn needs_remote_upgrade(
     if let (Ok(remote_ver), Ok(expected_ver)) = (
         semver::Version::parse(remote_version),
         semver::Version::parse(expected_version),
-    ) {
-        if remote_ver != expected_ver {
-            return remote_ver < expected_ver;
-        }
+    ) && remote_ver != expected_ver {
+        return remote_ver < expected_ver;
     }
     !expected_hash.is_empty() && remote_hash != expected_hash
 }

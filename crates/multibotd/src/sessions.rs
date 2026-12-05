@@ -25,8 +25,10 @@ pub(crate) struct Sessions {
     /// Depth of the last cross-session message each session received; its next send is one deeper.
     depths: Arc<Mutex<HashMap<String, (u8, Instant)>>>,
     /// Fixed-window message count per (sender, target) pair, so a runaway loop cannot flood a chat.
-    rates: Arc<Mutex<HashMap<(String, String), (Instant, u32)>>>,
+    rates: Arc<Mutex<RateWindows>>,
 }
+
+type RateWindows = HashMap<(String, String), (Instant, u32)>;
 
 pub(crate) fn resolve<'a>(
     sessions: &'a [SessionSummary],

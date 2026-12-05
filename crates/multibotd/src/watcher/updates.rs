@@ -67,10 +67,10 @@ pub(super) fn changed_live_claude_transcripts(
                 out.push(transcript);
             }
             None => {
-                if !path.exists() {
-                    if let Some(transcript) = known.remove(path) {
-                        out.push(transcript);
-                    }
+                if !path.exists()
+                    && let Some(transcript) = known.remove(path)
+                {
+                    out.push(transcript);
                 }
             }
         }
@@ -478,13 +478,12 @@ pub(super) fn classify_agent_for_path(
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     for (root, agent) in roots {
         if canon.starts_with(root) {
-            if *agent == AgentKind::Cursor {
-                if root.ends_with("projects")
-                    && path.is_file()
-                    && !crate::providers::cursor::is_native_transcript(&canon, root)
-                {
-                    return None;
-                }
+            if *agent == AgentKind::Cursor
+                && root.ends_with("projects")
+                && path.is_file()
+                && !crate::providers::cursor::is_native_transcript(&canon, root)
+            {
+                return None;
             }
             return Some(*agent);
         }

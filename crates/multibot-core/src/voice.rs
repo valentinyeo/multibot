@@ -262,7 +262,7 @@ pub fn transcribe_pcm(config: &VoiceSettings, pcm: &[u8]) -> Result<String> {
 
 fn transcribe_at(config: &VoiceSettings, pcm: &[u8], url: &str) -> Result<String> {
     config.validate()?;
-    if pcm.is_empty() || pcm.len() % 2 != 0 {
+    if pcm.is_empty() || !pcm.len().is_multiple_of(2) {
         bail!("Microphone returned no valid 16-bit audio.");
     }
     let agent = ureq::Agent::new_with_config(
@@ -302,7 +302,9 @@ const SPEECH_RMS: f64 = 400.0;
 
 fn frame_rms(frame: &[u8]) -> f64 {
     let (sum, count) = frame
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .fold((0.0, 0), |(sum, count), sample| {
             let sample = f64::from(i16::from_le_bytes([sample[0], sample[1]]));
             (sum + sample * sample, count + 1)
@@ -346,7 +348,9 @@ pub fn has_speech(pcm: &[u8]) -> bool {
 pub fn utterance_boundary(pcm: &[u8]) -> Option<usize> {
     let mut quiet = 0;
     for (index, frame) in pcm[..pcm.len().min(MAX_SEGMENT_BYTES)]
-        .chunks_exact(FRAME_BYTES)
+        .as_chunks::<FRAME_BYTES>()
+        .0
+        .iter()
         .enumerate()
     {
         if frame_rms(frame) < SPEECH_RMS {
@@ -365,7 +369,9 @@ pub fn utterance_boundary(pcm: &[u8]) -> Option<usize> {
     let start = MAX_SEGMENT_BYTES - MIN_SEGMENT_BYTES;
     let mut quietest = (f64::INFINITY, MAX_SEGMENT_BYTES);
     for (index, frame) in pcm[start..MAX_SEGMENT_BYTES]
-        .chunks_exact(FRAME_BYTES)
+        .as_chunks::<FRAME_BYTES>()
+        .0
+        .iter()
         .enumerate()
     {
         let rms = frame_rms(frame);

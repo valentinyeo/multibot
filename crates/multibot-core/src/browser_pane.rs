@@ -946,21 +946,18 @@ mod tests {
 
     #[test]
     fn browser_placement_retries_hidden_windows_but_deduplicates_visible_ones() {
-        let rect = Some(BrowserPaneRect {
+        let rect = BrowserPaneRect {
             x: 10,
             y: 20,
             width: 400,
             height: 600,
-        });
-        assert!(!browser_placement_unchanged(rect, rect, false));
-        assert!(browser_placement_unchanged(rect, rect, true));
-        assert!(!browser_placement_unchanged(None, rect, false));
+        };
+        assert!(!browser_placement_unchanged(Some(rect), Some(rect), false));
+        assert!(browser_placement_unchanged(Some(rect), Some(rect), true));
+        assert!(!browser_placement_unchanged(None, Some(rect), false));
         assert!(!browser_placement_unchanged(
-            rect,
-            Some(BrowserPaneRect {
-                x: 11,
-                ..rect.unwrap()
-            }),
+            Some(rect),
+            Some(BrowserPaneRect { x: 11, ..rect }),
             true,
         ));
     }
@@ -1230,8 +1227,10 @@ mod tests {
 
     #[test]
     fn working_sessions_keep_their_browser_and_get_a_fresh_idle_window() {
-        let mut state = BrowserPaneState::default();
-        state.hibernated_after_ms = 100;
+        let mut state = BrowserPaneState {
+            hibernated_after_ms: 100,
+            ..Default::default()
+        };
         state.toggle("working");
         state.toggle("idle");
         state.toggle("visible");
@@ -1259,8 +1258,10 @@ mod tests {
 
     #[test]
     fn browser_commands_from_a_background_session_push_hibernation_back() {
-        let mut state = BrowserPaneState::default();
-        state.hibernated_after_ms = 100;
+        let mut state = BrowserPaneState {
+            hibernated_after_ms: 100,
+            ..Default::default()
+        };
         state.toggle("background");
         state.toggle("visible");
         state.select_visible(Some("background"), 0);
@@ -1277,8 +1278,10 @@ mod tests {
 
     #[test]
     fn switching_back_cancels_hibernation_and_reopening_wakes_a_tab() {
-        let mut state = BrowserPaneState::default();
-        state.hibernated_after_ms = 100;
+        let mut state = BrowserPaneState {
+            hibernated_after_ms: 100,
+            ..Default::default()
+        };
         state.toggle("a");
         state.toggle("b");
         state.select_visible(Some("a"), 0);

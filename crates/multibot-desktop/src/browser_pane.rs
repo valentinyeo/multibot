@@ -3,6 +3,7 @@ use gpui_kit::{Context, Window};
 use multibot_core::browser_pane::BrowserProfileSpec;
 
 impl MultibotView {
+    #[cfg(any(windows, test))]
     pub(crate) fn browser_profile_for_session(&self, key: &str) -> BrowserProfileSpec {
         let id = self.sidebar_state.workspace_store.effective_workspace_id(key);
         self.browser_profile_spec_for_workspace(&id)
@@ -117,7 +118,7 @@ impl MultibotView {
             && !self.table_modal_state.is_open()
             && !self.computer.is_open()
             && self.chat_state.image_viewer.is_none())
-        .then(|| self.selection.selected_session.as_ref())
+        .then_some(self.selection.selected_session.as_ref())
         .flatten()
         .map(|session| self.session_key_for(session))
     }
@@ -1013,10 +1014,10 @@ impl MultibotView {
     pub(crate) fn persist_browser_split(&mut self, cx: &mut Context<Self>) {
         self.settings.browser_split_ratio = Some(self.browser.model.split_ratio);
         self.sync_settings_to_shared(cx);
-        if self.is_disk_persistence_enabled(cx) {
-            if let Err(error) = self.settings.save() {
-                self.notice = Some(format!("Could not save browser width: {error}"));
-            }
+        if self.is_disk_persistence_enabled(cx)
+            && let Err(error) = self.settings.save()
+        {
+            self.notice = Some(format!("Could not save browser width: {error}"));
         }
     }
 

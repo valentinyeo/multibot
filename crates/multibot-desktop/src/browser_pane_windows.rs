@@ -1012,7 +1012,9 @@ pub(super) fn capture(hwnd: usize, path: &Path) -> Result<()> {
             let bgra =
                 std::slice::from_raw_parts(pixels as *const u8, (width * height * 4) as usize);
             Ok(bgra
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|p| [p[2], p[1], p[0]])
                 .collect::<Vec<_>>())
         };

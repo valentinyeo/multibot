@@ -464,14 +464,14 @@ pub fn merge_zigshel_bundle(
             .map(|existing| existing.id.clone());
         if let Some(existing_id) = existing_id {
             ws_id_remap.insert(ws.id.clone(), existing_id.clone());
-            if ws.own_browser_profile && store.is_real_workspace_id(&existing_id) {
-                if let Some(existing) = store.workspaces.iter_mut().find(|w| w.id == existing_id)
-                    && !existing.own_browser_profile
-                    && !existing.own_browser_profile_overridden
-                {
-                    existing.own_browser_profile = true;
-                    stats.browser_profiles_enabled += 1;
-                }
+            if ws.own_browser_profile
+                && store.is_real_workspace_id(&existing_id)
+                && let Some(existing) = store.workspaces.iter_mut().find(|w| w.id == existing_id)
+                && !existing.own_browser_profile
+                && !existing.own_browser_profile_overridden
+            {
+                existing.own_browser_profile = true;
+                stats.browser_profiles_enabled += 1;
             }
         } else {
             ws_id_remap.insert(ws.id.clone(), ws.id.clone());
@@ -660,24 +660,24 @@ fn split_ssh_config_directive(raw_line: &str) -> Option<(&str, &str)> {
             _ => {}
         }
     }
-    let line = raw_line[..comment_start].trim_matches(|c| c == ' ' || c == '\t');
+    let line = raw_line[..comment_start].trim_matches([' ', '\t']);
     if line.is_empty() {
         return None;
     }
 
     let key_end = line
-        .find(|c: char| c == ' ' || c == '\t' || c == '=')
+        .find([' ', '\t', '='])
         .unwrap_or(line.len());
     let key = &line[..key_end];
     if key.is_empty() {
         return None;
     }
 
-    let mut rest = line[key_end..].trim_start_matches(|c| c == ' ' || c == '\t');
+    let mut rest = line[key_end..].trim_start_matches([' ', '\t']);
     if let Some(after_eq) = rest.strip_prefix('=') {
-        rest = after_eq.trim_start_matches(|c| c == ' ' || c == '\t');
+        rest = after_eq.trim_start_matches([' ', '\t']);
     }
-    let val = rest.trim_end_matches(|c| c == ' ' || c == '\t');
+    let val = rest.trim_end_matches([' ', '\t']);
     if val.is_empty() {
         return None;
     }
@@ -1151,7 +1151,7 @@ mod tests {
             ..Default::default()
         };
         let key = canonical_session_key("hypertask-vps", live.agent, &live.id);
-        assert!(store.reconcile_live_session_keys(&[key.clone()]) > 0);
+        assert!(store.reconcile_live_session_keys(std::slice::from_ref(&key)) > 0);
         assert_eq!(
             store.effective_title(&key, &live.title),
             "Multi Bot AGY Shell"
@@ -1798,10 +1798,10 @@ mod tests {
         let legacy = root.join("ZigShell");
         std::fs::create_dir_all(&legacy).unwrap();
         let tabs: Vec<Value> = (0..20)
-            .map(|face| serde_json::json!({
+            .map(|face: u8| serde_json::json!({
                 "csid": format!("face-{face}"),
                 "face": face,
-                "color": if face % 2 == 0 { serde_json::json!(face) } else { serde_json::json!("#A1b2C3") },
+                "color": if face.is_multiple_of(2) { serde_json::json!(face) } else { serde_json::json!("#A1b2C3") },
             }))
             .collect();
         std::fs::write(
@@ -1821,7 +1821,7 @@ mod tests {
         let mut loaded = WorkspaceStore::load_from(&path).unwrap();
         for (face, session) in bundle.sessions.iter().enumerate() {
             let meta = &loaded.session_meta[&session.session_key];
-            let expected_color = if face % 2 == 0 {
+            let expected_color = if face.is_multiple_of(2) {
                 ZIGSHEL_PALETTE_HEX[face % ZIGSHEL_PALETTE_HEX.len()]
             } else {
                 "#A1b2C3"

@@ -156,6 +156,12 @@ impl UpdateClientConfig {
     }
 }
 
+/// A one-shot check result handed back to the caller.
+///
+/// `UpdateAvailable` carries a whole `ReleaseInfo`, which makes this enum ~248 bytes.
+/// Boxing it would churn every construction and match site in three crates for no
+/// measurable gain: one value is produced per spaced-out check, never in a hot loop.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckOutcome {
     /// HTTP 304 Not Modified — zero rate-limit burn and zero UI redraw needed.
@@ -187,7 +193,7 @@ pub fn parse_sha256sums(text: &str) -> Result<HashMap<String, String>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut split = line.splitn(2, |c: char| c == ' ' || c == '\t');
+        let mut split = line.splitn(2, [' ', '\t']);
         let Some(hash) = split.next() else {
             bail!("malformed SHA256SUMS.txt line {}", idx + 1);
         };

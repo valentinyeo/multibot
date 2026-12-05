@@ -188,8 +188,10 @@ fn optimistic_local_reactions_survive_daemon_echo_without_canceling() {
     assert_eq!(vis[0].reactions, vec![(ReactionEmoji::Like, 1)]);
 
     // Reconciling clears the confirmed optimistic entry while keeping server badge intact.
-    let mut st = ChatViewState::default();
-    st.local_reactions = local;
+    let mut st = ChatViewState {
+        local_reactions: local,
+        ..Default::default()
+    };
     st.reconcile_local_reactions(&msgs);
     assert!(st.local_reactions.is_empty());
     let vis_after = project_visible_messages(&msgs, &st.local_reactions);

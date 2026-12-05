@@ -348,7 +348,7 @@ fn dissolving_general_is_refused_because_it_is_the_catch_all_bucket() {
     let input = make_input("h", &session);
     assert!(
         store
-            .dissolve_workspace(DEFAULT_WORKSPACE_ID, &[input.key.clone()], 1000)
+            .dissolve_workspace(DEFAULT_WORKSPACE_ID, std::slice::from_ref(&input.key), 1000)
             .is_err()
     );
     assert!(
@@ -1084,7 +1084,7 @@ fn reconcile_live_keys_restores_imported_metadata_and_is_idempotent() {
             .unwrap();
         store.record_session_view(&live, 123);
 
-        assert_eq!(store.reconcile_live_session_keys(&[live.clone()]), 1);
+        assert_eq!(store.reconcile_live_session_keys(std::slice::from_ref(&live)), 1);
         let meta = &store.session_meta[&live];
         assert_eq!(meta.workspace_id.as_deref(), Some(ws.id.as_str()));
         assert!(meta.pinned && meta.starred_pinned && meta.muted);
@@ -1111,7 +1111,7 @@ fn reconcile_live_keys_preserves_explicit_workspace_and_title() {
     store.apply_session_rename(&imported, "Imported").unwrap();
     store.apply_session_rename(&live, "Keep mine").unwrap();
     store.favorites.insert(imported);
-    assert_eq!(store.reconcile_live_session_keys(&[live.clone()]), 1);
+    assert_eq!(store.reconcile_live_session_keys(std::slice::from_ref(&live)), 1);
     assert_eq!(
         store.session_meta[&live].workspace_id.as_deref(),
         Some(DEFAULT_WORKSPACE_ID)
@@ -1153,7 +1153,7 @@ fn reconcile_live_keys_prefers_agent_and_rejects_ambiguous_sources() {
     store.assign_session_workspace("old:claude:long-enough-id", DEFAULT_WORKSPACE_ID);
     store.assign_session_workspace("old:codex:long-enough-id", &ws.id);
     let live = "live:codex:long-enough-id".to_string();
-    assert_eq!(store.reconcile_live_session_keys(&[live.clone()]), 1);
+    assert_eq!(store.reconcile_live_session_keys(std::slice::from_ref(&live)), 1);
     assert_eq!(
         store.session_meta[&live].workspace_id.as_deref(),
         Some(ws.id.as_str())
@@ -2057,14 +2057,14 @@ fn reconciliation_cannot_restore_explicitly_unpinned_sessions() {
             ..Default::default()
         },
     );
-    store.reconcile_live_session_keys(&[live.clone()]);
+    store.reconcile_live_session_keys(std::slice::from_ref(&live));
     assert!(store.is_pinned(&live, false));
     assert!(store.is_pinned(&live, true));
     assert!(!store.toggle_pin(&live, false));
     assert!(!store.toggle_pin(&live, true));
     let mut store: WorkspaceStore =
         serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
-    store.reconcile_live_session_keys(&[live.clone()]);
+    store.reconcile_live_session_keys(std::slice::from_ref(&live));
     assert!(!store.is_pinned(&live, false));
     assert!(!store.is_pinned(&live, true));
 }
@@ -3055,7 +3055,7 @@ fn palette_empty_query_recent5_most_used10_and_8_categories() {
         .collect();
     assert_eq!(mu_cmds.len(), 10);
     // Destructive cmd.0 must appear AFTER all 9 safe commands
-    assert_eq!(mu_cmds[9], true);
+    assert!(mu_cmds[9]);
     assert!(mu_cmds[..9].iter().all(|&d| !d));
 
     // Verify Sessions category puts unused.safe before unused.dest

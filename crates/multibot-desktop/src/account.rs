@@ -106,7 +106,7 @@ impl MultibotView {
         let runtime = self.runtime.clone();
         cx.spawn(async move |_, cx| {
             let result = worker.await;
-            let _ = cx.update(|cx: &mut App| {
+            cx.update(|cx: &mut App| {
                 let store = cx.global_mut::<SharedAppStore>();
                 store.account.busy = false;
                 match result {

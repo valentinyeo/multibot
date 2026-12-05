@@ -514,18 +514,17 @@ impl AccountClient {
                     Ok(bytes)
                 })()
                 .ok();
-                let bytes = if remote_hashes.contains(hash) && local.is_some() {
-                    local.unwrap()
-                } else {
-                    match self.fetch_favicon(hash)? {
+                let bytes = match local {
+                    Some(local) if remote_hashes.contains(hash) => local,
+                    other => match self.fetch_favicon(hash)? {
                         Some(bytes) => bytes,
                         None => {
-                            let bytes = local
+                            let bytes = other
                                 .ok_or_else(|| anyhow!("Synced favicon is not available yet."))?;
                             self.push_favicon(hash, &bytes)?;
                             bytes
                         }
-                    }
+                    },
                 };
                 blobs.insert(hash.clone(), bytes);
             }

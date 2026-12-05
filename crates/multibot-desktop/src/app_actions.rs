@@ -816,13 +816,13 @@ impl MultibotView {
                     this.focus_inbox(window, cx);
                     cx.notify();
                 }
-            } else if let Some(key) = this.active_sidebar_item_key() {
-                if this.can_mount_sidebar_rename(&key) {
-                    if this.main_surface == MainSurface::Chat {
-                        this.dismiss_conflicting_chat_overlays_for_rename();
-                    }
-                    this.start_sidebar_rename_with_window(key, window, cx);
+            } else if let Some(key) = this.active_sidebar_item_key()
+                && this.can_mount_sidebar_rename(&key)
+            {
+                if this.main_surface == MainSurface::Chat {
+                    this.dismiss_conflicting_chat_overlays_for_rename();
                 }
+                this.start_sidebar_rename_with_window(key, window, cx);
             }
         }))
         // =================================================================

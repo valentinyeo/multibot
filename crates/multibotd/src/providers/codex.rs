@@ -97,12 +97,11 @@ fn check_structured_failure(val: &Value, depth: usize) -> Option<bool> {
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
-            if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
             {
-                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-                    return check_structured_failure(&parsed, depth + 1);
-                }
+                return check_structured_failure(&parsed, depth + 1);
             }
             None
         }

@@ -36,10 +36,7 @@ impl MultibotView {
                 return true;
             }
         }
-        if layout.recents.iter().any(|r| r.session_key == session_key) {
-            return true;
-        }
-        false
+        layout.recents.iter().any(|r| r.session_key == session_key)
     }
 
     /// Returns `true` when the sidebar is actually drawn for the current surface.

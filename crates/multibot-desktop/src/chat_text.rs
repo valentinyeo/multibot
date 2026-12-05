@@ -397,71 +397,6 @@ pub(super) fn normalize_ws_collapse(s: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod queued_message_tests {
-    use super::*;
-
-    #[test]
-    fn quoted_reply_cleans_preview_and_keeps_the_reply_separate() {
-        let text = "> Built the Grok Bot dictation pill **[MBRU-155](https://app.hypertask.ai/detail/project-14063/155)**:\n>\n> - **Design...\n\nthis looks good pls build it";
-        assert_eq!(
-            format_queued_message_display(text),
-            QueuedMessageDisplay {
-                quote: Some("Built the Grok Bot dictation pill MBRU-155:".into()),
-                body: "this looks good pls build it".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn plain_follow_up_collapses_whitespace_without_reformatting_text() {
-        assert_eq!(
-            format_queued_message_display("  plain\n\t follow-up  "),
-            QueuedMessageDisplay {
-                quote: None,
-                body: "plain follow-up".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn incomplete_quotes_strip_markers_and_markdown_from_every_line() {
-        for text in [
-            "> **[Built](https://example.com)**\n> `preview`\nreply",
-            "> **[Built](https://example.com)**\n> `preview`\n> reply",
-            "  > # **[Built](https://example.com)**\r\n>> `preview`\r\n> reply",
-        ] {
-            assert_eq!(
-                format_queued_message_display(text),
-                QueuedMessageDisplay {
-                    quote: None,
-                    body: "Built preview reply".into(),
-                },
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
-    fn quoted_reply_collapses_multiline_body_and_preserves_empty_preview_fallback() {
-        assert_eq!(
-            format_queued_message_display(
-                "> # **Title** with `code`\r\n>\r\n\r\n  my\tclean\r\n reply  "
-            ),
-            QueuedMessageDisplay {
-                quote: Some("Title with code".into()),
-                body: "my clean reply".into(),
-            }
-        );
-        assert_eq!(
-            format_queued_message_display("> ```\n\nreply")
-                .quote
-                .as_deref(),
-            Some("```")
-        );
-    }
-}
-
 pub(crate) fn quote_source_matches(candidate: &str, quoted_source: &str) -> bool {
     let q = normalize_ws_collapse(quoted_source.trim_end_matches('…'));
     if q.is_empty() {
@@ -528,5 +463,70 @@ impl MultibotView {
     pub(crate) fn clear_reply_quote(&mut self, cx: &mut Context<Self>) {
         self.chat_state.reply_quote = None;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod queued_message_tests {
+    use super::*;
+
+    #[test]
+    fn quoted_reply_cleans_preview_and_keeps_the_reply_separate() {
+        let text = "> Built the Grok Bot dictation pill **[MBRU-155](https://app.hypertask.ai/detail/project-14063/155)**:\n>\n> - **Design...\n\nthis looks good pls build it";
+        assert_eq!(
+            format_queued_message_display(text),
+            QueuedMessageDisplay {
+                quote: Some("Built the Grok Bot dictation pill MBRU-155:".into()),
+                body: "this looks good pls build it".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn plain_follow_up_collapses_whitespace_without_reformatting_text() {
+        assert_eq!(
+            format_queued_message_display("  plain\n\t follow-up  "),
+            QueuedMessageDisplay {
+                quote: None,
+                body: "plain follow-up".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn incomplete_quotes_strip_markers_and_markdown_from_every_line() {
+        for text in [
+            "> **[Built](https://example.com)**\n> `preview`\nreply",
+            "> **[Built](https://example.com)**\n> `preview`\n> reply",
+            "  > # **[Built](https://example.com)**\r\n>> `preview`\r\n> reply",
+        ] {
+            assert_eq!(
+                format_queued_message_display(text),
+                QueuedMessageDisplay {
+                    quote: None,
+                    body: "Built preview reply".into(),
+                },
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_reply_collapses_multiline_body_and_preserves_empty_preview_fallback() {
+        assert_eq!(
+            format_queued_message_display(
+                "> # **Title** with `code`\r\n>\r\n\r\n  my\tclean\r\n reply  "
+            ),
+            QueuedMessageDisplay {
+                quote: Some("Title with code".into()),
+                body: "my clean reply".into(),
+            }
+        );
+        assert_eq!(
+            format_queued_message_display("> ```\n\nreply")
+                .quote
+                .as_deref(),
+            Some("```")
+        );
     }
 }

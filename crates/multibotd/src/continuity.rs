@@ -97,10 +97,10 @@ pub(crate) fn prompt(context: &HandoverContext, text: &str) -> Result<String> {
 
 pub(crate) fn strip_context(messages: &mut [ChatMessage]) {
     fn strip(text: &mut String) {
-        if text.starts_with("[Multibot handover]\n") {
-            if let Some((_, body)) = text.split_once("\n[/Multibot handover]\n\n") {
-                *text = body.to_string();
-            }
+        if text.starts_with("[Multibot handover]\n")
+            && let Some((_, body)) = text.split_once("\n[/Multibot handover]\n\n")
+        {
+            *text = body.to_string();
         }
     }
     for message in messages {
@@ -241,26 +241,26 @@ pub(crate) fn harnesses(home: &Path) -> Vec<HarnessChoice> {
             });
         }
     };
-    if let Some(config) = read_config("models.json") {
-        if let Some(providers) = config.get("providers").and_then(|v| v.as_object()) {
-            for (provider, config) in providers {
-                if let Some(models) = config.get("models").and_then(|v| v.as_array()) {
-                    for model in models {
-                        if let Some(id) = model.get("id").and_then(|v| v.as_str()) {
-                            add(provider, id);
-                        }
+    if let Some(config) = read_config("models.json")
+        && let Some(providers) = config.get("providers").and_then(|v| v.as_object())
+    {
+        for (provider, config) in providers {
+            if let Some(models) = config.get("models").and_then(|v| v.as_array()) {
+                for model in models {
+                    if let Some(id) = model.get("id").and_then(|v| v.as_str()) {
+                        add(provider, id);
                     }
                 }
             }
         }
     }
-    if let Some(settings) = read_config("settings.json") {
-        if let (Some(provider), Some(model)) = (
+    if let Some(settings) = read_config("settings.json")
+        && let (Some(provider), Some(model)) = (
             settings.get("defaultProvider").and_then(|v| v.as_str()),
             settings.get("defaultModel").and_then(|v| v.as_str()),
-        ) {
-            add(provider, model);
-        }
+        )
+    {
+        add(provider, model);
     }
     choices.retain(|choice| {
         crate::process::agent_binary_name(choice.agent)

@@ -23,7 +23,7 @@ fn composer_enter_sends_text_and_staged_attachment_on_local_session(cx: &mut Tes
                 input.set_value("Please inspect this file", window, cx);
                 input.focus(window, cx);
             });
-            v.stage_dropped_paths(&[path.clone()], window, cx);
+            v.stage_dropped_paths(std::slice::from_ref(&path), window, cx);
         });
         window.render_frame(cx);
         window.press("enter", cx);

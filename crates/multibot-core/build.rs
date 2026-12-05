@@ -37,13 +37,13 @@ fn main() {
             );
         }
     }
-    if let Some(branch) = git(&root, &["symbolic-ref", "-q", "HEAD"]) {
-        if let Some(path) = git(&root, &["rev-parse", "--git-path", branch.trim()]) {
-            println!(
-                "cargo:rerun-if-changed={}",
-                root.join(path.trim()).display()
-            );
-        }
+    if let Some(branch) = git(&root, &["symbolic-ref", "-q", "HEAD"])
+        && let Some(path) = git(&root, &["rev-parse", "--git-path", branch.trim()])
+    {
+        println!(
+            "cargo:rerun-if-changed={}",
+            root.join(path.trim()).display()
+        );
     }
     let generated = (|| {
         if git(&root, &["rev-parse", "--is-shallow-repository"])?.trim() != "false" {

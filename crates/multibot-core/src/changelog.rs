@@ -21,12 +21,12 @@ pub fn parse_changelog(markdown: &str) -> Vec<ReleaseEntry<'_>> {
                 title: title.trim(),
                 bullets: Vec::new(),
             });
-        } else if let Some(bullet) = line.strip_prefix("- ") {
-            if let Some(entry) = entries.last_mut() {
-                let bullet = bullet.trim();
-                if !bullet.is_empty() {
-                    entry.bullets.push(bullet);
-                }
+        } else if let Some(bullet) = line.strip_prefix("- ")
+            && let Some(entry) = entries.last_mut()
+        {
+            let bullet = bullet.trim();
+            if !bullet.is_empty() {
+                entry.bullets.push(bullet);
             }
         }
     }

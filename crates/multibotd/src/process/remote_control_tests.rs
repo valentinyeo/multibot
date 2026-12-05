@@ -37,12 +37,15 @@ impl Stub {
     }
 
     fn launches(&self) -> Vec<Vec<String>> {
-        fs::read_to_string(self.binary.with_extension("log"))
+        let lines: Vec<String> = fs::read_to_string(self.binary.with_extension("log"))
             .unwrap_or_default()
             .lines()
             .map(String::from)
-            .collect::<Vec<_>>()
-            .chunks_exact(7)
+            .collect();
+        lines
+            .as_chunks::<7>()
+            .0
+            .iter()
             .map(|chunk| chunk.to_vec())
             .collect()
     }

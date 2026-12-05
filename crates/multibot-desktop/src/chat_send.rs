@@ -692,13 +692,12 @@ impl MultibotView {
                 .chat_state
                 .pruned_queued_ids
                 .insert((key.to_string(), message_id.clone()))
+                && let Some(tx) = self.tx_for_host(self.active_session_host())
             {
-                if let Some(tx) = self.tx_for_host(self.active_session_host()) {
-                    let _ = tx.send(ClientRequest::CancelQueuedPrompt {
-                        session_id: session_id.into(),
-                        message_id,
-                    });
-                }
+                let _ = tx.send(ClientRequest::CancelQueuedPrompt {
+                    session_id: session_id.into(),
+                    message_id,
+                });
             }
         }
         true
@@ -881,7 +880,7 @@ impl MultibotView {
                     .host_connections
                     .get(&draft.host)
                     .map(|h| &h.target)
-                    .or_else(|| {
+                    .or({
                         if store.host_connections.is_empty() {
                             store.connected_target.as_ref()
                         } else {
@@ -1037,7 +1036,7 @@ impl MultibotView {
                 .host_connections
                 .get(&session_host)
                 .map(|h| &h.target)
-                .or_else(|| {
+                .or({
                     if store.host_connections.is_empty() {
                         store.connected_target.as_ref()
                     } else {
@@ -1159,6 +1158,7 @@ impl MultibotView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_failed_upload_draft(
         &mut self,
         target_session_key: &str,

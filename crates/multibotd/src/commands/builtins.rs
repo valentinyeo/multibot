@@ -12,7 +12,7 @@ fn builtin_item(name: &str, description: &str, opens_in_terminal: bool) -> Slash
 
 pub(super) fn builtin_commands(agent: AgentKind) -> Vec<SlashCommandItem> {
     match agent {
-        AgentKind::Shell => return Vec::new(),
+        AgentKind::Shell => Vec::new(),
         AgentKind::Claude => {
             let live = [
                 ("clear", "Clear conversation history"),

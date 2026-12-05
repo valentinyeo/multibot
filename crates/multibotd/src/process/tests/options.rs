@@ -85,18 +85,17 @@ fn pi_and_cursor_dispatch_use_explicit_sessions_and_safe_prompt_separators() {
         )
         .is_ok()
     );
-    for agent in [AgentKind::Cursor] {
-        assert!(
-            validate_options(
-                agent,
-                Some(&SessionOptions {
-                    model: Some("wrong".into()),
-                    ..Default::default()
-                })
-            )
-            .is_err()
-        );
-    }
+    let agent = AgentKind::Cursor;
+    assert!(
+        validate_options(
+            agent,
+            Some(&SessionOptions {
+                model: Some("wrong".into()),
+                ..Default::default()
+            })
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -145,14 +144,13 @@ fn permission_overrides_are_accepted_for_all_agent_harnesses() {
             );
         }
     }
-    for agent in [AgentKind::Cursor] {
-        let options = SessionOptions {
-            effort: Some(EffortLevel::High),
-            permission: Some(PermissionLevel::FullAccess),
-            ..Default::default()
-        };
-        assert!(validate_options(agent, Some(&options)).is_err());
-    }
+    let agent = AgentKind::Cursor;
+    let options = SessionOptions {
+        effort: Some(EffortLevel::High),
+        permission: Some(PermissionLevel::FullAccess),
+        ..Default::default()
+    };
+    assert!(validate_options(agent, Some(&options)).is_err());
 }
 
 #[cfg(unix)]

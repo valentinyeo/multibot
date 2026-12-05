@@ -5,6 +5,7 @@
 
 mod account;
 mod app;
+#[cfg(windows)]
 mod browser_cdp;
 mod browser_pane;
 mod chat_composer_attachments;
@@ -208,7 +209,7 @@ fn app_icon_is_valid_ico_with_multiple_sizes() {
     assert!(count > 1);
     let entries = &icon[6..6 + count * 16];
     let mut sizes = std::collections::BTreeSet::new();
-    for entry in entries.chunks_exact(16) {
+    for entry in entries.as_chunks::<16>().0 {
         let width = if entry[0] == 0 {
             256
         } else {
@@ -327,7 +328,7 @@ fn main() {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(500))
                             .await;
-                        let _ = cx.update(|cx| cx.quit());
+                        cx.update(|cx| cx.quit());
                     })
                     .detach();
                 });

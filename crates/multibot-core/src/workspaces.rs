@@ -3010,6 +3010,7 @@ impl WorkspaceStore {
     /// the ranked order of `Frequent` rows so a click near the bottom of the list
     /// cannot re-sort the row out from under the cursor. Keys that no longer
     /// qualify drop out, and newly qualifying keys append at the end.
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_sidebar_layout_in_scope(
         &self,
         workspace_id: &str,
@@ -3688,6 +3689,7 @@ impl WorkspaceStore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn archive_to_waiting_inner(
         &mut self,
         session_key: &str,
@@ -4410,7 +4412,7 @@ pub fn rank_palette(
             }
 
             let mut ordered_views = store.recent_views.clone();
-            ordered_views.sort_by(|a, b| b.viewed_at_ms.cmp(&a.viewed_at_ms));
+            ordered_views.sort_by_key(|a| std::cmp::Reverse(a.viewed_at_ms));
             for rv in ordered_views {
                 if recent_keys.len() >= MAX_PALETTE_RECENT_SESSIONS {
                     break;

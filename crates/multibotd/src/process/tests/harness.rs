@@ -1299,7 +1299,7 @@ async fn switch_harness_to_the_same_agent_restarts_with_a_fresh_id_and_handover(
     assert_eq!(session.title, previous.title);
     assert_ne!(session.id, previous.id);
     assert!(ArchiveStore::load(&home).is_archived(&previous.id));
-    assert!(mgr.active_session_pids().get(&previous.id).is_none());
+    assert!(!mgr.active_session_pids().contains_key(&previous.id));
 
     // The first turn on the fresh session must start it new and carry the handover.
     let captured = home.join("restart-arguments");

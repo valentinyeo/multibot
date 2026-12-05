@@ -665,6 +665,7 @@ impl ProcessManager {
         self.submit_prompt_scoped(session_id, agent, cwd, text, is_new, options, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_prompt_scoped(
         self: &Arc<Self>,
         session_id: &str,
@@ -746,6 +747,7 @@ impl ProcessManager {
         result.map(|detail| (detail, None))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_prepared(
         self: &Arc<Self>,
         session_id: &str,
@@ -851,7 +853,7 @@ impl ProcessManager {
             .flatten();
         let options = options.or(inherited_options.as_ref());
         let was_working = previous.as_ref().is_some_and(|p| p.busy);
-        let result = (|| {
+        let result = {
             if let Some(mut previous) = previous {
                 previous.stdin_tx.take();
                 if previous.pid != 0 {
@@ -864,7 +866,7 @@ impl ProcessManager {
                 }
             }
             self.dispatch_reserved(session_id, agent, cwd, text, is_new, options, token)
-        })();
+        };
         if result.is_err() {
             let removed = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -900,6 +902,7 @@ impl ProcessManager {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_reserved(
         self: &Arc<Self>,
         session_id: &str,

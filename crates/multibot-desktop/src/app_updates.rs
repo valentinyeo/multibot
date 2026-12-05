@@ -470,8 +470,10 @@ impl MultibotView {
         state: &UpdateState,
         settings: &MultibotSettings,
     ) -> bool {
-        let mut probe = UpdateUiState::default();
-        probe.state = state.clone();
+        let probe = UpdateUiState {
+            state: state.clone(),
+            ..Default::default()
+        };
         probe.is_card_visible(
             settings.sidebar_mode,
             settings.sidebar_mode != SidebarMode::Hidden,

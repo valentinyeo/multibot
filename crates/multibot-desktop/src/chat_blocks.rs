@@ -184,12 +184,11 @@ impl MarkdownPlugin for ChatTokenPlugin {
                     if !event.standard_click() || event.click_count() != 1 {
                         return;
                     }
-                    if let ClickEvent::Mouse(mouse) = event {
-                        if (mouse.up.position - mouse.down.position).magnitude()
+                    if let ClickEvent::Mouse(mouse) = event
+                        && (mouse.up.position - mouse.down.position).magnitude()
                             > f64::from(DOUBLE_CLICK_DRAG_THRESHOLD_PX)
-                        {
-                            return;
-                        }
+                    {
+                        return;
                     }
                     cx.stop_propagation();
                     let _ = weak.update(cx, |this, cx| {
@@ -424,6 +423,7 @@ impl MultibotView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_tool_step_block(
         &self,
         msg: &ChatMessage,
@@ -763,6 +763,7 @@ impl MultibotView {
         card.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_question_prompt_block(
         &self,
         orig_idx: usize,

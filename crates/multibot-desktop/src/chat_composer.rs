@@ -364,12 +364,11 @@ impl MultibotView {
                 .into_iter()
                 .chain(HarnessChoice::defaults())
             {
-                if choice.agent == AgentKind::Pi {
-                    if let Some(model) = choice.model {
-                        if !models.iter().any(|(_, id)| id == &model) {
-                            models.push((choice.label, model));
-                        }
-                    }
+                if choice.agent == AgentKind::Pi
+                    && let Some(model) = choice.model
+                    && !models.iter().any(|(_, id)| id == &model)
+                {
+                    models.push((choice.label, model));
                 }
             }
         }
@@ -829,10 +828,10 @@ impl MultibotView {
                                 && let Ok(mut shared) = this.outbox.shared_chat_outbox.lock()
                             {
                                 let _ = shared.outbox.enqueue_entry(entry);
-                                if shared.persist_to_disk || this.outbox.persist_outbox_to_disk {
-                                    if let Err(err) = shared.outbox.save() {
-                                        this.notice = Some(err.to_string());
-                                    }
+                                if (shared.persist_to_disk || this.outbox.persist_outbox_to_disk)
+                                    && let Err(err) = shared.outbox.save()
+                                {
+                                    this.notice = Some(err.to_string());
                                 }
                                 this.outbox.chat_outbox = shared.outbox.clone();
                             }
@@ -1011,10 +1010,9 @@ impl MultibotView {
                                         this.chat_state.composer_menu_open = !this.chat_state.composer_menu_open;
                                         if this.chat_state.composer_menu_open
                                             && this.active_composer_agent() == AgentKind::Pi
+                                            && let Some(tx) = this.active_session_tx()
                                         {
-                                            if let Some(tx) = this.active_session_tx() {
-                                                let _ = tx.send(ClientRequest::ListHarnesses);
-                                            }
+                                            let _ = tx.send(ClientRequest::ListHarnesses);
                                         }
                                         cx.notify();
                                     }),

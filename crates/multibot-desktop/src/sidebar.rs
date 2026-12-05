@@ -364,7 +364,7 @@ impl MultibotView {
         &self,
         host: &str,
     ) -> Option<&tokio::sync::mpsc::UnboundedSender<ClientRequest>> {
-        self.connection.host_txs.get(host).or_else(|| {
+        self.connection.host_txs.get(host).or({
             // Never send a disconnected host's requests to another server.
             if self.connection.host_statuses.is_empty() {
                 self.connection.daemon_tx.as_ref()
@@ -679,16 +679,16 @@ impl MultibotView {
                 draft.pop();
                 cx.stop_propagation();
                 cx.notify();
-            } else if !mods.control && !mods.alt && !mods.platform {
-                if let Some(cs) = key_char {
-                    for ch in cs.chars() {
-                        if !ch.is_control() && draft.chars().count() < MAX_SESSION_TITLE_CHARS {
-                            draft.push(ch);
-                        }
+            } else if !mods.control && !mods.alt && !mods.platform
+                && let Some(cs) = key_char
+            {
+                for ch in cs.chars() {
+                    if !ch.is_control() && draft.chars().count() < MAX_SESSION_TITLE_CHARS {
+                        draft.push(ch);
                     }
-                    cx.stop_propagation();
-                    cx.notify();
                 }
+                cx.stop_propagation();
+                cx.notify();
             }
         }
     }
@@ -992,21 +992,21 @@ impl MultibotView {
                                                     {
                                                         return;
                                                     }
-                                                    if let Some(rename) =
-                                                        this.sidebar_state.group_rename.take()
+                                                    let rename =
+                                                        this.sidebar_state.group_rename.take();
+                                                    if let Some(rename) = rename
+                                                        && key.eq_ignore_ascii_case("enter")
                                                     {
-                                                        if key.eq_ignore_ascii_case("enter") {
-                                                            let draft = rename
-                                                                .input
-                                                                .read(cx)
-                                                                .value()
-                                                                .to_string();
-                                                            this.commit_group_rename(
-                                                                &rename.group_id,
-                                                                &draft,
-                                                                cx,
-                                                            );
-                                                        }
+                                                        let draft = rename
+                                                            .input
+                                                            .read(cx)
+                                                            .value()
+                                                            .to_string();
+                                                        this.commit_group_rename(
+                                                            &rename.group_id,
+                                                            &draft,
+                                                            cx,
+                                                        );
                                                     }
                                                     this.focus_active_surface_default(window, cx);
                                                     cx.stop_propagation();

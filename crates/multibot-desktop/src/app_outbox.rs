@@ -368,10 +368,10 @@ impl MultibotView {
     ) -> Option<multibot_core::outbox::OutboxEntry> {
         let mut shared = self.outbox.shared_chat_outbox.lock().ok()?;
         let entry = shared.outbox.remove_by_id(id)?;
-        if shared.persist_to_disk || self.outbox.persist_outbox_to_disk {
-            if let Err(err) = shared.outbox.save() {
-                self.notice = Some(err.to_string());
-            }
+        if (shared.persist_to_disk || self.outbox.persist_outbox_to_disk)
+            && let Err(err) = shared.outbox.save()
+        {
+            self.notice = Some(err.to_string());
         }
         self.outbox.chat_outbox = shared.outbox.clone();
         let message_ids: Vec<_> = self
@@ -502,10 +502,10 @@ impl MultibotView {
             shared.outbox.entries.insert(0, entry.clone());
             self.notice = Some("Could not force send. Message remains queued.".into());
         }
-        if shared.persist_to_disk || self.outbox.persist_outbox_to_disk {
-            if let Err(err) = shared.outbox.save() {
-                self.notice = Some(err.to_string());
-            }
+        if (shared.persist_to_disk || self.outbox.persist_outbox_to_disk)
+            && let Err(err) = shared.outbox.save()
+        {
+            self.notice = Some(err.to_string());
         }
         self.outbox.chat_outbox = shared.outbox.clone();
         drop(shared);

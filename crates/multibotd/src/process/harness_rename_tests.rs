@@ -207,7 +207,7 @@ fn antigravity_rename_preserves_other_tokens_and_escapes_the_title() {
     let body = fs::read_to_string(&annotation).unwrap();
     assert_eq!(
         body,
-        format!("title:\"He said \\\"hi\\\" \\\\ byeignored\" plan_execute:true\nother:1\n")
+        "title:\"He said \\\"hi\\\" \\\\ byeignored\" plan_execute:true\nother:1\n"
     );
 
     // A second rename replaces the same token instead of stacking titles.

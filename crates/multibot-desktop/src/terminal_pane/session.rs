@@ -36,7 +36,7 @@ impl TerminalSession {
         let pair = pty_system
             .openpty(size.pty_size())
             .context("opening portable PTY")?;
-        let builder = command.into_builder();
+        let builder = command.to_builder();
         let child = pair
             .slave
             .spawn_command(builder)

@@ -137,6 +137,10 @@ if grep -rnE 'NvOptimusEnablement|AmdPowerXpress' crates/ patches/; then
     exit 1
 fi
 
+echo "==> Running Clippy across the workspace (warnings as errors)..."
+# --no-deps keeps patched third-party crates (patches/gpui-pre-windows) out of our lint gate.
+cargo clippy --workspace --all-targets --no-deps -- -D warnings
+
 echo "==> Running full workspace tests (unit + headless GPUI Kit UI journeys)..."
 if command -v cargo-nextest >/dev/null 2>&1; then
     nextest_args=()

@@ -182,7 +182,7 @@ fn read_http_request(stream: &TcpStream) -> Option<RecordedRequest> {
     if reader.read_line(&mut first_line).ok()? == 0 {
         return None;
     }
-    let mut parts = first_line.trim().split_whitespace();
+    let mut parts = first_line.split_whitespace();
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
     let mut headers = HashMap::new();

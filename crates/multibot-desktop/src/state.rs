@@ -29,8 +29,11 @@ pub(crate) enum ActiveModal {
     RoomEditor,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum UiBridgeEvent {
     Connected {
+        // Read by the legacy bridge tests only; the production handler ignores it.
+        #[allow(dead_code)]
         host_label: String,
         req_tx: mpsc::UnboundedSender<ClientRequest>,
     },
@@ -219,6 +222,8 @@ pub(crate) struct SharedAppStore {
     /// Active daemon target stored at App scope for reconnect and remote upgrade guards.
     pub connected_target: Option<DaemonTarget>,
     /// One-shot remote `multibotd` upgrade guard per user-initiated connection.
+    // Written on connect and asserted by the reconnect tests; no production reader yet.
+    #[allow(dead_code)]
     pub daemon_upgrade_attempted: bool,
     pub daemon_version: Option<String>,
     pub daemon_binary_hash: Option<String>,

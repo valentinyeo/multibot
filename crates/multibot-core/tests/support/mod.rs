@@ -15,12 +15,15 @@ use std::{
 pub const ICON: &[u8] =
     include_bytes!("../../../multibot-desktop/src/test_fixtures/favicon-red.png");
 
+/// One recorded request: the request line plus its raw body.
+type RecordedRequest = (String, Vec<u8>);
+
 pub struct MockSync {
     pub origin: String,
     pub status: Arc<AtomicU16>,
     pub state: Arc<Mutex<SyncedSidebarState>>,
     pub blobs: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
-    pub requests: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    pub requests: Arc<Mutex<Vec<RecordedRequest>>>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }

@@ -1140,7 +1140,7 @@ mod tests {
     fn make_rich_message(i: usize) -> ChatMessage {
         ChatMessage {
             id: format!("msg-{i:04}"),
-            role: if i % 2 == 0 {
+            role: if i.is_multiple_of(2) {
                 MessageRole::User
             } else {
                 MessageRole::Assistant
@@ -1197,7 +1197,7 @@ mod tests {
             ],
             todos: vec![TodoItem {
                 content: format!("Task {i}"),
-                status: if i % 3 == 0 {
+                status: if i.is_multiple_of(3) {
                     TodoStatus::Completed
                 } else {
                     TodoStatus::Pending
@@ -1805,7 +1805,7 @@ mod tests {
         // 3. Truncated last line (no trailing newline)
         let k3 = CacheKey::new("h", AgentKind::Claude, "truncated");
         let p3 = k3.disk_path(tmp.path());
-        fs::write(&p3, format!("{valid_header}")).unwrap();
+        fs::write(&p3, valid_header).unwrap();
         assert!(matches!(
             cache.load_from_disk(&k3),
             DiskLoadResult::Quarantined {

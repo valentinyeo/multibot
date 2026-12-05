@@ -495,7 +495,7 @@ fn pending_attachments_cleared_on_select_session_and_clear_active_session_view(
         view.update(cx, |v, cx| {
             v.connection.sessions = vec![sess_a.clone(), sess_b.clone()];
             v.select_session(sess_a.clone(), cx);
-            v.stage_dropped_paths(&[secret_png.clone()], window, cx);
+            v.stage_dropped_paths(std::slice::from_ref(&secret_png), window, cx);
             assert_eq!(v.chat_state.pending_attachments.len(), 1);
 
             // Switching sessions must clear pending_attachments so Session A files never leak into Session B.
@@ -506,7 +506,7 @@ fn pending_attachments_cleared_on_select_session_and_clear_active_session_view(
             );
 
             // Switching/disconnecting hosts calls clear_active_session_view, which must also clear pending_attachments.
-            v.stage_dropped_paths(&[secret_png.clone()], window, cx);
+            v.stage_dropped_paths(std::slice::from_ref(&secret_png), window, cx);
             assert_eq!(v.chat_state.pending_attachments.len(), 1);
             v.clear_active_session_view(cx);
             assert!(
