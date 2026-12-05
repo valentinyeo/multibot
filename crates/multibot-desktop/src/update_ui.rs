@@ -152,7 +152,7 @@ impl UpdateUiState {
     /// Defense-in-depth filter stripping blank lines, control/bidi characters, and any forbidden
     /// time/duration wording so even a directly constructed `ReleaseInfo`/`StagedUpdate` cannot
     /// render prohibited or spoofed copy.
-    pub(crate) fn safe_notes<'a>(all_notes: &'a [String]) -> Vec<&'a str> {
+    pub(crate) fn safe_notes(all_notes: &[String]) -> Vec<&str> {
         all_notes
             .iter()
             .map(String::as_str)

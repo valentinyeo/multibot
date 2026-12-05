@@ -20,7 +20,10 @@
 //! point, with the same row in the chat `...` menu.
 
 use crate::icons::{self, lucide_icon};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+#[cfg(any(test, target_os = "windows"))]
+use std::path::PathBuf;
 
 use gpui_kit::{
     AppContext, Context, Entity, FocusHandle, Focusable as _, InteractiveElement, IntoElement,
@@ -40,6 +43,7 @@ use crate::theme::{self, RADIUS_CHIP};
 
 /// Folder under the Multibot data dir that holds the Computer View's WebView2 profile.
 /// Always a child folder, so the legacy `%APPDATA%\ZigShell` install is never touched.
+#[cfg(any(test, target_os = "windows"))]
 pub(crate) const WEBVIEW2_DIR_NAME: &str = "webview2";
 
 /// Default URL offered in the connect prompt: the noVNC web server a desktop preview
@@ -68,6 +72,7 @@ pub(crate) struct PaneRect {
 }
 
 /// [`PaneRect`] in physical pixels, never zero-sized.
+#[cfg(any(test, target_os = "windows"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PhysicalPaneRect {
     pub x: i32,
@@ -79,6 +84,7 @@ pub(crate) struct PhysicalPaneRect {
 impl PaneRect {
     /// Scales to physical pixels. A collapsed or not-yet-measured pane becomes 1x1 so
     /// the native window is never asked to be zero-sized.
+    #[cfg(any(test, target_os = "windows"))]
     pub(crate) fn to_physical(self, scale_factor: f32) -> PhysicalPaneRect {
         let scale = if scale_factor > 0.0 {
             scale_factor
@@ -272,6 +278,7 @@ fn authority_host(authority: &str) -> &str {
 /// Honors `MULTIBOT_DATA_DIR` for isolated test profiles (the same override the settings
 /// store uses), then falls back to the app data dir. Always appends [`WEBVIEW2_DIR_NAME`]
 /// so the result can never be a bare data dir that the rest of the app also writes into.
+#[cfg(any(test, target_os = "windows"))]
 pub(crate) fn webview2_data_dir() -> PathBuf {
     let base = std::env::var_os("MULTIBOT_DATA_DIR")
         .map(PathBuf::from)
@@ -283,6 +290,7 @@ pub(crate) fn webview2_data_dir() -> PathBuf {
 /// Rejects a data dir that escaped the Multibot tree, e.g. an override pointing at the
 /// legacy install. [`webview2_data_dir`] already only appends a child folder; this is
 /// the guard that keeps a future change honest.
+#[cfg(test)]
 pub(crate) fn data_dir_is_isolated(dir: &Path) -> bool {
     let text = dir.to_string_lossy().to_ascii_lowercase();
     !text.contains("zigshell") && !text.contains("multiprompt")
@@ -306,6 +314,7 @@ impl ComputerBackend {
     }
 
     /// True when this backend can hold an OS-level browser process worth reclaiming.
+    #[cfg(test)]
     pub(crate) fn owns_process(self) -> bool {
         matches!(self, Self::WebView2)
     }
@@ -552,7 +561,9 @@ impl RetiredBackends {
 /// the pane's UI code.
 #[cfg(target_os = "windows")]
 mod windows_backend {
-    use std::path::{Path, PathBuf};
+    #[cfg(test)]
+    use std::path::Path;
+    use std::path::PathBuf;
 
     use raw_window_handle::{
         HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
@@ -599,6 +610,7 @@ mod windows_backend {
     pub(crate) struct WebView2Backend {
         webview: Option<wry::WebView>,
         context: Option<wry::WebContext>,
+        #[cfg(test)]
         data_dir: PathBuf,
         bounds: Option<PaneRect>,
         scale_factor: f32,
@@ -640,6 +652,7 @@ mod windows_backend {
             Ok(Self {
                 webview: Some(webview),
                 context: Some(context),
+                #[cfg(test)]
                 data_dir,
                 bounds: Some(bounds),
                 scale_factor,
@@ -676,6 +689,7 @@ mod windows_backend {
             self.bounds = Some(bounds);
         }
 
+        #[cfg(test)]
         pub(crate) fn data_dir(&self) -> &Path {
             &self.data_dir
         }

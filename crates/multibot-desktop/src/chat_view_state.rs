@@ -323,6 +323,7 @@ pub(crate) struct AttachmentClassification {
     pub rejected_too_many: usize,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ImageInsertion {
     pub text: String,

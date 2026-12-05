@@ -48,9 +48,11 @@ impl ChatMessagesPane {
         footer: Option<AnyElement>,
         parent: WeakEntity<MultibotView>,
     ) -> Self {
-        let mut style = StyleRefinement::default();
-        style.flex_grow = Some(1.0);
-        style.flex_shrink = Some(1.0);
+        let mut style = StyleRefinement {
+            flex_grow: Some(1.0),
+            flex_shrink: Some(1.0),
+            ..Default::default()
+        };
         style.size.width = Some(gpui_kit::relative(1.0).into());
         style.size.height = Some(gpui_kit::relative(1.0).into());
         style.min_size.height = Some(px(0.0).into());

@@ -216,15 +216,18 @@ impl MultibotView {
                 }) {
                     consumed_user_ids.insert(message.id.clone());
                     if let Some(rows) = self.chat_state.forcing_prompts.get(session_key) {
-                        echoed_forcing_ids.extend(rows.iter().filter_map(|(id, preview)| {
-                            multibot_proto::queued_prompt_matches_message(
-                                id,
-                                preview,
-                                &sent.message,
-                                true,
-                            )
-                            .then(|| id.clone())
-                        }));
+                        echoed_forcing_ids.extend(
+                            rows.iter()
+                                .filter(|(id, preview)| {
+                                    multibot_proto::queued_prompt_matches_message(
+                                        id,
+                                        preview,
+                                        &sent.message,
+                                        true,
+                                    )
+                                })
+                                .map(|(id, _)| id.clone()),
+                        );
                     }
                     false
                 } else {
@@ -457,7 +460,7 @@ impl MultibotView {
                 .cloned()
                 .collect();
             let added_count = combined.len();
-            combined.extend(cached.messages.drain(..));
+            combined.append(&mut cached.messages);
             cached.messages = combined;
             if let Some(oo) = oldest_offset {
                 cached.oldest_offset = oo;
@@ -1012,7 +1015,7 @@ fn overtaking_user_message(
         |m: &ChatMessage| m.role == MessageRole::User && !sent.baseline_user_ids.contains(&m.id);
     if let Some(consumed) = messages
         .iter()
-        .find(|m| newer(*m) && consumed_user_ids.contains(&m.id))
+        .find(|m| newer(m) && consumed_user_ids.contains(&m.id))
     {
         return Some(consumed.id.clone());
     }
@@ -1024,7 +1027,7 @@ fn overtaking_user_message(
         .iter()
         .enumerate()
         .skip(after_known)
-        .find(|(_, m)| newer(*m))?;
+        .find(|(_, m)| newer(m))?;
     messages[index + 1..]
         .iter()
         .any(|m| m.role == MessageRole::Assistant)

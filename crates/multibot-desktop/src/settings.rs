@@ -417,12 +417,12 @@ impl MultibotView {
                                 api_key: multibot_core::voice::normalize_api_key(this.inputs.deepgram_key_input.read(cx).value().as_str()),
                                 language: this.inputs.deepgram_language_input.read(cx).value().trim().to_owned(),
                             };
-                            if !config.api_key.is_empty() {
-                                if let Err(err) = config.validate() {
-                                    this.notice = Some(err.to_string());
-                                    cx.notify();
-                                    return;
-                                }
+                            if !config.api_key.is_empty()
+                                && let Err(err) = config.validate()
+                            {
+                                this.notice = Some(err.to_string());
+                                cx.notify();
+                                return;
                             }
                             let key_changed = config.api_key != this.settings.voice.api_key;
                             if key_changed && !config.api_key.is_empty() {
@@ -845,10 +845,10 @@ impl MultibotView {
 
     fn save_general_preferences(&mut self, cx: &mut Context<Self>) {
         self.sync_settings_to_shared(cx);
-        if self.is_disk_persistence_enabled(cx) {
-            if let Err(err) = self.settings.save() {
-                self.notice = Some(format!("Could not save preferences: {err}"));
-            }
+        if self.is_disk_persistence_enabled(cx)
+            && let Err(err) = self.settings.save()
+        {
+            self.notice = Some(format!("Could not save preferences: {err}"));
         }
         cx.notify();
     }

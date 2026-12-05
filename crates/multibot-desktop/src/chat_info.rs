@@ -12,7 +12,7 @@ use multibot_proto::{AgentKind, EffortLevel};
 
 fn context_label(used: Option<u64>, limit: Option<u64>) -> String {
     let tokens = |n: u64| {
-        if n >= 1000 && n % 1000 == 0 {
+        if n >= 1000 && n.is_multiple_of(1000) {
             format!("{}k", n / 1000)
         } else {
             n.to_string()

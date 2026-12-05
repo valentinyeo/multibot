@@ -399,7 +399,7 @@ fn composer_enter_sends_attachments_without_text(cx: &mut TestAppContext) {
             v.inputs
                 .prompt_input
                 .update(cx, |input, cx| input.focus(window, cx));
-            v.stage_dropped_paths(&[path.clone()], window, cx);
+            v.stage_dropped_paths(std::slice::from_ref(&path), window, cx);
         });
         window.render_frame(cx);
         assert!(

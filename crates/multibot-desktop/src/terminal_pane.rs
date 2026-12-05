@@ -105,7 +105,7 @@ impl TerminalCommand {
         }
     }
 
-    fn into_builder(&self) -> CommandBuilder {
+    fn to_builder(&self) -> CommandBuilder {
         let mut builder = CommandBuilder::new(&self.program);
         for arg in &self.args {
             builder.arg(arg);

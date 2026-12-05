@@ -425,21 +425,21 @@ impl MultibotView {
                 .map(|(_, s)| s.clone())
                 .collect();
         }
-        if self
+        let is_archived_target = self
             .selection
             .selected_session
             .as_ref()
             .is_some_and(|s| s.id == session.id && s.agent == session.agent)
-            && self.active_session_host() == host
+            && self.active_session_host() == host;
+        if is_archived_target
+            && let Some(s) = &mut self.selection.selected_session
         {
-            if let Some(s) = &mut self.selection.selected_session {
-                s.archived = archived;
-                s.archive_kill_process = archived;
-                if archived && s.agent == multibot_proto::AgentKind::Shell {
-                    s.shell_attached = None;
-                }
-                s.working = false;
+            s.archived = archived;
+            s.archive_kill_process = archived;
+            if archived && s.agent == multibot_proto::AgentKind::Shell {
+                s.shell_attached = None;
             }
+            s.working = false;
         }
     }
 
@@ -522,12 +522,11 @@ impl MultibotView {
                     })
                     .map(|input| input.key.clone())
             });
-        if let Some(key) = key {
-            if self.reactivate_session_key(&key, cx) {
-                if let Some((host, session)) = self.host_for_session_key(&key) {
-                    self.open_session_on_host(host, session, false, cx);
-                }
-            }
+        if let Some(key) = key
+            && self.reactivate_session_key(&key, cx)
+            && let Some((host, session)) = self.host_for_session_key(&key)
+        {
+            self.open_session_on_host(host, session, false, cx);
         }
     }
 

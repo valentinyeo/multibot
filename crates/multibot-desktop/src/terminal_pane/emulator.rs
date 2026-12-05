@@ -269,7 +269,7 @@ pub(crate) fn resolve_color(color: Color, colors: &Colors, default: Rgb) -> Rgb 
                 let index = other as usize;
                 if index < ANSI_BASE_PALETTE.len() {
                     ANSI_BASE_PALETTE[index]
-                } else if index >= 16 && index < 256 {
+                } else if (16..256).contains(&index) {
                     indexed_palette_color(index as u8)
                 } else {
                     default
@@ -315,8 +315,10 @@ pub(crate) struct TerminalEmulator {
 
 impl TerminalEmulator {
     pub(crate) fn new(size: TerminalSize) -> Self {
-        let mut config = alacritty_terminal::term::Config::default();
-        config.scrolling_history = TERMINAL_SCROLLBACK_LINES;
+        let config = alacritty_terminal::term::Config {
+            scrolling_history: TERMINAL_SCROLLBACK_LINES,
+            ..Default::default()
+        };
         let term = Term::new(config, &size, VoidListener);
         Self {
             term,
@@ -373,7 +375,7 @@ impl TerminalEmulator {
 
     /// Flattens the visible grid into an owned snapshot (cheap to render, no lock held).
     pub(crate) fn snapshot(&self) -> TerminalScreen {
-        let colors = self.term.colors().clone();
+        let colors = *self.term.colors();
         let content = self.term.renderable_content();
         let cols = self.size.cols;
         let rows = self.size.rows;
@@ -400,7 +402,7 @@ impl TerminalEmulator {
             if row >= rows || col >= cols {
                 continue;
             }
-            cells[row * cols + col] = render_cell(&indexed.cell, &colors);
+            cells[row * cols + col] = render_cell(indexed.cell, &colors);
         }
         TerminalScreen {
             cols,

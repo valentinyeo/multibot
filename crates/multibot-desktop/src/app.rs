@@ -283,27 +283,34 @@ impl MultibotView {
         let root_focus_handle = cx.focus_handle();
         window.focus(&root_focus_handle, cx);
 
-        let mut sidebar_state = SidebarState::default();
-        sidebar_state.mode = settings.sidebar_mode;
-        sidebar_state.active_workspace_id =
-            multibot_core::workspaces::ALL_WORKSPACES_ID.to_string();
-        sidebar_state.recents_collapsed = workspace_store.recents_section_collapsed;
-        sidebar_state.unread_only = unread_only;
-        sidebar_state.workspace_store = workspace_store;
-        sidebar_state.persist_to_disk = persist_to_disk;
+        let sidebar_state = SidebarState {
+            mode: settings.sidebar_mode,
+            active_workspace_id: multibot_core::workspaces::ALL_WORKSPACES_ID.to_string(),
+            recents_collapsed: workspace_store.recents_section_collapsed,
+            unread_only,
+            workspace_store,
+            persist_to_disk,
+            ..Default::default()
+        };
 
-        let mut palette_state = PaletteState::default();
-        palette_state.stats = palette_stats;
-        palette_state.persist_to_disk = persist_to_disk;
+        let palette_state = PaletteState {
+            stats: palette_stats,
+            persist_to_disk,
+            ..Default::default()
+        };
 
-        let mut chat_state = ChatViewState::default();
-        chat_state.font_size_pt = settings
-            .chat_font_size_pt
-            .clamp(MIN_CHAT_FONT_SIZE_PT, MAX_CHAT_FONT_SIZE_PT);
-        chat_state.focus_handle = Some(cx.focus_handle());
+        let chat_state = ChatViewState {
+            font_size_pt: settings
+                .chat_font_size_pt
+                .clamp(MIN_CHAT_FONT_SIZE_PT, MAX_CHAT_FONT_SIZE_PT),
+            focus_handle: Some(cx.focus_handle()),
+            ..Default::default()
+        };
 
-        let mut update_ui = UpdateUiState::default();
-        update_ui.last_release = update_last_release;
+        let mut update_ui = UpdateUiState {
+            last_release: update_last_release,
+            ..Default::default()
+        };
         update_ui.set_update_state(update_state);
 
         // Observe SharedAppStore across OS windows (Ctrl+N) without triggering idle redraws.

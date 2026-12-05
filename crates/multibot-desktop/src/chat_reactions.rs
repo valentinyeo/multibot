@@ -10,7 +10,7 @@ pub(super) fn truncate_reaction_quote(raw: &str) -> Option<String> {
         return None;
     }
     let total_utf16: usize = normalized.chars().map(char::len_utf16).sum();
-    if total_utf16 <= REACTION_QUOTE_MAX_UTF16 - 1 {
+    if total_utf16 < REACTION_QUOTE_MAX_UTF16 {
         return Some(normalized);
     }
 
@@ -95,10 +95,9 @@ pub(crate) fn parse_reaction_message(text: &str) -> Option<ParsedReaction> {
         (ReactionEmoji::Like, rest)
     } else if let Some(rest) = text.strip_prefix("👎") {
         (ReactionEmoji::Dislike, rest)
-    } else if let Some(rest) = text.strip_prefix("❤️") {
-        (ReactionEmoji::Heart, rest)
     } else {
-        return None;
+        let rest = text.strip_prefix("❤️")?;
+        (ReactionEmoji::Heart, rest)
     };
 
     let body = after_emoji.strip_prefix(" to: ")?;

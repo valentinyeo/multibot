@@ -393,10 +393,10 @@ impl EmbeddedShellHandle {
                     ShowWindow(self.hwnd as HWND, SW_HIDE);
                     self.visible = false;
                     update_visible(|visible| {
-                        if let Some(shell) = visible.get_mut(&parent) {
-                            if shell.hwnd == self.hwnd {
-                                shell.hwnd = 0;
-                            }
+                        if let Some(shell) = visible.get_mut(&parent)
+                            && shell.hwnd == self.hwnd
+                        {
+                            shell.hwnd = 0;
                         }
                     });
                 }
@@ -454,10 +454,10 @@ impl EmbeddedShellHandle {
 impl Drop for EmbeddedShellHandle {
     fn drop(&mut self) {
         update_visible(|visible| {
-            if let Some(shell) = visible.get_mut(&self.parent) {
-                if shell.hwnd == self.hwnd {
-                    shell.hwnd = 0;
-                }
+            if let Some(shell) = visible.get_mut(&self.parent)
+                && shell.hwnd == self.hwnd
+            {
+                shell.hwnd = 0;
             }
         });
         unsafe {
@@ -484,10 +484,12 @@ pub(super) fn spawn(
         .join(" ");
     let mut command: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
     unsafe {
-        let mut startup = STARTUPINFOW::default();
-        startup.cb = size_of::<STARTUPINFOW>() as u32;
-        startup.dwFlags = STARTF_USESHOWWINDOW;
-        startup.wShowWindow = SW_HIDE as u16;
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: SW_HIDE as u16,
+            ..Default::default()
+        };
         let mut info = PROCESS_INFORMATION::default();
         let mut spawn_state = control.lock().unwrap_or_else(|e| e.into_inner());
         if spawn_state.cancelled {

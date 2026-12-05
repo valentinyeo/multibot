@@ -221,17 +221,14 @@ impl MultibotView {
                                 .workspace_store
                                 .auto_unarchive_waiting_if_active(&key, session)
                                 && session.archived
+                                && let Some(tx) = &store.daemon_tx
+                                && tx
+                                    .send(ClientRequest::UnarchiveSession {
+                                        session_id: session.id.clone(),
+                                    })
+                                    .is_ok()
                             {
-                                if let Some(tx) = &store.daemon_tx {
-                                    if tx
-                                        .send(ClientRequest::UnarchiveSession {
-                                            session_id: session.id.clone(),
-                                        })
-                                        .is_ok()
-                                    {
-                                        session.archived = false;
-                                    }
-                                }
+                                session.archived = false;
                             }
                         }
                         store.workspace_store.reconcile_live_sessions(
@@ -259,21 +256,19 @@ impl MultibotView {
                             .workspace_store
                             .auto_unarchive_waiting_if_active(&key, session)
                             && session.archived
-                        {
-                            if let Some(tx) = store
+                            && let Some(tx) = store
                                 .host_connections
                                 .get(host_label)
                                 .and_then(|h| h.daemon_tx.as_ref())
                                 .or(store.daemon_tx.as_ref())
-                            {
-                                let _ = tx.send(ClientRequest::UnarchiveSession {
-                                    session_id: session.id.clone(),
-                                });
-                            }
+                        {
+                            let _ = tx.send(ClientRequest::UnarchiveSession {
+                                session_id: session.id.clone(),
+                            });
                         }
                         store
                             .workspace_store
-                            .reconcile_session(host_label, &session);
+                            .reconcile_session(host_label, session);
                         if store.persist_to_disk {
                             let _ = store.workspace_store.save();
                         }
@@ -302,7 +297,7 @@ impl MultibotView {
                         let host_label = store.connected_host.as_deref().unwrap_or("local");
                         let moved = store
                             .workspace_store
-                            .reconcile_session(host_label, &session);
+                            .reconcile_session(host_label, session);
                         if moved > 0 && store.persist_to_disk {
                             let _ = store.workspace_store.save();
                         }

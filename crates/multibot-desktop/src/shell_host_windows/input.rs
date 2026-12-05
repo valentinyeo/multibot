@@ -195,7 +195,7 @@ pub(super) fn clipboard_text() -> Result<Vec<u16>> {
             }
             let text = (|| {
                 if unicode {
-                    if size % 2 != 0 {
+                    if !size.is_multiple_of(2) {
                         bail!("Invalid UTF-16 clipboard buffer");
                     }
                     let units = std::slice::from_raw_parts(data as *const u16, size / 2);
@@ -301,8 +301,10 @@ pub(super) unsafe fn write_console_keys(
         let mut records = Vec::with_capacity(text.len() * 2);
         for &c in text {
             for down in [1, 0] {
-                let mut record = INPUT_RECORD::default();
-                record.EventType = KEY_EVENT as u16;
+                let mut record = INPUT_RECORD {
+                    EventType: KEY_EVENT as u16,
+                    ..Default::default()
+                };
                 record.Event.KeyEvent = KEY_EVENT_RECORD {
                     bKeyDown: down,
                     wRepeatCount: 1,

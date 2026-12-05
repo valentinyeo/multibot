@@ -344,7 +344,7 @@ pub(crate) async fn resolve_staged_attachments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::net::TcpListener;
 
     const PNG: &[u8] = &[
@@ -400,6 +400,7 @@ mod tests {
     }
 
     /// Serves one scripted `(status line, extra headers, body)` reply per connection.
+    #[allow(clippy::type_complexity)]
     fn serve(
         replies: Vec<(&'static str, String, String)>,
     ) -> (String, std::thread::JoinHandle<Vec<(String, Vec<u8>)>>) {

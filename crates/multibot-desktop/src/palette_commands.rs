@@ -255,15 +255,14 @@ impl MultibotView {
             }
             PaletteMode::ProviderPicker => {
                 self.close_palette();
-                if let PaletteRow::Command { id, .. } = row {
-                    if let Some(index) = id
+                if let PaletteRow::Command { id, .. } = row
+                    && let Some(index) = id
                         .strip_prefix("pal-provider-")
                         .and_then(|i| i.parse::<usize>().ok())
-                    {
-                        let choices = self.provider_choices();
-                        if let Some(choice) = choices.get(index) {
-                            self.request_harness_switch(choice.clone(), cx);
-                        }
+                {
+                    let choices = self.provider_choices();
+                    if let Some(choice) = choices.get(index) {
+                        self.request_harness_switch(choice.clone(), cx);
                     }
                 }
 
