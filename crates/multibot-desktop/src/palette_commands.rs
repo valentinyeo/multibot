@@ -534,6 +534,7 @@ impl MultibotView {
                         input.set_placeholder("New workspace name…", window, cx);
                         input.set_value(name, window, cx);
                         input.focus(window, cx);
+                        input.select_all(window, cx);
                     });
                 }
                 cx.notify();
@@ -1067,6 +1068,7 @@ impl MultibotView {
                                     input.set_placeholder("New workspace name…", window, cx);
                                     input.set_value(name, window, cx);
                                     input.focus(window, cx);
+                                    input.select_all(window, cx);
                                 });
                             }
                             None => {

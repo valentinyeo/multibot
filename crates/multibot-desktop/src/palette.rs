@@ -1334,13 +1334,15 @@ impl MultibotView {
         if query.is_empty() {
             let next = match &self.palette_state.mode {
                 PaletteMode::Global => return false,
+                // Free-text prompt modes stay open on an empty query so the user can
+                // clear the whole value (including a prefilled name) and type a new one.
+                // Escape still closes the palette.
+                PaletteMode::CreateSessionGroup { .. }
+                | PaletteMode::RenameGroup { .. }
+                | PaletteMode::RenameWorkspace { .. }
+                | PaletteMode::Reminder { .. } => return false,
                 PaletteMode::ShellKillConfirm { .. } => PaletteMode::ServerShells,
                 PaletteMode::ManageWorkspaceFolders { .. } => PaletteMode::PickWorkspaceForFolders,
-                PaletteMode::CreateSessionGroup { session_key } => {
-                    PaletteMode::AssignSessionGroup {
-                        session_key: session_key.clone(),
-                    }
-                }
                 PaletteMode::PickWorkspaceForFavicon { .. }
                 | PaletteMode::PickWorkspaceForFolders
                 | PaletteMode::Workspaces
@@ -1353,16 +1355,13 @@ impl MultibotView {
                 | PaletteMode::MoveSessionToWorkspace { .. }
                 | PaletteMode::AssignSessionGroup { .. }
                 | PaletteMode::RenameGroupPicker { .. }
-                | PaletteMode::RenameGroup { .. }
                 | PaletteMode::RenameWorkspacePicker
-                | PaletteMode::RenameWorkspace { .. }
                 | PaletteMode::PickWorkspaceForArchive
                 | PaletteMode::PickArchivedWorkspaceToRestore
                 | PaletteMode::PickWorkspaceForDelete
                 | PaletteMode::ConfirmDeleteWorkspace { .. }
                 | PaletteMode::HostPicker(_)
-                | PaletteMode::DirectoryPicker(_)
-                | PaletteMode::Reminder { .. } => PaletteMode::Global,
+                | PaletteMode::DirectoryPicker(_) => PaletteMode::Global,
             };
             if matches!(
                 next,
@@ -1867,18 +1866,15 @@ impl MultibotView {
                     .workspace_by_id(&workspace_id)
                     .map(|ws| ws.name.as_str())
                     .unwrap_or("workspace");
-                let action = if matches!(
+                let (action, hint) = if matches!(
                     self.palette_state.mode,
                     PaletteMode::CreateSessionGroup { .. }
                 ) {
-                    "Create group"
+                    ("Create group", "Enter to create · Esc")
                 } else {
-                    "Session group"
+                    ("Session group", "Up/Down · Enter · Backspace")
                 };
-                (
-                    format!("{action}: {workspace_name}"),
-                    "Up/Down · Enter · Backspace",
-                )
+                (format!("{action}: {workspace_name}"), hint)
             }
             PaletteMode::RenameGroupPicker { .. } => {
                 ("Choose group to rename".into(), "Up/Down · Enter · Esc")
