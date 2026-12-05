@@ -92,10 +92,7 @@ pub fn start(
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
                 .spawn();
-            let mut child = match child {
-                Ok(child) => Some(child),
-                Err(_) => None,
-            };
+            let mut child = child.ok();
             let mut lines = child
                 .as_mut()
                 .and_then(|c| c.stdout.take())

@@ -46,7 +46,7 @@ impl AgentProvider for CodexProvider {
             rollout_files.extend(other_files);
             rollout_files
         };
-        files.sort_by(|a, b| b.1.cmp(&a.1));
+        files.sort_by_key(|a| std::cmp::Reverse(a.1));
         files.truncate(limit);
         files
     }
@@ -64,7 +64,7 @@ impl AgentProvider for CodexProvider {
                     let names = crate::providers::codex_thread_names(&index)?;
                     names.get(id.as_str()).cloned()
                 })
-                .map(|name| truncate_title(&name.as_str(), 64));
+                .map(|name| truncate_title(name.as_str(), 64));
         }
         meta
     }

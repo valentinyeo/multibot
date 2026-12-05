@@ -307,12 +307,14 @@ impl WatchManager {
     }
 
     pub fn watch_directory(&mut self) {
-        if self.shell_task.is_none() && self.disk_tx.is_some() {
+        if self.shell_task.is_none()
+            && let Some(disk_tx) = self.disk_tx.clone()
+        {
             self.shell_task = Some(crate::shell_watch::start(
                 self.home.clone(),
                 self.out_tx.clone(),
                 Arc::clone(&self.process_mgr),
-                self.disk_tx.as_ref().unwrap().clone(),
+                disk_tx,
             ));
         }
 

@@ -377,7 +377,7 @@ pub fn compute_semantic_working(
         TailActivity::Working => now_ms.saturating_sub(file_mtime_ms) <= WORKING_STALENESS_MS,
         TailActivity::Unknown => {
             let age = now_ms.saturating_sub(file_mtime_ms);
-            age >= 0 && age < 5_000
+            (0..5_000).contains(&age)
         }
     }
 }

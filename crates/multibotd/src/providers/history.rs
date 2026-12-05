@@ -352,7 +352,7 @@ pub fn read_history_page(
             };
 
             if let Some(bytes) = candidate
-                && bytes.len() + 1 <= scrubbed_budget_left
+                && bytes.len() < scrubbed_budget_left
                 && push_segment(&mut arena, &mut segments, &bytes, line_start, cand_start)
             {
                 scrubbed_budget_left -= bytes.len() + 1;
@@ -407,7 +407,7 @@ pub fn read_history_page(
                 MAX_HISTORY_LINE_BYTES - 1,
             )? {
                 Some(scrubbed)
-                    if scrubbed.len() + 1 <= scrubbed_budget_left || segments.is_empty() =>
+                    if scrubbed.len() < scrubbed_budget_left || segments.is_empty() =>
                 {
                     if push_segment(&mut arena, &mut segments, &scrubbed, line_start, line_end) {
                         oldest_offset = line_start;

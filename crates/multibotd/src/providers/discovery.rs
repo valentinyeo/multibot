@@ -183,9 +183,13 @@ pub fn discover_all_sessions_with_ctx(
         }))
         .collect();
     let mut superseded = crate::continuity::superseded_sources(home, &target_ids);
-    superseded.extend(ctx.live.superseded.iter().filter_map(|(source, target)| {
-        target_ids.contains(target.as_str()).then(|| source.clone())
-    }));
+    superseded.extend(
+        ctx.live
+            .superseded
+            .iter()
+            .filter(|entry| target_ids.contains(entry.1.as_str()))
+            .map(|entry| entry.0.clone()),
+    );
     for session in &mut all {
         if superseded.contains(&session.id)
             && ctx.metadata.get(&session.id).and_then(|m| m.archived) != Some(false)
@@ -195,7 +199,7 @@ pub fn discover_all_sessions_with_ctx(
     }
     all.retain(|s| ctx.include_archived || !s.archived);
     deduplicate_sessions(home, &mut all, ctx.metadata);
-    all.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    all.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
     all.truncate(limit);
     for session in &mut all {
         claude_permissions::populate(home, session);
@@ -303,7 +307,7 @@ pub fn discover_lifecycle_sessions_with_ctx(
     let mut sessions = discover_live_sessions_with_ctx(home, limit, &live_ctx);
     append_archived_sessions(ctx, &mut sessions);
     repo_favicon::populate(home, &mut sessions);
-    sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    sessions.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
     sessions
 }
 
@@ -328,7 +332,7 @@ pub fn discover_live_sessions_with_ctx(
     sessions.extend(shells);
     crate::subworkers::populate(&mut sessions, ctx.metadata, ctx.active_session_pids);
     repo_favicon::populate(home, &mut sessions);
-    sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    sessions.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
     sessions
 }
 

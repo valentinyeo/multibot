@@ -34,6 +34,7 @@ enum Request {
     Shutdown(oneshot::Sender<()>),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Bridge {
     Running {
         child: Child,

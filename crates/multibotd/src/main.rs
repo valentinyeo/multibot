@@ -374,7 +374,7 @@ impl Daemon {
                 let active_ids = process_mgr.active_session_ids();
                 let connected_ids = process_mgr.connected_session_ids();
                 let active_pids = process_mgr.active_session_pids();
-                let mgr = Arc::clone(&process_mgr);
+                let mgr = Arc::clone(process_mgr);
                 let tx = out_tx.clone();
                 let lim = limit.unwrap_or(50);
                 let _ = disk_tx.send(Box::new(move || {
@@ -768,7 +768,7 @@ impl Daemon {
             }
             ClientRequest::ListHarnesses => {
                 let _ = out_tx.send(ServerEvent::Harnesses {
-                    choices: continuity::harnesses(&home),
+                    choices: continuity::harnesses(home),
                 });
             }
             ClientRequest::SwitchHarness {

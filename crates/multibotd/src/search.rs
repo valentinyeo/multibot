@@ -61,7 +61,7 @@ pub fn search_history(
     let mut truncated = false;
 
     'scan: loop {
-        if line_num % 8 == 0 && started.elapsed() >= SEARCH_TIME_BUDGET {
+        if line_num.is_multiple_of(8) && started.elapsed() >= SEARCH_TIME_BUDGET {
             truncated = true;
             break;
         }
@@ -337,9 +337,8 @@ fn find_case_insensitive_char_index(haystack: &str, needle_lower: &str) -> Optio
         let mut end_byte = haystack.len();
         let mut next_start_byte = haystack.len();
         let mut next_start_char = start_char;
-        let mut seen_chars = 0usize;
 
-        for (rel_byte, _) in tail.char_indices() {
+        for (seen_chars, (rel_byte, _)) in tail.char_indices().enumerate() {
             if seen_chars == step_chars {
                 next_start_byte = start_byte + rel_byte;
                 next_start_char = start_char + seen_chars;
@@ -348,7 +347,6 @@ fn find_case_insensitive_char_index(haystack: &str, needle_lower: &str) -> Optio
                 end_byte = start_byte + rel_byte;
                 break;
             }
-            seen_chars += 1;
         }
 
         // Extend left by up to `LEAD_CTX_CHARS` when `start_byte > 0` so a true word-final

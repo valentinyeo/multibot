@@ -1798,7 +1798,7 @@ mod tests {
         let legacy = root.join("ZigShell");
         std::fs::create_dir_all(&legacy).unwrap();
         let tabs: Vec<Value> = (0..20)
-            .map(|face| serde_json::json!({
+            .map(|face: u8| serde_json::json!({
                 "csid": format!("face-{face}"),
                 "face": face,
                 "color": if face.is_multiple_of(2) { serde_json::json!(face) } else { serde_json::json!("#A1b2C3") },

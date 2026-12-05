@@ -1,6 +1,7 @@
 use super::*;
 
 impl ProcessManager {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_prompt_native(
         self: &Arc<Self>,
         session_id: &str,
