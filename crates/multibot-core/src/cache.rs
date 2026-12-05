@@ -1805,7 +1805,7 @@ mod tests {
         // 3. Truncated last line (no trailing newline)
         let k3 = CacheKey::new("h", AgentKind::Claude, "truncated");
         let p3 = k3.disk_path(tmp.path());
-        fs::write(&p3, format!("{valid_header}")).unwrap();
+        fs::write(&p3, valid_header).unwrap();
         assert!(matches!(
             cache.load_from_disk(&k3),
             DiskLoadResult::Quarantined {

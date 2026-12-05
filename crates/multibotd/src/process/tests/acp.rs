@@ -523,7 +523,7 @@ async fn acp_rapid_double_steer_delivers_both_without_dropping_on_warm_host() {
     let log = fs::read_to_string(&fake.log).unwrap();
     assert_eq!(log.matches("session/cancel").count(), 1, "{log}");
     assert!(log_position(&log, "steer two") < log_position(&log, "steer three"));
-    assert!(mgr.state.lock().unwrap().queues.get(sid).is_none());
+    assert!(!mgr.state.lock().unwrap().queues.contains_key(sid));
     mgr.stop_session(sid).await;
     let _ = fs::remove_dir_all(&home);
 }
@@ -823,7 +823,7 @@ async fn room_acp_turn_waits_for_completion_before_private_queue_drains() {
         .edit(
             None,
             Some("Planning"),
-            &[session.id.clone()],
+            std::slice::from_ref(&session.id),
             std::slice::from_ref(&session),
         )
         .unwrap();

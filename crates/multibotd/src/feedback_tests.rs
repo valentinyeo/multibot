@@ -213,7 +213,7 @@ fn feedback_descriptions_keep_every_sentence_at_twelve_words_or_fewer() {
             continue;
         }
         for sentence in super::split_sentences(text) {
-            let words = sentence.trim().split_whitespace().count();
+            let words = sentence.split_whitespace().count();
             assert!(words <= MAX_SENTENCE_WORDS, "{words} words in {sentence:?}");
         }
     }

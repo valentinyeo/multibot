@@ -29,7 +29,7 @@ fn setup(home: &Path, agent: AgentKind) -> (RoomStore, String, RoomTurn, String)
         .edit(
             None,
             Some("Planning"),
-            &[session.id.clone()],
+            std::slice::from_ref(&session.id),
             std::slice::from_ref(&session),
         )
         .unwrap();

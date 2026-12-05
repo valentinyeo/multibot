@@ -264,7 +264,7 @@ async fn switched_chat_watcher_preserves_history_and_translates_live_offsets() {
         latest_offset,
         Some(base + current.metadata().unwrap().len())
     );
-    wm.unwatch_session(Some("new".into()));
+    wm.unwatch_session(Some("new"));
     fs::remove_dir_all(home).unwrap();
 }
 

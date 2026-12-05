@@ -1151,7 +1151,7 @@ mod tests {
             ..Default::default()
         };
         let key = canonical_session_key("hypertask-vps", live.agent, &live.id);
-        assert!(store.reconcile_live_session_keys(&[key.clone()]) > 0);
+        assert!(store.reconcile_live_session_keys(std::slice::from_ref(&key)) > 0);
         assert_eq!(
             store.effective_title(&key, &live.title),
             "Multi Bot AGY Shell"
