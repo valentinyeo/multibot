@@ -214,7 +214,7 @@ fn is_at_pipe_cell_start(bytes: &[u8], pos: usize) -> bool {
         backslashes += 1;
         idx -= 1;
     }
-    backslashes % 2 == 0
+    backslashes.is_multiple_of(2)
 }
 
 /// Returns `true` if `byte` can immediately follow a closing inline code span backtick
@@ -314,7 +314,7 @@ fn split_pipe_cells(line: &str) -> Vec<String> {
             backslashes += 1;
             idx -= 1;
         }
-        if backslashes % 2 == 0 {
+        if backslashes.is_multiple_of(2) {
             let prefix = &bytes[..bytes.len() - 1];
             let mut in_ticks: Option<usize> = None;
             let mut i = 0usize;
@@ -604,11 +604,10 @@ pub fn parse_box_table_prefix(slice: &str) -> Option<(ParsedTable, usize)> {
             separators += 1;
             data_in_group = 0;
             lines.push(BoxLine::Separator);
-        } else if let Some(cells) = split_box_cells(line, columns) {
+        } else {
+            let cells = split_box_cells(line, columns)?;
             data_in_group += 1;
             lines.push(BoxLine::Data(cells));
-        } else {
-            return None;
         }
 
         pos = next_pos;
