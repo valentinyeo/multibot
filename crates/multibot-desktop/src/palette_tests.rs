@@ -2775,7 +2775,29 @@ fn ctrl_k_group_picker_creates_named_group_and_rejects_blank(cx: &mut TestAppCon
         window.press("ctrl-a", cx);
         window.press("backspace", cx);
         window.press("backspace", cx);
-        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::AssignSessionGroup { session_key: key.clone() });
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::CreateSessionGroup {
+                session_key: key.clone()
+            },
+            "empty Backspace must keep the new-group prompt open so the name can be retyped"
+        );
+        view.update(cx, |v, cx| {
+            v.open_workspace_management_palette(
+                PaletteMode::AssignSessionGroup {
+                    session_key: key.clone(),
+                },
+                Some(window),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::AssignSessionGroup {
+                session_key: key.clone()
+            }
+        );
         view.update(cx, |v, cx| {
             let row = v.build_palette_rows("", 100).into_iter().find(|row| {
                 matches!(row, PaletteRow::Command { id, .. } if id == "pal-group-create")
@@ -3021,6 +3043,178 @@ fn ctrl_k_renames_active_workspace_prefilled(cx: &mut TestAppContext) {
                 .name,
             "Beta"
         );
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn rename_workspace_stays_open_when_clearing_name_with_backspace(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let workspace_id = view.update(cx, |v, cx| {
+            let ws = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Alpha", None)
+                .unwrap();
+            v.sidebar_state.active_workspace_id = ws.id.clone();
+            cx.notify();
+            ws.id
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        let row = view
+            .read(cx)
+            .build_palette_rows("rename workspace", now_unix_ms())
+            .into_iter()
+            .find(|row| matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-ws-rename"))
+            .expect("rename workspace must be listed in Ctrl+K");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(row, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::RenameWorkspace {
+                workspace_id: workspace_id.clone()
+            }
+        );
+        assert_eq!(
+            view.read(cx).inputs.palette_input.read(cx).value().as_ref(),
+            "Alpha"
+        );
+
+        // The prefilled name is selected, so one Backspace clears it without leaving rename mode.
+        window.press("backspace", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).inputs.palette_input.read(cx).value().as_ref(),
+            ""
+        );
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::RenameWorkspace {
+                workspace_id: workspace_id.clone()
+            }
+        );
+
+        // Holding Backspace on the empty input keeps the prompt open.
+        for _ in 0..3 {
+            window.press("backspace", cx);
+            window.render_frame(cx);
+        }
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::RenameWorkspace {
+                workspace_id: workspace_id.clone()
+            }
+        );
+
+        window.input("Beta", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .sidebar_state
+                .workspace_store
+                .workspace_by_id(&workspace_id)
+                .unwrap()
+                .name,
+            "Beta"
+        );
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+
+        // Rename group, create group and reminder are free-text prompts too, so an empty
+        // Backspace must not drop out of them, while Escape still closes the palette.
+        let group_id = view.update(cx, |v, cx| {
+            let group = v
+                .sidebar_state
+                .workspace_store
+                .create_group(&workspace_id, "Backend", None);
+            v.open_palette(window, cx);
+            v.open_group_rename_prompt(group.id.clone(), window, cx);
+            cx.notify();
+            group.id
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::RenameGroup {
+                group_id: group_id.clone()
+            }
+        );
+        window.press("backspace", cx);
+        window.press("backspace", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::RenameGroup {
+                group_id: group_id.clone()
+            }
+        );
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+        assert_eq!(
+            view.read(cx).sidebar_state.workspace_store.groups[0].name,
+            "Backend"
+        );
+
+        let session_key = view.update(cx, |v, cx| {
+            v.connection.sessions = vec![SessionSummary {
+                id: "rename-backspace".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            }];
+            let key = v.session_key_for(&v.connection.sessions[0]);
+            v.open_workspace_management_palette(
+                PaletteMode::CreateSessionGroup {
+                    session_key: key.clone(),
+                },
+                Some(window),
+                cx,
+            );
+            key
+        });
+        window.render_frame(cx);
+        window.press("backspace", cx);
+        window.press("backspace", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::CreateSessionGroup {
+                session_key: session_key.clone()
+            }
+        );
+        assert_eq!(view.read(cx).sidebar_state.workspace_store.groups.len(), 1);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+
+        view.update(cx, |v, cx| {
+            v.open_reminder_picker(ReminderTarget::Sessions(vec!["test-session".into()]), window, cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(matches!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::Reminder { .. }
+        ));
+        window.press("backspace", cx);
+        window.press("backspace", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        assert!(matches!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::Reminder { .. }
+        ));
+        window.press("escape", cx);
+        window.render_frame(cx);
         assert_eq!(view.read(cx).active_modal, ActiveModal::None);
     })
     .unwrap();
