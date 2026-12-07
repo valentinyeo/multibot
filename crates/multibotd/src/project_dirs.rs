@@ -314,8 +314,7 @@ fn last_stderr_line(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     text.lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .next_back()
+        .rfind(|line| !line.is_empty())
         .map(|line| line.chars().take(300).collect::<String>())
         .unwrap_or_else(|| "git clone failed".to_string())
 }
