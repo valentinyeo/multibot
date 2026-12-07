@@ -17,6 +17,7 @@ use gpui_kit::{
     px,
 };
 use multibot_core::zigshel_import::{import_zigshel_bundle_readonly, merge_zigshel_bundle};
+use multibot_core::voice::VoiceProvider;
 use multibot_core::{MultibotSettings, SshHostConfig, ThemePreference};
 use multibot_gpu::GpuPreference;
 use multibot_proto::SessionSummary;
@@ -81,7 +82,9 @@ impl SettingsTab {
         match self {
             Self::General => "Composer preferences and queued message delivery.",
             Self::Account => "Sign in at account.multiprompt.dev and sync your voice key.",
-            Self::Voice => "Deepgram microphone dictation. Your legacy settings stay untouched.",
+            Self::Voice => {
+                "Deepgram or Cohere Transcribe 2 dictation. Your legacy settings stay untouched."
+            }
             Self::Hosts => "Connect locally or over SSH. Your legacy app stays untouched.",
             Self::Workspaces => "Drag to reorder splits and sidebar. Changes sync to Android.",
             Self::Gpu => "Keep rendering efficient. Auto never selects NVIDIA.",
@@ -379,8 +382,16 @@ impl MultibotView {
                 content = content.child(card);
             }
             SettingsTab::Voice => {
+                let provider = self.settings.voice.provider;
+                let account_key = cx
+                    .global::<crate::state::SharedAppStore>()
+                    .account
+                    .deepgram_key
+                    .clone();
                 let draft = multibot_core::voice::VoiceSettings {
+                    provider,
                     api_key: self.inputs.deepgram_key_input.read(cx).value().to_string(),
+                    cohere_api_key: self.inputs.cohere_key_input.read(cx).value().to_string(),
                     language: self
                         .inputs
                         .deepgram_language_input
@@ -388,56 +399,111 @@ impl MultibotView {
                         .value()
                         .to_string(),
                 };
-                let (_, source) = draft.resolved(
-                    cx.global::<crate::state::SharedAppStore>()
-                        .account
-                        .deepgram_key
-                        .as_deref(),
+                let (_, source) = draft.resolved(account_key.as_deref());
+                let source_hint = source.map_or_else(
+                    || match provider {
+                        VoiceProvider::Deepgram => {
+                            "No API key detected. Enter an override or set DEEPGRAM_API_KEY."
+                        }
+                        VoiceProvider::Cohere => {
+                            "No Cohere API key detected. Enter one above or set COHERE_API_KEY."
+                        }
+                    },
+                    |source| source.hint_for(provider),
                 );
-                let source_hint = source.map_or(
-                    "No API key detected. Enter an override or set DEEPGRAM_API_KEY.",
-                    |source| source.hint(),
-                );
-                content = content.child(v_flex().gap_3().p_4().rounded(RADIUS_BUBBLE)
-                    .bg(theme::bg_surface()).border_1().border_color(theme::border_subtle())
-                    .child(div().text_sm().child("Voice dictation · Deepgram"))
-                    .child(div().text_xs().text_color(theme::text_muted())
-                        .child("Dictation sends audio to Deepgram. Ctrl+D or Ctrl+Shift+Space toggles the mic; Esc cancels."))
-                    .child(div().text_xs().child("API key override (optional, stored only in Multibot)"))
-                    .child(Input::new(&self.inputs.deepgram_key_input).mask_toggle().id("deepgram-api-key"))
-                    .child(div().id("deepgram-key-source").text_xs().text_color(theme::text_secondary()).child(source_hint))
-                    .child(div().text_xs().child("Language code: multi (English + German), en, de"))
-                    .child(Input::new(&self.inputs.deepgram_language_input).id("deepgram-language"))
-                    .child(div().text_xs().text_color(theme::text_secondary())
-                        .child("Sign in under Account to sync your Deepgram key. Saving a new override also updates your account."))
-                    .child(Button::new("save-deepgram-settings").label("Save dictation settings")
+                let provider_row = h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("voice-provider-deepgram")
+                            .label(VoiceProvider::Deepgram.label())
+                            .selected(provider == VoiceProvider::Deepgram)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_voice_provider(VoiceProvider::Deepgram, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("voice-provider-cohere")
+                            .label(VoiceProvider::Cohere.label())
+                            .selected(provider == VoiceProvider::Cohere)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select_voice_provider(VoiceProvider::Cohere, cx)
+                            })),
+                    );
+                let mut card = v_flex()
+                    .gap_3()
+                    .p_4()
+                    .rounded(RADIUS_BUBBLE)
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_subtle())
+                    .child(div().text_sm().child("Voice dictation"))
+                    .child(provider_row);
+                match provider {
+                    VoiceProvider::Deepgram => {
+                        card = card
+                            .child(div().text_xs().text_color(theme::text_muted()).child(
+                                "Dictation sends audio to Deepgram. Ctrl+D or Ctrl+Shift+Space toggles the mic; Esc cancels.",
+                            ))
+                            .child(div().text_xs().child("API key override (optional, stored only in Multibot)"))
+                            .child(
+                                Input::new(&self.inputs.deepgram_key_input)
+                                    .mask_toggle()
+                                    .id("deepgram-api-key"),
+                            )
+                            .child(
+                                div()
+                                    .id("deepgram-key-source")
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(source_hint),
+                            )
+                            .child(div().text_xs().child(
+                                "Language code: multi (English + German), en, de",
+                            ))
+                            .child(
+                                Input::new(&self.inputs.deepgram_language_input)
+                                    .id("deepgram-language"),
+                            )
+                            .child(div().text_xs().text_color(theme::text_secondary()).child(
+                                "Sign in under Account to sync your Deepgram key. Saving a new override also updates your account.",
+                            ));
+                    }
+                    VoiceProvider::Cohere => {
+                        card = card
+                            .child(div().text_xs().text_color(theme::text_muted()).child(
+                                "Dictation sends WAV audio to Cohere Transcribe 2 (cohere-transcribe-2.0). Trial keys allow 20 req/min and 1,000/month. Ctrl+D or Ctrl+Shift+Space toggles the mic; Esc cancels.",
+                            ))
+                            .child(div().text_xs().child("API key override (optional, stored only in Multibot)"))
+                            .child(
+                                Input::new(&self.inputs.cohere_key_input)
+                                    .mask_toggle()
+                                    .id("cohere-api-key"),
+                            )
+                            .child(
+                                div()
+                                    .id("cohere-key-source")
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(source_hint),
+                            )
+                            .child(div().text_xs().child(
+                                "Language code: multi or auto (auto-detect), en, de, fr, es, ...",
+                            ))
+                            .child(
+                                Input::new(&self.inputs.deepgram_language_input)
+                                    .id("deepgram-language"),
+                            );
+                    }
+                }
+                card = card.child(
+                    Button::new("save-deepgram-settings")
+                        .label("Save dictation settings")
                         .disabled(cx.global::<crate::state::SharedAppStore>().account.busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let config = multibot_core::voice::VoiceSettings {
-                                api_key: multibot_core::voice::normalize_api_key(this.inputs.deepgram_key_input.read(cx).value().as_str()),
-                                language: this.inputs.deepgram_language_input.read(cx).value().trim().to_owned(),
-                            };
-                            if !config.api_key.is_empty()
-                                && let Err(err) = config.validate()
-                            {
-                                this.notice = Some(err.to_string());
-                                cx.notify();
-                                return;
-                            }
-                            let key_changed = config.api_key != this.settings.voice.api_key;
-                            if key_changed && !config.api_key.is_empty() {
-                                cx.global_mut::<crate::state::SharedAppStore>().account.deepgram_key = None;
-                            }
-                            this.voice.cancel();
-                            this.settings.voice = config;
-                            this.notice = Some("Dictation settings saved.".into());
-                            this.save_general_preferences(cx);
-                            if key_changed && cx.global::<crate::state::SharedAppStore>().account.email.is_some()
-                                && !this.settings.voice.api_key.is_empty()
-                            {
-                                this.start_account_job(crate::account::AccountJob::UploadKey, cx);
-                            }
-                        }))));
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.save_dictation_settings(cx)),
+                        ),
+                );
+                content = content.child(card);
             }
             SettingsTab::General => {
                 content = content.child(v_flex().gap_3().p_4().rounded(RADIUS_BUBBLE)
@@ -841,6 +907,70 @@ impl MultibotView {
                             }),
                     ),
             )
+    }
+
+    fn select_voice_provider(&mut self, provider: VoiceProvider, cx: &mut Context<Self>) {
+        if self.settings.voice.provider == provider {
+            return;
+        }
+        self.settings.voice.provider = provider;
+        self.voice.cancel();
+        self.notice = Some(format!("Dictation provider set to {}.", provider.label()));
+        self.save_general_preferences(cx);
+    }
+
+    fn save_dictation_settings(&mut self, cx: &mut Context<Self>) {
+        let provider = self.settings.voice.provider;
+        let config = multibot_core::voice::VoiceSettings {
+            provider,
+            api_key: multibot_core::voice::normalize_api_key(
+                self.inputs.deepgram_key_input.read(cx).value().as_str(),
+            ),
+            cohere_api_key: multibot_core::voice::normalize_cohere_api_key(
+                self.inputs.cohere_key_input.read(cx).value().as_str(),
+            ),
+            language: self
+                .inputs
+                .deepgram_language_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_owned(),
+        };
+        let active_key = match provider {
+            VoiceProvider::Deepgram => &config.api_key,
+            VoiceProvider::Cohere => &config.cohere_api_key,
+        };
+        let validation = if active_key.is_empty() {
+            if provider == VoiceProvider::Cohere {
+                config.cohere_language().map(|_| ())
+            } else {
+                Ok(())
+            }
+        } else {
+            config.validate()
+        };
+        if let Err(err) = validation {
+            self.notice = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        let key_changed = config.api_key != self.settings.voice.api_key;
+        if key_changed && !config.api_key.is_empty() {
+            cx.global_mut::<crate::state::SharedAppStore>()
+                .account
+                .deepgram_key = None;
+        }
+        self.voice.cancel();
+        self.settings.voice = config;
+        self.notice = Some("Dictation settings saved.".into());
+        self.save_general_preferences(cx);
+        if key_changed
+            && cx.global::<crate::state::SharedAppStore>().account.email.is_some()
+            && !self.settings.voice.api_key.is_empty()
+        {
+            self.start_account_job(crate::account::AccountJob::UploadKey, cx);
+        }
     }
 
     fn save_general_preferences(&mut self, cx: &mut Context<Self>) {

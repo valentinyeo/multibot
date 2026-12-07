@@ -3,17 +3,46 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 
+pub const COHERE_TRANSCRIBE_URL: &str = "https://api.cohere.com/v2/audio/transcriptions";
+const COHERE_TRANSCRIBE_MODEL: &str = "cohere-transcribe-2.0";
+const COHERE_MULTIPART_BOUNDARY: &str = "multibot-cohere-boundary-7d3f1a9b";
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceProvider {
+    #[default]
+    Deepgram,
+    Cohere,
+}
+
+impl VoiceProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Deepgram => "Deepgram",
+            Self::Cohere => "Cohere Transcribe 2",
+        }
+    }
+}
+
+const COHERE_LANGUAGE_CODES: [&str; 14] = [
+    "en", "fr", "de", "es", "pt", "it", "nl", "pl", "el", "ar", "ko", "ja", "vi", "zh",
+];
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceSettings {
+    pub provider: VoiceProvider,
     pub api_key: String,
+    pub cohere_api_key: String,
     pub language: String,
 }
 
 impl std::fmt::Debug for VoiceSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VoiceSettings")
+            .field("provider", &self.provider)
             .field("api_key", &"[redacted]")
+            .field("cohere_api_key", &"[redacted]")
             .field("language", &self.language)
             .finish()
     }
@@ -22,7 +51,9 @@ impl std::fmt::Debug for VoiceSettings {
 impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
+            provider: VoiceProvider::Deepgram,
             api_key: String::new(),
+            cohere_api_key: String::new(),
             language: "multi".into(),
         }
     }
@@ -30,6 +61,13 @@ impl Default for VoiceSettings {
 
 impl VoiceSettings {
     pub fn validate(&self) -> Result<()> {
+        match self.provider {
+            VoiceProvider::Deepgram => self.validate_deepgram(),
+            VoiceProvider::Cohere => self.validate_cohere(),
+        }
+    }
+
+    fn validate_deepgram(&self) -> Result<()> {
         let key = self.api_key.trim();
         if key.is_empty() {
             bail!("Set your Deepgram API key in Settings → Voice.");
@@ -52,8 +90,42 @@ impl VoiceSettings {
         Ok(())
     }
 
+    fn validate_cohere(&self) -> Result<()> {
+        let key = self.cohere_api_key.trim();
+        if key.is_empty() {
+            bail!("Set your Cohere API key in Settings → Voice.");
+        }
+        if !key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            bail!("Cohere API key must contain only the key, without a Bearer prefix.");
+        }
+        self.cohere_language()?;
+        Ok(())
+    }
+
+    /// Cohere Transcribe 2 language code: `auto` for auto-detect, or a supported
+    /// ISO-639-1 primary subtag.
+    pub fn cohere_language(&self) -> Result<&'static str> {
+        let language = self.language.trim().to_ascii_lowercase();
+        if language == "multi" || language == "auto" {
+            return Ok("auto");
+        }
+        let primary = language.split('-').next().unwrap_or_default();
+        COHERE_LANGUAGE_CODES
+            .iter()
+            .copied()
+            .find(|code| *code == primary)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Use a Cohere language code: auto, multi, en, de, fr, es, pt, it, nl, pl, el, ar, ko, ja, vi, or zh."
+                )
+            })
+    }
+
     pub fn listen_url(&self) -> Result<String> {
-        self.validate()?;
+        self.validate_deepgram()?;
         Ok(format!(
             "https://api.eu.deepgram.com/v1/listen?model=nova-3&smart_format=true&punctuate=true&paragraphs=true&filler_words=false&encoding=linear16&sample_rate=16000&channels=1&mip_opt_out=true&language={}",
             self.language
@@ -63,13 +135,22 @@ impl VoiceSettings {
     // Resolve at use time: synced keys can change while Multibot is running.
     // Keep detected keys out of saved settings and the manual-override input.
     pub fn resolved(&self, account_key: Option<&str>) -> (Self, Option<VoiceKeySource>) {
+        match self.provider {
+            VoiceProvider::Deepgram => self.resolved_deepgram(account_key),
+            VoiceProvider::Cohere => self.resolved_cohere(),
+        }
+    }
+
+    /// Deepgram key resolution, independent of the active provider, so the
+    /// Multibot Account sync keeps working while Cohere is selected.
+    pub fn resolved_deepgram(&self, account_key: Option<&str>) -> (Self, Option<VoiceKeySource>) {
         self.resolve_with_sources(
             account_key,
             || std::env::var("DEEPGRAM_API_KEY").ok(),
             || {
                 #[cfg(target_os = "windows")]
                 {
-                    windows_environment_key()
+                    windows_environment_key("DEEPGRAM_API_KEY")
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
@@ -78,6 +159,50 @@ impl VoiceSettings {
             },
             || legacy_config_key(&crate::zigshel_import::legacy_zigshel_dir()),
         )
+    }
+
+    /// Cohere never reads the Deepgram account key or the legacy ZigShell config.
+    fn resolved_cohere(&self) -> (Self, Option<VoiceKeySource>) {
+        self.resolve_cohere_with_sources(
+            || std::env::var("COHERE_API_KEY").ok(),
+            || {
+                #[cfg(target_os = "windows")]
+                {
+                    windows_environment_key("COHERE_API_KEY")
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    None
+                }
+            },
+        )
+    }
+
+    fn resolve_cohere_with_sources(
+        &self,
+        process_environment: impl FnOnce() -> Option<String>,
+        windows_environment: impl FnOnce() -> Option<String>,
+    ) -> (Self, Option<VoiceKeySource>) {
+        let mut resolved = self.clone();
+        resolved.cohere_api_key = normalize_cohere_api_key(&self.cohere_api_key);
+        if !resolved.cohere_api_key.is_empty() {
+            return (resolved, Some(VoiceKeySource::Manual));
+        }
+        let candidate = |key: Option<String>, source| {
+            key.map(|key| normalize_cohere_api_key(&key))
+                .filter(|key| !key.is_empty())
+                .map(|key| (key, source))
+        };
+        let detected = candidate(
+            process_environment(),
+            VoiceKeySource::ProcessEnvironment,
+        )
+        .or_else(|| candidate(windows_environment(), VoiceKeySource::WindowsEnvironment));
+        if let Some((key, source)) = detected {
+            resolved.cohere_api_key = key;
+            return (resolved, Some(source));
+        }
+        (resolved, None)
     }
 
     fn resolve_with_sources(
@@ -120,12 +245,33 @@ pub enum VoiceKeySource {
 
 impl VoiceKeySource {
     pub fn hint(self) -> &'static str {
-        match self {
-            Self::Manual => "Using your Multibot API key override",
-            Self::Account => "Using the Deepgram key synced from your Multibot account",
-            Self::ProcessEnvironment => "Using DEEPGRAM_API_KEY from the process environment",
-            Self::WindowsEnvironment => "Using synced DEEPGRAM_API_KEY from Windows environment",
-            Self::LegacyConfig => "Using the legacy ZigShell API key (read-only)",
+        self.hint_for(VoiceProvider::Deepgram)
+    }
+
+    pub fn hint_for(self, provider: VoiceProvider) -> &'static str {
+        match (provider, self) {
+            (VoiceProvider::Deepgram, Self::Manual) => "Using your Multibot API key override",
+            (VoiceProvider::Deepgram, Self::Account) => {
+                "Using the Deepgram key synced from your Multibot account"
+            }
+            (VoiceProvider::Deepgram, Self::ProcessEnvironment) => {
+                "Using DEEPGRAM_API_KEY from the process environment"
+            }
+            (VoiceProvider::Deepgram, Self::WindowsEnvironment) => {
+                "Using synced DEEPGRAM_API_KEY from Windows environment"
+            }
+            (VoiceProvider::Deepgram, Self::LegacyConfig) => {
+                "Using the legacy ZigShell API key (read-only)"
+            }
+            (VoiceProvider::Cohere, Self::Manual) => {
+                "Using your Multibot Cohere API key override"
+            }
+            (VoiceProvider::Cohere, Self::WindowsEnvironment) => {
+                "Using synced COHERE_API_KEY from Windows environment"
+            }
+            (VoiceProvider::Cohere, _) => {
+                "Using COHERE_API_KEY from the process environment"
+            }
         }
     }
 }
@@ -145,6 +291,13 @@ pub fn normalize_api_key(raw: &str) -> String {
         .to_owned()
 }
 
+/// Cohere keys are opaque, so trim wrapping whitespace and quotes only. Never
+/// run the Deepgram bounded-hex extractor on them.
+pub fn normalize_cohere_api_key(raw: &str) -> String {
+    raw.trim_matches(|c: char| !c.is_ascii_graphic() || matches!(c, '\'' | '"'))
+        .to_owned()
+}
+
 fn legacy_config_key(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join("settings.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -152,7 +305,7 @@ fn legacy_config_key(dir: &Path) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_environment_key() -> Option<String> {
+fn windows_environment_key(var_name: &str) -> Option<String> {
     use std::ffi::c_void;
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -167,7 +320,7 @@ fn windows_environment_key() -> Option<String> {
         ) -> i32;
     }
     let subkey: Vec<u16> = "Environment\0".encode_utf16().collect();
-    let name: Vec<u16> = "DEEPGRAM_API_KEY\0".encode_utf16().collect();
+    let name: Vec<u16> = var_name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut buffer = [0u16; 513];
     let mut size = std::mem::size_of_val(&buffer) as u32;
     // HKEY_CURRENT_USER is a sign-extended predefined handle on Win64.
@@ -257,7 +410,10 @@ pub fn append_transcript(current: &str, transcript: &str) -> String {
 }
 
 pub fn transcribe_pcm(config: &VoiceSettings, pcm: &[u8]) -> Result<String> {
-    transcribe_at(config, pcm, &config.listen_url()?)
+    match config.provider {
+        VoiceProvider::Deepgram => transcribe_at(config, pcm, &config.listen_url()?),
+        VoiceProvider::Cohere => transcribe_cohere_at(config, pcm, COHERE_TRANSCRIBE_URL),
+    }
 }
 
 fn transcribe_at(config: &VoiceSettings, pcm: &[u8], url: &str) -> Result<String> {
@@ -291,6 +447,118 @@ fn transcribe_at(config: &VoiceSettings, pcm: &[u8], url: &str) -> Result<String
         .read_to_string()
         .map_err(|_| anyhow::anyhow!("Could not read the Deepgram response."))?;
     parse_transcript(status, &body)
+}
+
+/// Wraps 16-bit PCM in a 44-byte RIFF/WAVE header for Cohere.
+pub fn encode_pcm16_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Result<Vec<u8>> {
+    if pcm.is_empty() || !pcm.len().is_multiple_of(2) {
+        bail!("Microphone returned no valid 16-bit audio.");
+    }
+    let data_len = u32::try_from(pcm.len())
+        .map_err(|_| anyhow::anyhow!("Dictation audio is too long to encode."))?;
+    let riff_len = data_len
+        .checked_add(36)
+        .ok_or_else(|| anyhow::anyhow!("Dictation audio is too long to encode."))?;
+    let block_align = channels.saturating_mul(2);
+    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
+    let mut wav = Vec::with_capacity(pcm.len() + 44);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_len.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&block_align.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(pcm);
+    Ok(wav)
+}
+
+/// Cohere requires `model` and `language` before the `file` part.
+fn build_cohere_multipart(boundary: &str, model: &str, language: &str, wav: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(wav.len() + 512);
+    for (name, value) in [("model", model), ("language", language)] {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictation.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+pub fn parse_cohere_transcript(status: u16, body: &str) -> Result<String> {
+    match status {
+        200..=299 => {}
+        401 | 403 => bail!("Cohere rejected the API key. Check Settings → Voice."),
+        429 => bail!(
+            "Cohere is rate limited (trial keys allow 20 req/min, 1,000/month). Try again shortly or switch back to Deepgram."
+        ),
+        _ => bail!("Cohere request failed (HTTP {status})."),
+    }
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| anyhow::anyhow!("Cohere returned an invalid response."))?;
+    value
+        .get("text")
+        .and_then(|value| value.as_str())
+        .map(|text| text.trim().to_owned())
+        .ok_or_else(|| anyhow::anyhow!("Cohere response contained no transcript."))
+}
+
+fn transcribe_cohere_at(config: &VoiceSettings, pcm: &[u8], url: &str) -> Result<String> {
+    config.validate()?;
+    let wav = encode_pcm16_wav(pcm, 16_000, 1)?;
+    let language = config.cohere_language()?;
+    let body = build_cohere_multipart(
+        COHERE_MULTIPART_BOUNDARY,
+        COHERE_TRANSCRIBE_MODEL,
+        language,
+        &wav,
+    );
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build(),
+    );
+    let mut response = agent
+        .post(url)
+        .header(
+            "Authorization",
+            format!("Bearer {}", config.cohere_api_key.trim()),
+        )
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={COHERE_MULTIPART_BOUNDARY}"),
+        )
+        .header("Accept", "application/json")
+        .send(body.as_slice())
+        .map_err(|_| {
+            anyhow::anyhow!("Cannot reach Cohere. Check your connection and try again.")
+        })?;
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .with_config()
+        .limit(512 * 1024)
+        .read_to_string()
+        .unwrap_or_default();
+    parse_cohere_transcript(status, &text)
 }
 
 // 16 kHz mono PCM16, inspected in 20 ms frames.
@@ -389,6 +657,12 @@ mod tests {
 
     fn pcm_frames(amplitude: i16, frames: usize) -> Vec<u8> {
         amplitude.to_le_bytes().repeat(frames * FRAME_BYTES / 2)
+    }
+
+    fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
     }
 
     #[test]
@@ -792,6 +1066,339 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_settings_default_to_deepgram_and_cohere_round_trips() {
+        let legacy: VoiceSettings =
+            serde_json::from_str(r#"{"api_key":"legacy-key","language":"de"}"#).unwrap();
+        assert_eq!(legacy.provider, VoiceProvider::Deepgram);
+        assert!(legacy.cohere_api_key.is_empty());
+        assert_eq!(legacy.api_key, "legacy-key");
+
+        let cohere: VoiceSettings = serde_json::from_str(
+            r#"{"provider":"cohere","cohere_api_key":"cohere-key","language":"en"}"#,
+        )
+        .unwrap();
+        assert_eq!(cohere.provider, VoiceProvider::Cohere);
+        assert_eq!(cohere.provider.label(), "Cohere Transcribe 2");
+        let round_trip: VoiceSettings =
+            serde_json::from_str(&serde_json::to_string(&cohere).unwrap()).unwrap();
+        assert_eq!(round_trip, cohere);
+    }
+
+    #[test]
+    fn debug_redacts_both_dictation_keys() {
+        let config = VoiceSettings {
+            api_key: "deepgram-secret".into(),
+            cohere_api_key: "cohere-secret".into(),
+            ..Default::default()
+        };
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("deepgram-secret"));
+        assert!(!debug.contains("cohere-secret"));
+        assert!(debug.contains("[redacted]"));
+    }
+
+    #[test]
+    fn cohere_keys_stay_opaque_and_only_lose_quotes_and_whitespace() {
+        assert_eq!(
+            normalize_cohere_api_key(" \t'cohere-key_42'\r\n"),
+            "cohere-key_42"
+        );
+        let hex = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(hex.len(), 40);
+        assert_eq!(normalize_cohere_api_key(hex), hex);
+        let mixed = format!("Key-{hex}-More");
+        assert_eq!(normalize_cohere_api_key(&mixed), mixed);
+        let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        assert_eq!(normalize_cohere_api_key(upper), upper);
+        let long = "k".repeat(200);
+        assert_eq!(normalize_cohere_api_key(&long), long);
+    }
+
+    #[test]
+    fn cohere_language_maps_multi_auto_and_primary_subtags() {
+        let config = |language: &str| VoiceSettings {
+            language: language.into(),
+            ..Default::default()
+        };
+        assert_eq!(config("multi").cohere_language().unwrap(), "auto");
+        assert_eq!(config(" auto ").cohere_language().unwrap(), "auto");
+        assert_eq!(config("en-US").cohere_language().unwrap(), "en");
+        assert_eq!(config("de-DE").cohere_language().unwrap(), "de");
+        assert_eq!(config("fr").cohere_language().unwrap(), "fr");
+        assert_eq!(config("ZH").cohere_language().unwrap(), "zh");
+        for invalid in ["", "xx", "de&bad"] {
+            assert!(config(invalid).cohere_language().is_err());
+        }
+        let cohere = VoiceSettings {
+            provider: VoiceProvider::Cohere,
+            cohere_api_key: "cohere-key".into(),
+            language: "xx".into(),
+            ..Default::default()
+        };
+        assert!(cohere.validate().is_err());
+        let blank = VoiceSettings {
+            provider: VoiceProvider::Cohere,
+            ..Default::default()
+        };
+        assert!(
+            blank
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("Cohere API key")
+        );
+        let bearer = VoiceSettings {
+            provider: VoiceProvider::Cohere,
+            cohere_api_key: "Bearer secret".into(),
+            ..Default::default()
+        };
+        assert!(
+            bearer
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("Bearer")
+        );
+    }
+
+    #[test]
+    fn encodes_pcm16_into_a_riff_wave_container() {
+        let wav = encode_pcm16_wav(&[1, 0, 2, 0], 16_000, 1).unwrap();
+        assert_eq!(wav.len(), 48);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 40);
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 32_000);
+        assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 4);
+        assert_eq!(&wav[44..], &[1, 0, 2, 0]);
+
+        let stereo = encode_pcm16_wav(&[1, 0, 2, 0, 3, 0, 4, 0], 48_000, 2).unwrap();
+        assert_eq!(u32::from_le_bytes(stereo[28..32].try_into().unwrap()), 192_000);
+        assert_eq!(u16::from_le_bytes(stereo[32..34].try_into().unwrap()), 4);
+
+        assert!(encode_pcm16_wav(&[], 16_000, 1).is_err());
+        assert!(encode_pcm16_wav(&[1, 0, 2], 16_000, 1).is_err());
+    }
+
+    #[test]
+    fn parses_cohere_transcripts_and_maps_http_errors() {
+        assert_eq!(
+            parse_cohere_transcript(200, r#"{"text":"  Hello Cohere.  "}"#).unwrap(),
+            "Hello Cohere."
+        );
+        assert_eq!(parse_cohere_transcript(201, r#"{"text":""}"#).unwrap(), "");
+        for status in [401, 403] {
+            assert!(
+                parse_cohere_transcript(status, "")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("API key")
+            );
+        }
+        assert!(
+            parse_cohere_transcript(429, "")
+                .unwrap_err()
+                .to_string()
+                .contains("rate limited")
+        );
+        assert!(
+            parse_cohere_transcript(429, "")
+                .unwrap_err()
+                .to_string()
+                .contains("switch back to Deepgram")
+        );
+        assert!(
+            parse_cohere_transcript(500, "secret response")
+                .unwrap_err()
+                .to_string()
+                .contains("HTTP 500")
+        );
+        assert!(
+            !parse_cohere_transcript(500, "secret response")
+                .unwrap_err()
+                .to_string()
+                .contains("secret")
+        );
+        assert!(
+            parse_cohere_transcript(200, "{}")
+                .unwrap_err()
+                .to_string()
+                .contains("no transcript")
+        );
+        assert!(
+            parse_cohere_transcript(200, "not json")
+                .unwrap_err()
+                .to_string()
+                .contains("invalid response")
+        );
+    }
+
+    #[test]
+    fn cohere_resolution_uses_its_own_key_sources_only() {
+        let manual = VoiceSettings {
+            provider: VoiceProvider::Cohere,
+            cohere_api_key: " 'manual-cohere' ".into(),
+            ..Default::default()
+        };
+        let (resolved, source) = manual.resolved(None);
+        assert_eq!(resolved.cohere_api_key, "manual-cohere");
+        assert_eq!(source, Some(VoiceKeySource::Manual));
+
+        let config = VoiceSettings {
+            provider: VoiceProvider::Cohere,
+            ..Default::default()
+        };
+        let (resolved, source) = config.resolve_cohere_with_sources(
+            || Some(" \"process-cohere\"\n".into()),
+            || panic!("process environment must win"),
+        );
+        assert_eq!(resolved.cohere_api_key, "process-cohere");
+        assert_eq!(source, Some(VoiceKeySource::ProcessEnvironment));
+        assert_eq!(
+            source.unwrap().hint_for(VoiceProvider::Cohere),
+            "Using COHERE_API_KEY from the process environment"
+        );
+
+        let (resolved, source) = config.resolve_cohere_with_sources(
+            || Some(" \t ".into()),
+            || Some(" 'windows-cohere' ".into()),
+        );
+        assert_eq!(resolved.cohere_api_key, "windows-cohere");
+        assert_eq!(source, Some(VoiceKeySource::WindowsEnvironment));
+        assert_eq!(
+            source.unwrap().hint_for(VoiceProvider::Cohere),
+            "Using synced COHERE_API_KEY from Windows environment"
+        );
+
+        let (resolved, source) = config.resolve_cohere_with_sources(|| None, || None);
+        assert!(resolved.cohere_api_key.is_empty());
+        assert_eq!(source, None);
+
+        // The Deepgram account key and the legacy ZigShell config never feed Cohere.
+        let (resolved, source) = config.resolved(Some("account-deepgram-key"));
+        assert_ne!(resolved.cohere_api_key, "account-deepgram-key");
+        assert!(resolved.api_key.is_empty());
+        assert_ne!(source, Some(VoiceKeySource::Account));
+    }
+
+    #[test]
+    fn deepgram_resolution_survives_an_active_cohere_provider() {
+        let config = VoiceSettings {
+            provider: VoiceProvider::Cohere,
+            api_key: "deepgram-own".into(),
+            cohere_api_key: "cohere-own".into(),
+            ..Default::default()
+        };
+        let (resolved, source) = config.resolved_deepgram(None);
+        assert_eq!(resolved.api_key, "deepgram-own");
+        assert_eq!(resolved.cohere_api_key, "cohere-own");
+        assert_eq!(resolved.provider, VoiceProvider::Cohere);
+        assert_eq!(source, Some(VoiceKeySource::Manual));
+
+        let config = VoiceSettings {
+            provider: VoiceProvider::Cohere,
+            ..Default::default()
+        };
+        let (resolved, source) = config.resolved_deepgram(Some("account-deepgram"));
+        assert_eq!(resolved.api_key, "account-deepgram");
+        assert_eq!(source, Some(VoiceKeySource::Account));
+    }
+
+    #[test]
+    fn posts_cohere_multipart_with_fields_before_the_wav_file() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/v2/audio/transcriptions",
+            server.local_addr().unwrap()
+        );
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut header_bytes = Vec::new();
+            let mut byte = [0u8; 1];
+            while !header_bytes.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                header_bytes.push(byte[0]);
+            }
+            let headers = String::from_utf8(header_bytes).unwrap();
+            let lower = headers.to_ascii_lowercase();
+            assert!(lower.starts_with("post /v2/audio/transcriptions "));
+            assert!(lower.contains("authorization: bearer test-cohere-key"));
+            assert!(lower.contains("accept: application/json"));
+            assert!(lower.contains("content-type: multipart/form-data; boundary="));
+            let boundary = lower
+                .split("boundary=")
+                .nth(1)
+                .and_then(|rest| rest.split("\r\n").next())
+                .unwrap()
+                .trim()
+                .to_owned();
+            let length: usize = lower
+                .split("content-length: ")
+                .nth(1)
+                .and_then(|rest| rest.split("\r\n").next())
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut body = vec![0u8; length];
+            stream.read_exact(&mut body).unwrap();
+            let find = |needle: &[u8]| {
+                body.windows(needle.len())
+                    .position(|window| window == needle)
+                    .unwrap()
+            };
+            let model = find(b"name=\"model\"");
+            let language = find(b"name=\"language\"");
+            let file = find(b"name=\"file\"");
+            assert!(model < language && language < file);
+            assert!(bytes_contain(&body[model..language], b"cohere-transcribe-2.0"));
+            assert!(bytes_contain(&body[language..file], b"auto"));
+            assert!(bytes_contain(
+                &body[file..],
+                b"filename=\"dictation.wav\""
+            ));
+            assert!(bytes_contain(&body[file..], b"Content-Type: audio/wav"));
+            assert!(bytes_contain(&body, boundary.as_bytes()));
+            assert_eq!(body.last(), Some(&b'\n'));
+            let wav_start = body.windows(4).position(|w| w == b"RIFF").unwrap();
+            let wav = &body[wav_start..wav_start + 48];
+            assert_eq!(&wav[..4], b"RIFF");
+            assert_eq!(&wav[8..12], b"WAVE");
+            assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+            assert_eq!(&wav[44..], &[1, 0, 2, 0]);
+            let response = r#"{"text":" Hello Cohere. "}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+        });
+        let config = VoiceSettings {
+            provider: VoiceProvider::Cohere,
+            cohere_api_key: "test-cohere-key".into(),
+            language: "multi".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            transcribe_cohere_at(&config, &[1, 0, 2, 0], &url).unwrap(),
+            "Hello Cohere."
+        );
+        worker.join().unwrap();
     }
 
     #[test]
