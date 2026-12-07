@@ -14,6 +14,8 @@ pub(crate) struct ViewConnectionState {
     pub(crate) sessions: Vec<SessionSummary>,
     pub(crate) host_sessions: Vec<(String, SessionSummary)>,
     pub(crate) host_project_dirs: HashMap<String, Vec<String>>,
+    /// Per host: project folder path to its git `origin` URL.
+    pub(crate) host_project_remotes: HashMap<String, std::collections::BTreeMap<String, String>>,
     pub(crate) host_txs: HashMap<String, mpsc::UnboundedSender<ClientRequest>>,
     pub(crate) host_statuses: Vec<HostStatusSnapshot>,
     pub(crate) daemon_version: Option<String>,

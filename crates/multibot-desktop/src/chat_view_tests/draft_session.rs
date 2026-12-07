@@ -632,8 +632,9 @@ fn draft_session_project_palette_searches_all_hosts_and_routes_spawn(cx: &mut Te
         assert!(matches!(next_non_command_request(&mut rx_b), Some(ClientRequest::ListProjectDirs)));
         let rows = view.read(cx).build_palette_rows("", now_unix_ms());
         assert_eq!(rows.len(), 5);
-        assert_eq!(view.read(cx).build_palette_rows("vps-b", now_unix_ms()).len(), 3);
-        assert_eq!(view.read(cx).build_palette_rows("unused-b", now_unix_ms()).len(), 1);
+        // Valid folder names also offer "Create folder" on servers that lack that folder.
+        assert_eq!(view.read(cx).build_palette_rows("vps-b", now_unix_ms()).len(), 5);
+        assert_eq!(view.read(cx).build_palette_rows("unused-b", now_unix_ms()).len(), 2);
         window.input("unused-b", cx);
         window.render_frame(cx);
         window.press("enter", cx);

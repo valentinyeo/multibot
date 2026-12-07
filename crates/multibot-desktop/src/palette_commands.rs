@@ -211,11 +211,28 @@ impl MultibotView {
             }
             PaletteMode::DraftProjectPicker => {
                 self.close_palette();
-                if let PaletteRow::Command { id, .. } = row
-                    && let Some((host, cwd)) =
-                        id.strip_prefix("pal-draft-project:").and_then(|choice| {
-                            serde_json::from_str::<(String, Option<String>)>(choice).ok()
-                        })
+                let PaletteRow::Command { id, .. } = row else {
+                    cx.notify();
+                    return;
+                };
+                let chosen = if let Some((host, name)) = id
+                    .strip_prefix("pal-draft-create-project:")
+                    .and_then(|choice| serde_json::from_str::<(String, String)>(choice).ok())
+                {
+                    self.request_project_dir(host, name, None);
+                    true
+                } else if let Some((host, name, clone_url)) = id
+                    .strip_prefix("pal-draft-clone-project:")
+                    .and_then(|choice| {
+                        serde_json::from_str::<(String, String, String)>(choice).ok()
+                    })
+                {
+                    self.request_project_dir(host, name, Some(clone_url));
+                    true
+                } else if let Some((host, cwd)) =
+                    id.strip_prefix("pal-draft-project:").and_then(|choice| {
+                        serde_json::from_str::<(String, Option<String>)>(choice).ok()
+                    })
                     && let Some(draft) = &mut self.chat_state.draft_session
                 {
                     draft.host = host.clone();
@@ -223,13 +240,17 @@ impl MultibotView {
                     draft.open_picker = None;
                     self.selection.selected_session_host = Some(host);
                     self.request_draft_commands();
-
-                    if let Some(window) = window {
-                        self.inputs
-                            .prompt_input
-                            .update(cx, |input, cx| input.focus(window, cx));
-                    }
-                    cx.notify();
+                    true
+                } else {
+                    false
+                };
+                if chosen
+                    && self.chat_state.draft_session.is_some()
+                    && let Some(window) = window
+                {
+                    self.inputs
+                        .prompt_input
+                        .update(cx, |input, cx| input.focus(window, cx));
                 }
                 cx.notify();
                 return;

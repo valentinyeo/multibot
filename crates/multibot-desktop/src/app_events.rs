@@ -84,6 +84,18 @@ impl MultibotView {
             cx.notify();
             return;
         }
+        // A failed create may come from a server other than the draft's current one.
+        if let ServerEvent::Error { code, message } = &event
+            && code == "create_project_failed"
+            && self.on_create_project_failed(host_label)
+        {
+            self.notice = Some(message.clone());
+            if should_flush {
+                self.flush_outbox_for_host(host_label);
+            }
+            cx.notify();
+            return;
+        }
         let matches_active_host = self
             .selection
             .selected_session_host
@@ -114,8 +126,14 @@ impl MultibotView {
             }
             ServerEvent::CrashRecorded { .. }
             | ServerEvent::RepoFavicon { .. }
-            | ServerEvent::ProjectDirReady { .. }
             | ServerEvent::Unknown => {}
+            ServerEvent::ProjectDirReady {
+                path,
+                created,
+                cloned,
+            } => {
+                changed |= self.on_project_dir_ready(host_label, path, created, cloned);
+            }
             ev @ (ServerEvent::Rooms { .. }
             | ServerEvent::RoomCreated { .. }
             | ServerEvent::RoomUpdated { .. }
@@ -151,10 +169,16 @@ impl MultibotView {
                     self.request_draft_commands();
                 }
             }
-            ServerEvent::ProjectDirs { directories, .. } => {
+            ServerEvent::ProjectDirs {
+                directories,
+                git_remotes,
+            } => {
                 self.connection
                     .host_project_dirs
                     .insert(host_label.into(), directories);
+                self.connection
+                    .host_project_remotes
+                    .insert(host_label.into(), git_remotes);
                 changed = self.active_modal == ActiveModal::Palette
                     && matches!(
                         self.palette_state.mode,

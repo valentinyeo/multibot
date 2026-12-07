@@ -19,6 +19,8 @@ pub(crate) struct DraftSession {
     /// left; Esc puts it back once it returns to that chat.
     pub previous_before_draft: Option<String>,
     pub open_picker: Option<DraftPicker>,
+    /// Server asked to create or clone a project folder for this draft; its reply binds the draft.
+    pub pending_project_dir_host: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

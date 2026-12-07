@@ -4224,3 +4224,275 @@ fn hibernate_workspace_until_woken_stays_hidden_unless_wake_on_reply(cx: &mut Te
         .unwrap();
     }
 }
+
+type ProjectRequests = tokio::sync::mpsc::UnboundedReceiver<ClientRequest>;
+
+/// Opens the draft project picker with `host-a` (draft host) and `host-b` connected.
+/// `dirs` is `(host, path, git origin)` per discovered project folder.
+fn open_draft_project_picker(
+    cx: &mut TestAppContext,
+    dirs: &[(&str, &str, Option<&str>)],
+) -> (
+    gpui_kit::AnyWindowHandle,
+    Entity<MultibotView>,
+    ProjectRequests,
+    ProjectRequests,
+) {
+    let (handle, view) = open_view(cx);
+    let (tx_a, rx_a) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_b, rx_b) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.connected_host = Some("host-a".into());
+            v.connection.host_txs.insert("host-a".into(), tx_a);
+            v.connection.host_txs.insert("host-b".into(), tx_b);
+            for host in ["host-a", "host-b"] {
+                let mine = dirs.iter().filter(|(dir_host, _, _)| *dir_host == host);
+                let directories = mine.clone().map(|(_, path, _)| path.to_string()).collect();
+                let git_remotes = mine
+                    .filter_map(|(_, path, url)| Some((path.to_string(), (*url)?.to_string())))
+                    .collect();
+                v.handle_daemon_server_event_with_hint(
+                    host,
+                    multibot_proto::ServerEvent::ProjectDirs {
+                        directories,
+                        git_remotes,
+                    },
+                    false,
+                    cx,
+                );
+            }
+        });
+        window.render_frame(cx);
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_draft_project_palette(window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    (handle, view, rx_a, rx_b)
+}
+
+/// `(id, label, chord)` of every picker row for `query`.
+fn draft_picker_rows(view: &MultibotView, query: &str) -> Vec<(String, String, String)> {
+    view.build_palette_rows(query, now_unix_ms())
+        .into_iter()
+        .filter_map(|row| match row {
+            PaletteRow::Command {
+                id, label, chord, ..
+            } => Some((id, label, chord)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn draft_picker_row(view: &MultibotView, query: &str, label: &str) -> PaletteRow {
+    view.build_palette_rows(query, now_unix_ms())
+        .into_iter()
+        .find(|row| matches!(row, PaletteRow::Command { label: l, .. } if l == label))
+        .unwrap_or_else(|| panic!("no picker row {label:?} for {query:?}"))
+}
+
+fn take_create_project_request(rx: &mut ProjectRequests) -> Option<(String, Option<String>)> {
+    std::iter::from_fn(|| rx.try_recv().ok()).find_map(|request| match request {
+        ClientRequest::CreateProjectDir { name, clone_url } => Some((name, clone_url)),
+        _ => None,
+    })
+}
+
+fn project_dir_ready(path: &str, cloned: bool) -> multibot_proto::ServerEvent {
+    multibot_proto::ServerEvent::ProjectDirReady {
+        path: path.into(),
+        created: true,
+        cloned,
+    }
+}
+
+#[gpui_kit::test]
+fn draft_project_picker_creates_a_folder_and_binds_the_draft(cx: &mut TestAppContext) {
+    let (handle, view, mut rx_a, mut rx_b) =
+        open_draft_project_picker(cx, &[("host-a", "/home/valentin/projects/existing", None)]);
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(
+            draft_picker_rows(view.read(cx), "calorie-mcp")
+                .into_iter()
+                .map(|(_, label, chord)| (label, chord))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "Create folder “calorie-mcp” on host-a".to_string(),
+                    "host-a · ~/projects/calorie-mcp".to_string()
+                ),
+                (
+                    "Create folder “calorie-mcp” on host-b".to_string(),
+                    "host-b · ~/projects/calorie-mcp".to_string()
+                ),
+            ]
+        );
+        window.input("calorie-mcp", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            take_create_project_request(&mut rx_a),
+            Some(("calorie-mcp".into(), None))
+        );
+        assert_eq!(take_create_project_request(&mut rx_b), None);
+        view.update(cx, |v, cx| {
+            assert_eq!(v.active_modal, ActiveModal::None);
+            assert_eq!(v.notice.as_deref(), Some("Creating calorie-mcp on host-a…"));
+            let path = "/home/valentin/projects/calorie-mcp";
+            // Another server's reply never binds this draft.
+            v.handle_daemon_server_event_with_hint("host-b", project_dir_ready(path, false), false, cx);
+            let draft = v.chat_state.draft_session.as_ref().unwrap();
+            assert_eq!(draft.cwd, None);
+            assert_eq!(draft.pending_project_dir_host.as_deref(), Some("host-a"));
+            v.handle_daemon_server_event_with_hint("host-a", project_dir_ready(path, false), false, cx);
+            let draft = v.chat_state.draft_session.as_ref().unwrap();
+            assert_eq!(draft.host, "host-a");
+            assert_eq!(draft.cwd.as_deref(), Some(path));
+            assert_eq!(draft.pending_project_dir_host, None);
+            assert_eq!(v.notice.as_deref(), Some("Created calorie-mcp on host-a"));
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_project_picker_clones_a_pasted_repo(cx: &mut TestAppContext) {
+    let (handle, view, mut rx_a, _rx_b) = open_draft_project_picker(cx, &[]);
+    let url = "https://github.com/valentinyeo/calorie-mcp.git";
+    cx.update_window(handle, |_, window, cx| {
+        for query in ["valentinyeo/calorie-mcp", url] {
+            view.update(cx, |v, cx| v.open_draft_project_palette(window, cx));
+            window.render_frame(cx);
+            assert_eq!(
+                draft_picker_rows(view.read(cx), query)
+                    .into_iter()
+                    .map(|(_, label, chord)| (label, chord))
+                    .collect::<Vec<_>>(),
+                [
+                    (
+                        format!("Clone {query} onto host-a"),
+                        "host-a · ~/projects/calorie-mcp".to_string()
+                    ),
+                    (
+                        format!("Clone {query} onto host-b"),
+                        "host-b · ~/projects/calorie-mcp".to_string()
+                    ),
+                ]
+            );
+            window.input(query, cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                take_create_project_request(&mut rx_a),
+                Some(("calorie-mcp".into(), Some(url.into()))),
+                "{query}"
+            );
+            assert_eq!(
+                view.read(cx).notice.as_deref(),
+                Some("Cloning calorie-mcp onto host-a…")
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_project_picker_clones_a_repo_from_another_server(cx: &mut TestAppContext) {
+    let url = "https://github.com/valentinyeo/calorie-mcp.git";
+    let (handle, view, mut rx_a, mut rx_b) = open_draft_project_picker(
+        cx,
+        &[
+            ("host-a", "/home/valentin/projects/calorie-mcp", Some(url)),
+            ("host-b", "/home/valentin/projects/other", None),
+        ],
+    );
+    cx.update_window(handle, |_, window, cx| {
+        let rows = draft_picker_rows(view.read(cx), "calorie-mcp");
+        assert!(rows[0].0.starts_with("pal-draft-project:"));
+        assert_eq!(rows[0].2, "host-a · /home/valentin/projects/calorie-mcp");
+        assert_eq!(rows[1].1, "Clone calorie-mcp onto host-b");
+        assert_eq!(rows[1].2, "host-b · ~/projects/calorie-mcp");
+        // host-a already has the folder, so it is neither cloned nor created there.
+        assert!(!rows.iter().any(|(_, label, _)| label.ends_with("on host-a")
+            || label.ends_with("onto host-a")));
+        view.update(cx, |v, cx| {
+            let row = draft_picker_row(v, "calorie-mcp", "Clone calorie-mcp onto host-b");
+            v.execute_palette_row(row, now_unix_ms(), Some(window), cx);
+        });
+        assert_eq!(
+            take_create_project_request(&mut rx_b),
+            Some(("calorie-mcp".into(), Some(url.into())))
+        );
+        assert_eq!(take_create_project_request(&mut rx_a), None);
+        view.update(cx, |v, cx| {
+            let path = "/home/valentin/projects/calorie-mcp";
+            v.handle_daemon_server_event_with_hint("host-b", project_dir_ready(path, true), false, cx);
+            let draft = v.chat_state.draft_session.as_ref().unwrap();
+            assert_eq!(draft.host, "host-b");
+            assert_eq!(draft.cwd.as_deref(), Some(path));
+            assert_eq!(v.selection.selected_session_host.as_deref(), Some("host-b"));
+            assert_eq!(v.notice.as_deref(), Some("Cloned calorie-mcp on host-b"));
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_project_picker_offers_nothing_for_invalid_names(cx: &mut TestAppContext) {
+    let (handle, view, _rx_a, _rx_b) = open_draft_project_picker(cx, &[]);
+    cx.update_window(handle, |_, _, cx| {
+        for query in ["../evil", "-flag", "two words", "owner/../evil", ".hidden"] {
+            let rows = draft_picker_rows(view.read(cx), query);
+            assert!(
+                !rows.iter().any(|(id, _, _)| id.starts_with("pal-draft-create-project:")
+                    || id.starts_with("pal-draft-clone-project:")),
+                "{query}: {rows:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_project_picker_create_failure_from_another_server_clears_pending(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, _rx_a, mut rx_b) = open_draft_project_picker(cx, &[]);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let row = draft_picker_row(v, "calorie-mcp", "Create folder “calorie-mcp” on host-b");
+            v.execute_palette_row(row, now_unix_ms(), Some(window), cx);
+        });
+        assert_eq!(
+            take_create_project_request(&mut rx_b),
+            Some(("calorie-mcp".into(), None))
+        );
+        view.update(cx, |v, cx| {
+            let failed = |message: &str| multibot_proto::ServerEvent::Error {
+                code: "create_project_failed".into(),
+                message: message.into(),
+            };
+            fn pending(v: &MultibotView) -> Option<String> {
+                v.chat_state
+                    .draft_session
+                    .as_ref()
+                    .unwrap()
+                    .pending_project_dir_host
+                    .clone()
+            }
+            assert_eq!(pending(v).as_deref(), Some("host-b"));
+            v.handle_daemon_server_event_with_hint("host-a", failed("unrelated"), false, cx);
+            assert_eq!(pending(v).as_deref(), Some("host-b"));
+            let message = "Folder already exists: /home/valentin/projects/calorie-mcp";
+            v.handle_daemon_server_event_with_hint("host-b", failed(message), false, cx);
+            assert_eq!(pending(v), None);
+            assert_eq!(v.notice.as_deref(), Some(message));
+            assert_eq!(v.chat_state.draft_session.as_ref().unwrap().cwd, None);
+        });
+    })
+    .unwrap();
+}
