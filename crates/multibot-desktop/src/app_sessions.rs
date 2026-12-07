@@ -439,6 +439,7 @@ impl MultibotView {
             return_session,
             previous_before_draft,
             open_picker: None,
+            pending_project_dir_host: None,
         });
         self.request_draft_commands();
         self.inputs.prompt_input.update(cx, |input, cx| {

@@ -50,10 +50,16 @@ impl MultibotView {
                 self.sync_sessions_to_shared(cx);
             }
             UiBridgeEvent::Server(server_ev) => match server_ev {
-                ServerEvent::ProjectDirs { directories, .. } => {
+                ServerEvent::ProjectDirs {
+                    directories,
+                    git_remotes,
+                } => {
                     self.connection
                         .host_project_dirs
                         .insert(event_host.clone(), directories);
+                    self.connection
+                        .host_project_remotes
+                        .insert(event_host.clone(), git_remotes);
                 }
                 ServerEvent::PermissionRequest { .. } | ServerEvent::PermissionResolved { .. } => {
                     cx.global_mut::<SharedAppStore>()
@@ -63,8 +69,16 @@ impl MultibotView {
                 }
                 ServerEvent::CrashRecorded { .. }
                 | ServerEvent::RepoFavicon { .. }
-                | ServerEvent::ProjectDirReady { .. }
                 | ServerEvent::Unknown => {}
+                ServerEvent::ProjectDirReady {
+                    path,
+                    created,
+                    cloned,
+                } => {
+                    if self.on_project_dir_ready(&event_host, path, created, cloned) {
+                        cx.notify();
+                    }
+                }
                 ServerEvent::PromptQueueSnapshot { session_id, items } => {
                     self.apply_queue_snapshot(&event_host, &session_id, items);
                 }
@@ -543,6 +557,9 @@ impl MultibotView {
                     }
                     if code == "switch_harness_failed" {
                         self.chat_state.pending_harness_switch = None;
+                    }
+                    if code == "create_project_failed" {
+                        self.on_create_project_failed(&event_host);
                     }
                     self.notice = Some(format!("[{code}] {message}"));
                 }

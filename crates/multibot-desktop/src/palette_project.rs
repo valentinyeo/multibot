@@ -1,0 +1,331 @@
+//! Create and clone rows for the new-session project picker (`Ctrl+T` → project pill).
+use super::*;
+use std::collections::BTreeSet;
+
+/// A folder name the daemon accepts under `~/projects`: never a path, never a flag.
+pub(crate) fn is_valid_new_project_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !name.starts_with(['.', '-'])
+        && !name.contains("..")
+}
+
+/// The clone URL and inferred folder for a pasted git URL or GitHub `owner/repo`.
+pub(crate) fn parse_clone_query(raw: &str) -> Option<(String, String)> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let url = if ["https://", "http://", "ssh://"]
+        .into_iter()
+        .any(|scheme| raw.starts_with(scheme))
+    {
+        raw.to_string()
+    } else if let Some(rest) = raw.strip_prefix("git@") {
+        let (host, path) = rest.split_once(':')?;
+        if host.is_empty() || !path.contains('/') {
+            return None;
+        }
+        raw.to_string()
+    } else {
+        let (owner, repo) = raw.split_once('/')?;
+        let repo = repo.strip_suffix(".git").unwrap_or(repo);
+        if !is_valid_new_project_name(owner) || !is_valid_new_project_name(repo) {
+            return None;
+        }
+        format!("https://github.com/{owner}/{repo}.git")
+    };
+    let trimmed = url.trim_end_matches('/');
+    let tail = match trimmed.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => trimmed.split_once(':').map_or(trimmed, |(_, path)| path),
+    };
+    let last = tail.rsplit('/').next().unwrap_or_default();
+    let folder = last.strip_suffix(".git").unwrap_or(last);
+    is_valid_new_project_name(folder).then(|| (url.clone(), folder.to_string()))
+}
+
+/// Last non-empty segment of a Unix or Windows path.
+pub(crate) fn folder_leaf(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(path)
+}
+
+fn project_row(id: String, label: String, chord: String) -> PaletteRow {
+    PaletteRow::Command {
+        id,
+        label,
+        chord,
+        category: PaletteCategory::Sessions,
+        destructive: false,
+        match_rank: 0,
+        frecency: 0,
+    }
+}
+
+fn clone_row(host: &str, folder: &str, url: &str, label: String) -> PaletteRow {
+    project_row(
+        format!(
+            "pal-draft-clone-project:{}",
+            serde_json::to_string(&(host, folder, url)).unwrap()
+        ),
+        label,
+        format!("{host} · ~/projects/{folder}"),
+    )
+}
+
+impl MultibotView {
+    /// Connected servers, with the draft's own server first so it is the top create target.
+    pub(crate) fn connected_project_hosts(&self) -> Vec<String> {
+        let mut hosts: Vec<_> = self
+            .connection
+            .host_txs
+            .iter()
+            .filter(|(_, tx)| !tx.is_closed())
+            .map(|(host, _)| host.clone())
+            .collect();
+        if hosts.is_empty()
+            && self.connection.host_txs.is_empty()
+            && self
+                .connection
+                .daemon_tx
+                .as_ref()
+                .is_some_and(|tx| !tx.is_closed())
+        {
+            hosts.push(self.current_host_label().to_string());
+        }
+        hosts.sort();
+        let draft_host = self
+            .chat_state
+            .draft_session
+            .as_ref()
+            .map(|draft| draft.host.as_str());
+        hosts.sort_by_key(|host| Some(host.as_str()) != draft_host);
+        hosts
+    }
+
+    /// Clone and create rows shown below the matching folders in the project picker.
+    pub(super) fn draft_project_create_rows(
+        &self,
+        raw: &str,
+        choices: &[(String, Option<String>)],
+    ) -> Vec<PaletteRow> {
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        let hosts = self.connected_project_hosts();
+        let has_folder = |host: &str, folder: &str| {
+            choices.iter().any(|(choice_host, cwd)| {
+                choice_host == host && cwd.as_deref().is_some_and(|p| folder_leaf(p) == folder)
+            })
+        };
+        let mut rows = Vec::new();
+        if let Some((url, folder)) = parse_clone_query(raw) {
+            for host in hosts.iter().filter(|host| !has_folder(host.as_str(), folder.as_str())) {
+                rows.push(clone_row(
+                    host,
+                    &folder,
+                    &url,
+                    format!("Clone {raw} onto {host}"),
+                ));
+            }
+        } else {
+            let query = raw.to_lowercase();
+            let mut offered = BTreeSet::new();
+            for (source_host, cwd) in choices {
+                let Some(path) = cwd else { continue };
+                let folder = folder_leaf(path);
+                let Some(url) = self
+                    .connection
+                    .host_project_remotes
+                    .get(source_host)
+                    .and_then(|remotes| remotes.get(path))
+                    // Local or file:// origins only exist on their own server.
+                    .filter(|url| parse_clone_query(url).is_some())
+                else {
+                    continue;
+                };
+                if !folder.to_lowercase().contains(&query) || !is_valid_new_project_name(folder) {
+                    continue;
+                }
+                for host in hosts
+                    .iter()
+                    .filter(|host| *host != source_host && !has_folder(host.as_str(), folder))
+                {
+                    if offered.insert((host.clone(), folder.to_string())) {
+                        rows.push(clone_row(
+                            host,
+                            folder,
+                            url,
+                            format!("Clone {folder} onto {host}"),
+                        ));
+                    }
+                }
+            }
+        }
+        if is_valid_new_project_name(raw) {
+            for host in hosts.iter().filter(|host| !has_folder(host.as_str(), raw)) {
+                rows.push(project_row(
+                    format!(
+                        "pal-draft-create-project:{}",
+                        serde_json::to_string(&(host, raw)).unwrap()
+                    ),
+                    format!("Create folder “{raw}” on {host}"),
+                    format!("{host} · ~/projects/{raw}"),
+                ));
+            }
+        }
+        rows
+    }
+
+    /// Asks `host` to create (or clone into) `~/projects/<name>`; the reply binds the draft.
+    pub(super) fn request_project_dir(
+        &mut self,
+        host: String,
+        name: String,
+        clone_url: Option<String>,
+    ) {
+        if self.chat_state.draft_session.is_none() {
+            return;
+        }
+        let progress = if clone_url.is_some() {
+            format!("Cloning {name} onto {host}…")
+        } else {
+            format!("Creating {name} on {host}…")
+        };
+        let sent = self.tx_for_host(&host).is_some_and(|tx| {
+            tx.send(ClientRequest::CreateProjectDir { name, clone_url })
+                .is_ok()
+        });
+        if let Some(draft) = &mut self.chat_state.draft_session {
+            draft.open_picker = None;
+            draft.pending_project_dir_host = sent.then(|| host.clone());
+        }
+        self.notice = Some(if sent {
+            progress
+        } else {
+            format!("Not connected to {host}.")
+        });
+    }
+
+    /// Binds the open draft to a folder `host` just created or cloned for it.
+    pub(crate) fn on_project_dir_ready(
+        &mut self,
+        host: &str,
+        path: String,
+        created: bool,
+        cloned: bool,
+    ) -> bool {
+        let Some(draft) = self
+            .chat_state
+            .draft_session
+            .as_mut()
+            .filter(|draft| draft.pending_project_dir_host.as_deref() == Some(host))
+        else {
+            return false;
+        };
+        let folder = folder_leaf(&path).to_string();
+        draft.pending_project_dir_host = None;
+        draft.host = host.to_string();
+        draft.cwd = Some(path);
+        draft.open_picker = None;
+        self.selection.selected_session_host = Some(host.to_string());
+        self.notice = if cloned {
+            Some(format!("Cloned {folder} on {host}"))
+        } else if created {
+            Some(format!("Created {folder} on {host}"))
+        } else {
+            None
+        };
+        self.request_draft_commands();
+        true
+    }
+
+    /// Clears the draft's pending create when `host` reports it failed.
+    pub(crate) fn on_create_project_failed(&mut self, host: &str) -> bool {
+        match self.chat_state.draft_session.as_mut() {
+            Some(draft) if draft.pending_project_dir_host.as_deref() == Some(host) => {
+                draft.pending_project_dir_host = None;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_valid_new_project_name, parse_clone_query};
+
+    #[test]
+    fn new_project_names_match_the_daemon_rule() {
+        for name in ["calorie-mcp", "a", "repo.v2", "my_app", "X1"] {
+            assert!(is_valid_new_project_name(name), "{name}");
+        }
+        let too_long = "a".repeat(129);
+        for name in [
+            "", ".", "..", ".hidden", "-flag", "../evil", "a/b", "a\\b", "a..b", "with space",
+            "ümlaut", too_long.as_str(),
+        ] {
+            assert!(!is_valid_new_project_name(name), "{name}");
+        }
+        assert!(is_valid_new_project_name(&"a".repeat(128)));
+    }
+
+    #[test]
+    fn clone_queries_infer_the_folder() {
+        let github = "https://github.com/valentinyeo/calorie-mcp.git";
+        for (query, url) in [
+            ("valentinyeo/calorie-mcp", github),
+            ("valentinyeo/calorie-mcp.git", github),
+            (github, github),
+            (
+                "https://github.com/valentinyeo/calorie-mcp/",
+                "https://github.com/valentinyeo/calorie-mcp/",
+            ),
+            (
+                "git@github.com:valentinyeo/calorie-mcp.git",
+                "git@github.com:valentinyeo/calorie-mcp.git",
+            ),
+            (
+                "ssh://git@host.example/team/calorie-mcp",
+                "ssh://git@host.example/team/calorie-mcp",
+            ),
+        ] {
+            assert_eq!(
+                parse_clone_query(query),
+                Some((url.to_string(), "calorie-mcp".to_string())),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn clone_queries_reject_paths_flags_and_plain_names() {
+        for query in [
+            "",
+            "calorie-mcp",
+            "../evil",
+            "-flag",
+            "-o/evil",
+            "owner/repo/extra",
+            "owner/",
+            "/repo",
+            "owner/../x",
+            "owner/repo name",
+            "https://github.com",
+            "https://github.com/",
+            "git@github.com:repo",
+            "git@:owner/repo",
+            "file:///tmp/repo",
+        ] {
+            assert_eq!(parse_clone_query(query), None, "{query}");
+        }
+    }
+}

@@ -4,6 +4,8 @@ mod catalog;
 mod commands;
 #[path = "hibernate_time.rs"]
 mod hibernate_time;
+#[path = "palette_project.rs"]
+mod project;
 
 use hibernate_time::{HIBERNATE_INDEFINITE_ID, HIBERNATE_PRESETS, parse_hibernate_query};
 #[path = "shortcuts_modal.rs"]
@@ -279,28 +281,12 @@ impl MultibotView {
         self.open_palette(window, cx);
         self.palette_state.mode = PaletteMode::DraftProjectPicker;
         self.inputs.palette_input.update(cx, |input, cx| {
-            input.set_placeholder("Choose project or server…", window, cx);
+            input.set_placeholder("Choose, create, or paste repo to clone…", window, cx);
         });
     }
 
     fn draft_project_choices(&self) -> Vec<(String, Option<String>)> {
-        let mut hosts: Vec<_> = self
-            .connection
-            .host_txs
-            .iter()
-            .filter(|(_, tx)| !tx.is_closed())
-            .map(|(host, _)| host.clone())
-            .collect();
-        if hosts.is_empty()
-            && self.connection.host_txs.is_empty()
-            && self
-                .connection
-                .daemon_tx
-                .as_ref()
-                .is_some_and(|tx| !tx.is_closed())
-        {
-            hosts.push(self.current_host_label().to_string());
-        }
+        let mut hosts = self.connected_project_hosts();
         hosts.sort();
         let inputs = self.session_inputs();
         let mut choices = Vec::new();
@@ -693,18 +679,16 @@ impl MultibotView {
                 return rows;
             }
             PaletteMode::DraftProjectPicker => {
-                let query = query.trim().to_lowercase();
-                return self
-                    .draft_project_choices()
+                let raw = query.trim();
+                let query = raw.to_lowercase();
+                let choices = self.draft_project_choices();
+                let create_rows = self.draft_project_create_rows(raw, &choices);
+                return choices
                     .into_iter()
                     .filter_map(|(host, cwd)| {
                         let label = cwd
                             .as_deref()
-                            .map(|path| {
-                                path.rsplit(['/', '\\'])
-                                    .find(|part| !part.is_empty())
-                                    .unwrap_or(path)
-                            })
+                            .map(project::folder_leaf)
                             .unwrap_or("No project")
                             .to_string();
                         let id = format!(
@@ -728,6 +712,7 @@ impl MultibotView {
                             frecency: 0,
                         })
                     })
+                    .chain(create_rows)
                     .collect();
             }
             PaletteMode::ProviderPicker => {
@@ -1837,7 +1822,7 @@ impl MultibotView {
                 )
             }
             PaletteMode::DraftProjectPicker => {
-                ("Choose project or server…".into(), "Up/Down · Enter · Esc")
+                ("Choose, create, or paste repo to clone…".into(), "Up/Down · Enter · Esc")
             }
             PaletteMode::MoveSessionToWorkspace { session_key } => {
                 let title = self
