@@ -618,7 +618,7 @@ fn draft_session_project_palette_searches_all_hosts_and_routes_spawn(cx: &mut Te
                 ("vps-a", vec!["/repos/unused-a".into()]),
                 ("vps-b", vec!["/repos/unused-b".into(), "/repos/unused-b".into()]),
             ] {
-                v.handle_daemon_server_event_with_hint(host, ServerEvent::ProjectDirs { directories }, false, cx);
+                v.handle_daemon_server_event_with_hint(host, ServerEvent::ProjectDirs { directories, git_remotes: std::collections::BTreeMap::new() }, false, cx);
             }
         });
         window.render_frame(cx);

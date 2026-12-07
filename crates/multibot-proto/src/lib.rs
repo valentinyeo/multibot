@@ -716,6 +716,12 @@ pub enum ClientRequest {
         limit: Option<usize>,
     },
     ListProjectDirs,
+    /// Create `~/projects/<name>` on the daemon host, optionally cloning a git URL into it.
+    CreateProjectDir {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clone_url: Option<String>,
+    },
     GetRepoFavicon {
         cwd: String,
     },
@@ -896,6 +902,15 @@ pub enum ServerEvent {
     ProjectDirs {
         #[serde(default)]
         directories: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        git_remotes: std::collections::BTreeMap<String, String>,
+    },
+    ProjectDirReady {
+        path: String,
+        #[serde(default)]
+        created: bool,
+        #[serde(default)]
+        cloned: bool,
     },
     RepoFavicon {
         cwd: String,
@@ -2153,6 +2168,10 @@ mod project_dir_tests {
         );
         let event = ServerEvent::ProjectDirs {
             directories: vec!["/projects/unused".into()],
+            git_remotes: std::collections::BTreeMap::from([(
+                "/projects/unused".to_string(),
+                "https://github.com/valentinyeo/multiprompt.git".to_string(),
+            )]),
         };
         assert_eq!(
             decode_line::<ServerEvent>(&encode_line(&event).unwrap()).unwrap(),
@@ -2161,7 +2180,64 @@ mod project_dir_tests {
         assert_eq!(
             decode_line::<ServerEvent>(r#"{"event":"project_dirs"}"#).unwrap(),
             ServerEvent::ProjectDirs {
-                directories: Vec::new()
+                directories: Vec::new(),
+                git_remotes: std::collections::BTreeMap::new(),
+            }
+        );
+        assert_eq!(
+            decode_line::<ServerEvent>(
+                r#"{"event":"project_dirs","directories":["/projects/legacy"]}"#
+            )
+            .unwrap(),
+            ServerEvent::ProjectDirs {
+                directories: vec!["/projects/legacy".into()],
+                git_remotes: std::collections::BTreeMap::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn create_project_dir_round_trips_with_and_without_clone_url() {
+        let request = ClientRequest::CreateProjectDir {
+            name: "calorie-mcp".into(),
+            clone_url: None,
+        };
+        assert_eq!(
+            encode_line(&request).unwrap(),
+            "{\"op\":\"create_project_dir\",\"name\":\"calorie-mcp\"}\n"
+        );
+        assert_eq!(
+            decode_line::<ClientRequest>(&encode_line(&request).unwrap()).unwrap(),
+            request
+        );
+        let request = ClientRequest::CreateProjectDir {
+            name: String::new(),
+            clone_url: Some("git@github.com:valentinyeo/calorie-mcp.git".into()),
+        };
+        assert_eq!(
+            decode_line::<ClientRequest>(&encode_line(&request).unwrap()).unwrap(),
+            request
+        );
+    }
+
+    #[test]
+    fn project_dir_ready_round_trips() {
+        let event = ServerEvent::ProjectDirReady {
+            path: "/home/dev/projects/calorie-mcp".into(),
+            created: true,
+            cloned: true,
+        };
+        assert_eq!(
+            decode_line::<ServerEvent>(&encode_line(&event).unwrap()).unwrap(),
+            event
+        );
+        assert_eq!(
+            decode_line::<ServerEvent>(r#"{"event":"project_dir_ready","path":"/p/x"}"#)
+                .unwrap(),
+            ServerEvent::ProjectDirReady {
+                path: "/p/x".into(),
+                created: false,
+                cloned: false,
             }
         );
     }

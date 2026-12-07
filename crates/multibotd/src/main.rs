@@ -358,9 +358,59 @@ impl Daemon {
                 let home = home.clone();
                 let tx = out_tx.clone();
                 let _ = disk_tx.send(Box::new(move || {
-                    let directories = project_dirs::list_project_dirs(&home);
-                    let _ = tx.send(ServerEvent::ProjectDirs { directories });
+                    let (directories, git_remotes) =
+                        project_dirs::list_project_dirs_with_remotes(&home);
+                    let _ = tx.send(ServerEvent::ProjectDirs {
+                        directories,
+                        git_remotes,
+                    });
                 }));
+            }
+            ClientRequest::CreateProjectDir { name, clone_url } => {
+                let home_job = home.clone();
+                let home_refresh = home.clone();
+                let tx = out_tx.clone();
+                // Cloning takes seconds, so it never runs on the async event loop.
+                tokio::spawn(async move {
+                    let job = tokio::task::spawn_blocking(move || {
+                        project_dirs::create_or_clone_project_dir(
+                            &home_job,
+                            &name,
+                            clone_url.as_deref(),
+                        )
+                    })
+                    .await;
+                    match job {
+                        Ok(Ok(outcome)) => {
+                            let _ = tx.send(ServerEvent::ProjectDirReady {
+                                path: outcome.path,
+                                created: outcome.created,
+                                cloned: outcome.cloned,
+                            });
+                            let refreshed = tokio::task::spawn_blocking(move || {
+                                project_dirs::list_project_dirs_with_remotes(&home_refresh)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            let _ = tx.send(ServerEvent::ProjectDirs {
+                                directories: refreshed.0,
+                                git_remotes: refreshed.1,
+                            });
+                        }
+                        Ok(Err(message)) => {
+                            let _ = tx.send(ServerEvent::Error {
+                                code: "create_project_failed".into(),
+                                message,
+                            });
+                        }
+                        Err(error) => {
+                            let _ = tx.send(ServerEvent::Error {
+                                code: "create_project_failed".into(),
+                                message: format!("Project creation task failed: {error}"),
+                            });
+                        }
+                    }
+                });
             }
             ClientRequest::ListSessions { limit, .. }
             | ClientRequest::ListLifecycleSessions { limit } => {
