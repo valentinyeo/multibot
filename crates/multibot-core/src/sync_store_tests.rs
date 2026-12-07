@@ -827,3 +827,219 @@ fn favicon_manifests_union_and_conflicts_converge() {
     assert_eq!(merged.favicon_hashes.len(), 2);
     assert_eq!(merged.favicon_hashes["one.png"], "c".repeat(64));
 }
+
+fn synced_workspace(id: &str, name: &str, clock: i64) -> SyncEntity<Workspace> {
+    SyncEntity {
+        id: id.into(),
+        updated_at_ms: clock,
+        deleted_at_ms: None,
+        value: Some(Workspace {
+            id: id.into(),
+            name: name.into(),
+            ..Default::default()
+        }),
+    }
+}
+
+fn synced_tombstone(id: &str, clock: i64) -> SyncEntity<Workspace> {
+    SyncEntity {
+        id: id.into(),
+        updated_at_ms: clock,
+        deleted_at_ms: Some(clock),
+        value: None,
+    }
+}
+
+#[test]
+fn reconcile_deduplicates_same_name_workspaces_and_migrates_sessions_groups_folders_and_split_order()
+{
+    let mut store = WorkspaceStore::new();
+    store.workspaces.push(Workspace {
+        id: "Vstack".into(),
+        name: "Vstack".into(),
+        position: 1,
+        ..Default::default()
+    });
+    store.workspaces.push(Workspace {
+        id: "ws-3258437-0".into(),
+        name: " vstack ".into(),
+        position: 2,
+        folders: vec![WorkspaceFolder {
+            host: None,
+            path: "/stack".into(),
+        }],
+        own_browser_profile: true,
+        ..Default::default()
+    });
+    store.workspaces.push(Workspace {
+        id: "ws-460962812-0".into(),
+        name: "Hypertask".into(),
+        position: 3,
+        color: Some("#abcdef".into()),
+        ..Default::default()
+    });
+    store.workspaces.push(Workspace {
+        id: "hypertask".into(),
+        name: "Hypertask".into(),
+        position: 4,
+        ..Default::default()
+    });
+    store.session_meta.insert(
+        "vps:claude:vstack-a".into(),
+        SessionMeta {
+            workspace_id: Some("Vstack".into()),
+            ..Default::default()
+        },
+    );
+    store.session_meta.insert(
+        "vps:claude:vstack-b".into(),
+        SessionMeta {
+            workspace_id: Some("Vstack".into()),
+            ..Default::default()
+        },
+    );
+    store.session_meta.insert(
+        "vps:claude:legacy-vstack".into(),
+        SessionMeta {
+            workspace_id: Some("ws-3258437-0".into()),
+            group_id: Some("legacy-group".into()),
+            ..Default::default()
+        },
+    );
+    store.session_meta.insert(
+        "vps:claude:hypertask-a".into(),
+        SessionMeta {
+            workspace_id: Some("ws-460962812-0".into()),
+            ..Default::default()
+        },
+    );
+    store.session_meta.insert(
+        "vps:claude:hypertask-b".into(),
+        SessionMeta {
+            workspace_id: Some("ws-460962812-0".into()),
+            ..Default::default()
+        },
+    );
+    store.groups.push(SessionGroup {
+        id: "legacy-group".into(),
+        name: "Legacy".into(),
+        color: None,
+        collapsed: false,
+        workspace_id: "ws-3258437-0".into(),
+        position: 0,
+    });
+    store.inbox_settings.split_order = vec![
+        "__all__".into(),
+        "ws-3258437-0".into(),
+        "Vstack".into(),
+        "ws-3258437-0".into(),
+    ];
+
+    let mut state = SyncedSidebarState::default();
+    for (id, name, clock) in [
+        ("Vstack", "Vstack", 3000),
+        ("ws-3258437-0", " vstack ", 1000),
+        ("ws-460962812-0", "Hypertask", 1000),
+        ("hypertask", "Hypertask", 3000),
+    ] {
+        state
+            .workspaces
+            .insert(id.into(), synced_workspace(id, name, clock));
+    }
+
+    assert!(reconcile_synced_workspaces(&state, &mut store));
+
+    let ids: Vec<&str> = store
+        .workspaces
+        .iter()
+        .map(|workspace| workspace.id.as_str())
+        .collect();
+    assert!(ids.contains(&"Vstack"));
+    assert!(ids.contains(&"ws-460962812-0"));
+    assert!(!ids.contains(&"ws-3258437-0"));
+    assert!(!ids.contains(&"hypertask"));
+    let survivor = store.workspace_by_id("Vstack").unwrap();
+    assert!(survivor.own_browser_profile);
+    assert_eq!(
+        survivor.folders,
+        vec![WorkspaceFolder {
+            host: None,
+            path: "/stack".into(),
+        }]
+    );
+    assert_eq!(
+        store.session_meta["vps:claude:legacy-vstack"]
+            .workspace_id
+            .as_deref(),
+        Some("Vstack")
+    );
+    assert_eq!(
+        store.session_meta["vps:claude:hypertask-a"]
+            .workspace_id
+            .as_deref(),
+        Some("ws-460962812-0")
+    );
+    assert_eq!(store.groups[0].workspace_id, "Vstack");
+    assert_eq!(
+        store.inbox_settings.split_order,
+        vec!["__all__".to_string(), "Vstack".to_string()]
+    );
+    for (index, workspace) in store.workspaces.iter().enumerate() {
+        assert_eq!(workspace.position, index);
+    }
+    assert!(!reconcile_synced_workspaces(&state, &mut store));
+}
+
+#[test]
+fn reconcile_suppresses_older_duplicate_id_workspace_matched_by_newer_same_name_tombstone() {
+    let mut store = WorkspaceStore::new();
+    store.workspaces = vec![Workspace {
+        id: "default".into(),
+        name: "HT Product".into(),
+        ..Default::default()
+    }];
+    store.session_meta.insert(
+        "vps:claude:ht".into(),
+        SessionMeta {
+            workspace_id: Some("default".into()),
+            ..Default::default()
+        },
+    );
+    let mut state = SyncedSidebarState::default();
+    state
+        .workspaces
+        .insert("HT Product".into(), synced_tombstone("HT Product", 2000));
+    state
+        .workspaces
+        .insert("default".into(), synced_workspace("default", "HT Product", 1000));
+
+    assert!(reconcile_synced_workspaces(&state, &mut store));
+    assert!(store.workspace_by_id("default").is_none());
+    assert!(store.workspace_by_id(DEFAULT_WORKSPACE_ID).is_some());
+    assert_eq!(
+        store.session_meta["vps:claude:ht"].workspace_id.as_deref(),
+        Some(DEFAULT_WORKSPACE_ID)
+    );
+    assert!(!reconcile_synced_workspaces(&state, &mut store));
+}
+
+#[test]
+fn reconcile_keeps_workspace_recreated_after_older_same_name_tombstone() {
+    let mut store = WorkspaceStore::new();
+    store.workspaces.push(Workspace {
+        id: "ht-product".into(),
+        name: "HT Product".into(),
+        ..Default::default()
+    });
+    let mut state = SyncedSidebarState::default();
+    state
+        .workspaces
+        .insert("HT Product".into(), synced_tombstone("HT Product", 2000));
+    state.workspaces.insert(
+        "ht-product".into(),
+        synced_workspace("ht-product", "HT Product", 3000),
+    );
+
+    assert!(!reconcile_synced_workspaces(&state, &mut store));
+    assert!(store.workspace_by_id("ht-product").is_some());
+}

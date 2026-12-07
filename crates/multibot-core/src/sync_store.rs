@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::favicons::{list_favicon_hashes, valid_favicon_basename};
 use crate::settings::SshHostConfig;
 use crate::workspaces::{
-    InboxSplitSettings, SessionGroup, SessionMeta, UnreadBoundary, WaitingEntry, Workspace,
-    WorkspaceStore,
+    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, InboxSplitSettings, STARRED_WORKSPACE_ID, SessionGroup,
+    SessionMeta, UnreadBoundary, WaitingEntry, Workspace, WorkspaceStore,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -518,6 +518,176 @@ pub fn apply_sidebar_state(
         }
     }
     Ok(())
+}
+
+fn is_synced_real_workspace_id(id: &str) -> bool {
+    id != DEFAULT_WORKSPACE_ID && id != ALL_WORKSPACES_ID && id != STARRED_WORKSPACE_ID
+}
+
+/// Case-insensitive identity of a workspace name, or `None` when the name is blank.
+fn synced_workspace_name_key(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Reconciles multi-device workspace identity drift after [`apply_sidebar_state`]:
+/// 1. Consolidates live real workspaces sharing the same case-insensitive name into one
+///    deterministic survivor, migrating sessions, groups, folders, browser-profile flags,
+///    and inbox `split_order` entries without losing data.
+/// 2. Removes older duplicate-ID workspaces whose case-insensitive name matches a newer
+///    or equal-clock workspace tombstone (`tombstone.deleted_at_ms >= live.updated_at_ms`),
+///    moving any remaining sessions into `General`.
+///
+/// Returns `true` when `store` was modified (the caller should re-export metadata so the
+/// removed/merged loser IDs are tombstoned and propagated to every device).
+pub fn reconcile_synced_workspaces(
+    state: &SyncedSidebarState,
+    store: &mut WorkspaceStore,
+) -> bool {
+    let mut changed = false;
+    let clock = |id: &str| {
+        state
+            .workspaces
+            .get(id)
+            .map(|entity| entity.updated_at_ms)
+            .unwrap_or(0)
+    };
+
+    // Step 1: same-name duplicates created when two devices picked different IDs.
+    let mut by_name: BTreeMap<String, Vec<Workspace>> = BTreeMap::new();
+    for workspace in store
+        .workspaces
+        .iter()
+        .filter(|workspace| is_synced_real_workspace_id(&workspace.id))
+    {
+        if let Some(key) = synced_workspace_name_key(&workspace.name) {
+            by_name.entry(key).or_default().push(workspace.clone());
+        }
+    }
+    for mut duplicates in by_name.into_values() {
+        if duplicates.len() < 2 {
+            continue;
+        }
+        let session_count = |id: &str| {
+            store
+                .session_meta
+                .values()
+                .filter(|meta| meta.workspace_id.as_deref() == Some(id))
+                .count()
+        };
+        // Best first: live beats archived, then most sessions, then newest clock, then ID.
+        duplicates.sort_by(|a, b| {
+            a.archived
+                .cmp(&b.archived)
+                .then_with(|| session_count(&b.id).cmp(&session_count(&a.id)))
+                .then_with(|| clock(&b.id).cmp(&clock(&a.id)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let survivor_id = duplicates.remove(0).id;
+        let Some(survivor_index) = store
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.id == survivor_id)
+        else {
+            continue;
+        };
+        duplicates.sort_by(|a, b| a.id.cmp(&b.id));
+        for loser in &duplicates {
+            for meta in store.session_meta.values_mut() {
+                if meta.workspace_id.as_deref() == Some(loser.id.as_str()) {
+                    meta.workspace_id = Some(survivor_id.clone());
+                }
+            }
+            for group in &mut store.groups {
+                if group.workspace_id == loser.id {
+                    group.workspace_id = survivor_id.clone();
+                }
+            }
+            for entry in &mut store.inbox_settings.split_order {
+                if entry == &loser.id {
+                    *entry = survivor_id.clone();
+                }
+            }
+            let (loser_color, loser_favicon, loser_last_active, loser_folders) = (
+                loser.color.clone(),
+                loser.favicon.clone(),
+                loser.last_active_session.clone(),
+                loser.folders.clone(),
+            );
+            let (loser_own_profile, loser_own_profile_overridden) =
+                (loser.own_browser_profile, loser.own_browser_profile_overridden);
+            let survivor = &mut store.workspaces[survivor_index];
+            if survivor.color.is_none() {
+                survivor.color = loser_color;
+            }
+            if survivor.favicon.is_none() {
+                survivor.favicon = loser_favicon;
+            }
+            if survivor.last_active_session.is_none() {
+                survivor.last_active_session = loser_last_active;
+            }
+            for folder in loser_folders {
+                if !survivor.folders.contains(&folder) {
+                    survivor.folders.push(folder);
+                }
+            }
+            if !survivor.own_browser_profile_overridden && loser_own_profile_overridden {
+                survivor.own_browser_profile = loser_own_profile;
+                survivor.own_browser_profile_overridden = true;
+            } else {
+                survivor.own_browser_profile |= loser_own_profile;
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        store
+            .inbox_settings
+            .split_order
+            .retain(|entry| seen.insert(entry.clone()));
+        store
+            .workspaces
+            .retain(|workspace| !duplicates.iter().any(|loser| loser.id == workspace.id));
+        changed = true;
+    }
+
+    // Step 2: an older ID for a workspace the user already deleted on another device.
+    let tombstones: Vec<(String, i64)> = state
+        .workspaces
+        .values()
+        .filter_map(|entity| entity.deleted_at_ms.map(|deleted| (entity.id.clone(), deleted)))
+        .collect();
+    if !tombstones.is_empty() {
+        let superseded: Vec<String> = store
+            .workspaces
+            .iter()
+            .filter(|workspace| is_synced_real_workspace_id(&workspace.id))
+            .filter(|workspace| {
+                let name = workspace.name.trim();
+                if name.is_empty() {
+                    return false;
+                }
+                let live_clock = clock(&workspace.id);
+                tombstones.iter().any(|(id, deleted_at_ms)| {
+                    id.as_str() != workspace.id.as_str()
+                        && id.trim().eq_ignore_ascii_case(name)
+                        && *deleted_at_ms >= live_clock
+                })
+            })
+            .map(|workspace| workspace.id.clone())
+            .collect();
+        for id in superseded {
+            store.ensure_general_workspace();
+            let _ = store.delete_workspace(&id, Some(DEFAULT_WORKSPACE_ID));
+            changed = true;
+        }
+    }
+
+    if changed {
+        store.normalize_workspace_positions();
+    }
+    changed
 }
 
 #[cfg(test)]

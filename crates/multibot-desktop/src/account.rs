@@ -5,6 +5,7 @@ use multibot_core::account::{
 };
 use multibot_core::sync_store::{
     SyncedSidebarState, apply_sidebar_state, export_sidebar_metadata, merge_sidebar_state,
+    reconcile_synced_workspaces,
 };
 use multibot_core::workspaces::{atomic_write_json, now_unix_ms};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -190,23 +191,29 @@ fn apply_sync_result(
     let mut workspaces = store.workspace_store.clone();
     let mut settings = store.settings.clone();
     apply_sidebar_state(&merged, &mut workspaces, &mut settings.ssh_hosts)?;
+    let reconciled = reconcile_synced_workspaces(&merged, &mut workspaces);
+    let next_sync = if reconciled {
+        export_sidebar_metadata(&workspaces, &settings.ssh_hosts, &merged, now_unix_ms())
+    } else {
+        merged
+    };
     let changed =
-        &merged != local || workspaces != store.workspace_store || settings != store.settings;
+        &next_sync != local || workspaces != store.workspace_store || settings != store.settings;
     if store.persist_to_disk && changed {
         workspaces.save()?;
         settings.save()?;
-        atomic_write_json(&baseline_path(), &merged)?;
+        atomic_write_json(&baseline_path(), &next_sync)?;
     }
     store.workspace_store = workspaces;
     store.settings = settings;
-    store.account.sync_state = Some(merged.clone());
+    store.account.sync_state = Some(next_sync.clone());
     // Only a real metadata change schedules another debounced PUT, not an acknowledgement.
     if let Some(tx) = &store.account.sync_tx {
         tx.send_if_modified(|current| {
-            if *current == merged {
+            if *current == next_sync {
                 false
             } else {
-                *current = merged;
+                *current = next_sync;
                 true
             }
         });
