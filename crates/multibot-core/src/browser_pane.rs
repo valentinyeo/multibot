@@ -831,7 +831,47 @@ pub fn browser_placement_unchanged(
     requested: Option<BrowserPaneRect>,
     currently_visible: bool,
 ) -> bool {
-    cached == requested && (requested.is_none() || currently_visible)
+    // A hidden docked window that Chromium re-showed must be hidden again, so an
+    // unplaced window counts as unchanged only while it is really hidden.
+    cached == requested && requested.is_some() == currently_visible
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockedWindowEvent {
+    Show,
+    Foreground,
+    MoveSizeEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockedWindowAction {
+    None,
+    HideHidden { restore_parent_focus: bool },
+    Reposition(BrowserPaneRect),
+}
+
+/// Background sessions drive their docked browser over CDP, and Chromium answers
+/// `Target.activateTarget` by showing the window again. This decides what a docked
+/// window's OS event means: hide a window that has no docked rect, keep a docked one
+/// in place, and only pull focus back when the window stole it.
+pub fn docked_window_event_action(
+    event: DockedWindowEvent,
+    client_rect: Option<BrowserPaneRect>,
+) -> DockedWindowAction {
+    match (event, client_rect) {
+        (DockedWindowEvent::Show | DockedWindowEvent::MoveSizeEnd, None) => {
+            DockedWindowAction::HideHidden {
+                restore_parent_focus: false,
+            }
+        }
+        (DockedWindowEvent::Foreground, None) => DockedWindowAction::HideHidden {
+            restore_parent_focus: true,
+        },
+        (DockedWindowEvent::MoveSizeEnd, Some(rect)) => DockedWindowAction::Reposition(rect),
+        (DockedWindowEvent::Show | DockedWindowEvent::Foreground, Some(_)) => {
+            DockedWindowAction::None
+        }
+    }
 }
 
 impl BrowserPaneRect {
@@ -970,10 +1010,51 @@ mod tests {
             width: 400,
             height: 600,
         });
-        for visible in [false, true] {
-            assert!(browser_placement_unchanged(None, None, visible));
-            assert!(!browser_placement_unchanged(rect, None, visible));
-        }
+        assert!(browser_placement_unchanged(None, None, false));
+        // A hidden window Chromium showed again has to be hidden again.
+        assert!(!browser_placement_unchanged(None, None, true));
+        assert!(!browser_placement_unchanged(rect, None, false));
+        assert!(!browser_placement_unchanged(rect, None, true));
+    }
+
+    #[test]
+    fn docked_window_events_hide_hidden_windows_and_keep_docked_ones_put() {
+        let rect = BrowserPaneRect {
+            x: 10,
+            y: 20,
+            width: 400,
+            height: 600,
+        };
+        assert_eq!(
+            docked_window_event_action(DockedWindowEvent::Show, None),
+            DockedWindowAction::HideHidden {
+                restore_parent_focus: false
+            }
+        );
+        assert_eq!(
+            docked_window_event_action(DockedWindowEvent::Show, Some(rect)),
+            DockedWindowAction::None
+        );
+        assert_eq!(
+            docked_window_event_action(DockedWindowEvent::Foreground, None),
+            DockedWindowAction::HideHidden {
+                restore_parent_focus: true
+            }
+        );
+        assert_eq!(
+            docked_window_event_action(DockedWindowEvent::Foreground, Some(rect)),
+            DockedWindowAction::None
+        );
+        assert_eq!(
+            docked_window_event_action(DockedWindowEvent::MoveSizeEnd, None),
+            DockedWindowAction::HideHidden {
+                restore_parent_focus: false
+            }
+        );
+        assert_eq!(
+            docked_window_event_action(DockedWindowEvent::MoveSizeEnd, Some(rect)),
+            DockedWindowAction::Reposition(rect)
+        );
     }
 
     #[test]

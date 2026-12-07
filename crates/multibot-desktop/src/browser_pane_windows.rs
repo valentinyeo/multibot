@@ -1,9 +1,10 @@
 use anyhow::{Context as _, Result, bail};
 use multibot_core::browser_pane::{
-    BrowserPaneRect, BrowserProfileSpec, beacon_url, browser_placement_unchanged,
-    browser_profile_root, client_to_screen_rect, clone_chrome_profile_if_empty, discover_browser,
-    discover_legacy_profile_source, launch_args_with_bounds, locked_popup_style,
-    signin_launch_args, toolwindow_ex_style, window_matches_beacon,
+    BrowserPaneRect, BrowserProfileSpec, DockedWindowAction, DockedWindowEvent, beacon_url,
+    browser_placement_unchanged, browser_profile_root, client_to_screen_rect,
+    clone_chrome_profile_if_empty, discover_browser, discover_legacy_profile_source,
+    docked_window_event_action, launch_args_with_bounds, locked_popup_style, signin_launch_args,
+    toolwindow_ex_style, window_matches_beacon,
 };
 use std::{
     cell::RefCell,
@@ -505,6 +506,12 @@ impl Browser {
         }
     }
 
+    /// The docked window handle, if Chromium's live window is still the one we attached.
+    pub(super) fn hwnd(&self) -> Option<usize> {
+        self.hwnd
+            .filter(|hwnd| self.window.hwnd.load(Ordering::SeqCst) == *hwnd)
+    }
+
     pub(super) fn visible_window(&self) -> Option<usize> {
         self.rect
             .and(self.hwnd)
@@ -710,6 +717,50 @@ fn position(parent: usize, browser: usize, rect: BrowserPaneRect) {
     }
 }
 
+/// Hides a docked window that has no docked rect. Chromium shows the window again
+/// when a background session's CDP command activates a tab, so every such event has
+/// to put it back. The visible dock of the same parent, if any, is re-positioned last so
+/// the active session's pane keeps sitting above the parent window.
+fn hide_unshown_docked_window(hwnd: usize, parent: usize, restore_parent_focus: bool) {
+    unsafe {
+        ShowWindowAsync(hwnd as HWND, SW_HIDE);
+        if restore_parent_focus
+            && GetForegroundWindow() == hwnd as HWND
+            && IsIconic(parent as HWND) == 0
+            && IsWindowVisible(parent as HWND) != 0
+        {
+            SetForegroundWindow(parent as HWND);
+        }
+    }
+    let visible = VISIBLE
+        .lock()
+        .unwrap()
+        .get(&parent)
+        .filter(|dock| dock.browser_hwnd != hwnd)
+        .map(|dock| (dock.browser_hwnd, dock.client_rect));
+    if let Some((visible_hwnd, visible_rect)) = visible {
+        position(parent, visible_hwnd, visible_rect);
+    }
+}
+
+/// Safety net for a coalesced or delayed WinEvent: a docked window with no docked rect
+/// must end every background browser command hidden.
+pub(super) fn enforce_hidden_if_unshown(hwnd: usize) {
+    let parent = {
+        let docks = DOCKED_BY_BROWSER_HWND.lock().unwrap();
+        docks
+            .get(&hwnd)
+            .filter(|dock| dock.client_rect.is_none())
+            .map(|dock| dock.parent)
+    };
+    let Some(parent) = parent else {
+        return;
+    };
+    if unsafe { IsWindowVisible(hwnd as HWND) } != 0 {
+        hide_unshown_docked_window(hwnd, parent, true);
+    }
+}
+
 fn update_hooks() {
     if let Some(Ok(thread)) = HOOK_THREAD.get() {
         unsafe {
@@ -732,6 +783,8 @@ fn hook_thread() -> Result<u32> {
                         (EVENT_OBJECT_LOCATIONCHANGE, process),
                         (EVENT_SYSTEM_MINIMIZESTART, process),
                         (EVENT_SYSTEM_MINIMIZEEND, process),
+                        (EVENT_OBJECT_SHOW, 0),
+                        (EVENT_SYSTEM_FOREGROUND, 0),
                         (EVENT_SYSTEM_MOVESIZEEND, 0),
                         (EVENT_OBJECT_DESTROY, 0),
                     ];
@@ -810,36 +863,61 @@ unsafe extern "system" fn win_event(
     _: u32,
     _: u32,
 ) {
-    if matches!(event, EVENT_SYSTEM_MOVESIZEEND | EVENT_OBJECT_DESTROY) {
+    if event == EVENT_OBJECT_DESTROY {
+        if object != OBJID_WINDOW || child != 0 {
+            return;
+        }
         let mut docks = DOCKED_BY_BROWSER_HWND.lock().unwrap();
-        let Some(dock) = docks.get(&(hwnd as usize)) else {
+        let Some(mut dock) = docks.remove(&(hwnd as usize)) else {
             return;
         };
-        if event == EVENT_OBJECT_DESTROY {
-            if object != OBJID_WINDOW || child != 0 {
-                return;
-            }
-            let mut dock = docks.remove(&(hwnd as usize)).unwrap();
-            dock.window.hwnd.store(0, Ordering::SeqCst);
-            drop(docks);
-            let mut visible = VISIBLE.lock().unwrap();
-            if visible
-                .get(&dock.parent)
-                .is_some_and(|dock| dock.browser_hwnd == hwnd as usize)
-            {
-                visible.remove(&dock.parent);
-            }
-            drop(visible);
-            update_hooks();
-            if let Some(tx) = dock.exit_tx.take() {
-                let _ = tx.send(());
-            }
-        } else {
-            let (parent, rect) = (dock.parent, dock.client_rect);
-            drop(docks);
-            if let Some(rect) = rect {
-                position(parent, hwnd as usize, rect);
-            }
+        dock.window.hwnd.store(0, Ordering::SeqCst);
+        drop(docks);
+        let mut visible = VISIBLE.lock().unwrap();
+        if visible
+            .get(&dock.parent)
+            .is_some_and(|dock| dock.browser_hwnd == hwnd as usize)
+        {
+            visible.remove(&dock.parent);
+        }
+        drop(visible);
+        update_hooks();
+        if let Some(tx) = dock.exit_tx.take() {
+            let _ = tx.send(());
+        }
+        return;
+    }
+    let docked_event = match event {
+        EVENT_OBJECT_SHOW => Some(DockedWindowEvent::Show),
+        EVENT_SYSTEM_FOREGROUND => Some(DockedWindowEvent::Foreground),
+        EVENT_SYSTEM_MOVESIZEEND => Some(DockedWindowEvent::MoveSizeEnd),
+        _ => None,
+    };
+    if let Some(docked_event) = docked_event {
+        // Show and foreground arrive for child UI all over Windows. Reject those before
+        // touching the docked map so the common case costs nothing.
+        if matches!(
+            docked_event,
+            DockedWindowEvent::Show | DockedWindowEvent::Foreground
+        ) && (object != OBJID_WINDOW || child != 0)
+        {
+            return;
+        }
+        let docked = {
+            let docks = DOCKED_BY_BROWSER_HWND.lock().unwrap();
+            docks
+                .get(&(hwnd as usize))
+                .map(|dock| (dock.parent, dock.client_rect))
+        };
+        let Some((parent, rect)) = docked else {
+            return;
+        };
+        match docked_window_event_action(docked_event, rect) {
+            DockedWindowAction::HideHidden {
+                restore_parent_focus,
+            } => hide_unshown_docked_window(hwnd as usize, parent, restore_parent_focus),
+            DockedWindowAction::Reposition(rect) => position(parent, hwnd as usize, rect),
+            DockedWindowAction::None => {}
         }
         return;
     }

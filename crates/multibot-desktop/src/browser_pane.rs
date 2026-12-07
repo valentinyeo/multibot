@@ -275,10 +275,21 @@ mod windows {
         pub(super) fn place(&mut self, key: &str, rect: Option<BrowserPaneRect>) {
             if let Some(Tab::Ready(_, browser, _)) = self.tabs.get_mut(key) {
                 browser.place(rect);
-                if let Some(shortcuts) = &self.shortcuts {
-                    shortcuts.set_visible(browser.visible_window());
-                }
             }
+            self.sync_shortcuts();
+        }
+
+        /// Shortcuts follow the session on screen, so placing or hiding any other tab
+        /// never unregisters the pane the user is actually looking at.
+        fn sync_shortcuts(&self) {
+            let Some(shortcuts) = &self.shortcuts else {
+                return;
+            };
+            let visible = self.shown.as_deref().and_then(|key| match self.tabs.get(key) {
+                Some(Tab::Ready(_, browser, _)) => browser.visible_window(),
+                _ => None,
+            });
+            shortcuts.set_visible(visible);
         }
 
         fn visible_window(&self, key: &str) -> Option<usize> {
@@ -326,9 +337,9 @@ mod windows {
                 (bound_host == host
                     && bound_session == session
                     && browser.binding_id == binding_id)
-                    .then(|| (key.clone(), browser.cdp.clone(), tx.clone()))
+                    .then(|| (key.clone(), browser.cdp.clone(), tx.clone(), browser.hwnd()))
             });
-            let Some((key, controller, tx)) = bound else {
+            let Some((key, controller, tx, hwnd)) = bound else {
                 return;
             };
             // A background session that is driving its browser keeps the pane alive.
@@ -337,6 +348,11 @@ mod windows {
             let binding_id = binding_id.to_owned();
             self.runtime.spawn(async move {
                 let response = controller.execute(command).await;
+                // Chromium shows a docked window when a CDP command activates a tab, and a
+                // background session must never leave that pane over another session's chat.
+                if let Some(hwnd) = hwnd {
+                    native::enforce_hidden_if_unshown(hwnd);
+                }
                 let _ = tx.send(multibot_proto::ClientRequest::BrowserResult {
                     request_id,
                     binding_id,
@@ -845,6 +861,22 @@ mod windows {
                 let now = self.browser.now_ms();
                 self.browser.model.select_visible(active.as_deref(), now);
                 self.browser.shown.clone_from(&active);
+            }
+            // A background session's CDP command can show its hidden docked window again,
+            // so re-hide every tab that is not on screen. Already hidden tabs no-op.
+            let hidden: Vec<_> = self
+                .browser
+                .tabs
+                .iter()
+                .filter_map(|(key, tab)| {
+                    let Tab::Ready(..) = tab else {
+                        return None;
+                    };
+                    (Some(key.as_str()) != active.as_deref()).then(|| key.clone())
+                })
+                .collect();
+            for key in hidden {
+                self.browser.place(&key, None);
             }
             self.hibernate_browser_tabs(cx);
             let Some(key) = active else {
