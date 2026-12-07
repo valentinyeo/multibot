@@ -100,7 +100,7 @@ impl MultibotView {
             let _guard = client_lock
                 .lock()
                 .map_err(|_| (None, "Account task stopped. Try again.".into()))?;
-            let (voice, _) = voice.resolved(None);
+            let (voice, _) = voice.resolved_deepgram(None);
             run_job(job, &voice.api_key)
         });
         let runtime = self.runtime.clone();

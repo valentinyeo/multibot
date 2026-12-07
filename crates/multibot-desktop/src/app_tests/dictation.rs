@@ -181,3 +181,104 @@ fn dictation_settings_save_language_and_key_and_escape_stops_listening(cx: &mut 
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn switching_voice_provider_keeps_both_keys_and_cohere_errors_stay_in_the_notice(
+    cx: &mut TestAppContext,
+) {
+    use multibot_core::voice::VoiceProvider;
+
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-,", cx);
+        window.render_frame(cx);
+        window.click("settings-tab-voice", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("deepgram-api-key").is_some());
+        assert!(window.try_find("cohere-api-key").is_none());
+
+        window.click("voice-provider-cohere", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).settings.voice.provider,
+            VoiceProvider::Cohere
+        );
+        assert!(window.try_find("cohere-api-key").is_some());
+        assert!(window.try_find("deepgram-api-key").is_none());
+
+        view.update(cx, |v, cx| {
+            v.inputs.cohere_key_input.update(cx, |input, cx| {
+                input.set_value("cohere-test-key", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("save-deepgram-settings", cx);
+        assert_eq!(view.read(cx).settings.voice.cohere_api_key, "cohere-test-key");
+
+        window.click("voice-provider-deepgram", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).settings.voice.provider,
+            VoiceProvider::Deepgram
+        );
+        assert!(window.try_find("deepgram-api-key").is_some());
+        view.update(cx, |v, cx| {
+            v.inputs.deepgram_key_input.update(cx, |input, cx| {
+                input.set_value("deepgram-test-key", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("save-deepgram-settings", cx);
+        assert_eq!(view.read(cx).settings.voice.api_key, "deepgram-test-key");
+        assert_eq!(view.read(cx).settings.voice.cohere_api_key, "cohere-test-key");
+        {
+            let shared = cx.global::<SharedAppStore>().settings.voice.clone();
+            assert_eq!(shared.provider, VoiceProvider::Deepgram);
+            assert_eq!(shared.api_key, "deepgram-test-key");
+            assert_eq!(shared.cohere_api_key, "cohere-test-key");
+        }
+
+        window.click("voice-provider-cohere", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.inputs.cohere_key_input.update(cx, |input, cx| {
+                input.set_value("cohere test key", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("save-deepgram-settings", cx);
+        assert!(
+            view.read(cx)
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Cohere API key")
+        );
+        assert_eq!(view.read(cx).settings.voice.cohere_api_key, "cohere-test-key");
+        assert_eq!(view.read(cx).settings.voice.api_key, "deepgram-test-key");
+
+        // Close settings so the dictation shortcut runs on the chat surface.
+        window.press("escape", cx);
+        view.update(cx, |v, cx| {
+            v.settings.voice.cohere_api_key = "invalid cohere key".into();
+            v.notice = None;
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("Unsent draft", window, cx);
+                input.focus(window, cx);
+            });
+        });
+        window.press("ctrl-d", cx);
+        assert!(
+            view.read(cx)
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("Cohere API key")
+        );
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_str(),
+            "Unsent draft"
+        );
+    })
+    .unwrap();
+}

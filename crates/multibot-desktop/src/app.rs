@@ -274,6 +274,12 @@ impl MultibotView {
             input.set_masked(true, window, cx);
             input
         });
+        let cohere_key_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Cohere API key");
+            input.set_value(settings.voice.cohere_api_key.clone(), window, cx);
+            input.set_masked(true, window, cx);
+            input
+        });
         let deepgram_language_input = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("en, de, en-US…");
             input.set_value(settings.voice.language.clone(), window, cx);
@@ -614,6 +620,7 @@ impl MultibotView {
             voice: crate::voice::VoiceState::default(),
             inputs: ViewInputs {
                 deepgram_key_input,
+                cohere_key_input,
                 deepgram_language_input,
                 prompt_input,
                 shortcuts_search_input,

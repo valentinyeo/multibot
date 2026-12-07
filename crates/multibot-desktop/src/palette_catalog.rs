@@ -722,7 +722,12 @@ impl MultibotView {
                 chord: "Ctrl+Shift+Space".into(),
                 category: PaletteCategory::LookAndSettings,
                 destructive: false,
-                aliases: vec!["voice".into(), "microphone".into(), "deepgram".into()],
+                aliases: vec![
+                    "voice".into(),
+                    "microphone".into(),
+                    "deepgram".into(),
+                    "cohere".into(),
+                ],
                 tab_context: false,
                 global: true,
             },

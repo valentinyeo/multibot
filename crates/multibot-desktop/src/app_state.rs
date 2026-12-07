@@ -90,6 +90,7 @@ pub(crate) struct UpdaterRuntimeState {
 
 pub(crate) struct ViewInputs {
     pub(crate) deepgram_key_input: Entity<InputState>,
+    pub(crate) cohere_key_input: Entity<InputState>,
     pub(crate) deepgram_language_input: Entity<InputState>,
     pub(crate) prompt_input: Entity<TextareaState>,
     pub(crate) shortcuts_search_input: Entity<InputState>,
