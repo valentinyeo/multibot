@@ -2214,7 +2214,7 @@ impl WorkspaceStore {
         self.normalize_workspace_positions();
     }
 
-    fn normalize_workspace_positions(&mut self) {
+    pub(crate) fn normalize_workspace_positions(&mut self) {
         for (i, ws) in self.workspaces.iter_mut().enumerate() {
             ws.position = i;
         }

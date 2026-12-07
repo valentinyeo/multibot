@@ -4,7 +4,8 @@ use multibot_core::{
     MultibotSettings,
     settings::SshHostConfig,
     workspaces::{
-        SessionGroup, SessionMeta, SessionTitleOverride, UnreadBoundary, WaitingEntry, Workspace,
+        DEFAULT_WORKSPACE_ID, SessionGroup, SessionMeta, SessionTitleOverride, UnreadBoundary,
+        WaitingEntry, Workspace,
     },
 };
 
@@ -360,4 +361,115 @@ fn desktop_outage_keeps_sidebar_usable_and_journals_offline_tombstones() {
         .is_err()
     );
     assert_eq!(store.workspace_store, before);
+}
+
+#[test]
+fn desktop_sync_reconciles_duplicate_ids_and_propagates_tombstones_across_devices() {
+    let (mut a, _) = device();
+    let (mut b, _) = device();
+
+    // Device A keeps "Vstack" and deleted "HT Product" at clock 2000.
+    a.workspace_store.workspaces = vec![
+        Workspace {
+            id: "Vstack".into(),
+            name: "Vstack".into(),
+            ..Default::default()
+        },
+        Workspace {
+            id: "HT Product".into(),
+            name: "HT Product".into(),
+            ..Default::default()
+        },
+    ];
+    for key in ["vps:claude:a-one", "vps:claude:a-two"] {
+        a.workspace_store.session_meta.insert(
+            key.into(),
+            SessionMeta {
+                workspace_id: Some("Vstack".into()),
+                ..Default::default()
+            },
+        );
+    }
+    a.workspace_store.session_meta.insert(
+        "vps:claude:a-gone".into(),
+        SessionMeta {
+            workspace_id: Some("HT Product".into()),
+            ..Default::default()
+        },
+    );
+    let a_initial = export_sidebar_metadata(&a.workspace_store, &[], &Default::default(), 1000);
+    a.workspace_store
+        .workspaces
+        .retain(|workspace| workspace.id != "HT Product");
+    let a_state = export_sidebar_metadata(&a.workspace_store, &[], &a_initial, 2000);
+    assert!(a_state.workspaces["HT Product"].deleted_at_ms.is_some());
+    a.account.sync_state = Some(a_state);
+
+    // Device B still uses its older December IDs for the same two workspace names.
+    b.workspace_store.workspaces = vec![
+        Workspace {
+            id: "default".into(),
+            name: "HT Product".into(),
+            ..Default::default()
+        },
+        Workspace {
+            id: "ws-old-vstack".into(),
+            name: "Vstack".into(),
+            ..Default::default()
+        },
+    ];
+    b.workspace_store.session_meta.insert(
+        "vps:claude:b-ht".into(),
+        SessionMeta {
+            workspace_id: Some("default".into()),
+            ..Default::default()
+        },
+    );
+    b.workspace_store.session_meta.insert(
+        "vps:claude:b-vstack".into(),
+        SessionMeta {
+            workspace_id: Some("ws-old-vstack".into()),
+            ..Default::default()
+        },
+    );
+    let b_state = export_sidebar_metadata(&b.workspace_store, &[], &Default::default(), 1000);
+    b.account.sync_state = Some(b_state.clone());
+
+    assert!(apply_sync_result(&mut a, &b_state).unwrap());
+    let a_next = a.account.sync_state.clone().unwrap();
+    assert!(a.workspace_store.workspace_by_id("default").is_none());
+    assert!(a.workspace_store.workspace_by_id("ws-old-vstack").is_none());
+    assert_eq!(a.workspace_store.workspace_by_id("Vstack").unwrap().name, "Vstack");
+    assert_eq!(
+        a.workspace_store.session_meta["vps:claude:b-vstack"]
+            .workspace_id
+            .as_deref(),
+        Some("Vstack")
+    );
+    assert_eq!(
+        a.workspace_store.session_meta["vps:claude:b-ht"]
+            .workspace_id
+            .as_deref(),
+        Some(DEFAULT_WORKSPACE_ID)
+    );
+    assert!(a_next.workspaces["default"].deleted_at_ms.is_some());
+    assert!(a_next.workspaces["ws-old-vstack"].deleted_at_ms.is_some());
+    assert!(a_next.workspaces["Vstack"].deleted_at_ms.is_none());
+
+    assert!(apply_sync_result(&mut b, &a_next).unwrap());
+    assert!(b.workspace_store.workspace_by_id("default").is_none());
+    assert!(b.workspace_store.workspace_by_id("ws-old-vstack").is_none());
+    assert!(b.workspace_store.workspace_by_id("Vstack").is_some());
+    assert_eq!(
+        b.workspace_store.session_meta["vps:claude:b-vstack"]
+            .workspace_id
+            .as_deref(),
+        Some("Vstack")
+    );
+    assert_eq!(
+        b.workspace_store.session_meta["vps:claude:b-ht"]
+            .workspace_id
+            .as_deref(),
+        Some(DEFAULT_WORKSPACE_ID)
+    );
 }

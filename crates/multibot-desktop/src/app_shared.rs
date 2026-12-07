@@ -446,6 +446,24 @@ impl MultibotView {
             if self.sidebar_state.workspace_store != workspace_store {
                 self.sidebar_state.recents_collapsed = workspace_store.recents_section_collapsed;
                 self.sidebar_state.workspace_store = workspace_store;
+                // Sync may consolidate away the workspace this window is showing.
+                let active_workspace = self.sidebar_state.active_workspace_id.clone();
+                let active_is_view = matches!(
+                    active_workspace.as_str(),
+                    multibot_core::workspaces::ALL_WORKSPACES_ID
+                        | multibot_core::workspaces::STARRED_WORKSPACE_ID
+                        | multibot_core::workspaces::DEFAULT_WORKSPACE_ID
+                );
+                if !active_is_view
+                    && self
+                        .sidebar_state
+                        .workspace_store
+                        .workspace_by_id(&active_workspace)
+                        .is_none()
+                {
+                    self.sidebar_state.active_workspace_id =
+                        multibot_core::workspaces::DEFAULT_WORKSPACE_ID.to_string();
+                }
                 self.refresh_favicon_paths(cx);
                 if let Some(session) = &self.selection.selected_session {
                     let full_width = self
