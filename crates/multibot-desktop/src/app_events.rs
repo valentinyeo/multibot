@@ -114,6 +114,7 @@ impl MultibotView {
             }
             ServerEvent::CrashRecorded { .. }
             | ServerEvent::RepoFavicon { .. }
+            | ServerEvent::ProjectDirReady { .. }
             | ServerEvent::Unknown => {}
             ev @ (ServerEvent::Rooms { .. }
             | ServerEvent::RoomCreated { .. }
@@ -150,7 +151,7 @@ impl MultibotView {
                     self.request_draft_commands();
                 }
             }
-            ServerEvent::ProjectDirs { directories } => {
+            ServerEvent::ProjectDirs { directories, .. } => {
                 self.connection
                     .host_project_dirs
                     .insert(host_label.into(), directories);

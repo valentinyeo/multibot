@@ -50,7 +50,7 @@ impl MultibotView {
                 self.sync_sessions_to_shared(cx);
             }
             UiBridgeEvent::Server(server_ev) => match server_ev {
-                ServerEvent::ProjectDirs { directories } => {
+                ServerEvent::ProjectDirs { directories, .. } => {
                     self.connection
                         .host_project_dirs
                         .insert(event_host.clone(), directories);
@@ -63,6 +63,7 @@ impl MultibotView {
                 }
                 ServerEvent::CrashRecorded { .. }
                 | ServerEvent::RepoFavicon { .. }
+                | ServerEvent::ProjectDirReady { .. }
                 | ServerEvent::Unknown => {}
                 ServerEvent::PromptQueueSnapshot { session_id, items } => {
                     self.apply_queue_snapshot(&event_host, &session_id, items);
