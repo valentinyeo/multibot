@@ -383,11 +383,9 @@ impl MultibotView {
             }
             SettingsTab::Voice => {
                 let provider = self.settings.voice.provider;
-                let account_key = cx
-                    .global::<crate::state::SharedAppStore>()
-                    .account
-                    .deepgram_key
-                    .clone();
+                let account = &cx.global::<crate::state::SharedAppStore>().account;
+                let (deepgram_key, cohere_key) =
+                    (account.deepgram_key.clone(), account.cohere_key.clone());
                 let draft = multibot_core::voice::VoiceSettings {
                     provider,
                     api_key: self.inputs.deepgram_key_input.read(cx).value().to_string(),
@@ -399,7 +397,10 @@ impl MultibotView {
                         .value()
                         .to_string(),
                 };
-                let (_, source) = draft.resolved(account_key.as_deref());
+                let (_, source) = draft.resolved_with_accounts(
+                    deepgram_key.as_deref(),
+                    cohere_key.as_deref(),
+                );
                 let source_hint = source.map_or_else(
                     || match provider {
                         VoiceProvider::Deepgram => {
@@ -492,7 +493,10 @@ impl MultibotView {
                             .child(
                                 Input::new(&self.inputs.deepgram_language_input)
                                     .id("deepgram-language"),
-                            );
+                            )
+                            .child(div().text_xs().text_color(theme::text_muted()).child(
+                                "Sign in under Account to sync your voice keys once enabled on your account server.",
+                            ));
                     }
                 }
                 card = card.child(
@@ -955,20 +959,24 @@ impl MultibotView {
             cx.notify();
             return;
         }
-        let key_changed = config.api_key != self.settings.voice.api_key;
-        if key_changed && !config.api_key.is_empty() {
-            cx.global_mut::<crate::state::SharedAppStore>()
-                .account
-                .deepgram_key = None;
+        let deepgram_changed = config.api_key != self.settings.voice.api_key;
+        let cohere_changed = config.cohere_api_key != self.settings.voice.cohere_api_key;
+        {
+            let store = cx.global_mut::<crate::state::SharedAppStore>();
+            if deepgram_changed && !config.api_key.is_empty() {
+                store.account.deepgram_key = None;
+            }
+            if cohere_changed && !config.cohere_api_key.is_empty() {
+                store.account.cohere_key = None;
+            }
         }
         self.voice.cancel();
         self.settings.voice = config;
         self.notice = Some("Dictation settings saved.".into());
         self.save_general_preferences(cx);
-        if key_changed
-            && cx.global::<crate::state::SharedAppStore>().account.email.is_some()
-            && !self.settings.voice.api_key.is_empty()
-        {
+        let upload_keys = (deepgram_changed && !self.settings.voice.api_key.is_empty())
+            || (cohere_changed && !self.settings.voice.cohere_api_key.is_empty());
+        if upload_keys && cx.global::<crate::state::SharedAppStore>().account.email.is_some() {
             self.start_account_job(crate::account::AccountJob::UploadKey, cx);
         }
     }

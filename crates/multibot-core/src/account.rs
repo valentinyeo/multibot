@@ -320,26 +320,28 @@ impl AccountClient {
 
     fn secret_request(
         &mut self,
+        name: &str,
         method: &str,
         body: Option<serde_json::Value>,
     ) -> Result<(u16, String)> {
         self.refresh_if_needed()?;
+        let path = format!("/v1/secrets/{name}");
         let token = &self.session.as_ref().unwrap().access_token;
-        let response = self.request(method, "/v1/secrets/deepgram", Some(token), body.clone())?;
+        let response = self.request(method, &path, Some(token), body.clone())?;
         if response.0 != 401 {
             return Ok(response);
         }
         self.refresh()?;
         self.request(
             method,
-            "/v1/secrets/deepgram",
+            &path,
             Some(&self.session.as_ref().unwrap().access_token),
             body,
         )
     }
 
     pub fn fetch_deepgram_key(&mut self) -> Result<Option<String>> {
-        let (status, text) = self.secret_request("GET", None)?;
+        let (status, text) = self.secret_request("deepgram", "GET", None)?;
         if status == 404 {
             return Ok(None);
         }
@@ -356,8 +358,39 @@ impl AccountClient {
 
     pub fn save_deepgram_key(&mut self, key: &str) -> Result<()> {
         validate_key(key)?;
-        let (status, _) = self.secret_request("PUT", Some(serde_json::json!({ "key": key })))?;
+        let (status, _) =
+            self.secret_request("deepgram", "PUT", Some(serde_json::json!({ "key": key })))?;
         require_ok(status)
+    }
+
+    /// Best effort: an older account server without the Cohere endpoint answers 404,
+    /// which is reported as "unsupported" instead of an error.
+    pub fn fetch_cohere_key(&mut self) -> Result<Option<String>> {
+        let (status, text) = self.secret_request("cohere", "GET", None)?;
+        if status == 404 {
+            return Ok(None);
+        }
+        require_ok(status)?;
+        #[derive(Deserialize)]
+        struct Secret {
+            key: String,
+        }
+        let secret: Secret = serde_json::from_str(&text)
+            .map_err(|_| anyhow!("Account returned an invalid Cohere key response."))?;
+        validate_cohere_key(&secret.key)?;
+        Ok(Some(secret.key))
+    }
+
+    /// `Ok(false)` means the account server has no Cohere endpoint yet.
+    pub fn save_cohere_key(&mut self, key: &str) -> Result<bool> {
+        validate_cohere_key(key)?;
+        let (status, _) =
+            self.secret_request("cohere", "PUT", Some(serde_json::json!({ "key": key })))?;
+        if status == 404 {
+            return Ok(false);
+        }
+        require_ok(status)?;
+        Ok(true)
     }
 
     /// Authenticated bounded transport. A rejected access token is refreshed once;
@@ -609,6 +642,18 @@ fn validate_key(key: &str) -> Result<()> {
     }
     crate::voice::VoiceSettings {
         api_key: key.to_owned(),
+        ..Default::default()
+    }
+    .validate()
+}
+
+fn validate_cohere_key(key: &str) -> Result<()> {
+    if key.len() > 256 {
+        bail!("Account Cohere key is too long.");
+    }
+    crate::voice::VoiceSettings {
+        provider: crate::voice::VoiceProvider::Cohere,
+        cohere_api_key: key.to_owned(),
         ..Default::default()
     }
     .validate()
@@ -964,6 +1009,52 @@ mod tests {
         assert!(client.fetch_deepgram_key().unwrap().is_none());
         client.save_deepgram_key("uploaded-key").unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn fetches_the_cohere_secret_and_treats_a_missing_one_as_unset() {
+        let temp = Temp::new();
+        session(now_ms() + 600_000).save_to(&temp.path()).unwrap();
+        let (origin, worker) = server(
+            vec![(200, r#"{"key":"test-cohere-key"}"#), (404, "")],
+            |_, headers, body| {
+                assert!(headers.starts_with("get /v1/secrets/cohere "));
+                assert!(headers.contains("authorization: bearer test-access"));
+                assert!(body.is_null());
+            },
+        );
+        let mut client = AccountClient::new(&origin, temp.path()).unwrap();
+        assert_eq!(
+            client.fetch_cohere_key().unwrap().as_deref(),
+            Some("test-cohere-key")
+        );
+        assert!(client.fetch_cohere_key().unwrap().is_none());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn saves_the_cohere_secret_and_reports_an_older_server_as_unsupported() {
+        let temp = Temp::new();
+        session(now_ms() + 600_000).save_to(&temp.path()).unwrap();
+        let (origin, worker) = server(vec![(200, "{}"), (404, "")], |index, headers, body| {
+            assert!(headers.starts_with("put /v1/secrets/cohere "));
+            assert!(headers.contains("authorization: bearer test-access"));
+            let key = if index == 0 {
+                "uploaded-cohere-key"
+            } else {
+                "older-server-cohere-key"
+            };
+            assert_eq!(body, serde_json::json!({ "key": key }));
+        });
+        let mut client = AccountClient::new(&origin, temp.path()).unwrap();
+        assert!(client.save_cohere_key("uploaded-cohere-key").unwrap());
+        assert!(!client.save_cohere_key("older-server-cohere-key").unwrap());
+        worker.join().unwrap();
+        // Validation runs before any request, so the closed listener never answers.
+        let error = client.save_cohere_key("Bearer secret").unwrap_err().to_string();
+        assert!(error.contains("Bearer prefix"));
+        assert!(client.save_cohere_key("\n").is_err());
+        assert!(client.save_cohere_key(&"k".repeat(257)).is_err());
     }
 
     #[test]

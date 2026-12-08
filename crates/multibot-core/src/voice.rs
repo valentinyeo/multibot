@@ -135,9 +135,19 @@ impl VoiceSettings {
     // Resolve at use time: synced keys can change while Multibot is running.
     // Keep detected keys out of saved settings and the manual-override input.
     pub fn resolved(&self, account_key: Option<&str>) -> (Self, Option<VoiceKeySource>) {
+        self.resolved_with_accounts(account_key, None)
+    }
+
+    /// Each provider reads only its own account key, so a Deepgram account key can
+    /// never be sent to Cohere and the reverse.
+    pub fn resolved_with_accounts(
+        &self,
+        deepgram_account_key: Option<&str>,
+        cohere_account_key: Option<&str>,
+    ) -> (Self, Option<VoiceKeySource>) {
         match self.provider {
-            VoiceProvider::Deepgram => self.resolved_deepgram(account_key),
-            VoiceProvider::Cohere => self.resolved_cohere(),
+            VoiceProvider::Deepgram => self.resolved_deepgram(deepgram_account_key),
+            VoiceProvider::Cohere => self.resolved_cohere(cohere_account_key),
         }
     }
 
@@ -162,8 +172,9 @@ impl VoiceSettings {
     }
 
     /// Cohere never reads the Deepgram account key or the legacy ZigShell config.
-    fn resolved_cohere(&self) -> (Self, Option<VoiceKeySource>) {
+    pub fn resolved_cohere(&self, account_key: Option<&str>) -> (Self, Option<VoiceKeySource>) {
         self.resolve_cohere_with_sources(
+            account_key,
             || std::env::var("COHERE_API_KEY").ok(),
             || {
                 #[cfg(target_os = "windows")]
@@ -180,6 +191,7 @@ impl VoiceSettings {
 
     fn resolve_cohere_with_sources(
         &self,
+        account_key: Option<&str>,
         process_environment: impl FnOnce() -> Option<String>,
         windows_environment: impl FnOnce() -> Option<String>,
     ) -> (Self, Option<VoiceKeySource>) {
@@ -193,11 +205,9 @@ impl VoiceSettings {
                 .filter(|key| !key.is_empty())
                 .map(|key| (key, source))
         };
-        let detected = candidate(
-            process_environment(),
-            VoiceKeySource::ProcessEnvironment,
-        )
-        .or_else(|| candidate(windows_environment(), VoiceKeySource::WindowsEnvironment));
+        let detected = candidate(account_key.map(str::to_owned), VoiceKeySource::Account)
+            .or_else(|| candidate(process_environment(), VoiceKeySource::ProcessEnvironment))
+            .or_else(|| candidate(windows_environment(), VoiceKeySource::WindowsEnvironment));
         if let Some((key, source)) = detected {
             resolved.cohere_api_key = key;
             return (resolved, Some(source));
@@ -265,6 +275,9 @@ impl VoiceKeySource {
             }
             (VoiceProvider::Cohere, Self::Manual) => {
                 "Using your Multibot Cohere API key override"
+            }
+            (VoiceProvider::Cohere, Self::Account) => {
+                "Using the Cohere key synced from your Multibot account"
             }
             (VoiceProvider::Cohere, Self::WindowsEnvironment) => {
                 "Using synced COHERE_API_KEY from Windows environment"
@@ -1260,6 +1273,7 @@ mod tests {
             ..Default::default()
         };
         let (resolved, source) = config.resolve_cohere_with_sources(
+            None,
             || Some(" \"process-cohere\"\n".into()),
             || panic!("process environment must win"),
         );
@@ -1271,6 +1285,7 @@ mod tests {
         );
 
         let (resolved, source) = config.resolve_cohere_with_sources(
+            None,
             || Some(" \t ".into()),
             || Some(" 'windows-cohere' ".into()),
         );
@@ -1281,7 +1296,7 @@ mod tests {
             "Using synced COHERE_API_KEY from Windows environment"
         );
 
-        let (resolved, source) = config.resolve_cohere_with_sources(|| None, || None);
+        let (resolved, source) = config.resolve_cohere_with_sources(None, || None, || None);
         assert!(resolved.cohere_api_key.is_empty());
         assert_eq!(source, None);
 
@@ -1290,6 +1305,50 @@ mod tests {
         assert_ne!(resolved.cohere_api_key, "account-deepgram-key");
         assert!(resolved.api_key.is_empty());
         assert_ne!(source, Some(VoiceKeySource::Account));
+    }
+
+    #[test]
+    fn resolved_with_accounts_feeds_each_provider_only_its_own_account_key() {
+        let cohere = VoiceSettings {
+            provider: VoiceProvider::Cohere,
+            ..Default::default()
+        };
+        let (resolved, source) = cohere.resolved_with_accounts(None, Some("account-cohere-key"));
+        assert_eq!(resolved.provider, VoiceProvider::Cohere);
+        assert_eq!(resolved.cohere_api_key, "account-cohere-key");
+        assert_eq!(source, Some(VoiceKeySource::Account));
+        assert_eq!(
+            source.unwrap().hint_for(VoiceProvider::Cohere),
+            "Using the Cohere key synced from your Multibot account"
+        );
+
+        // A manual Cohere override still beats the account key.
+        let manual = VoiceSettings {
+            provider: VoiceProvider::Cohere,
+            cohere_api_key: "manual-cohere".into(),
+            ..Default::default()
+        };
+        let (resolved, source) = manual.resolved_with_accounts(None, Some("account-cohere-key"));
+        assert_eq!(resolved.cohere_api_key, "manual-cohere");
+        assert_eq!(source, Some(VoiceKeySource::Manual));
+
+        // The Deepgram account key never reaches Cohere.
+        let (resolved, source) = cohere.resolved_with_accounts(Some("account-deepgram-key"), None);
+        assert_ne!(resolved.cohere_api_key, "account-deepgram-key");
+        assert_ne!(source, Some(VoiceKeySource::Account));
+        let (resolved, source) = cohere.resolved(Some("account-deepgram-key"));
+        assert_ne!(resolved.cohere_api_key, "account-deepgram-key");
+        assert_ne!(source, Some(VoiceKeySource::Account));
+
+        // The Cohere account key never reaches the Deepgram key.
+        let deepgram = VoiceSettings::default();
+        let (resolved, source) =
+            deepgram.resolved_with_accounts(None, Some("account-cohere-key"));
+        assert_ne!(resolved.api_key, "account-cohere-key");
+        assert_ne!(source, Some(VoiceKeySource::Account));
+        let (resolved, source) = deepgram.resolved_deepgram(Some("account-deepgram-key"));
+        assert_eq!(resolved.api_key, "account-deepgram-key");
+        assert_eq!(source, Some(VoiceKeySource::Account));
     }
 
     #[test]
