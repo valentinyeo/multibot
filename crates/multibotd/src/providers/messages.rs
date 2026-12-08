@@ -20,6 +20,43 @@ pub fn populate_last_assistant_fields(parsed: &mut ParsedSlice) {
     }
 }
 
+/// Drops visible prose (`MessageBlock::Text`) from the immediately preceding assistant message
+/// when a Stop hook rejected that draft reply and forced a rewrite, while keeping any tool calls.
+///
+/// The walk stops at the nearest human turn, so a blocked draft can never reach past it, and it
+/// suppresses only that one draft: activity-only bubbles between the draft and the marker stay.
+/// Callers must not fire it twice for the same marker pair (`Stop hook feedback:` plus
+/// `hook_blocking_error`); the second call would reach an earlier reply in the same turn.
+pub(super) fn suppress_stop_hook_blocked_draft(messages: &mut Vec<ChatMessage>) {
+    for idx in (0..messages.len()).rev() {
+        if messages[idx].role == MessageRole::User {
+            return;
+        }
+        if messages[idx].role != MessageRole::Assistant {
+            continue;
+        }
+        if !messages[idx]
+            .blocks
+            .iter()
+            .any(|block| matches!(block, MessageBlock::Text { .. }))
+        {
+            continue;
+        }
+        messages[idx]
+            .blocks
+            .retain(|block| !matches!(block, MessageBlock::Text { .. }));
+        messages[idx].text.clear();
+        if !messages[idx]
+            .blocks
+            .iter()
+            .any(|block| matches!(block, MessageBlock::ToolUse { .. }))
+        {
+            messages.remove(idx);
+        }
+        return;
+    }
+}
+
 pub(super) fn parse_escalation(mut text: &str) -> (&str, Option<EscalationSignal>) {
     let mut signal = None;
     loop {

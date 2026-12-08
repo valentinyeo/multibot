@@ -659,3 +659,39 @@ fn discovery_reports_static_policy_and_transcript_init_permissions() {
     );
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn stop_hook_block_drops_only_the_rejected_draft() {
+    let lines = vec![
+        json!({"type":"user","uuid":"u1","timestamp":"2026-11-26T10:00:00Z","message":{"role":"user","content":"do the thing"}}),
+        json!({"type":"assistant","uuid":"a1","timestamp":"2026-11-26T10:00:01Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"Let me check the file."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/x"}}],"stop_reason":"tool_use"}}),
+        json!({"type":"user","uuid":"u2","timestamp":"2026-11-26T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}),
+        json!({"type":"assistant","uuid":"a2","timestamp":"2026-11-26T10:00:03Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"**First draft that rambles on for three paragraphs.**"}],"stop_reason":"end_turn"}}),
+        json!({"type":"user","isMeta":true,"isSidechain":false,"uuid":"m1","message":{"role":"user","content":"Stop hook feedback:\nYour reply asks Valentin something below the first paragraph."}}),
+        json!({"type":"attachment","uuid":"m2","attachment":{"type":"hook_blocking_error","hookName":"Stop","hookEvent":"Stop","blockingError":{"blockingError":"reply too long"}}}),
+        json!({"type":"assistant","uuid":"a3","timestamp":"2026-11-26T10:00:04Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"Short final reply."}],"stop_reason":"end_turn"}}),
+    ];
+    let payload: String = lines.into_iter().map(|v| format!("{v}\n")).collect();
+    let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+
+    let assistant: Vec<(&str, &str)> = parsed
+        .messages
+        .iter()
+        .filter(|m| m.role == MessageRole::Assistant)
+        .map(|m| (m.id.as_str(), m.text.as_str()))
+        .collect();
+    assert_eq!(
+        assistant,
+        vec![("a1", "Let me check the file."), ("a3", "Short final reply.")],
+        "{:?}",
+        parsed.messages
+    );
+    assert!(
+        !parsed.messages.iter().any(|m| m.id == "a2"),
+        "the rejected draft reply must not survive"
+    );
+    assert_eq!(
+        parsed.last_assistant_preview.as_deref(),
+        Some("Short final reply.")
+    );
+}
