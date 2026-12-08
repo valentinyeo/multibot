@@ -204,9 +204,10 @@ fn apply_sync_result(
     let mut workspaces = store.workspace_store.clone();
     let mut settings = store.settings.clone();
     apply_sidebar_state(&merged, &mut workspaces, &mut settings.ssh_hosts)?;
-    let reconciled = reconcile_synced_workspaces(&merged, &mut workspaces);
+    let reconciled_workspaces = reconcile_synced_workspaces(&merged, &mut workspaces);
     let reconciled_hosts = reconcile_synced_hosts(&merged, &mut settings.ssh_hosts);
-    let next_sync = if reconciled || reconciled_hosts {
+    let reconciled = reconciled_workspaces || reconciled_hosts;
+    let next_sync = if reconciled {
         export_sidebar_metadata(&workspaces, &settings.ssh_hosts, &merged, now_unix_ms())
     } else {
         merged

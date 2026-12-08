@@ -1045,11 +1045,18 @@ fn reconcile_keeps_workspace_recreated_after_older_same_name_tombstone() {
 }
 
 #[test]
-fn reconcile_synced_hosts_collapses_same_endpoint_and_preserves_distinct_users() {
+fn reconcile_synced_hosts_deduplicates_same_endpoint_keeping_newest_label_and_identity_file() {
     let mut hosts = vec![
         SshHostConfig {
             name: "Server 1".into(),
-            hostname: "46.224.218.39".into(),
+            hostname: "80.190.82.74".into(),
+            user: "valentin".into(),
+            port: 22,
+            identity_file: Some("~/.ssh/id_ed25519".into()),
+        },
+        SshHostConfig {
+            name: "VPS Contabo".into(),
+            hostname: "80.190.82.74".into(),
             user: "valentin".into(),
             port: 22,
             identity_file: None,
@@ -1059,37 +1066,22 @@ fn reconcile_synced_hosts_collapses_same_endpoint_and_preserves_distinct_users()
             hostname: "46.224.218.39".into(),
             user: "valentin".into(),
             port: 22,
-            identity_file: Some("C:/Users/valen/.ssh/claude_vps".into()),
+            identity_file: None,
         },
         SshHostConfig {
             name: "Inne CRO".into(),
             hostname: "46.224.218.39".into(),
             user: "inne".into(),
             port: 22,
-            identity_file: Some("C:/Users/valen/.ssh/claude_vps".into()),
-        },
-        SshHostConfig {
-            name: "Server 2".into(),
-            hostname: "80.190.82.74".into(),
-            user: "valentin".into(),
-            port: 22,
-            identity_file: None,
-        },
-        SshHostConfig {
-            name: "VPS Contabo".into(),
-            hostname: "80.190.82.74".into(),
-            user: "valentin".into(),
-            port: 22,
             identity_file: None,
         },
     ];
     let mut state = SyncedSidebarState::default();
     for (name, hostname, user, updated_at_ms) in [
-        ("Server 1", "46.224.218.39", "valentin", 1000),
+        ("Server 1", "80.190.82.74", "valentin", 1000),
+        ("VPS Contabo", "80.190.82.74", "valentin", 2000),
         ("VPS Hetzner", "46.224.218.39", "valentin", 2000),
         ("Inne CRO", "46.224.218.39", "inne", 2000),
-        ("Server 2", "80.190.82.74", "valentin", 1000),
-        ("VPS Contabo", "80.190.82.74", "valentin", 2000),
     ] {
         state.hosts.insert(
             name.into(),
@@ -1109,14 +1101,87 @@ fn reconcile_synced_hosts_collapses_same_endpoint_and_preserves_distinct_users()
     }
 
     assert!(reconcile_synced_hosts(&state, &mut hosts));
-    let names: Vec<&str> = hosts.iter().map(|h| h.name.as_str()).collect();
-    assert_eq!(names, vec!["VPS Hetzner", "Inne CRO", "VPS Contabo"]);
+    let names: Vec<&str> = hosts.iter().map(|host| host.name.as_str()).collect();
+    // Newest label wins, and the dropped label's SSH key moves onto it.
+    assert_eq!(names, vec!["VPS Contabo", "VPS Hetzner", "Inne CRO"]);
     assert_eq!(
         hosts[0].identity_file.as_deref(),
-        Some("C:/Users/valen/.ssh/claude_vps")
+        Some("~/.ssh/id_ed25519")
     );
-    // Distinct user on the same IP must remain separate.
-    assert_eq!(hosts[1].user, "inne");
-    // Second call is a no-op.
+    // A different user on the same server is a different endpoint.
+    assert_eq!(hosts[2].user, "inne");
+    // Second call changes nothing.
+    assert!(!reconcile_synced_hosts(&state, &mut hosts));
+}
+
+#[test]
+fn reconcile_synced_hosts_is_case_insensitive_on_hostname_and_distinguishes_ports() {
+    let mut hosts = vec![
+        SshHostConfig {
+            name: "Legacy Prod".into(),
+            hostname: "HOST.EXAMPLE.COM".into(),
+            user: "deploy".into(),
+            port: 22,
+            identity_file: None,
+        },
+        SshHostConfig {
+            name: "Prod".into(),
+            hostname: "host.example.com".into(),
+            user: "deploy".into(),
+            port: 22,
+            identity_file: None,
+        },
+        SshHostConfig {
+            name: "Prod Alt Port".into(),
+            hostname: "host.example.com".into(),
+            user: "deploy".into(),
+            port: 2222,
+            identity_file: None,
+        },
+        SshHostConfig {
+            name: "Blank One".into(),
+            hostname: "  ".into(),
+            user: "deploy".into(),
+            port: 22,
+            identity_file: None,
+        },
+        SshHostConfig {
+            name: "Blank Two".into(),
+            hostname: "".into(),
+            user: "deploy".into(),
+            port: 22,
+            identity_file: None,
+        },
+    ];
+    let mut state = SyncedSidebarState::default();
+    for (name, hostname, port, updated_at_ms) in [
+        ("Legacy Prod", "HOST.EXAMPLE.COM", 22, 1000),
+        ("Prod", "host.example.com", 22, 2000),
+        ("Prod Alt Port", "host.example.com", 2222, 2000),
+    ] {
+        state.hosts.insert(
+            name.into(),
+            SyncEntity {
+                id: name.into(),
+                updated_at_ms,
+                deleted_at_ms: None,
+                value: Some(SyncedHost {
+                    label: name.into(),
+                    hostname: hostname.into(),
+                    user: "deploy".into(),
+                    port,
+                    auto_deploy: true,
+                }),
+            },
+        );
+    }
+
+    assert!(reconcile_synced_hosts(&state, &mut hosts));
+    let names: Vec<&str> = hosts.iter().map(|host| host.name.as_str()).collect();
+    // Case-only hostname difference merges; a second port and blank hostnames do not.
+    assert_eq!(
+        names,
+        vec!["Prod", "Prod Alt Port", "Blank One", "Blank Two"]
+    );
     assert!(!reconcile_synced_hosts(&state, &mut hosts));
 }
