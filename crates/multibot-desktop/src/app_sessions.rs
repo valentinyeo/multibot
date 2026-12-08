@@ -352,15 +352,8 @@ impl MultibotView {
         self.history.remote_search_truncated = false;
 
         if let Some(tx) = self.active_session_tx() {
-            let _ = tx.send(ClientRequest::ReadHistory {
-                session_id: session.id.clone(),
-                source_path: session.source_path.clone(),
-                agent: session.agent,
-                tail: Some(200),
-                before_offset: None,
-                max_bytes: Some(MAX_SESSION_CACHE_BYTES),
-                known_probe,
-            });
+            // Watch first, read second: the watcher's cursor then starts no later than the read,
+            // so a line written between the two requests still reaches the client as an append.
             if self.sidebar_state.workspace_store.session_lifecycle(
                 &self.session_key_for(&session),
                 &session,
@@ -371,12 +364,23 @@ impl MultibotView {
                     session_id: session.id.clone(),
                     source_path: session.source_path.clone(),
                     agent: session.agent,
+                    // The `ReadHistory` right below sends the snapshot over the wire.
+                    skip_initial_history: true,
                 });
                 let _ = tx.send(ClientRequest::ListCommands {
                     agent: session.agent,
                     cwd: session.cwd.clone(),
                 });
             }
+            let _ = tx.send(ClientRequest::ReadHistory {
+                session_id: session.id.clone(),
+                source_path: session.source_path.clone(),
+                agent: session.agent,
+                tail: Some(200),
+                before_offset: None,
+                max_bytes: Some(MAX_SESSION_CACHE_BYTES),
+                known_probe,
+            });
         }
         cx.notify();
     }

@@ -117,6 +117,7 @@ impl WatchManager {
         session_id: String,
         source_path: PathBuf,
         agent: AgentKind,
+        skip_initial_history: bool,
     ) -> Result<()> {
         if agent == AgentKind::Shell {
             let _ = reply.send(crate::providers::tmux::empty_history(session_id));
@@ -187,17 +188,21 @@ impl WatchManager {
             .latest_offset
             .saturating_sub(crate::continuity::base(&self.home, &session_id));
         let initial_probe = page.probe_sha256.clone();
-        let _ = reply.send(ServerEvent::History {
-            session_id: session_id.clone(),
-            messages: page.messages,
-            oldest_offset: Some(page.oldest_offset),
-            latest_offset: Some(page.latest_offset),
-            has_more: page.has_more,
-            file_size: Some(page.file_size),
-            file_mtime_ms: Some(page.file_mtime_ms),
-            probe_sha256: Some(page.probe_sha256),
-            todos: page.todos,
-        });
+        // The read stays in place so `consumed_offset` and `last_probe` are exact either way;
+        // only the duplicate snapshot frame is dropped when the client already asked for it.
+        if !skip_initial_history {
+            let _ = reply.send(ServerEvent::History {
+                session_id: session_id.clone(),
+                messages: page.messages,
+                oldest_offset: Some(page.oldest_offset),
+                latest_offset: Some(page.latest_offset),
+                has_more: page.has_more,
+                file_size: Some(page.file_size),
+                file_mtime_ms: Some(page.file_mtime_ms),
+                probe_sha256: Some(page.probe_sha256),
+                todos: page.todos,
+            });
+        }
 
         let home = self.home.clone();
         let out_tx = self.out_tx.clone();

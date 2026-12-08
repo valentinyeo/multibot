@@ -125,6 +125,7 @@ impl MultibotView {
                 session_id: s.id.clone(),
                 source_path: s.source_path.clone(),
                 agent: s.agent,
+                skip_initial_history: false,
             });
         }
         if refreshed {

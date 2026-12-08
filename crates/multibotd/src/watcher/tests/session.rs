@@ -21,6 +21,7 @@ async fn antigravity_watch_follows_first_native_transcript_without_polling() {
             "new-chat".into(),
             mirror.clone(),
             AgentKind::Antigravity,
+            false,
         )
         .await
         .unwrap();
@@ -93,6 +94,7 @@ async fn antigravity_cached_compact_watch_upgrades_when_full_transcript_appears(
             cid.into(),
             compact,
             AgentKind::Antigravity,
+            false,
         )
         .await
         .unwrap();
@@ -169,6 +171,7 @@ async fn antigravity_mirror_recovers_native_replies_and_watches_native_appends()
         "hosted".into(),
         mirror,
         AgentKind::Antigravity,
+        false,
     )
     .await
     .unwrap();
@@ -223,6 +226,7 @@ async fn switched_chat_watcher_preserves_history_and_translates_live_offsets() {
         "new".into(),
         current.clone(),
         AgentKind::Cursor,
+        false,
     )
     .await
     .unwrap();
@@ -295,6 +299,7 @@ async fn multi_session_concurrent_watch_and_selective_unwatch() {
         "sessA".into(),
         path_a.clone(),
         AgentKind::Claude,
+        false,
     )
     .await
     .unwrap();
@@ -303,6 +308,7 @@ async fn multi_session_concurrent_watch_and_selective_unwatch() {
         "sessB".into(),
         path_b.clone(),
         AgentKind::Claude,
+        false,
     )
     .await
     .unwrap();
@@ -406,6 +412,7 @@ async fn watcher_handles_partial_line_and_atomic_rename_rotation() {
         "stream".into(),
         path.clone(),
         AgentKind::Claude,
+        false,
     )
     .await
     .unwrap();
@@ -489,6 +496,7 @@ async fn new_chat_watches_missing_transcript_and_parent_until_first_message() {
         "chat".into(),
         path.clone(),
         AgentKind::Claude,
+        false,
     )
     .await
     .unwrap();
@@ -522,6 +530,62 @@ async fn new_chat_watches_missing_transcript_and_parent_until_first_message() {
     assert!(
         matches!(event, Some(ServerEvent::HistoryAppend { messages, .. }) if messages[0].text == "Reply")
     );
+    wm.shutdown().await;
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn watch_session_skip_initial_history_streams_only_new_appends() {
+    let home = temp_home("skip-initial-history");
+    let dir = home.join(".claude/projects/p");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("skip.jsonl");
+    fs::write(
+        &path,
+        "{\"type\":\"user\",\"uuid\":\"old\",\"message\":{\"content\":\"Already on screen\"}}\n",
+    )
+    .unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::new(home.clone(), tx, pm);
+    wm.watch_session(
+        wm.out_tx.clone(),
+        "skip".into(),
+        path.clone(),
+        AgentKind::Claude,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // The client asked for this page itself, so no snapshot comes back a second time.
+    let snapshot = recv_matching(&mut rx, Duration::from_millis(300), |e| {
+        matches!(e, ServerEvent::History { .. })
+    })
+    .await;
+    assert!(
+        snapshot.is_none(),
+        "duplicate History snapshot: {snapshot:?}"
+    );
+
+    // `consumed_offset` still tracks the whole file, so the next append is exactly the new line.
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(
+        file,
+        "{{\"type\":\"assistant\",\"uuid\":\"new\",\"message\":{{\"content\":\"Fresh reply\"}}}}"
+    )
+    .unwrap();
+    file.flush().unwrap();
+    let event = recv_matching(&mut rx, Duration::from_secs(2), |e| {
+        matches!(e, ServerEvent::HistoryAppend { .. })
+    })
+    .await;
+    assert!(
+        matches!(event.as_ref(), Some(ServerEvent::HistoryAppend { messages, .. }) if messages.len() == 1 && messages[0].text == "Fresh reply"),
+        "expected only the new line, got {event:?}"
+    );
+
     wm.shutdown().await;
     fs::remove_dir_all(home).unwrap();
 }

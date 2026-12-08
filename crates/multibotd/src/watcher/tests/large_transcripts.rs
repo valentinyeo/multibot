@@ -20,6 +20,7 @@ async fn watch_session_drains_single_burst_exceeding_4mib_without_stranding() {
         "burst".into(),
         path.clone(),
         AgentKind::Claude,
+        false,
     )
     .await
     .unwrap();
@@ -92,6 +93,7 @@ async fn watch_session_does_not_wedge_on_single_line_exceeding_4mib() {
         "giant_single".into(),
         path.clone(),
         AgentKind::Claude,
+        false,
     )
     .await
     .unwrap();
@@ -182,6 +184,7 @@ async fn watch_session_streams_live_400kib_and_1_5mib_base64_image_lines() {
         "live_b64".into(),
         path.clone(),
         AgentKind::Claude,
+        false,
     )
     .await
     .unwrap();

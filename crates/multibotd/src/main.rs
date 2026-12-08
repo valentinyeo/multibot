@@ -504,12 +504,19 @@ impl Daemon {
                 session_id,
                 source_path,
                 agent,
+                skip_initial_history,
             } => {
                 process_mgr.replay_permissions(&session_id);
                 process_mgr.replay_queued_prompts(&session_id);
                 let path = PathBuf::from(&source_path);
                 if let Err(err) = watch_mgr
-                    .watch_session(out_tx.clone(), session_id, path, agent)
+                    .watch_session(
+                        out_tx.clone(),
+                        session_id,
+                        path,
+                        agent,
+                        skip_initial_history,
+                    )
                     .await
                 {
                     let _ = out_tx.send(ServerEvent::Error {

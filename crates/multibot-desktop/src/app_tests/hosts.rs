@@ -242,15 +242,15 @@ fn multi_host_chat_routes_identical_session_ids_and_rejects_other_host_history(
         };
         assert!(matches!(
             rx.try_recv().unwrap(),
-            ClientRequest::ReadHistory { .. }
-        ));
-        assert!(matches!(
-            rx.try_recv().unwrap(),
             ClientRequest::WatchSession { .. }
         ));
         assert!(matches!(
             rx.try_recv().unwrap(),
             ClientRequest::ListCommands { .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ClientRequest::ReadHistory { .. }
         ));
         assert!(
             matches!(rx.try_recv().unwrap(), ClientRequest::SendPrompt { text, .. } if text == "hello")
