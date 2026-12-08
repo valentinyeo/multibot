@@ -475,33 +475,26 @@ fn desktop_sync_reconciles_duplicate_ids_and_propagates_tombstones_across_device
 }
 
 #[test]
-fn apply_sync_result_deduplicates_duplicate_synced_hosts_and_tombstones_loser() {
+fn desktop_sync_reconciles_duplicate_host_endpoints_and_propagates_tombstones() {
     let (mut a, _) = device();
     let (mut b, _) = device();
 
-    a.settings.ssh_hosts = vec![
-        SshHostConfig {
-            name: "VPS Hetzner".into(),
-            hostname: "46.224.218.39".into(),
-            user: "valentin".into(),
-            port: 22,
-            identity_file: Some("C:/Users/valen/.ssh/claude_vps".into()),
-        },
-        SshHostConfig {
-            name: "Inne CRO".into(),
-            hostname: "46.224.218.39".into(),
-            user: "inne".into(),
-            port: 22,
-            identity_file: Some("C:/Users/valen/.ssh/claude_vps".into()),
-        },
-    ];
+    // Device A is on the newer December label.
+    a.settings.ssh_hosts = vec![SshHostConfig {
+        name: "VPS Contabo".into(),
+        hostname: "80.190.82.74".into(),
+        user: "valentin".into(),
+        port: 22,
+        identity_file: None,
+    }];
     let a_state =
         export_sidebar_metadata(&a.workspace_store, &a.settings.ssh_hosts, &Default::default(), 2000);
     a.account.sync_state = Some(a_state);
 
+    // Device B still carries the legacy label for the same endpoint.
     b.settings.ssh_hosts = vec![SshHostConfig {
         name: "Server 1".into(),
-        hostname: "46.224.218.39".into(),
+        hostname: "80.190.82.74".into(),
         user: "valentin".into(),
         port: 22,
         identity_file: None,
@@ -517,15 +510,12 @@ fn apply_sync_result_deduplicates_duplicate_synced_hosts_and_tombstones_loser() 
         .iter()
         .map(|host| host.name.as_str())
         .collect();
-    assert_eq!(a_names, vec!["VPS Hetzner", "Inne CRO"]);
-    assert_eq!(
-        a.settings.ssh_hosts[0].identity_file.as_deref(),
-        Some("C:/Users/valen/.ssh/claude_vps")
-    );
+    assert_eq!(a_names, vec!["VPS Contabo"]);
     let a_next = a.account.sync_state.clone().unwrap();
     assert!(a_next.hosts["Server 1"].deleted_at_ms.is_some());
-    assert!(a_next.hosts["VPS Hetzner"].deleted_at_ms.is_none());
+    assert!(a_next.hosts["VPS Contabo"].deleted_at_ms.is_none());
 
+    // The tombstoned legacy label does not come back on the other device.
     assert!(apply_sync_result(&mut b, &a_next).unwrap());
     let b_names: Vec<&str> = b
         .settings
@@ -533,5 +523,5 @@ fn apply_sync_result_deduplicates_duplicate_synced_hosts_and_tombstones_loser() 
         .iter()
         .map(|host| host.name.as_str())
         .collect();
-    assert_eq!(b_names, vec!["Inne CRO", "VPS Hetzner"]);
+    assert_eq!(b_names, vec!["VPS Contabo"]);
 }

@@ -690,16 +690,33 @@ pub fn reconcile_synced_workspaces(
     changed
 }
 
-fn synced_host_endpoint_key(host: &SshHostConfig) -> (String, String, u16) {
-    (
-        host.hostname.trim().to_ascii_lowercase(),
-        host.user.trim().to_string(),
-        host.port,
-    )
+/// Normalized `(hostname, user, port)` endpoint, or `None` when the entry is not addressable.
+fn synced_host_endpoint_key(host: &SshHostConfig) -> Option<(String, String, u16)> {
+    let hostname = host.hostname.trim().to_ascii_lowercase();
+    let user = host.user.trim().to_owned();
+    if hostname.is_empty() || user.is_empty() {
+        return None;
+    }
+    Some((hostname, user, host.port))
 }
 
-/// Deduplicates synced hosts sharing the same `(hostname, user, port)` endpoint, keeping
-/// the entry with local SSH authentication (or newest sync clock) and removing duplicates.
+fn synced_host_identity_file(host: &SshHostConfig) -> Option<&str> {
+    host.identity_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|identity| !identity.is_empty())
+}
+
+/// Deduplicates synced hosts that point to the exact same normalized SSH endpoint
+/// `(hostname.trim().to_ascii_lowercase(), user.trim(), port)`.
+///
+/// For each endpoint with two or more entries the newest label survives, because that is the
+/// label the other devices already show, and any non-empty `identity_file` from a dropped
+/// entry is carried onto the survivor so local SSH login keeps working. Different users on
+/// the same server, and different ports, stay separate hosts.
+///
+/// Returns `true` when `hosts` changed, so the caller re-exports metadata and the dropped
+/// labels are tombstoned on every device.
 pub fn reconcile_synced_hosts(
     state: &SyncedSidebarState,
     hosts: &mut Vec<SshHostConfig>,
@@ -713,43 +730,49 @@ pub fn reconcile_synced_hosts(
     };
 
     let mut by_endpoint: BTreeMap<(String, String, u16), Vec<usize>> = BTreeMap::new();
-    for (idx, host) in hosts.iter().enumerate() {
-        by_endpoint
-            .entry(synced_host_endpoint_key(host))
-            .or_default()
-            .push(idx);
+    for (index, host) in hosts.iter().enumerate() {
+        if let Some(endpoint) = synced_host_endpoint_key(host) {
+            by_endpoint.entry(endpoint).or_default().push(index);
+        }
     }
 
-    let mut remove_idx: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut dropped: Vec<usize> = Vec::new();
     for mut indices in by_endpoint.into_values() {
         if indices.len() < 2 {
             continue;
         }
-        // Prefer preserving local SSH auth, then newest sync timestamp, then name.
-        indices.sort_by(|&a_idx, &b_idx| {
-            let a = &hosts[a_idx];
-            let b = &hosts[b_idx];
-            b.identity_file
-                .is_some()
-                .cmp(&a.identity_file.is_some())
-                .then_with(|| clock(&b.name).cmp(&clock(&a.name)))
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a_idx.cmp(&b_idx))
+        indices.sort_by(|&a, &b| {
+            clock(&hosts[b].name)
+                .cmp(&clock(&hosts[a].name))
+                .then_with(|| hosts[a].name.cmp(&hosts[b].name))
+                .then_with(|| a.cmp(&b))
         });
-        for loser_idx in indices.into_iter().skip(1) {
-            remove_idx.insert(loser_idx);
+        let survivor = indices.remove(0);
+        indices.sort_by(|&a, &b| hosts[a].name.cmp(&hosts[b].name).then_with(|| a.cmp(&b)));
+        if synced_host_identity_file(&hosts[survivor]).is_none() {
+            let adopted = indices
+                .iter()
+                .find_map(|&index| synced_host_identity_file(&hosts[index]))
+                .map(str::to_owned);
+            if let Some(adopted) = adopted {
+                hosts[survivor].identity_file = Some(adopted);
+            }
         }
+        dropped.extend(indices);
     }
 
-    if remove_idx.is_empty() {
+    if dropped.is_empty() {
         return false;
     }
-    let mut idx = 0usize;
-    hosts.retain(|_| {
-        let keep = !remove_idx.contains(&idx);
-        idx += 1;
-        keep
-    });
+    let mut index = 0usize;
+    let mut kept: Vec<SshHostConfig> = Vec::with_capacity(hosts.len() - dropped.len());
+    for host in hosts.drain(..) {
+        if !dropped.contains(&index) {
+            kept.push(host);
+        }
+        index += 1;
+    }
+    *hosts = kept;
     true
 }
 
