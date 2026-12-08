@@ -75,6 +75,28 @@ if [[ -n "${heavy_hits}" ]]; then
     static_fail=1
 fi
 
+# Prints `file:line: text` for production-code mentions of a fixed string, skipping
+# `#[cfg(test)]` blocks and comment-only lines.
+production_hits() {
+    local file="$1" needle="$2"
+    awk -v file="${file}" -v needle="${needle}" '
+        {
+            if (in_test || $0 ~ /^#\[cfg\(test\)\]/) {
+                if (!in_test) { in_test = 1; started = 0; depth = 0 }
+                buf = $0
+                opens = gsub(/\{/, "", buf)
+                closes = gsub(/\}/, "", buf)
+                if (opens > 0) { started = 1 }
+                depth += opens - closes
+                if (started ? depth <= 0 : ($0 ~ /;[[:space:]]*$/)) { in_test = 0 }
+                next
+            }
+            if ($0 ~ /^[[:space:]]*\/\//) { next }
+            if (index($0, needle) > 0) { printf "%s:%d: %s\n", file, FNR, $0 }
+        }
+    ' "${file}"
+}
+
 # Check D: legacy ZigShell data is read-only, so only these files may mention it.
 zigshel_allowlist="crates/multibot-core/src/zigshel_import.rs
 crates/multibot-core/src/browser_pane.rs
@@ -92,22 +114,7 @@ while IFS= read -r file; do
         continue
     fi
     # Skips `#[cfg(test)]` blocks and comment-only lines, so only production code mentions are policed.
-    zigshel_hits="$(awk -v file="${file}" '
-        {
-            if (in_test || $0 ~ /^#\[cfg\(test\)\]/) {
-                if (!in_test) { in_test = 1; started = 0; depth = 0 }
-                buf = $0
-                opens = gsub(/\{/, "", buf)
-                closes = gsub(/\}/, "", buf)
-                if (opens > 0) { started = 1 }
-                depth += opens - closes
-                if (started ? depth <= 0 : ($0 ~ /;[[:space:]]*$/)) { in_test = 0 }
-                next
-            }
-            if ($0 ~ /^[[:space:]]*\/\//) { next }
-            if ($0 ~ /ZigShell/) { printf "%s:%d: %s\n", file, FNR, $0 }
-        }
-    ' "${file}")"
+    zigshel_hits="$(production_hits "${file}" 'ZigShell')"
     if [[ -z "${zigshel_hits}" ]]; then
         continue
     fi
@@ -117,6 +124,48 @@ while IFS= read -r file; do
         static_fail=1
     fi
 done <<< "${zigshel_files}"
+
+# Check E: account secrets are typed, and every route matches the deployed Worker.
+account_secret_source="crates/multibot-core/src/account.rs"
+secrets_route_files="$(grep -rlF --exclude='*_tests.rs' --exclude='tests.rs' --exclude-dir='*_tests' --exclude-dir='tests' '/v1/secrets/' crates/ || true)"
+while IFS= read -r file; do
+    if [[ -z "${file}" || "${file}" == "${account_secret_source}" ]]; then
+        continue
+    fi
+    secrets_route_hits="$(production_hits "${file}" '/v1/secrets/')"
+    if [[ -n "${secrets_route_hits}" ]]; then
+        echo "${secrets_route_hits}" >&2
+        echo "FAIL: Raw /v1/secrets/ route found outside ${account_secret_source}. Add a variant to AccountSecret in ${account_secret_source} instead." >&2
+        static_fail=1
+    fi
+done <<< "${secrets_route_files}"
+
+# The Worker deployed at account.multiprompt.dev must already serve every typed route.
+deployed_account_secrets="deepgram screencast2 cohere"
+account_secret_names="$(awk '
+    /^impl AccountSecret \{/ { inside = 1; next }
+    inside && /^\}/ { inside = 0 }
+    inside {
+        line = $0
+        while (match(line, /"[a-z0-9]+"/)) {
+            print substr(line, RSTART + 1, RLENGTH - 2)
+            line = substr(line, RSTART + RLENGTH)
+        }
+    }
+' "${account_secret_source}")"
+if [[ -z "${account_secret_names}" ]]; then
+    echo "FAIL: No AccountSecret route names found in ${account_secret_source}. Keep every secret under impl AccountSecret { ... name() } so this check can read it." >&2
+    static_fail=1
+fi
+while IFS= read -r secret_name; do
+    if [[ -z "${secret_name}" ]]; then
+        continue
+    fi
+    if [[ " ${deployed_account_secrets} " != *" ${secret_name} "* ]]; then
+        echo "FAIL: AccountSecret '${secret_name}' is not in deployed_account_secrets in scripts/verify.sh. Multi Bot Desktop owns account.multiprompt.dev: add '${secret_name}' to ACCOUNT_SECRET_NAMES in /home/valentin/projects/multiprompt/service/worker.js, deploy via /home/valentin/projects/ceo/bin/deploy-account-service, then add '${secret_name}' to deployed_account_secrets in scripts/verify.sh." >&2
+        static_fail=1
+    fi
+done <<< "${account_secret_names}"
 
 if (( static_fail != 0 )); then
     exit 1
