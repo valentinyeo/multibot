@@ -325,7 +325,7 @@ pub fn build_ssh_deploy_args(host: &SshHostConfig, remote_cmd: &str) -> Result<V
 
 pub fn configure_ssh_command(host: &SshHostConfig, remote_cmd: &str) -> Result<Command> {
     let args = build_ssh_deploy_args(host, remote_cmd)?;
-    let mut cmd = Command::new("ssh");
+    let mut cmd = Command::new(crate::resolve_ssh_program("ssh"));
     cmd.args(&args);
     cmd.kill_on_drop(true);
     #[cfg(windows)]

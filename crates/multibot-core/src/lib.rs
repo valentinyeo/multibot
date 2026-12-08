@@ -15,7 +15,7 @@ pub mod workspace_writer;
 pub mod workspaces;
 pub mod zigshel_import;
 
-pub use daemon_client::{DaemonConnection, DaemonTarget};
+pub use daemon_client::{DaemonConnection, DaemonTarget, resolve_ssh_program};
 pub use footprint::{FootprintSnapshot, sample_self_footprint};
 pub use settings::{
     MultibotSettings, SidebarMode, SshHostConfig, ThemePreference, sanitize_identity_file,

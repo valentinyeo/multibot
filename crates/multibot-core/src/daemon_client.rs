@@ -697,9 +697,52 @@ pub fn build_ssh_exec_args(host: &SshHostConfig, remote_cmd: &str) -> Result<Vec
     Ok(args)
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn resolve_ssh_program_with(
+    default_name: &str,
+    exe_name: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    fallback_candidates: &[PathBuf],
+) -> std::ffi::OsString {
+    if let Some(paths) = path_var
+        && std::env::split_paths(paths).any(|dir| dir.join(exe_name).is_file())
+    {
+        return std::ffi::OsString::from(default_name);
+    }
+    for candidate in fallback_candidates {
+        if candidate.is_file() {
+            return candidate.as_os_str().to_os_string();
+        }
+    }
+    std::ffi::OsString::from(default_name)
+}
+
+/// Resolves the OpenSSH client binary, falling back to standard Windows install locations
+/// when `PATH` omits `OpenSSH` (for example when Explorer drops an oversized User `PATH`).
+pub fn resolve_ssh_program(default_name: &str) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let candidates = [
+            PathBuf::from(system_root).join("System32\\OpenSSH\\ssh.exe"),
+            PathBuf::from(r"C:\Program Files\Git\usr\bin\ssh.exe"),
+        ];
+        resolve_ssh_program_with(
+            default_name,
+            "ssh.exe",
+            std::env::var_os("PATH").as_deref(),
+            &candidates,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        std::ffi::OsString::from(default_name)
+    }
+}
+
 fn spawn_ssh_daemon(host: &SshHostConfig) -> Result<Child> {
     let args = build_ssh_daemon_args(host)?;
-    let mut cmd = Command::new("ssh");
+    let mut cmd = Command::new(resolve_ssh_program("ssh"));
     cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -723,7 +766,7 @@ async fn ensure_remote_daemon_deployed(
     if !force_upload {
         let check_cmd = build_remote_check_command(binary_name)?;
         let check_args = build_ssh_exec_args(host, &check_cmd)?;
-        let mut cmd = Command::new("ssh");
+        let mut cmd = Command::new(resolve_ssh_program("ssh"));
         cmd.args(&check_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -744,7 +787,7 @@ async fn ensure_remote_daemon_deployed(
 
     let install_cmd = build_remote_install_command_inner(binary_name, bytes.len(), force_upload)?;
     let install_args = build_ssh_exec_args(host, &install_cmd)?;
-    let mut cmd = Command::new("ssh");
+    let mut cmd = Command::new(resolve_ssh_program("ssh"));
     cmd.args(&install_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -1587,5 +1630,52 @@ mod tests {
             identity_file: None,
         };
         assert!(validate_ssh_host(&bad_user).is_err());
+    }
+
+    #[test]
+    fn resolve_ssh_program_falls_back_when_path_omits_ssh() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::temp_dir().join(format!("multibot-ssh-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tmp = TempDir(root);
+        let path_dir = tmp.0.join("on-path");
+        let fallback_dir = tmp.0.join("fallback");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+
+        let missing_fallback = fallback_dir.join("missing.exe");
+        let existing_fallback = fallback_dir.join("ssh.exe");
+        std::fs::write(&existing_fallback, b"").unwrap();
+        let candidates = [missing_fallback, existing_fallback.clone()];
+
+        // Empty PATH -> uses first existing fallback candidate.
+        let empty_path = std::ffi::OsStr::new("");
+        assert_eq!(
+            resolve_ssh_program_with("ssh", "ssh.exe", Some(empty_path), &candidates),
+            existing_fallback.as_os_str()
+        );
+        assert_eq!(
+            resolve_ssh_program_with("ssh", "ssh.exe", None, &candidates),
+            existing_fallback.as_os_str()
+        );
+
+        // Neither PATH nor fallback exists -> preserves default_name.
+        assert_eq!(
+            resolve_ssh_program_with("ssh", "ssh.exe", None, &[tmp.0.join("nope.exe")]),
+            std::ffi::OsStr::new("ssh")
+        );
+
+        // Present on PATH -> preserves default_name instead of overriding PATH precedence.
+        std::fs::write(path_dir.join("ssh.exe"), b"").unwrap();
+        let path_env = std::env::join_paths([&path_dir]).unwrap();
+        assert_eq!(
+            resolve_ssh_program_with("ssh", "ssh.exe", Some(&path_env), &candidates),
+            std::ffi::OsStr::new("ssh")
+        );
     }
 }
