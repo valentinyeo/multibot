@@ -466,8 +466,9 @@ struct StaleConnect {
 impl StaleConnect {
     /// Releases whatever a stale (or failed) connect produced.
     fn release(self) {
-        drop(self.backend);
-        drop(self.tunnel);
+        let Self { backend, tunnel } = self;
+        let _ = backend;
+        drop(tunnel);
     }
 }
 
@@ -1121,12 +1122,12 @@ impl crate::app::MultibotView {
 
         cx.spawn_in(window, async move |this, cx| {
             let (tx, rx) = tokio::sync::oneshot::channel();
-            let _ = runtime.spawn_blocking(move || {
+            drop(runtime.spawn_blocking(move || {
                 let _ = tx.send(computer_tunnel::ComputerTunnel::open(
                     &host,
                     computer_tunnel::DEFAULT_REMOTE_NOVNC_PORT,
                 ));
-            });
+            }));
             let Ok(opened) = rx.await else {
                 return;
             };
