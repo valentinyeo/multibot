@@ -18,10 +18,12 @@ fn account_settings_and_palette_keep_secrets_out_of_saved_voice_settings(cx: &mu
         );
         assert!(catalog.iter().any(|c| c.label == "Account: Sign out"));
         let local_key = view.read(cx).settings.voice.api_key.clone();
+        let local_cohere_key = view.read(cx).settings.voice.cohere_api_key.clone();
         {
             let store = cx.global_mut::<SharedAppStore>();
             store.account.email = Some("user@example.com".into());
             store.account.deepgram_key = Some("account-test-key".into());
+            store.account.cohere_key = Some("account-cohere-key".into());
             store.account.status = "Deepgram key synced from account".into();
             store.bump_revision();
         }
@@ -32,8 +34,12 @@ fn account_settings_and_palette_keep_secrets_out_of_saved_voice_settings(cx: &mu
         assert!(window.try_find("account-sign-out").is_some());
         assert!(window.try_find("account-sign-in").is_none());
         assert_eq!(view.read(cx).settings.voice.api_key, local_key);
+        assert_eq!(view.read(cx).settings.voice.cohere_api_key, local_cohere_key);
         assert!(
             !format!("{:?}", cx.global::<SharedAppStore>().account).contains("account-test-key")
+        );
+        assert!(
+            !format!("{:?}", cx.global::<SharedAppStore>().account).contains("account-cohere-key")
         );
         view.update(cx, |v, cx| {
             cx.global_mut::<SharedAppStore>().account.busy = true;

@@ -17,6 +17,7 @@ pub(crate) struct AccountUi {
     pub busy: bool,
     pub startup_started: bool,
     pub deepgram_key: Option<String>,
+    pub cohere_key: Option<String>,
     pub sidebar_status: String,
     sync_state: Option<SyncedSidebarState>,
     sync_tx: Option<watch::Sender<SyncedSidebarState>>,
@@ -31,6 +32,7 @@ impl std::fmt::Debug for AccountUi {
             .field("status", &self.status)
             .field("busy", &self.busy)
             .field("deepgram_key", &"[redacted]")
+            .field("cohere_key", &"[redacted]")
             .finish()
     }
 }
@@ -43,6 +45,7 @@ impl Default for AccountUi {
             busy: false,
             startup_started: false,
             deepgram_key: None,
+            cohere_key: None,
             sidebar_status: String::new(),
             sync_state: None,
             sync_tx: None,
@@ -90,8 +93,8 @@ impl MultibotView {
         store.account.status = match job {
             AccountJob::SignIn => "Complete sign-in in your browser (up to three minutes)…",
             AccountJob::SignOut => "Signing out…",
-            AccountJob::UploadKey => "Saving Deepgram key to account…",
-            AccountJob::Sync => "Syncing Deepgram key…",
+            AccountJob::UploadKey => "Saving voice keys to account…",
+            AccountJob::Sync => "Syncing voice keys…",
         }
         .into();
         store.bump_revision();
@@ -101,8 +104,9 @@ impl MultibotView {
             let _guard = client_lock
                 .lock()
                 .map_err(|_| (None, "Account task stopped. Try again.".into()))?;
-            let (voice, _) = voice.resolved_deepgram(None);
-            run_job(job, &voice.api_key)
+            let (deepgram, _) = voice.resolved_deepgram(None);
+            let (cohere, _) = voice.resolved_cohere(None);
+            run_job(job, &deepgram.api_key, &cohere.cohere_api_key)
         });
         let runtime = self.runtime.clone();
         cx.spawn(async move |_, cx| {
@@ -111,9 +115,18 @@ impl MultibotView {
                 let store = cx.global_mut::<SharedAppStore>();
                 store.account.busy = false;
                 match result {
-                    Ok(Ok((email, key, status))) => {
+                    Ok(Ok((email, deepgram_key, cohere_key, status))) => {
                         store.account.email = email;
-                        store.account.deepgram_key = key;
+                        // An upload only replaces the keys it actually sent, so editing one
+                        // key never drops the other provider's synced key. Sync and SignOut
+                        // own both slots.
+                        let upload = matches!(job, AccountJob::UploadKey);
+                        if !upload || deepgram_key.is_some() {
+                            store.account.deepgram_key = deepgram_key;
+                        }
+                        if !upload || cohere_key.is_some() {
+                            store.account.cohere_key = cohere_key;
+                        }
                         store.account.status = status;
                     }
                     Ok(Err((email, error))) => {
@@ -352,9 +365,12 @@ fn start_sidebar_sync(cx: &mut App, runtime: Arc<tokio::runtime::Runtime>) {
 #[path = "account_tests.rs"]
 mod tests;
 
-type JobResult = Result<(Option<String>, Option<String>, String), (Option<String>, String)>;
+type JobResult = Result<
+    (Option<String>, Option<String>, Option<String>, String),
+    (Option<String>, String),
+>;
 
-fn run_job(job: AccountJob, local_key: &str) -> JobResult {
+fn run_job(job: AccountJob, local_deepgram_key: &str, local_cohere_key: &str) -> JobResult {
     let path = AccountSession::path();
     let client = if matches!(job, AccountJob::SignIn | AccountJob::SignOut) {
         AccountClient::signed_out(DEFAULT_ACCOUNT_ORIGIN, path)
@@ -367,10 +383,11 @@ fn run_job(job: AccountJob, local_key: &str) -> JobResult {
         return Ok((
             None,
             None,
+            None,
             "Signed out. Saved account tokens cleared.".into(),
         ));
     }
-    let result = (|| -> anyhow::Result<(Option<String>, String)> {
+    let result = (|| -> anyhow::Result<(Option<String>, Option<String>, String)> {
         if matches!(job, AccountJob::SignIn) {
             client.sign_in(crate::external_url::open_external_url)?;
         }
@@ -378,26 +395,57 @@ fn run_job(job: AccountJob, local_key: &str) -> JobResult {
             anyhow::bail!("Sign in to your Multibot account first.");
         }
         if matches!(job, AccountJob::UploadKey) {
-            client.save_deepgram_key(local_key)?;
-            return Ok((
-                Some(local_key.to_owned()),
-                "Deepgram key saved to account".into(),
-            ));
+            let deepgram = if local_deepgram_key.is_empty() {
+                None
+            } else {
+                client.save_deepgram_key(local_deepgram_key)?;
+                Some(local_deepgram_key.to_owned())
+            };
+            // Cohere is best effort: an older account server answers 404, and any
+            // other failure only keeps the key local instead of failing the job.
+            let cohere = if local_cohere_key.is_empty() {
+                None
+            } else {
+                match client.save_cohere_key(local_cohere_key) {
+                    Ok(true) => Some(local_cohere_key.to_owned()),
+                    Ok(false) | Err(_) => None,
+                }
+            };
+            let status = match (deepgram.is_some(), cohere.is_some()) {
+                (true, true) => "Deepgram and Cohere keys saved to account",
+                (true, false) if local_cohere_key.is_empty() => "Deepgram key saved to account",
+                (true, false) => "Deepgram key saved to account. Cohere key saved locally.",
+                (false, true) => "Cohere key saved to account",
+                (false, false) if !local_cohere_key.is_empty() => {
+                    "Account server does not support Cohere key sync yet; key saved locally."
+                }
+                (false, false) => "No voice key to save. Add one in Voice settings.",
+            };
+            return Ok((deepgram, cohere, status.into()));
         }
-        match client.fetch_deepgram_key()? {
-            Some(key) => Ok((Some(key), "Deepgram key synced from account".into())),
-            None if !local_key.is_empty() => {
-                client.save_deepgram_key(local_key)?;
-                Ok((
-                    Some(local_key.to_owned()),
-                    "Deepgram key saved to account".into(),
-                ))
+        let (deepgram, status) = match client.fetch_deepgram_key()? {
+            Some(key) => (Some(key), "Deepgram key synced from account"),
+            None if !local_deepgram_key.is_empty() => {
+                client.save_deepgram_key(local_deepgram_key)?;
+                (Some(local_deepgram_key.to_owned()), "Deepgram key saved to account")
             }
-            None => Ok((
+            None => (
                 None,
-                "No Deepgram key in account. Add one in Voice settings.".into(),
-            )),
-        }
+                "No Deepgram key in account. Add one in Voice settings.",
+            ),
+        };
+        // Best effort: a 404 or a transient error never fails a deepgram sync.
+        let cohere = match client.fetch_cohere_key() {
+            Ok(Some(key)) => Some(key),
+            Ok(None) if !local_cohere_key.is_empty() => {
+                match client.save_cohere_key(local_cohere_key) {
+                    Ok(true) => Some(local_cohere_key.to_owned()),
+                    Ok(false) | Err(_) => None,
+                }
+            }
+            Ok(None) | Err(_) => None,
+        };
+        Ok((deepgram, cohere, status.into()))
     })();
     let email = client.session.as_ref().map(|s| {
         if s.email.is_empty() {
@@ -407,7 +455,7 @@ fn run_job(job: AccountJob, local_key: &str) -> JobResult {
         }
     });
     match result {
-        Ok((key, status)) => Ok((email, key, status)),
+        Ok((deepgram_key, cohere_key, status)) => Ok((email, deepgram_key, cohere_key, status)),
         Err(error) => Err((email, error.to_string())),
     }
 }
