@@ -1061,7 +1061,7 @@ fn native_stop_hook_block_forces_a_live_delta_resync() {
     let page = read_history_page(AgentKind::Antigravity, &path, None, None, None, None).unwrap();
     assert_eq!(
         native_assistant_texts(&page.messages),
-        vec!["On it.".to_string(), "Accepted reply.".to_string()]
+        vec!["On it.".to_string(), "Accepted reply".to_string()]
     );
 
     let _ = fs::remove_dir_all(&dir);
