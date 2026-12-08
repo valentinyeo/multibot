@@ -25,6 +25,22 @@ use multibot_proto::{
 };
 use std::collections::HashMap;
 
+/// Longest room name `multibotd` accepts (`crates/multibotd/src/rooms.rs`).
+const MAX_ROOM_NAME_LEN: usize = 256;
+
+/// Trims `raw` into a name `multibotd` will accept, or `None` when it cannot take one.
+/// Mirrors the server rule so the desktop never sends a name the daemon drops.
+pub(crate) fn clean_room_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ROOM_NAME_LEN
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 pub(crate) const ROOM_PLACEHOLDER: &str = "Message room · @mention to target one bot";
 pub(crate) const CHAT_PLACEHOLDER: &str = "Message this session · Enter to send";
 const ROOM_HISTORY_LIMIT: usize = 200;
@@ -161,12 +177,15 @@ impl SharedAppStore {
                 let mut rooms = rooms.clone();
                 sort_rooms(&mut rooms);
                 self.host_rooms.insert(host.to_string(), rooms);
+                self.reconcile_room_title_overrides(host);
             }
             ServerEvent::RoomCreated { room } | ServerEvent::RoomUpdated { room } => {
                 let rooms = self.host_rooms.entry(host.to_string()).or_default();
                 rooms.retain(|r| r.id != room.id);
                 rooms.push(room.clone());
                 sort_rooms(rooms);
+                // The server name wins: a stale local sidebar title must never shadow it.
+                self.clear_room_title_override(host, &room.id);
             }
             ServerEvent::RoomDeleted { room_id } => {
                 if let Some(rooms) = self.host_rooms.get_mut(host) {
@@ -201,11 +220,87 @@ impl SharedAppStore {
         self.host_rooms.remove(host);
     }
 
+    /// Drops a room's local sidebar title override so `room.name` shows again. Saves the store
+    /// when one went away and disk persistence is on.
+    fn clear_room_title_override(&mut self, host: &str, room_id: &str) -> bool {
+        let removed = self
+            .workspace_store
+            .session_titles
+            .remove(&room_session_key(host, room_id))
+            .is_some();
+        if removed {
+            self.save_workspace_store();
+        }
+        removed
+    }
+
+    /// Writes the shared workspace store when this build persists to disk.
+    fn save_workspace_store(&self) {
+        if self.persist_to_disk {
+            let _ = crate::workspace_persistence::save(&self.workspace_store);
+        }
+    }
+
+    /// Sends every local room title override to `multibotd` as the room's name, then clears it, so
+    /// one room name lives on the server (MBRU-426). An override whose send fails or that has no
+    /// connection yet stays put and retries on the next room list.
+    fn reconcile_room_title_overrides(&mut self, host: &str) -> bool {
+        let tx = self
+            .host_connections
+            .get(host)
+            .and_then(|c| c.daemon_tx.clone())
+            .or_else(|| self.daemon_tx.clone());
+        let rooms: Vec<RoomSummary> = self.host_rooms.get(host).cloned().unwrap_or_default();
+        let mut changed = false;
+        for room in rooms {
+            let key = room_session_key(host, &room.id);
+            let Some(title) = self
+                .workspace_store
+                .session_titles
+                .get(&key)
+                .map(|entry| entry.title.clone())
+            else {
+                continue;
+            };
+            let pending = clean_room_name(&title).filter(|clean| *clean != room.name);
+            if let Some(clean) = pending {
+                let Some(tx) = tx.as_ref() else {
+                    continue;
+                };
+                let sent = tx
+                    .send(ClientRequest::UpdateRoomMembers {
+                        room_id: room.id.clone(),
+                        name: Some(clean.clone()),
+                        member_session_ids: room
+                            .members
+                            .iter()
+                            .map(|m| m.session_id.clone())
+                            .collect(),
+                    })
+                    .is_ok();
+                if !sent {
+                    continue;
+                }
+                if let Some(rooms) = self.host_rooms.get_mut(host)
+                    && let Some(stored) = rooms.iter_mut().find(|r| r.id == room.id)
+                {
+                    stored.name = clean;
+                }
+            }
+            self.workspace_store.session_titles.remove(&key);
+            changed = true;
+        }
+        if changed {
+            self.save_workspace_store();
+        }
+        changed
+    }
+
     /// Places rooms in their members' workspace and saves the store when one moved.
     pub(crate) fn reconcile_room_workspaces(&mut self) -> bool {
         let changed = place_rooms_with_members(&mut self.workspace_store, &self.host_rooms);
-        if changed && self.persist_to_disk {
-            let _ = crate::workspace_persistence::save(&self.workspace_store);
+        if changed {
+            self.save_workspace_store();
         }
         changed
     }

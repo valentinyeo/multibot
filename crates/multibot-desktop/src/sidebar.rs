@@ -7,7 +7,7 @@ mod workspaces;
 
 use crate::app::{CloseOverlay, MultibotView};
 use crate::icons::{self, lucide_icon};
-use crate::state::{ActiveModal, MainSurface};
+use crate::state::{ActiveModal, MainSurface, SharedAppStore};
 use crate::theme::{self, RADIUS_CHIP, RADIUS_ROW};
 use gpui_kit::base::TestTextExt;
 use gpui_kit::{
@@ -497,6 +497,10 @@ impl MultibotView {
         draft: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        // A room's name lives on `multibotd`, so rename the room there and keep no local override.
+        if let Some(item) = self.room_sidebar_item(session_key).cloned() {
+            return self.commit_room_rename(&item, session_key, draft, cx);
+        }
         let Some(clean) = self
             .sidebar_state
             .workspace_store
@@ -546,6 +550,64 @@ impl MultibotView {
         self.persist_workspace_store_if_enabled();
         self.sync_workspace_to_shared(cx);
         self.sync_sessions_to_shared(cx);
+        cx.notify();
+        true
+    }
+
+    /// Renames a room on its host, updates the shared store right away, and drops any local
+    /// sidebar title override so the server name is the only one (MBRU-426).
+    pub(crate) fn commit_room_rename(
+        &mut self,
+        item: &crate::rooms::RoomSidebarItem,
+        session_key: &str,
+        draft: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sidebar_state.rename = None;
+        self.inbox_state.rename = None;
+        let Some(clean) = crate::rooms::clean_room_name(draft) else {
+            cx.notify();
+            return false;
+        };
+        let Some(room) = self.find_room(&item.host, &item.summary.id, cx) else {
+            cx.notify();
+            return false;
+        };
+        let member_session_ids: Vec<String> =
+            room.members.iter().map(|m| m.session_id.clone()).collect();
+        let sent = self.tx_for_host(&item.host).is_some_and(|tx| {
+            tx.send(ClientRequest::UpdateRoomMembers {
+                room_id: room.id.clone(),
+                name: Some(clean.clone()),
+                member_session_ids,
+            })
+            .is_ok()
+        });
+        if !sent {
+            self.notice = Some(format!("Not connected to {}.", item.host));
+            cx.notify();
+            return false;
+        }
+        if cx.has_global::<SharedAppStore>() {
+            let store = cx.global_mut::<SharedAppStore>();
+            if let Some(rooms) = store.host_rooms.get_mut(&item.host)
+                && let Some(stored) = rooms.iter_mut().find(|r| r.id == room.id)
+            {
+                stored.name = clean;
+            }
+            store.bump_revision();
+        }
+        self.sync_room_sidebar_items(cx);
+        if self
+            .sidebar_state
+            .workspace_store
+            .session_titles
+            .remove(session_key)
+            .is_some()
+        {
+            self.persist_workspace_store_if_enabled();
+            self.sync_workspace_to_shared(cx);
+        }
         cx.notify();
         true
     }
