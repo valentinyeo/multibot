@@ -533,16 +533,18 @@ fn synced_workspace_name_key(name: &str) -> Option<String> {
     Some(trimmed.to_ascii_lowercase())
 }
 
-/// Reconciles multi-device workspace identity drift after [`apply_sidebar_state`]:
-/// 1. Consolidates live real workspaces sharing the same case-insensitive name into one
-///    deterministic survivor, migrating sessions, groups, folders, browser-profile flags,
-///    and inbox `split_order` entries without losing data.
-/// 2. Removes older duplicate-ID workspaces whose case-insensitive name matches a newer
-///    or equal-clock workspace tombstone (`tombstone.deleted_at_ms >= live.updated_at_ms`),
-///    moving any remaining sessions into `General`.
+/// Reconciles multi-device workspace identity drift after [`apply_sidebar_state`].
+///
+/// Consolidates live real workspaces sharing the same case-insensitive name into one
+/// deterministic survivor, migrating sessions, groups, folders, browser-profile flags, and
+/// inbox `split_order` entries without losing data.
+///
+/// Tombstones only ever delete their own exact ID, in [`apply_sidebar_state`] and here. This
+/// pass never matches a tombstone ID against a live workspace name, so the tombstone that
+/// tombstones a dedup loser can never delete the workspace that just survived the merge.
 ///
 /// Returns `true` when `store` was modified (the caller should re-export metadata so the
-/// removed/merged loser IDs are tombstoned and propagated to every device).
+/// merged loser IDs are tombstoned and propagated to every device).
 pub fn reconcile_synced_workspaces(
     state: &SyncedSidebarState,
     store: &mut WorkspaceStore,
@@ -650,38 +652,6 @@ pub fn reconcile_synced_workspaces(
             .workspaces
             .retain(|workspace| !duplicates.iter().any(|loser| loser.id == workspace.id));
         changed = true;
-    }
-
-    // Step 2: an older ID for a workspace the user already deleted on another device.
-    let tombstones: Vec<(String, i64)> = state
-        .workspaces
-        .values()
-        .filter_map(|entity| entity.deleted_at_ms.map(|deleted| (entity.id.clone(), deleted)))
-        .collect();
-    if !tombstones.is_empty() {
-        let superseded: Vec<String> = store
-            .workspaces
-            .iter()
-            .filter(|workspace| is_synced_real_workspace_id(&workspace.id))
-            .filter(|workspace| {
-                let name = workspace.name.trim();
-                if name.is_empty() {
-                    return false;
-                }
-                let live_clock = clock(&workspace.id);
-                tombstones.iter().any(|(id, deleted_at_ms)| {
-                    id.as_str() != workspace.id.as_str()
-                        && id.trim().eq_ignore_ascii_case(name)
-                        && *deleted_at_ms >= live_clock
-                })
-            })
-            .map(|workspace| workspace.id.clone())
-            .collect();
-        for id in superseded {
-            store.ensure_general_workspace();
-            let _ = store.delete_workspace(&id, Some(DEFAULT_WORKSPACE_ID));
-            changed = true;
-        }
     }
 
     if changed {

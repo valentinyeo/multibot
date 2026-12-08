@@ -368,7 +368,7 @@ fn desktop_sync_reconciles_duplicate_ids_and_propagates_tombstones_across_device
     let (mut a, _) = device();
     let (mut b, _) = device();
 
-    // Device A keeps "Vstack" and deleted "HT Product" at clock 2000.
+    // Device A uses the current workspace IDs.
     a.workspace_store.workspaces = vec![
         Workspace {
             id: "Vstack".into(),
@@ -376,8 +376,8 @@ fn desktop_sync_reconciles_duplicate_ids_and_propagates_tombstones_across_device
             ..Default::default()
         },
         Workspace {
-            id: "HT Product".into(),
-            name: "HT Product".into(),
+            id: "ws-460962812-0".into(),
+            name: "Hypertask".into(),
             ..Default::default()
         },
     ];
@@ -390,41 +390,31 @@ fn desktop_sync_reconciles_duplicate_ids_and_propagates_tombstones_across_device
             },
         );
     }
-    a.workspace_store.session_meta.insert(
-        "vps:claude:a-gone".into(),
-        SessionMeta {
-            workspace_id: Some("HT Product".into()),
-            ..Default::default()
-        },
-    );
-    let a_initial = export_sidebar_metadata(&a.workspace_store, &[], &Default::default(), 1000);
-    a.workspace_store
-        .workspaces
-        .retain(|workspace| workspace.id != "HT Product");
-    let a_state = export_sidebar_metadata(&a.workspace_store, &[], &a_initial, 2000);
-    assert!(a_state.workspaces["HT Product"].deleted_at_ms.is_some());
+    for key in ["vps:claude:a-ht-one", "vps:claude:a-ht-two"] {
+        a.workspace_store.session_meta.insert(
+            key.into(),
+            SessionMeta {
+                workspace_id: Some("ws-460962812-0".into()),
+                ..Default::default()
+            },
+        );
+    }
+    let a_state = export_sidebar_metadata(&a.workspace_store, &[], &Default::default(), 1000);
     a.account.sync_state = Some(a_state);
 
     // Device B still uses its older December IDs for the same two workspace names.
     b.workspace_store.workspaces = vec![
         Workspace {
-            id: "default".into(),
-            name: "HT Product".into(),
-            ..Default::default()
-        },
-        Workspace {
             id: "ws-old-vstack".into(),
             name: "Vstack".into(),
             ..Default::default()
         },
-    ];
-    b.workspace_store.session_meta.insert(
-        "vps:claude:b-ht".into(),
-        SessionMeta {
-            workspace_id: Some("default".into()),
+        Workspace {
+            id: "hypertask".into(),
+            name: "Hypertask".into(),
             ..Default::default()
         },
-    );
+    ];
     b.workspace_store.session_meta.insert(
         "vps:claude:b-vstack".into(),
         SessionMeta {
@@ -432,42 +422,111 @@ fn desktop_sync_reconciles_duplicate_ids_and_propagates_tombstones_across_device
             ..Default::default()
         },
     );
-    let b_state = export_sidebar_metadata(&b.workspace_store, &[], &Default::default(), 1000);
+    let b_state = export_sidebar_metadata(&b.workspace_store, &[], &Default::default(), 2000);
     b.account.sync_state = Some(b_state.clone());
 
+    // Round 1 on Device A: both same-name pairs collapse onto one survivor each.
     assert!(apply_sync_result(&mut a, &b_state).unwrap());
     let a_next = a.account.sync_state.clone().unwrap();
-    assert!(a.workspace_store.workspace_by_id("default").is_none());
     assert!(a.workspace_store.workspace_by_id("ws-old-vstack").is_none());
-    assert_eq!(a.workspace_store.workspace_by_id("Vstack").unwrap().name, "Vstack");
+    assert!(a.workspace_store.workspace_by_id("hypertask").is_none());
+    assert_eq!(
+        a.workspace_store.workspace_by_id("Vstack").unwrap().name,
+        "Vstack"
+    );
+    assert_eq!(
+        a.workspace_store
+            .workspace_by_id("ws-460962812-0")
+            .unwrap()
+            .name,
+        "Hypertask"
+    );
     assert_eq!(
         a.workspace_store.session_meta["vps:claude:b-vstack"]
             .workspace_id
             .as_deref(),
         Some("Vstack")
     );
-    assert_eq!(
-        a.workspace_store.session_meta["vps:claude:b-ht"]
-            .workspace_id
-            .as_deref(),
-        Some(DEFAULT_WORKSPACE_ID)
-    );
-    assert!(a_next.workspaces["default"].deleted_at_ms.is_some());
     assert!(a_next.workspaces["ws-old-vstack"].deleted_at_ms.is_some());
-    assert!(a_next.workspaces["Vstack"].deleted_at_ms.is_none());
+    assert!(a_next.workspaces["hypertask"].deleted_at_ms.is_some());
+    assert!(a_next.workspaces["ws-460962812-0"].deleted_at_ms.is_none());
+    // The loser tombstone is at least as new as the survivor's clock, the exact production
+    // shape that used to delete the survivor on the next sync round.
+    assert!(
+        a_next.workspaces["hypertask"].deleted_at_ms.unwrap()
+            >= a_next.workspaces["ws-460962812-0"].updated_at_ms
+    );
 
+    // Round 1 on Device B: the loser tombstones land there too.
     assert!(apply_sync_result(&mut b, &a_next).unwrap());
-    assert!(b.workspace_store.workspace_by_id("default").is_none());
+    let b_next = b.account.sync_state.clone().unwrap();
     assert!(b.workspace_store.workspace_by_id("ws-old-vstack").is_none());
-    assert!(b.workspace_store.workspace_by_id("Vstack").is_some());
+    assert!(b.workspace_store.workspace_by_id("hypertask").is_none());
+    assert!(b.workspace_store.workspace_by_id("ws-460962812-0").is_some());
     assert_eq!(
         b.workspace_store.session_meta["vps:claude:b-vstack"]
             .workspace_id
             .as_deref(),
         Some("Vstack")
     );
+
+    // Round 2 on both devices: the dedup tombstone named "hypertask" must never delete
+    // the surviving "ws-460962812-0" that happens to carry the same workspace name.
+    apply_sync_result(&mut a, &b_next).unwrap();
+    let a_round2 = a.account.sync_state.clone().unwrap();
+    let survivor = a
+        .workspace_store
+        .workspace_by_id("ws-460962812-0")
+        .expect("Hypertask survivor must survive the dedup tombstone");
+    assert_eq!(survivor.name, "Hypertask");
+    let kept_on_a = a
+        .workspace_store
+        .session_meta
+        .values()
+        .filter(|meta| meta.workspace_id.as_deref() == Some("ws-460962812-0"))
+        .count();
+    assert_eq!(kept_on_a, 2);
+    assert!(a_round2.workspaces["hypertask"].deleted_at_ms.is_some());
+    assert!(a_round2.workspaces["ws-460962812-0"].deleted_at_ms.is_none());
+
+    apply_sync_result(&mut b, &a_round2).unwrap();
     assert_eq!(
-        b.workspace_store.session_meta["vps:claude:b-ht"]
+        b.workspace_store
+            .workspace_by_id("ws-460962812-0")
+            .map(|workspace| workspace.name.as_str()),
+        Some("Hypertask")
+    );
+    let kept_on_b = b
+        .workspace_store
+        .session_meta
+        .values()
+        .filter(|meta| meta.workspace_id.as_deref() == Some("ws-460962812-0"))
+        .count();
+    assert_eq!(kept_on_b, 2);
+
+    // An exact-ID deletion still propagates cleanly now that the duplicates are gone.
+    a.workspace_store
+        .delete_workspace("ws-460962812-0", Some(DEFAULT_WORKSPACE_ID))
+        .unwrap();
+    a.queue_sidebar_sync();
+    let a_deleted = a.account.sync_state.clone().unwrap();
+    assert!(a_deleted.workspaces["ws-460962812-0"].deleted_at_ms.is_some());
+    assert!(a.workspace_store.workspace_by_id("ws-460962812-0").is_none());
+
+    assert!(apply_sync_result(&mut b, &a_deleted).unwrap());
+    assert!(b.workspace_store.workspace_by_id("ws-460962812-0").is_none());
+    assert!(b
+        .workspace_store
+        .workspace_by_id(DEFAULT_WORKSPACE_ID)
+        .is_some());
+    assert_eq!(
+        b.workspace_store.session_meta["vps:claude:a-ht-one"]
+            .workspace_id
+            .as_deref(),
+        Some(DEFAULT_WORKSPACE_ID)
+    );
+    assert_eq!(
+        b.workspace_store.session_meta["vps:claude:a-ht-two"]
             .workspace_id
             .as_deref(),
         Some(DEFAULT_WORKSPACE_ID)

@@ -841,15 +841,6 @@ fn synced_workspace(id: &str, name: &str, clock: i64) -> SyncEntity<Workspace> {
     }
 }
 
-fn synced_tombstone(id: &str, clock: i64) -> SyncEntity<Workspace> {
-    SyncEntity {
-        id: id.into(),
-        updated_at_ms: clock,
-        deleted_at_ms: Some(clock),
-        value: None,
-    }
-}
-
 #[test]
 fn reconcile_deduplicates_same_name_workspaces_and_migrates_sessions_groups_folders_and_split_order()
 {
@@ -991,57 +982,69 @@ fn reconcile_deduplicates_same_name_workspaces_and_migrates_sessions_groups_fold
 }
 
 #[test]
-fn reconcile_suppresses_older_duplicate_id_workspace_matched_by_newer_same_name_tombstone() {
-    let mut store = WorkspaceStore::new();
-    store.workspaces = vec![Workspace {
-        id: "default".into(),
-        name: "HT Product".into(),
-        ..Default::default()
-    }];
-    store.session_meta.insert(
-        "vps:claude:ht".into(),
-        SessionMeta {
-            workspace_id: Some("default".into()),
-            ..Default::default()
-        },
-    );
-    let mut state = SyncedSidebarState::default();
-    state
-        .workspaces
-        .insert("HT Product".into(), synced_tombstone("HT Product", 2000));
-    state
-        .workspaces
-        .insert("default".into(), synced_workspace("default", "HT Product", 1000));
-
-    assert!(reconcile_synced_workspaces(&state, &mut store));
-    assert!(store.workspace_by_id("default").is_none());
-    assert!(store.workspace_by_id(DEFAULT_WORKSPACE_ID).is_some());
-    assert_eq!(
-        store.session_meta["vps:claude:ht"].workspace_id.as_deref(),
-        Some(DEFAULT_WORKSPACE_ID)
-    );
-    assert!(!reconcile_synced_workspaces(&state, &mut store));
-}
-
-#[test]
-fn reconcile_keeps_workspace_recreated_after_older_same_name_tombstone() {
+fn reconcile_dedup_tombstone_matching_survivor_name_never_deletes_survivor() {
     let mut store = WorkspaceStore::new();
     store.workspaces.push(Workspace {
-        id: "ht-product".into(),
-        name: "HT Product".into(),
+        id: "ws-460962812-0".into(),
+        name: "Hypertask".into(),
+        position: 1,
         ..Default::default()
     });
-    let mut state = SyncedSidebarState::default();
-    state
+    store.workspaces.push(Workspace {
+        id: "hypertask".into(),
+        name: "Hypertask".into(),
+        position: 2,
+        ..Default::default()
+    });
+    for key in ["vps:claude:hypertask-a", "vps:claude:hypertask-b"] {
+        store.session_meta.insert(
+            key.into(),
+            SessionMeta {
+                workspace_id: Some("ws-460962812-0".into()),
+                ..Default::default()
+            },
+        );
+    }
+
+    let mut round1 = SyncedSidebarState::default();
+    let mut survivor_entity = synced_workspace("ws-460962812-0", "Hypertask", 1000);
+    survivor_entity.value.as_mut().unwrap().position = 1;
+    round1
         .workspaces
-        .insert("HT Product".into(), synced_tombstone("HT Product", 2000));
-    state.workspaces.insert(
-        "ht-product".into(),
-        synced_workspace("ht-product", "HT Product", 3000),
+        .insert("ws-460962812-0".into(), survivor_entity);
+    let mut duplicate_entity = synced_workspace("hypertask", "Hypertask", 2000);
+    duplicate_entity.value.as_mut().unwrap().position = 2;
+    round1
+        .workspaces
+        .insert("hypertask".into(), duplicate_entity);
+
+    assert!(reconcile_synced_workspaces(&round1, &mut store));
+    assert!(store.workspace_by_id("ws-460962812-0").is_some());
+    assert!(store.workspace_by_id("hypertask").is_none());
+
+    // Exporting the deduplicated store tombstones the loser ID one second later while the
+    // survivor keeps its older clock, which is the exact shape that used to delete it.
+    let round2 = export_sidebar_metadata(&store, &[], &round1, 3000);
+    assert_eq!(round2.workspaces["hypertask"].deleted_at_ms, Some(3000));
+    assert_eq!(round2.workspaces["ws-460962812-0"].updated_at_ms, 1000);
+    assert!(
+        round2.workspaces["ws-460962812-0"]
+            .deleted_at_ms
+            .is_none()
     );
 
-    assert!(!reconcile_synced_workspaces(&state, &mut store));
-    assert!(store.workspace_by_id("ht-product").is_some());
+    apply_sidebar_state(&round2, &mut store, &mut Vec::new()).unwrap();
+    assert!(!reconcile_synced_workspaces(&round2, &mut store));
+    let survivor = store
+        .workspace_by_id("ws-460962812-0")
+        .expect("dedup survivor must survive the loser tombstone");
+    assert_eq!(survivor.name, "Hypertask");
+    let kept = store
+        .session_meta
+        .values()
+        .filter(|meta| meta.workspace_id.as_deref() == Some("ws-460962812-0"))
+        .count();
+    assert_eq!(kept, 2);
 }
 
 #[test]
