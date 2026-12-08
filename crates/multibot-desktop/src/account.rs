@@ -160,7 +160,7 @@ impl MultibotView {
     }
 }
 
-fn baseline_path() -> PathBuf {
+pub(crate) fn sidebar_sync_baseline_path() -> PathBuf {
     multibot_core::MultibotSettings::data_dir().join("sidebar-sync.json")
 }
 
@@ -217,7 +217,7 @@ fn apply_sync_result(
     if store.persist_to_disk && changed {
         workspaces.save()?;
         settings.save()?;
-        atomic_write_json(&baseline_path(), &next_sync)?;
+        atomic_write_json(&sidebar_sync_baseline_path(), &next_sync)?;
     }
     store.workspace_store = workspaces;
     store.settings = settings;
@@ -269,7 +269,7 @@ fn start_sidebar_sync(cx: &mut App, runtime: Arc<tokio::runtime::Runtime>) {
     if !store.persist_to_disk || store.account.sync_tx.is_some() {
         return;
     }
-    let baseline = match load_sidebar_baseline(&baseline_path()) {
+    let baseline = match load_sidebar_baseline(&sidebar_sync_baseline_path()) {
         Ok(baseline) => baseline,
         Err(_) => {
             store.account.sidebar_status =
@@ -316,7 +316,7 @@ fn start_sidebar_sync(cx: &mut App, runtime: Arc<tokio::runtime::Runtime>) {
                         &mut AccountClient::load()?,
                         local,
                         &multibot_core::MultibotSettings::favicons_dir(),
-                        &baseline_path(),
+                        &sidebar_sync_baseline_path(),
                     )
                 })
                 .await;
