@@ -213,6 +213,22 @@ fn startup_backfill_never_reimports_deleted_legacy_workspaces() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn startup_backfill_needs_a_fresh_install() {
+    assert!(should_backfill_zigshel_workspaces(false, false));
+}
+
+#[test]
+fn startup_backfill_skips_when_account_session_exists() {
+    assert!(!should_backfill_zigshel_workspaces(true, false));
+    assert!(!should_backfill_zigshel_workspaces(true, true));
+}
+
+#[test]
+fn startup_backfill_skips_when_sync_baseline_exists() {
+    assert!(!should_backfill_zigshel_workspaces(false, true));
+}
+
 #[gpui_kit::test]
 fn session_lists_reconcile_imported_keys_in_app_and_view_paths(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);

@@ -1,7 +1,7 @@
 pub(crate) use actions::*;
 use focus::FocusLayoutSignature;
 pub(crate) use outbox::parse_outbox_session_key;
-use shared::backfill_zigshel_workspaces;
+use shared::{backfill_zigshel_workspaces, should_backfill_zigshel_workspaces};
 #[cfg(test)]
 #[path = "app_test_support.rs"]
 mod test_support;
@@ -205,6 +205,10 @@ impl MultibotView {
             let store = cx.global_mut::<SharedAppStore>();
             if store.persist_to_disk
                 && store.window_count == 0
+                && should_backfill_zigshel_workspaces(
+                    multibot_core::account::AccountSession::path().exists(),
+                    crate::account::sidebar_sync_baseline_path().exists(),
+                )
                 && backfill_zigshel_workspaces(&mut store.workspace_store, &legacy_zigshel_dir())
             {
                 let _ = crate::workspace_persistence::save(&store.workspace_store);

@@ -1,5 +1,15 @@
 use super::*;
 
+/// Legacy ZigShell backfill only runs for a truly fresh install. A signed-in account or an
+/// existing cloud sync baseline means another machine already owns workspace identity, so
+/// re-importing legacy names would mint fresh ids and resurrect deleted workspaces.
+pub(super) fn should_backfill_zigshel_workspaces(
+    account_session_exists: bool,
+    sync_baseline_exists: bool,
+) -> bool {
+    !account_session_exists && !sync_baseline_exists
+}
+
 pub(super) fn backfill_zigshel_workspaces(
     store: &mut WorkspaceStore,
     dir: &std::path::Path,
