@@ -248,6 +248,8 @@ impl MultibotView {
                 session_id: session.id.clone(),
                 source_path: session.source_path.clone(),
                 agent: session.agent,
+                // The `ReadHistory` right below sends the snapshot over the wire.
+                skip_initial_history: true,
             });
             let _ = tx.send(multibot_proto::ClientRequest::ReadHistory {
                 session_id: session.id.clone(),

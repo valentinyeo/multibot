@@ -237,6 +237,7 @@ async fn multibotd_stdio_full_wire_roundtrip() {
             session_id: "claude-s1".into(),
             source_path: claude_path.to_string_lossy().into(),
             agent: AgentKind::Claude,
+            skip_initial_history: false,
         },
     )
     .await;
@@ -574,6 +575,7 @@ async fn multibotd_stdio_huge_base64_and_20mib_non_base64_stay_under_10mb_vmhwm(
             session_id: "claude-b64-1_5m".into(),
             source_path: b64_path.to_string_lossy().into(),
             agent: AgentKind::Claude,
+            skip_initial_history: false,
         },
     )
     .await;
@@ -868,6 +870,7 @@ exec "$MULTIBOT_TEST_TMUX" "$@"
                 session_id: session.id.clone(),
                 source_path: session.source_path.clone(),
                 agent: AgentKind::Shell,
+                skip_initial_history: false,
             })
             .unwrap()
             .as_bytes(),
@@ -1327,6 +1330,7 @@ async fn pi_cursor_active_discovery_history_live_updates_stay_under_10mb() {
                 session_id: sid.into(),
                 source_path: path.to_string_lossy().into(),
                 agent,
+                skip_initial_history: false,
             },
         )
         .await;
@@ -1504,6 +1508,7 @@ done
                 session_id: session.id.clone(),
                 source_path: session.source_path.clone(),
                 agent,
+                skip_initial_history: false,
             },
         )
         .await;
@@ -1917,6 +1922,7 @@ async fn antigravity_native_history_survives_daemon_restart_and_native_watch() {
             session_id: "hosted".into(),
             source_path: mirror.to_string_lossy().into(),
             agent: AgentKind::Antigravity,
+            skip_initial_history: false,
         })
         .await;
     let ServerEvent::History { messages, .. } = daemon.reply().await else {
@@ -2988,6 +2994,7 @@ with open(os.path.join(os.environ['HOME'], 'approval-receipt'), 'w') as out:
                 session_id: session.id.clone(),
                 source_path: session.source_path.clone(),
                 agent: session.agent,
+                skip_initial_history: false,
             })
             .await;
         assert!(

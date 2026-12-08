@@ -444,13 +444,25 @@ async fn serve(root: PathBuf, disk: std::sync::mpsc::Sender<DiskJob>) -> Result<
                         tasks.push(relay);
                         let watched = match &request { ClientRequest::WatchSession { session_id, .. } => Some(session_id.clone()), _ => None };
                         match &request {
-                            ClientRequest::WatchSession { session_id, source_path, agent } => {
+                            ClientRequest::WatchSession { session_id, source_path, agent, skip_initial_history } => {
                                 let existing = daemon.watch_mgr.is_watching(session_id);
                                 clients.lock().unwrap().get_mut(&id).unwrap().watched_sessions.insert(session_id.clone());
                                 if existing {
                                     daemon.process_mgr.replay_permissions(session_id);
                                     daemon.process_mgr.replay_queued_prompts(session_id);
-                                    request = ClientRequest::ReadHistory { session_id: session_id.clone(), source_path: source_path.clone(), agent: *agent, tail: Some(200), before_offset: None, max_bytes: None, known_probe: None };
+                                    if *skip_initial_history {
+                                        // The client already asked for the history itself, so replay
+                                        // nothing and skip the unbounded `ReadHistory` conversion.
+                                        if daemon.process_mgr.is_session_busy(session_id) {
+                                            let session_id = session_id.clone();
+                                            let reply = reply.clone();
+                                            let _ = daemon.disk_tx.send(Box::new(move || {
+                                                let _ = reply.send(ServerEvent::HistoryAppend { working: Some(true), session_id, messages: Vec::new(), latest_offset: None, todos: Vec::new(), probe_sha256: None });
+                                            }));
+                                        }
+                                        continue;
+                                    }
+                                    request = ClientRequest::ReadHistory { session_id: session_id.clone(), source_path: source_path.clone(), agent: *agent, tail: Some(200), before_offset: None, max_bytes: Some(crate::providers::DEFAULT_HISTORY_MAX_BYTES), known_probe: None };
                                 }
                             }
                             ClientRequest::UnwatchSession { session_id } => {

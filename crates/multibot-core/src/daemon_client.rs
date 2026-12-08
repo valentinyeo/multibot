@@ -247,6 +247,7 @@ impl DaemonConnection {
             session_id: session_id.into(),
             source_path: source_path.into(),
             agent,
+            skip_initial_history: false,
         })
     }
 
@@ -659,9 +660,9 @@ pub fn build_ssh_daemon_args(host: &SshHostConfig) -> Result<Vec<String>> {
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
-        "ServerAliveInterval=15".to_string(),
+        "ServerAliveInterval=5".to_string(),
         "-o".to_string(),
-        "ServerAliveCountMax=3".to_string(),
+        "ServerAliveCountMax=2".to_string(),
     ];
     if let Some(identity) = host.validated_identity_file()? {
         args.push("-i".to_string());
@@ -1020,6 +1021,20 @@ mod tests {
             exec_none
                 .windows(2)
                 .any(|args| args == ["-o", "ConnectTimeout=10"])
+        );
+
+        // 5s interval x 2 misses = a dead socket is detected in 10s, not 45s.
+        assert!(
+            daemon_none
+                .windows(2)
+                .any(|args| args == ["-o", "ServerAliveInterval=5"]),
+            "{daemon_none:?}"
+        );
+        assert!(
+            daemon_none
+                .windows(2)
+                .any(|args| args == ["-o", "ServerAliveCountMax=2"]),
+            "{daemon_none:?}"
         );
 
         let with_key = SshHostConfig {

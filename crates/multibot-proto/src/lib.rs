@@ -750,6 +750,10 @@ pub enum ClientRequest {
         session_id: String,
         source_path: String,
         agent: AgentKind,
+        /// The client is about to send `ReadHistory` for the same session, so the daemon skips
+        /// the initial `ServerEvent::History` snapshot and only streams later appends.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        skip_initial_history: bool,
     },
     UnwatchSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1622,8 +1626,39 @@ mod tests {
                 session_id: "s1".into(),
                 source_path: "/p.jsonl".into(),
                 agent: AgentKind::Codex,
+                skip_initial_history: false,
             }
         );
+
+        // Older clients never send the field, and older daemons never receive it.
+        let skip: ClientRequest = decode_line(
+            r#"{"op":"watch_session","session_id":"s1","source_path":"/p.jsonl","agent":"codex","skip_initial_history":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            skip,
+            ClientRequest::WatchSession {
+                session_id: "s1".into(),
+                source_path: "/p.jsonl".into(),
+                agent: AgentKind::Codex,
+                skip_initial_history: true,
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&skip).unwrap(),
+            r#"{"op":"watch_session","session_id":"s1","source_path":"/p.jsonl","agent":"codex","skip_initial_history":true}"#
+        );
+        let legacy: ClientRequest = decode_line(
+            r#"{"op":"watch_session","session_id":"s1","source_path":"/p.jsonl","agent":"codex"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy,
+            ClientRequest::WatchSession {
+                skip_initial_history: false,
+                ..
+            }
+        ));
 
         let unwatch_unit: ClientRequest = decode_line(r#"{"op":"unwatch_session"}"#).unwrap();
         assert_eq!(
