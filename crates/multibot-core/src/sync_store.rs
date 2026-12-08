@@ -764,13 +764,11 @@ pub fn reconcile_synced_hosts(
     if dropped.is_empty() {
         return false;
     }
-    let mut index = 0usize;
     let mut kept: Vec<SshHostConfig> = Vec::with_capacity(hosts.len() - dropped.len());
-    for host in hosts.drain(..) {
+    for (index, host) in hosts.drain(..).enumerate() {
         if !dropped.contains(&index) {
             kept.push(host);
         }
-        index += 1;
     }
     *hosts = kept;
     true
