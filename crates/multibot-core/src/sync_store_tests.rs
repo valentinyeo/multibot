@@ -987,11 +987,13 @@ fn reconcile_dedup_tombstone_matching_survivor_name_never_deletes_survivor() {
     store.workspaces.push(Workspace {
         id: "ws-460962812-0".into(),
         name: "Hypertask".into(),
+        position: 1,
         ..Default::default()
     });
     store.workspaces.push(Workspace {
         id: "hypertask".into(),
         name: "Hypertask".into(),
+        position: 2,
         ..Default::default()
     });
     for key in ["vps:claude:hypertask-a", "vps:claude:hypertask-b"] {
@@ -1005,13 +1007,16 @@ fn reconcile_dedup_tombstone_matching_survivor_name_never_deletes_survivor() {
     }
 
     let mut round1 = SyncedSidebarState::default();
-    round1.workspaces.insert(
-        "ws-460962812-0".into(),
-        synced_workspace("ws-460962812-0", "Hypertask", 1000),
-    );
+    let mut survivor_entity = synced_workspace("ws-460962812-0", "Hypertask", 1000);
+    survivor_entity.value.as_mut().unwrap().position = 1;
     round1
         .workspaces
-        .insert("hypertask".into(), synced_workspace("hypertask", "Hypertask", 2000));
+        .insert("ws-460962812-0".into(), survivor_entity);
+    let mut duplicate_entity = synced_workspace("hypertask", "Hypertask", 2000);
+    duplicate_entity.value.as_mut().unwrap().position = 2;
+    round1
+        .workspaces
+        .insert("hypertask".into(), duplicate_entity);
 
     assert!(reconcile_synced_workspaces(&round1, &mut store));
     assert!(store.workspace_by_id("ws-460962812-0").is_some());
