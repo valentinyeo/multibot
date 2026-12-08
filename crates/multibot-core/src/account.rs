@@ -136,6 +136,27 @@ impl AccountSession {
     }
 }
 
+/// Every secret the Cloudflare account Worker (`account.multiprompt.dev`) serves under
+/// `/v1/secrets/*`. Typed so a raw string route can never drift from the deployed Worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountSecret {
+    Deepgram,
+    Screencast2,
+    Cohere,
+}
+
+impl AccountSecret {
+    pub const ALL: &'static [Self] = &[Self::Deepgram, Self::Screencast2, Self::Cohere];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Deepgram => "deepgram",
+            Self::Screencast2 => "screencast2",
+            Self::Cohere => "cohere",
+        }
+    }
+}
+
 pub struct AccountClient {
     origin: String,
     sync_origin: String,
@@ -320,12 +341,12 @@ impl AccountClient {
 
     fn secret_request(
         &mut self,
-        name: &str,
+        secret: AccountSecret,
         method: &str,
         body: Option<serde_json::Value>,
     ) -> Result<(u16, String)> {
         self.refresh_if_needed()?;
-        let path = format!("/v1/secrets/{name}");
+        let path = format!("/v1/secrets/{}", secret.name());
         let token = &self.session.as_ref().unwrap().access_token;
         let response = self.request(method, &path, Some(token), body.clone())?;
         if response.0 != 401 {
@@ -341,7 +362,7 @@ impl AccountClient {
     }
 
     pub fn fetch_deepgram_key(&mut self) -> Result<Option<String>> {
-        let (status, text) = self.secret_request("deepgram", "GET", None)?;
+        let (status, text) = self.secret_request(AccountSecret::Deepgram, "GET", None)?;
         if status == 404 {
             return Ok(None);
         }
@@ -358,15 +379,18 @@ impl AccountClient {
 
     pub fn save_deepgram_key(&mut self, key: &str) -> Result<()> {
         validate_key(key)?;
-        let (status, _) =
-            self.secret_request("deepgram", "PUT", Some(serde_json::json!({ "key": key })))?;
+        let (status, _) = self.secret_request(
+            AccountSecret::Deepgram,
+            "PUT",
+            Some(serde_json::json!({ "key": key })),
+        )?;
         require_ok(status)
     }
 
     /// Best effort: an older account server without the Cohere endpoint answers 404,
     /// which is reported as "unsupported" instead of an error.
     pub fn fetch_cohere_key(&mut self) -> Result<Option<String>> {
-        let (status, text) = self.secret_request("cohere", "GET", None)?;
+        let (status, text) = self.secret_request(AccountSecret::Cohere, "GET", None)?;
         if status == 404 {
             return Ok(None);
         }
@@ -384,8 +408,11 @@ impl AccountClient {
     /// `Ok(false)` means the account server has no Cohere endpoint yet.
     pub fn save_cohere_key(&mut self, key: &str) -> Result<bool> {
         validate_cohere_key(key)?;
-        let (status, _) =
-            self.secret_request("cohere", "PUT", Some(serde_json::json!({ "key": key })))?;
+        let (status, _) = self.secret_request(
+            AccountSecret::Cohere,
+            "PUT",
+            Some(serde_json::json!({ "key": key })),
+        )?;
         if status == 404 {
             return Ok(false);
         }
@@ -821,6 +848,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn account_secret_names_cover_every_deployed_route() {
+        let names: Vec<&str> = AccountSecret::ALL.iter().map(|s| s.name()).collect();
+        assert_eq!(names, vec!["deepgram", "screencast2", "cohere"]);
+        for name in &names {
+            assert!(!name.is_empty(), "secret route name must not be empty");
+            assert!(
+                name.bytes().all(|b| b.is_ascii_alphanumeric()),
+                "secret route '{name}' must be alphanumeric"
+            );
+            assert!(
+                !name.bytes().any(|b| b.is_ascii_uppercase()),
+                "secret route '{name}' must be lowercase"
+            );
+        }
+        let mut deduped = names.clone();
+        deduped.sort_unstable();
+        deduped.dedup();
+        assert_eq!(deduped.len(), names.len(), "duplicate secret route name");
     }
 
     fn session(expires_at_ms: u64) -> AccountSession {
