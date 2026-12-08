@@ -106,6 +106,9 @@ pub struct ParsedSlice {
     pub escalation: Option<EscalationSignal>,
     /// Message position of the last native wake that is not a visible user turn.
     pub last_background_trigger: Option<usize>,
+    /// A Stop hook rejected a draft reply in this slice. An incremental delta cannot retract the
+    /// draft it already delivered, so the watcher must re-read the page instead.
+    pub suppressed_stop_hook_draft: bool,
 }
 
 /// Result returned by `read_history_page` for `ClientRequest::ReadHistory` & `WatchSession`.

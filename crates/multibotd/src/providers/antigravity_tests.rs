@@ -921,3 +921,148 @@ fn native_brain_transcript_is_found_for_a_bare_conversation_id() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn native_assistant_texts(messages: &[ChatMessage]) -> Vec<String> {
+    messages
+        .iter()
+        .filter(|m| m.role == MessageRole::Assistant)
+        .map(|m| m.text.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+#[test]
+fn native_stop_hook_block_drops_the_rejected_draft_reply() {
+    let lines = [
+        json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-27T16:24:09Z","content":"<USER_REQUEST>\nkeep it short\n</USER_REQUEST>"}),
+        json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T16:24:10Z","content":"**First draft that rambles on for three paragraphs.**"}),
+        json!({"step_index":2,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-27T16:24:11Z","content":"The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\nStop hook blocked termination: BLOCKED by reply_brevity_guard: reply too long\n</SYSTEM_MESSAGE>"}),
+        json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T16:24:12Z","content":"Short final reply."}),
+    ];
+    let payload: String = lines.into_iter().map(|v| format!("{v}\n")).collect();
+    let parsed = AntigravityProvider.parse_slice(payload.as_bytes(), 0);
+
+    assert_eq!(
+        native_assistant_texts(&parsed.messages),
+        vec!["Short final reply.".to_string()],
+        "{:?}",
+        parsed.messages
+    );
+    assert_eq!(parsed.messages[0].role, MessageRole::User);
+    assert_eq!(
+        parsed.last_assistant_preview.as_deref(),
+        Some("Short final reply.")
+    );
+}
+
+#[test]
+fn native_multi_bubble_reply_without_a_stop_hook_keeps_every_bubble() {
+    let lines = [
+        json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-27T16:24:09Z","content":"<USER_REQUEST>\ntwo bubbles please\n</USER_REQUEST>"}),
+        json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T16:24:10Z","content":"First bubble."}),
+        json!({"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T16:24:11Z","content":"Second bubble."}),
+    ];
+    let payload: String = lines.into_iter().map(|v| format!("{v}\n")).collect();
+    let parsed = AntigravityProvider.parse_slice(payload.as_bytes(), 0);
+
+    assert_eq!(
+        native_assistant_texts(&parsed.messages),
+        vec!["First bubble.".to_string(), "Second bubble.".to_string()]
+    );
+}
+
+#[test]
+fn native_stop_hook_block_keeps_the_rejected_drafts_tool_calls() {
+    let lines = [
+        json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-27T16:24:09Z","content":"<USER_REQUEST>\nfix the parser\n</USER_REQUEST>"}),
+        json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T16:24:10Z","content":"**Rewriting the parser now, and explaining every step in detail.**","tool_calls":[{"id":"call-1","name":"edit_file","args":{"file_path":"src/parser.rs"}}]}),
+        json!({"step_index":2,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-27T16:24:11Z","content":"The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\nStop hook blocked termination: BLOCKED by reply_brevity_guard: reply too long\n</SYSTEM_MESSAGE>"}),
+        json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T16:24:12Z","content":"Parser fixed."}),
+    ];
+    let payload: String = lines.into_iter().map(|v| format!("{v}\n")).collect();
+    let parsed = AntigravityProvider.parse_slice(payload.as_bytes(), 0);
+
+    assert_eq!(
+        native_assistant_texts(&parsed.messages),
+        vec!["Parser fixed.".to_string()],
+        "{:?}",
+        parsed.messages
+    );
+    let tool_owner = parsed
+        .messages
+        .iter()
+        .find(|m| {
+            m.blocks
+                .iter()
+                .any(|b| matches!(b, MessageBlock::ToolUse { name, .. } if name == "edit_file"))
+        })
+        .expect("rejected draft keeps its tool call");
+    assert!(tool_owner.text.is_empty());
+    assert!(
+        !tool_owner
+            .blocks
+            .iter()
+            .any(|b| matches!(b, MessageBlock::Text { .. })),
+        "{:?}",
+        tool_owner.blocks
+    );
+}
+
+#[test]
+fn native_stop_hook_block_forces_a_live_delta_resync() {
+    use crate::providers::{DeltaRead, read_history_delta, read_history_page};
+    let dir = std::env::temp_dir().join(format!(
+        "multibotd-agy-hook-delta-{}",
+        std::process::id()
+    ));
+    let path = seed_native_brain_transcript(&dir, "4d5d5535-249c-4f10-90d9-7ec49c2eeb53");
+    let page = read_history_page(AgentKind::Antigravity, &path, None, None, None, None).unwrap();
+    let offset = page.latest_offset;
+
+    append_history_record(
+        &path,
+        &json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Draft reply to hide"}),
+    )
+    .unwrap();
+    let DeltaRead::Appended {
+        latest_offset,
+        probe_sha256,
+        ..
+    } = read_history_delta(AgentKind::Antigravity, &path, offset, Some(&page.probe_sha256))
+        .unwrap()
+    else {
+        panic!("the rejected draft arrives as a live delta first");
+    };
+
+    append_history_record(
+        &path,
+        &json!({"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\nStop hook blocked termination: BLOCKED by reply_brevity_guard: reply too long\n</SYSTEM_MESSAGE>"}),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            read_history_delta(
+                AgentKind::Antigravity,
+                &path,
+                latest_offset,
+                Some(&probe_sha256)
+            )
+            .unwrap(),
+            DeltaRead::ResetRequired { .. }
+        ),
+        "a delta cannot retract the draft it already delivered, so the watcher must re-read"
+    );
+
+    append_history_record(
+        &path,
+        &json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Accepted reply"}),
+    )
+    .unwrap();
+    let page = read_history_page(AgentKind::Antigravity, &path, None, None, None, None).unwrap();
+    assert_eq!(
+        native_assistant_texts(&page.messages),
+        vec!["On it.".to_string(), "Accepted reply.".to_string()]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

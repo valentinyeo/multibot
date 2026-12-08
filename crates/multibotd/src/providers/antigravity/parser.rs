@@ -1,4 +1,8 @@
 use super::*;
+use crate::providers::messages::suppress_stop_hook_blocked_draft;
+
+/// Prefix Antigravity writes when a Stop hook rejected the model's draft reply.
+const STOP_HOOK_BLOCKED_PREFIX: &str = "Stop hook blocked termination:";
 
 impl AntigravityProvider {
     pub(super) fn parse_records(&self, lines: &[LineSlice<'_>]) -> ParsedSlice {
@@ -7,6 +11,9 @@ impl AntigravityProvider {
         let mut open_tools: HashMap<String, (usize, usize, String)> = HashMap::new();
         let mut native_open_tools: VecDeque<(usize, usize)> = VecDeque::new();
         let mut native_open_thinking: Vec<(usize, usize)> = Vec::new();
+        // A rejected draft can log its Stop hook marker twice; the second marker must not
+        // reach an earlier accepted reply in the same turn.
+        let mut last_draft_suppressed = false;
 
         for line in lines {
             let Ok(line_str) = std::str::from_utf8(line.bytes) else {
@@ -34,6 +41,14 @@ impl AntigravityProvider {
                             || (content.contains("<SYSTEM_MESSAGE>")
                                 && native_user_text(content).is_empty()))));
             if generic || top_type.eq_ignore_ascii_case("CHECKPOINT") || background_wake {
+                if background_wake
+                    && content.contains(STOP_HOOK_BLOCKED_PREFIX)
+                    && !last_draft_suppressed
+                {
+                    suppress_stop_hook_blocked_draft(&mut parsed.messages);
+                    parsed.suppressed_stop_hook_draft = true;
+                    last_draft_suppressed = true;
+                }
                 let content = val.get("content").unwrap_or(&Value::Null);
                 if top_type.eq_ignore_ascii_case("SYSTEM_MESSAGE")
                     || top_type.eq_ignore_ascii_case("USER_INPUT")
@@ -444,6 +459,7 @@ impl AntigravityProvider {
                         }
                         AgyStreamOutput::AssistantMessage(msg) => {
                             parsed.messages.push(msg);
+                            last_draft_suppressed = false;
                             parsed.tail_activity = TailActivity::Idle;
                         }
                         AgyStreamOutput::ToolStarted {
@@ -529,6 +545,7 @@ impl AntigravityProvider {
                         } => {
                             if let Some(msg) = fallback_message {
                                 parsed.messages.push(msg);
+                                last_draft_suppressed = false;
                             }
                             parsed.tail_activity = TailActivity::Idle;
                         }
@@ -659,6 +676,9 @@ impl AntigravityProvider {
                     blocks.extend(extract_image_blocks(&text));
                 }
                 if !blocks.is_empty() {
+                    if !is_user && !text.is_empty() {
+                        last_draft_suppressed = false;
+                    }
                     if !is_user && (!completed || has_tools) {
                         parsed
                             .non_final_assistant_ids
@@ -719,6 +739,9 @@ impl AntigravityProvider {
                 source_byte_range: byte_range,
                 ..Default::default()
             });
+            if role == MessageRole::Assistant {
+                last_draft_suppressed = false;
+            }
             parsed.tail_activity = match role {
                 MessageRole::User => TailActivity::Working,
                 _ => TailActivity::Idle,

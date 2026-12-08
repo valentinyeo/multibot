@@ -546,6 +546,9 @@ pub fn read_history_delta(
 
         let complete_len = last_nl + 1;
         let parsed = provider.parse_slice(&buf[..complete_len], prev_offset);
+        if parsed.suppressed_stop_hook_draft {
+            return Ok(DeltaRead::ResetRequired { file_size });
+        }
         let latest_offset = prev_offset + complete_len as u64;
         let probe_sha256 = compute_probe_sha256(&mut file, latest_offset)?;
         return Ok(DeltaRead::Appended {
@@ -607,6 +610,9 @@ pub fn read_history_delta(
                     end_offset: line_end,
                 };
                 let parsed = provider.parse_lines(&[line]);
+                if parsed.suppressed_stop_hook_draft {
+                    return Ok(DeltaRead::ResetRequired { file_size });
+                }
                 return Ok(DeltaRead::Appended {
                     messages: parsed.messages,
                     latest_offset: line_end,
@@ -633,6 +639,9 @@ pub fn read_history_delta(
 
     let parsed = provider.parse_slice(&buf, prev_offset);
     drop(buf);
+    if parsed.suppressed_stop_hook_draft {
+        return Ok(DeltaRead::ResetRequired { file_size });
+    }
     let probe_sha256 = compute_probe_sha256(&mut file, complete_end)?;
 
     Ok(DeltaRead::Appended {

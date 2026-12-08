@@ -1,4 +1,33 @@
 use super::*;
+use crate::providers::messages::suppress_stop_hook_blocked_draft;
+
+/// A `Stop` hook rejection: either the `isMeta` feedback turn or the blocking-error attachment.
+fn is_claude_stop_hook_block(val: &Value) -> bool {
+    match val.get("type").and_then(Value::as_str).unwrap_or("") {
+        "user" => {
+            val.get("isMeta").and_then(Value::as_bool) == Some(true)
+                && val.get("isSidechain").and_then(Value::as_bool) != Some(true)
+                && val
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .or_else(|| val.get("content"))
+                    .is_some_and(|content| {
+                        let text = extract_text_content(content);
+                        let text = text.trim_start();
+                        text.starts_with("Stop hook feedback:")
+                            || text.starts_with("Stop hook blocking error")
+                    })
+        }
+        "attachment" => {
+            val.get("attachment")
+                .filter(|a| a.get("type").and_then(Value::as_str) == Some("hook_blocking_error"))
+                .and_then(|a| a.get("hookEvent"))
+                .and_then(Value::as_str)
+                == Some("Stop")
+        }
+        _ => false,
+    }
+}
 
 impl ClaudeProvider {
     pub(in crate::providers) fn parse_records(
@@ -12,6 +41,9 @@ impl ClaudeProvider {
         let mut pending_questions: Vec<PendingQuestionRef> = Vec::new();
         let mut task_entries: Vec<TaskEntry> = Vec::new();
         let mut next_task_num: usize = 1;
+        // Claude logs both the `isMeta` feedback turn and the `hook_blocking_error` attachment
+        // for one rejected draft; suppressing twice would reach an earlier accepted reply.
+        let mut last_draft_suppressed = false;
 
         for line in lines {
             let Ok(line_str) = std::str::from_utf8(line.bytes) else {
@@ -27,6 +59,14 @@ impl ClaudeProvider {
             let Some(val) = normalize(val) else {
                 continue;
             };
+            if is_claude_stop_hook_block(&val) {
+                if !last_draft_suppressed {
+                    suppress_stop_hook_blocked_draft(&mut parsed.messages);
+                    parsed.suppressed_stop_hook_draft = true;
+                    last_draft_suppressed = true;
+                }
+                continue;
+            }
             if is_filtered_claude_entry(&val) {
                 continue;
             }
@@ -615,6 +655,12 @@ impl ClaudeProvider {
                     }
 
                     if !blocks.is_empty() {
+                        if blocks
+                            .iter()
+                            .any(|block| matches!(block, MessageBlock::Text { .. }))
+                        {
+                            last_draft_suppressed = false;
+                        }
                         if had_tool_use
                             || matches!(
                                 msg_obj.get("stop_reason").and_then(Value::as_str),
