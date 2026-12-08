@@ -509,7 +509,14 @@ fn launch_is_exact_quoted_and_uses_host_identity() {
     };
     let spec = ShellLaunchSpec::from_host_and_session(&host, "mb-client_1", "term-'$(echo nope)'")
         .unwrap();
-    assert_eq!(spec.program, "ssh.exe");
+    assert!(
+        spec.program == "ssh.exe"
+            || std::path::Path::new(&spec.program)
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("ssh.exe")),
+        "unexpected ssh program: {}",
+        spec.program
+    );
     assert_eq!(
         spec.args.last().unwrap(),
         "trap 'rm -f -- \"$HOME/.multibot/clients/mb-client_1.tty\"' EXIT; trap 'exit 129' HUP INT TERM; \

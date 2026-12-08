@@ -473,3 +473,65 @@ fn desktop_sync_reconciles_duplicate_ids_and_propagates_tombstones_across_device
         Some(DEFAULT_WORKSPACE_ID)
     );
 }
+
+#[test]
+fn apply_sync_result_deduplicates_duplicate_synced_hosts_and_tombstones_loser() {
+    let (mut a, _) = device();
+    let (mut b, _) = device();
+
+    a.settings.ssh_hosts = vec![
+        SshHostConfig {
+            name: "VPS Hetzner".into(),
+            hostname: "46.224.218.39".into(),
+            user: "valentin".into(),
+            port: 22,
+            identity_file: Some("C:/Users/valen/.ssh/claude_vps".into()),
+        },
+        SshHostConfig {
+            name: "Inne CRO".into(),
+            hostname: "46.224.218.39".into(),
+            user: "inne".into(),
+            port: 22,
+            identity_file: Some("C:/Users/valen/.ssh/claude_vps".into()),
+        },
+    ];
+    let a_state =
+        export_sidebar_metadata(&a.workspace_store, &a.settings.ssh_hosts, &Default::default(), 2000);
+    a.account.sync_state = Some(a_state);
+
+    b.settings.ssh_hosts = vec![SshHostConfig {
+        name: "Server 1".into(),
+        hostname: "46.224.218.39".into(),
+        user: "valentin".into(),
+        port: 22,
+        identity_file: None,
+    }];
+    let b_state =
+        export_sidebar_metadata(&b.workspace_store, &b.settings.ssh_hosts, &Default::default(), 1000);
+    b.account.sync_state = Some(b_state.clone());
+
+    assert!(apply_sync_result(&mut a, &b_state).unwrap());
+    let a_names: Vec<&str> = a
+        .settings
+        .ssh_hosts
+        .iter()
+        .map(|host| host.name.as_str())
+        .collect();
+    assert_eq!(a_names, vec!["VPS Hetzner", "Inne CRO"]);
+    assert_eq!(
+        a.settings.ssh_hosts[0].identity_file.as_deref(),
+        Some("C:/Users/valen/.ssh/claude_vps")
+    );
+    let a_next = a.account.sync_state.clone().unwrap();
+    assert!(a_next.hosts["Server 1"].deleted_at_ms.is_some());
+    assert!(a_next.hosts["VPS Hetzner"].deleted_at_ms.is_none());
+
+    assert!(apply_sync_result(&mut b, &a_next).unwrap());
+    let b_names: Vec<&str> = b
+        .settings
+        .ssh_hosts
+        .iter()
+        .map(|host| host.name.as_str())
+        .collect();
+    assert_eq!(b_names, vec!["Inne CRO", "VPS Hetzner"]);
+}

@@ -1043,3 +1043,80 @@ fn reconcile_keeps_workspace_recreated_after_older_same_name_tombstone() {
     assert!(!reconcile_synced_workspaces(&state, &mut store));
     assert!(store.workspace_by_id("ht-product").is_some());
 }
+
+#[test]
+fn reconcile_synced_hosts_collapses_same_endpoint_and_preserves_distinct_users() {
+    let mut hosts = vec![
+        SshHostConfig {
+            name: "Server 1".into(),
+            hostname: "46.224.218.39".into(),
+            user: "valentin".into(),
+            port: 22,
+            identity_file: None,
+        },
+        SshHostConfig {
+            name: "VPS Hetzner".into(),
+            hostname: "46.224.218.39".into(),
+            user: "valentin".into(),
+            port: 22,
+            identity_file: Some("C:/Users/valen/.ssh/claude_vps".into()),
+        },
+        SshHostConfig {
+            name: "Inne CRO".into(),
+            hostname: "46.224.218.39".into(),
+            user: "inne".into(),
+            port: 22,
+            identity_file: Some("C:/Users/valen/.ssh/claude_vps".into()),
+        },
+        SshHostConfig {
+            name: "Server 2".into(),
+            hostname: "80.190.82.74".into(),
+            user: "valentin".into(),
+            port: 22,
+            identity_file: None,
+        },
+        SshHostConfig {
+            name: "VPS Contabo".into(),
+            hostname: "80.190.82.74".into(),
+            user: "valentin".into(),
+            port: 22,
+            identity_file: None,
+        },
+    ];
+    let mut state = SyncedSidebarState::default();
+    for (name, hostname, user, updated_at_ms) in [
+        ("Server 1", "46.224.218.39", "valentin", 1000),
+        ("VPS Hetzner", "46.224.218.39", "valentin", 2000),
+        ("Inne CRO", "46.224.218.39", "inne", 2000),
+        ("Server 2", "80.190.82.74", "valentin", 1000),
+        ("VPS Contabo", "80.190.82.74", "valentin", 2000),
+    ] {
+        state.hosts.insert(
+            name.into(),
+            SyncEntity {
+                id: name.into(),
+                updated_at_ms,
+                deleted_at_ms: None,
+                value: Some(SyncedHost {
+                    label: name.into(),
+                    hostname: hostname.into(),
+                    user: user.into(),
+                    port: 22,
+                    auto_deploy: true,
+                }),
+            },
+        );
+    }
+
+    assert!(reconcile_synced_hosts(&state, &mut hosts));
+    let names: Vec<&str> = hosts.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, vec!["VPS Hetzner", "Inne CRO", "VPS Contabo"]);
+    assert_eq!(
+        hosts[0].identity_file.as_deref(),
+        Some("C:/Users/valen/.ssh/claude_vps")
+    );
+    // Distinct user on the same IP must remain separate.
+    assert_eq!(hosts[1].user, "inne");
+    // Second call is a no-op.
+    assert!(!reconcile_synced_hosts(&state, &mut hosts));
+}

@@ -5,7 +5,7 @@ use multibot_core::account::{
 };
 use multibot_core::sync_store::{
     SyncedSidebarState, apply_sidebar_state, export_sidebar_metadata, merge_sidebar_state,
-    reconcile_synced_workspaces,
+    reconcile_synced_hosts, reconcile_synced_workspaces,
 };
 use multibot_core::workspaces::{atomic_write_json, now_unix_ms};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -192,7 +192,8 @@ fn apply_sync_result(
     let mut settings = store.settings.clone();
     apply_sidebar_state(&merged, &mut workspaces, &mut settings.ssh_hosts)?;
     let reconciled = reconcile_synced_workspaces(&merged, &mut workspaces);
-    let next_sync = if reconciled {
+    let reconciled_hosts = reconcile_synced_hosts(&merged, &mut settings.ssh_hosts);
+    let next_sync = if reconciled || reconciled_hosts {
         export_sidebar_metadata(&workspaces, &settings.ssh_hosts, &merged, now_unix_ms())
     } else {
         merged

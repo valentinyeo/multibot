@@ -150,7 +150,9 @@ impl ShellLaunchSpec {
             ),
         ]);
         Ok(Self {
-            program: "ssh.exe".into(),
+            program: multibot_core::resolve_ssh_program("ssh.exe")
+                .to_string_lossy()
+                .into_owned(),
             args,
         })
     }

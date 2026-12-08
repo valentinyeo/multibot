@@ -690,6 +690,69 @@ pub fn reconcile_synced_workspaces(
     changed
 }
 
+fn synced_host_endpoint_key(host: &SshHostConfig) -> (String, String, u16) {
+    (
+        host.hostname.trim().to_ascii_lowercase(),
+        host.user.trim().to_string(),
+        host.port,
+    )
+}
+
+/// Deduplicates synced hosts sharing the same `(hostname, user, port)` endpoint, keeping
+/// the entry with local SSH authentication (or newest sync clock) and removing duplicates.
+pub fn reconcile_synced_hosts(
+    state: &SyncedSidebarState,
+    hosts: &mut Vec<SshHostConfig>,
+) -> bool {
+    let clock = |name: &str| {
+        state
+            .hosts
+            .get(name)
+            .map(|entity| entity.updated_at_ms)
+            .unwrap_or(0)
+    };
+
+    let mut by_endpoint: BTreeMap<(String, String, u16), Vec<usize>> = BTreeMap::new();
+    for (idx, host) in hosts.iter().enumerate() {
+        by_endpoint
+            .entry(synced_host_endpoint_key(host))
+            .or_default()
+            .push(idx);
+    }
+
+    let mut remove_idx: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for mut indices in by_endpoint.into_values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        // Prefer preserving local SSH auth, then newest sync timestamp, then name.
+        indices.sort_by(|&a_idx, &b_idx| {
+            let a = &hosts[a_idx];
+            let b = &hosts[b_idx];
+            b.identity_file
+                .is_some()
+                .cmp(&a.identity_file.is_some())
+                .then_with(|| clock(&b.name).cmp(&clock(&a.name)))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a_idx.cmp(&b_idx))
+        });
+        for loser_idx in indices.into_iter().skip(1) {
+            remove_idx.insert(loser_idx);
+        }
+    }
+
+    if remove_idx.is_empty() {
+        return false;
+    }
+    let mut idx = 0usize;
+    hosts.retain(|_| {
+        let keep = !remove_idx.contains(&idx);
+        idx += 1;
+        keep
+    });
+    true
+}
+
 #[cfg(test)]
 #[path = "sync_store_tests.rs"]
 mod tests;
