@@ -1477,3 +1477,172 @@ fn rooms_show_the_group_icon_by_default_and_take_a_custom_icon(cx: &mut TestAppC
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn f2_room_rename_sends_update_room_members_and_does_not_leave_local_title_override(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    open_sample_room(cx, handle, &rt, &mut rx);
+    let key = room_session_key(HOST, ROOM);
+    let expected_members = vec!["bot-a".to_string(), "bot-b".to_string()];
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            view.update(cx, |v, cx| v.commit_session_rename(&key, "MGMT", cx)),
+            "a connected room rename commits"
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).room_sidebar_item(&key).unwrap().summary.title,
+            "MGMT",
+            "the sidebar row shows the new room name"
+        );
+    })
+    .unwrap();
+    let requests = drain(&mut rx);
+    assert!(
+        requests.iter().any(|r| matches!(
+            r,
+            ClientRequest::UpdateRoomMembers { room_id, name, member_session_ids }
+                if room_id == ROOM
+                    && name.as_deref() == Some("MGMT")
+                    && *member_session_ids == expected_members
+        )),
+        "renaming a room asks the daemon to rename it: {requests:?}"
+    );
+    cx.update(|cx| {
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.host_rooms[HOST][0].name, "MGMT");
+        assert!(
+            !store.workspace_store.session_titles.contains_key(&key),
+            "a room rename keeps no local title override"
+        );
+    });
+    view.read_with(cx, |v, _| {
+        assert!(!v.sidebar_state.workspace_store.session_titles.contains_key(&key));
+    });
+}
+
+#[gpui_kit::test]
+fn room_rename_when_disconnected_reports_notice_and_does_not_save_local_override(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    push(
+        cx,
+        &rt,
+        ServerEvent::Rooms {
+            rooms: vec![sample_room()],
+        },
+    );
+    cx.update(|cx| {
+        let store = cx.global_mut::<SharedAppStore>();
+        if let Some(entry) = store.host_connections.get_mut(HOST) {
+            entry.daemon_tx = None;
+            entry.connected = false;
+            entry.status = "Disconnected".into();
+        }
+        store.bump_revision();
+    });
+    cx.run_until_parked();
+    let key = room_session_key(HOST, ROOM);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).tx_for_host(HOST).is_none(), "host is disconnected");
+        assert!(
+            !view.update(cx, |v, cx| v.commit_session_rename(&key, "MGMT", cx)),
+            "a disconnected room rename does not commit"
+        );
+        let notice = view.read(cx).notice.clone().unwrap_or_default();
+        assert!(notice.contains("Not connected"), "{notice}");
+    })
+    .unwrap();
+    assert!(
+        drain(&mut rx)
+            .iter()
+            .all(|r| !matches!(r, ClientRequest::UpdateRoomMembers { .. }))
+    );
+    cx.update(|cx| {
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.host_rooms[HOST][0].name, "Launch crew");
+        assert!(!store.workspace_store.session_titles.contains_key(&key));
+    });
+}
+
+#[gpui_kit::test]
+fn rooms_list_reconciles_existing_local_room_title_override_to_daemon_and_clears_override(
+    cx: &mut TestAppContext,
+) {
+    let (_handle, view, rt, mut rx, _shutdown) = setup(cx);
+    let key = room_session_key(HOST, ROOM);
+    cx.update(|cx| {
+        let store = cx.global_mut::<SharedAppStore>();
+        let _ = store.workspace_store.apply_session_rename(&key, "MGMT");
+        store.bump_revision();
+    });
+    let mut room = sample_room();
+    room.name = "error".into();
+    push(
+        cx,
+        &rt,
+        ServerEvent::Rooms {
+            rooms: vec![room],
+        },
+    );
+    let expected_members = vec!["bot-a".to_string(), "bot-b".to_string()];
+    let requests = drain(&mut rx);
+    assert!(
+        requests.iter().any(|r| matches!(
+            r,
+            ClientRequest::UpdateRoomMembers { room_id, name, member_session_ids }
+                if room_id == ROOM
+                    && name.as_deref() == Some("MGMT")
+                    && *member_session_ids == expected_members
+        )),
+        "a local title override is pushed to the daemon as the room name: {requests:?}"
+    );
+    cx.update(|cx| {
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.host_rooms[HOST][0].name, "MGMT");
+        assert!(!store.workspace_store.session_titles.contains_key(&key));
+    });
+    view.read_with(cx, |v, _| {
+        assert!(!v.sidebar_state.workspace_store.session_titles.contains_key(&key))
+    });
+}
+
+#[gpui_kit::test]
+fn room_updated_clears_stale_local_title_override(cx: &mut TestAppContext) {
+    let (_handle, view, rt, _rx, _shutdown) = setup(cx);
+    push(
+        cx,
+        &rt,
+        ServerEvent::Rooms {
+            rooms: vec![sample_room()],
+        },
+    );
+    let key = room_session_key(HOST, ROOM);
+    cx.update(|cx| {
+        let store = cx.global_mut::<SharedAppStore>();
+        let _ = store.workspace_store.apply_session_rename(&key, "Stale local name");
+        store.bump_revision();
+    });
+    let mut renamed = sample_room();
+    renamed.name = "Renamed on Android".into();
+    push(cx, &rt, ServerEvent::RoomUpdated { room: renamed });
+    cx.update(|cx| {
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.host_rooms[HOST][0].name, "Renamed on Android");
+        assert!(
+            !store.workspace_store.session_titles.contains_key(&key),
+            "the server name must never be shadowed by a stale local override"
+        );
+    });
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.room_sidebar_item(&key).unwrap().summary.title,
+            "Renamed on Android"
+        );
+    });
+}
