@@ -297,6 +297,14 @@ fn main() {
             async {}
         })
         .detach();
+        // Closing the last window must end the process. Without this, GPUI destroys every HWND
+        // and the process lives on headless, holding an image lock on `multibot.exe.old`.
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         let system_appearance = cx.window_appearance();
         theme::apply_theme_preference(settings.theme, system_appearance, cx);
         bind_multibot_keys(cx);
@@ -362,6 +370,10 @@ fn main() {
             }
         }
     });
+
+    // GPUI has already run `on_app_quit` and flushed persistence. Exit hard so a lingering
+    // Tokio blocking task cannot keep a windowless `multibot.exe` alive after shutdown.
+    std::process::exit(0);
 }
 
 #[cfg(test)]

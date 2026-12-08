@@ -26,6 +26,15 @@ const STALE_ARTIFACT_NAMES: &[&str] = &[
     "multibotd-linux-x86_64.failed",
     READINESS_MARKER_FILENAME,
 ];
+/// Prefixes of stale backups left behind when the default `.old`/`.failed`/`.tmp` name is locked.
+const SUFFIXED_STALE_PREFIXES: &[&str] = &[
+    "multibot.exe.old.",
+    "multibot.exe.failed.",
+    "multibot.exe.installing.",
+    "multibotd-linux-x86_64.old.",
+    "multibotd-linux-x86_64.failed.",
+    "multibotd-linux-x86_64.tmp.",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyResult {
@@ -156,6 +165,66 @@ fn best_effort_remove(path: &Path) -> bool {
     }
 }
 
+/// Renames `src` onto the first free backup name derived from `base_backup`.
+///
+/// A locked `.old` file (lingering process, second instance, antivirus) cannot be deleted or
+/// overwritten on Windows, so the backup falls back to a process/attempt-unique name instead of
+/// aborting the whole update.
+fn rename_to_available_backup(src: &Path, base_backup: &Path, action: &str) -> Result<PathBuf> {
+    let pid = std::process::id();
+    let mut candidates = Vec::with_capacity(34);
+    candidates.push(base_backup.to_path_buf());
+    candidates.push(append_suffix(base_backup, &format!(".{pid}")));
+    candidates.extend(
+        (1..=32u32).map(|attempt| append_suffix(base_backup, &format!(".{pid}.{attempt}"))),
+    );
+
+    let mut last_failure: Option<(PathBuf, std::io::Error)> = None;
+    for candidate in candidates {
+        let _ = best_effort_remove(&candidate);
+        if candidate.exists() {
+            continue;
+        }
+        match fs::rename(src, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) => {
+                if !src.exists() {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed {action} {} -> {}",
+                            src.display(),
+                            candidate.display()
+                        )
+                    });
+                }
+                last_failure = Some((candidate, err));
+            }
+        }
+    }
+
+    match last_failure {
+        Some((failed_path, err)) => Err(err).with_context(|| {
+            format!(
+                "failed {action} {} -> {}",
+                src.display(),
+                failed_path.display()
+            )
+        }),
+        None => bail!(
+            "failed {action} {} -> {}",
+            src.display(),
+            base_backup.display()
+        ),
+    }
+}
+
+/// True when `name` is a fallback backup this updater created because the default name was locked.
+fn is_suffixed_stale_artifact(name: &str) -> bool {
+    SUFFIXED_STALE_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultFileSwapper;
 
@@ -201,17 +270,13 @@ impl FileSwapper for DefaultFileSwapper {
         }
         let _ = fs::remove_file(&probe);
 
-        let backup_exe = append_suffix(&plan.current_exe, ".old");
-        let backup_daemon = append_suffix(&plan.current_daemon, ".old");
         let daemon_tmp = append_suffix(&plan.current_daemon, ".tmp");
 
         // Best-effort clear stale artifacts before swapping.
         for candidate in [
-            backup_exe.clone(),
             append_suffix(&plan.current_exe, ".previous"),
             append_suffix(&plan.current_exe, ".failed"),
             append_suffix(&plan.current_exe, ".installing"),
-            backup_daemon.clone(),
             daemon_tmp.clone(),
             append_suffix(&plan.current_daemon, ".failed"),
         ] {
@@ -219,13 +284,12 @@ impl FileSwapper for DefaultFileSwapper {
         }
 
         // Step 1: Rename running executable to .old (legal on Windows even while running).
-        fs::rename(&plan.current_exe, &backup_exe).with_context(|| {
-            format!(
-                "failed renaming running executable {} -> {}",
-                plan.current_exe.display(),
-                backup_exe.display()
-            )
-        })?;
+        // A locked `.old` from a lingering process or antivirus falls back to a unique name.
+        let backup_exe = rename_to_available_backup(
+            &plan.current_exe,
+            &append_suffix(&plan.current_exe, ".old"),
+            "renaming running executable",
+        )?;
 
         // Step 2: Move/copy staged executable into place; roll back immediately on error.
         if let Err(err) = move_or_copy_into(&plan.staged_exe, &plan.current_exe) {
@@ -235,18 +299,15 @@ impl FileSwapper for DefaultFileSwapper {
         }
 
         // Step 3: Atomically replace sibling multibotd-linux-x86_64; roll back BOTH on error.
-        let mut had_existing_daemon = false;
+        let mut backup_daemon: Option<PathBuf> = None;
         let daemon_swap_res: Result<()> = (|| {
             copy_into_temp(&plan.staged_daemon, &daemon_tmp)?;
             if plan.current_daemon.exists() {
-                fs::rename(&plan.current_daemon, &backup_daemon).with_context(|| {
-                    format!(
-                        "failed backing up {} -> {}",
-                        plan.current_daemon.display(),
-                        backup_daemon.display()
-                    )
-                })?;
-                had_existing_daemon = true;
+                backup_daemon = Some(rename_to_available_backup(
+                    &plan.current_daemon,
+                    &append_suffix(&plan.current_daemon, ".old"),
+                    "backing up",
+                )?);
             }
             fs::rename(&daemon_tmp, &plan.current_daemon).with_context(|| {
                 format!(
@@ -260,13 +321,19 @@ impl FileSwapper for DefaultFileSwapper {
 
         if let Err(err) = daemon_swap_res {
             let _ = fs::remove_file(&daemon_tmp);
-            if had_existing_daemon && backup_daemon.exists() {
+            if let Some(ref backup_daemon_path) = backup_daemon
+                && backup_daemon_path.exists()
+            {
                 let _ = fs::remove_file(&plan.current_daemon);
-                let _ = fs::rename(&backup_daemon, &plan.current_daemon);
+                let _ = fs::rename(backup_daemon_path, &plan.current_daemon);
             }
-            let failed_exe = append_suffix(&plan.current_exe, ".failed");
-            let _ = fs::remove_file(&failed_exe);
-            if plan.current_exe.exists() && fs::rename(&plan.current_exe, &failed_exe).is_err() {
+            if rename_to_available_backup(
+                &plan.current_exe,
+                &append_suffix(&plan.current_exe, ".failed"),
+                "moving failed executable",
+            )
+            .is_err()
+            {
                 let _ = fs::remove_file(&plan.current_exe);
             }
             let _ = fs::rename(&backup_exe, &plan.current_exe);
@@ -275,7 +342,7 @@ impl FileSwapper for DefaultFileSwapper {
 
         Ok(SwapOutcome {
             backup_exe,
-            backup_daemon: had_existing_daemon.then_some(backup_daemon),
+            backup_daemon,
         })
     }
 
@@ -287,9 +354,14 @@ impl FileSwapper for DefaultFileSwapper {
             );
         }
 
-        let failed_exe = append_suffix(&plan.current_exe, ".failed");
-        let _ = fs::remove_file(&failed_exe);
-        if plan.current_exe.exists() && fs::rename(&plan.current_exe, &failed_exe).is_err() {
+        if plan.current_exe.exists()
+            && rename_to_available_backup(
+                &plan.current_exe,
+                &append_suffix(&plan.current_exe, ".failed"),
+                "moving failed executable",
+            )
+            .is_err()
+        {
             fs::remove_file(&plan.current_exe).with_context(|| {
                 format!(
                     "failed clearing new executable during rollback: {}",
@@ -307,10 +379,13 @@ impl FileSwapper for DefaultFileSwapper {
 
         if let Some(backup_daemon) = &outcome.backup_daemon {
             if backup_daemon.exists() {
-                let failed_daemon = append_suffix(&plan.current_daemon, ".failed");
-                let _ = fs::remove_file(&failed_daemon);
                 if plan.current_daemon.exists()
-                    && fs::rename(&plan.current_daemon, &failed_daemon).is_err()
+                    && rename_to_available_backup(
+                        &plan.current_daemon,
+                        &append_suffix(&plan.current_daemon, ".failed"),
+                        "moving failed daemon",
+                    )
+                    .is_err()
                 {
                     let _ = fs::remove_file(&plan.current_daemon);
                 }
@@ -333,6 +408,19 @@ impl FileSwapper for DefaultFileSwapper {
         for name in STALE_ARTIFACT_NAMES {
             if best_effort_remove(&install_dir.join(name)) {
                 removed += 1;
+            }
+        }
+        if let Ok(entries) = fs::read_dir(install_dir) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if is_suffixed_stale_artifact(&name) && best_effort_remove(&entry.path()) {
+                    removed += 1;
+                }
             }
         }
         Ok(removed)

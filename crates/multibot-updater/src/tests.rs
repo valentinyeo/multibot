@@ -1896,8 +1896,8 @@ fn default_file_swapper_rolls_back_both_binaries_on_mid_swap_daemon_error() {
     fs::write(&staged_exe, b"new-exe").unwrap();
     fs::write(&staged_daemon, b"new-daemon").unwrap();
 
-    // Create a non-empty directory at `multibotd-linux-x86_64.old` so backing up current_daemon fails mid-swap.
-    fs::create_dir_all(install_dir.join("multibotd-linux-x86_64.old/nonempty")).unwrap();
+    // Create a non-empty directory at `multibotd-linux-x86_64.tmp` so staging the new daemon fails mid-swap.
+    fs::create_dir_all(install_dir.join("multibotd-linux-x86_64.tmp/nonempty")).unwrap();
 
     let plan = SwapPlan {
         install_dir,
@@ -1946,6 +1946,108 @@ fn default_file_swapper_explicit_rollback_restores_both_binaries() {
     DefaultFileSwapper.rollback(&plan, &outcome).unwrap();
     assert_eq!(fs::read(&current_exe).unwrap(), b"v1-exe");
     assert_eq!(fs::read(&current_daemon).unwrap(), b"v1-daemon");
+}
+
+#[test]
+fn swap_binaries_falls_back_to_unique_backup_when_default_old_is_occupied_and_rollback_restores_it()
+{
+    let dir = TempTestDir::new("swapper-exe-old-occupied");
+    let install_dir = dir.path().join("install");
+    let stage_dir = dir.path().join("stage");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&stage_dir).unwrap();
+
+    let current_exe = install_dir.join("multibot.exe");
+    let current_daemon = install_dir.join("multibotd-linux-x86_64");
+    let staged_exe = stage_dir.join("multibot.exe");
+    let staged_daemon = stage_dir.join("multibotd-linux-x86_64");
+
+    fs::write(&current_exe, b"original-exe").unwrap();
+    fs::write(&current_daemon, b"original-daemon").unwrap();
+    fs::write(&staged_exe, b"staged-exe").unwrap();
+    fs::write(&staged_daemon, b"staged-daemon").unwrap();
+
+    // A non-empty directory at the default `.old` name defeats both `remove_file` and `rename`
+    // on every OS, the same way a locked `.old` file defeats them on Windows.
+    let exe_old = install_dir.join("multibot.exe.old");
+    fs::create_dir_all(exe_old.join("locked")).unwrap();
+
+    let plan = SwapPlan {
+        install_dir,
+        current_exe: current_exe.clone(),
+        staged_exe,
+        current_daemon: current_daemon.clone(),
+        staged_daemon,
+    };
+
+    let outcome = DefaultFileSwapper.swap_binaries(&plan).unwrap();
+    assert_ne!(outcome.backup_exe, exe_old);
+    let backup_name = outcome
+        .backup_exe
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    assert!(
+        backup_name.starts_with("multibot.exe.old."),
+        "unexpected backup name: {backup_name}"
+    );
+    assert_eq!(fs::read(&outcome.backup_exe).unwrap(), b"original-exe");
+    assert_eq!(fs::read(&current_exe).unwrap(), b"staged-exe");
+
+    DefaultFileSwapper.rollback(&plan, &outcome).unwrap();
+    assert_eq!(fs::read(&current_exe).unwrap(), b"original-exe");
+    assert_eq!(fs::read(&current_daemon).unwrap(), b"original-daemon");
+}
+
+#[test]
+fn swap_binaries_falls_back_to_unique_daemon_backup_when_default_daemon_old_is_occupied() {
+    let dir = TempTestDir::new("swapper-daemon-old-occupied");
+    let install_dir = dir.path().join("install");
+    let stage_dir = dir.path().join("stage");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&stage_dir).unwrap();
+
+    let current_exe = install_dir.join("multibot.exe");
+    let current_daemon = install_dir.join("multibotd-linux-x86_64");
+    let staged_exe = stage_dir.join("multibot.exe");
+    let staged_daemon = stage_dir.join("multibotd-linux-x86_64");
+
+    fs::write(&current_exe, b"original-exe").unwrap();
+    fs::write(&current_daemon, b"original-daemon").unwrap();
+    fs::write(&staged_exe, b"staged-exe").unwrap();
+    fs::write(&staged_daemon, b"staged-daemon").unwrap();
+
+    let daemon_old = install_dir.join("multibotd-linux-x86_64.old");
+    fs::create_dir_all(daemon_old.join("locked")).unwrap();
+
+    let plan = SwapPlan {
+        install_dir,
+        current_exe: current_exe.clone(),
+        staged_exe,
+        current_daemon: current_daemon.clone(),
+        staged_daemon,
+    };
+
+    let outcome = DefaultFileSwapper.swap_binaries(&plan).unwrap();
+    assert_eq!(fs::read(&current_daemon).unwrap(), b"staged-daemon");
+    let backup_daemon = outcome
+        .backup_daemon
+        .clone()
+        .expect("daemon backup missing");
+    assert_ne!(backup_daemon, daemon_old);
+    let backup_name = backup_daemon
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    assert!(
+        backup_name.starts_with("multibotd-linux-x86_64.old."),
+        "unexpected daemon backup name: {backup_name}"
+    );
+    assert_eq!(fs::read(&backup_daemon).unwrap(), b"original-daemon");
+
+    DefaultFileSwapper.rollback(&plan, &outcome).unwrap();
+    assert_eq!(fs::read(&current_daemon).unwrap(), b"original-daemon");
+    assert_eq!(fs::read(&current_exe).unwrap(), b"original-exe");
 }
 
 struct MockLauncher {
@@ -2288,6 +2390,43 @@ fn cleanup_old_update_artifacts_removes_stale_files_and_staging_but_keeps_reject
     assert!(!exe_dir.join("multibotd-linux-x86_64.old").exists());
     assert!(!staging.exists());
     assert!(is_version_rejected(&updates_dir, "0.1.99").unwrap());
+}
+
+#[test]
+fn cleanup_old_update_artifacts_removes_suffixed_stale_backups_and_preserves_live_files() {
+    let dir = TempTestDir::new("cleanup-suffixed");
+    let exe_dir = dir.path().join("install");
+    let updates_dir = dir.path().join("updates");
+    fs::create_dir_all(&exe_dir).unwrap();
+    fs::create_dir_all(&updates_dir).unwrap();
+
+    fs::write(exe_dir.join("multibot.exe"), b"live-exe").unwrap();
+    fs::write(exe_dir.join("multibotd-linux-x86_64"), b"live-daemon").unwrap();
+    let stale = [
+        "multibot.exe.old.12345",
+        "multibot.exe.old.12345.1",
+        "multibot.exe.failed.12345",
+        "multibotd-linux-x86_64.old.12345",
+    ];
+    for name in stale {
+        fs::write(exe_dir.join(name), b"stale").unwrap();
+    }
+    fs::write(exe_dir.join("rejected.txt"), b"0.1.99\n").unwrap();
+
+    let removed = cleanup_old_update_artifacts(&exe_dir, &updates_dir).unwrap();
+    assert!(removed >= 4, "expected at least 4 removals, got {removed}");
+    for name in stale {
+        assert!(
+            !exe_dir.join(name).exists(),
+            "{name} should have been removed"
+        );
+    }
+    assert_eq!(fs::read(exe_dir.join("multibot.exe")).unwrap(), b"live-exe");
+    assert_eq!(
+        fs::read(exe_dir.join("multibotd-linux-x86_64")).unwrap(),
+        b"live-daemon"
+    );
+    assert!(exe_dir.join("rejected.txt").exists());
 }
 
 #[test]
