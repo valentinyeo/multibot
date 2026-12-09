@@ -4,6 +4,7 @@ use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
 use multibot_core::workspaces::canonicalize_session_title;
 use multibot_proto::AgentKind;
 use std::sync::Arc;
+use std::time::Duration;
 
 fn sample_sessions() -> Vec<SessionSummary> {
     vec![
