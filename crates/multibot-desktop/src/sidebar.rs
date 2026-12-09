@@ -248,7 +248,9 @@ pub(crate) struct GroupRenameState {
     pub input: Entity<InputState>,
 }
 
-#[derive(Debug, Clone)]
+// Not `Clone`: `frequent_dwell_timer` owns a cancellable task, and a copy would
+// leave two timers racing to record the same visit.
+#[derive(Debug)]
 pub(crate) struct SidebarState {
     pub hovered_session_key: Option<String>,
     pub favicon_paths: std::collections::HashMap<String, std::path::PathBuf>,
@@ -281,6 +283,9 @@ pub(crate) struct SidebarState {
     pub last_selected_session_by_workspace: std::collections::HashMap<String, String>,
     /// Ranked `Frequent` order captured on entry, so a click cannot re-sort rows.
     pub frozen_frequent_order: Option<Vec<String>>,
+    /// One-shot dwell timer that records a `Frequent` visit after the user stays
+    /// `FREQUENT_DWELL_MS` on a session. Dropping it cancels the pending visit.
+    pub frequent_dwell_timer: Option<gpui_kit::Task<()>>,
 }
 
 impl Default for SidebarState {
@@ -314,6 +319,7 @@ impl Default for SidebarState {
             focus_handle: None,
             last_selected_session_by_workspace: Default::default(),
             frozen_frequent_order: None,
+            frequent_dwell_timer: None,
         }
     }
 }

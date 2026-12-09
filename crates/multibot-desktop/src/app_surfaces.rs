@@ -178,6 +178,7 @@ impl MultibotView {
                 self.chat_state.image_viewer = None;
             }
             self.chat_state.sidebar_notify_timer = None;
+            self.cancel_frequent_dwell();
             self.chat_state.last_composer_keystroke_at = None;
             self.chat_state.busy_dots = None;
             self.chat_state.busy_timer_key = None;

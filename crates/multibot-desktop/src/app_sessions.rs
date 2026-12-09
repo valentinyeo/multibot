@@ -177,6 +177,7 @@ impl MultibotView {
     }
 
     pub(crate) fn clear_active_session_view(&mut self, cx: &mut Context<Self>) {
+        self.cancel_frequent_dwell();
         self.close_room();
         self.switch_session_draft(None, cx);
         self.chat_state.busy_dots = None;
@@ -218,6 +219,7 @@ impl MultibotView {
             "session:switch:{}",
             session.agent.label()
         ));
+        self.cancel_frequent_dwell();
         let next_key = canonical_session_key(&host, session.agent, &session.id);
         self.remember_departed_item(Some(&next_key));
         let unread_visit = self.unread_visit_for(&next_key, &session);
@@ -660,6 +662,48 @@ impl MultibotView {
         }
     }
 
+    /// Drops the pending dwell timer, so a session passed through for a few seconds
+    /// never reaches `Frequent`.
+    pub(crate) fn cancel_frequent_dwell(&mut self) {
+        self.sidebar_state.frequent_dwell_timer = None;
+    }
+
+    /// Arms the one-shot dwell timer for `session_key`: the visit lands in `Frequent`
+    /// only if the user is still on it after `FREQUENT_DWELL_MS`. Call it after the
+    /// session is open, because opening one cancels any earlier timer.
+    pub(crate) fn schedule_frequent_dwell(
+        &mut self,
+        session_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_frequent_dwell();
+        // Frequent navigation must not change the ranking it is traversing.
+        if self.sidebar_state.active_workspace_view == WorkspaceView::Frequent {
+            return;
+        }
+        let timer = cx.background_executor().timer(Duration::from_millis(
+            multibot_core::workspaces::FREQUENT_DWELL_MS as u64,
+        ));
+        self.sidebar_state.frequent_dwell_timer = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |view, cx| {
+                view.sidebar_state.frequent_dwell_timer = None;
+                // The user may have left, opened Frequent, or switched surfaces meanwhile.
+                if view.main_surface != MainSurface::Chat
+                    || view.sidebar_state.active_workspace_view == WorkspaceView::Frequent
+                    || view.active_sidebar_item_key().as_deref() != Some(session_key.as_str())
+                {
+                    return;
+                }
+                view.sidebar_state
+                    .workspace_store
+                    .record_frequent_visit(&session_key, now_unix_ms());
+                view.persist_workspace_store_if_enabled();
+                view.sync_workspace_to_shared(cx);
+            });
+        }));
+    }
+
     pub(crate) fn cycle_session(&mut self, delta: isize, cx: &mut Context<Self>) {
         let order = self.active_ctrl_digit_order();
         if order.is_empty() {
@@ -677,16 +721,7 @@ impl MultibotView {
             .map(|item| (item.host.clone(), item.summary.clone()));
         let is_room = room.is_some();
         if let Some((host, session)) = room.or_else(|| self.host_for_session_key(&order[next])) {
-            if active_key.as_deref() != Some(order[next].as_str()) {
-                // Frequent navigation must not change the ranking it is traversing.
-                if self.sidebar_state.active_workspace_view != WorkspaceView::Frequent {
-                    self.sidebar_state
-                        .workspace_store
-                        .record_frequent_visit(&order[next], now_unix_ms());
-                    self.persist_workspace_store_if_enabled();
-                    self.sync_workspace_to_shared(cx);
-                }
-            }
+            let next_key = order[next].clone();
             self.inbox_state.step_index = None;
             self.inbox_state.step_order.clear();
             // Tracking a view changes MRU order; marking read also removes rows in unread-only mode.
@@ -694,6 +729,12 @@ impl MultibotView {
                 self.open_room(host, session.id, cx);
             } else {
                 self.select_session_on_host(host, session, cx);
+            }
+            // Cycling only passes through a session: rank it after the dwell, not on keypress.
+            if active_key.as_deref() != Some(next_key.as_str())
+                && self.sidebar_state.active_workspace_view != WorkspaceView::Frequent
+            {
+                self.schedule_frequent_dwell(next_key, cx);
             }
         }
     }

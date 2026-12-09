@@ -3541,7 +3541,9 @@ impl WorkspaceStore {
         meta.last_used_ms = meta.last_used_ms.max(now_ms);
     }
 
-    pub fn record_session_view(&mut self, session_key: &str, now_ms: i64) {
+    /// Moves `session_key` to the top of Ctrl+K's recents and leaves `Frequent` alone,
+    /// for callers that cannot yet tell a real visit from a pass-through.
+    pub fn record_recent_view_only(&mut self, session_key: &str, now_ms: i64) {
         self.recent_views.retain(|e| e.session_key != session_key);
         self.recent_views.insert(
             0,
@@ -3553,6 +3555,10 @@ impl WorkspaceStore {
         if self.recent_views.len() > MAX_RECENT_VIEWS {
             self.recent_views.truncate(MAX_RECENT_VIEWS);
         }
+    }
+
+    pub fn record_session_view(&mut self, session_key: &str, now_ms: i64) {
+        self.record_recent_view_only(session_key, now_ms);
         self.record_frequent_visit(session_key, now_ms);
     }
 

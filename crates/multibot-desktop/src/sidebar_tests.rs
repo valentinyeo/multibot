@@ -1992,18 +1992,8 @@ fn ctrl_tab_cycles_every_visible_session_without_reordering(cx: &mut TestAppCont
                                         now_unix_ms(),
                                     );
                                 assert_eq!(layout.ctrl_digit_order, keys);
-                                let mut without_visits = v.sidebar_state.workspace_store.clone();
-                                assert!(
-                                    !without_visits.session_meta[&active]
-                                        .frequent_visits_ms
-                                        .is_empty()
-                                );
-                                for (key, meta) in &mut without_visits.session_meta {
-                                    let old = &before.session_meta[key];
-                                    meta.frequent_visits_ms = old.frequent_visits_ms.clone();
-                                    meta.last_used_ms = old.last_used_ms;
-                                }
-                                assert_eq!(without_visits, before);
+                                // Cycling only passes through rows: no visit, no reorder.
+                                assert_eq!(v.sidebar_state.workspace_store, before);
                             });
                         }
                     }
@@ -2012,6 +2002,232 @@ fn ctrl_tab_cycles_every_visible_session_without_reordering(cx: &mut TestAppCont
         }
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_tab_passing_through_sessions_never_adds_them_to_frequent(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    let keys = cx
+        .update_window(handle, |_, window, cx| {
+            let keys = view.update(cx, |v, cx| {
+                v.sidebar_state.workspace_store = WorkspaceStore::new();
+                v.connection.sessions = (0..4)
+                    .map(|i| SessionSummary {
+                        id: format!("dwell-{i}"),
+                        title: format!("Session {i}"),
+                        agent: AgentKind::Claude,
+                        updated_at_ms: 10_000 - i as i64,
+                        ..Default::default()
+                    })
+                    .collect();
+                let keys: Vec<_> = v
+                    .connection
+                    .sessions
+                    .iter()
+                    .map(|s| v.session_key_for(s))
+                    .collect();
+                v.select_session(v.connection.sessions[0].clone(), cx);
+                keys
+            });
+            window.render_frame(cx);
+            keys
+        })
+        .unwrap();
+    // One second per tap: A -> B -> C -> D, each far below the 10s dwell.
+    for _ in 0..3 {
+        cx.update_window(handle, |_, window, cx| {
+            window.press("ctrl-tab", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            for key in &keys {
+                assert!(
+                    v.sidebar_state
+                        .workspace_store
+                        .session_meta
+                        .get(key)
+                        .is_none_or(|meta| meta.frequent_visits_ms.is_empty()),
+                    "{key} was ranked in Frequent while only passing through"
+                );
+            }
+        });
+    }
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.active_sidebar_item_key().as_deref(), Some(keys[3].as_str()));
+        assert!(v.sidebar_state.frequent_dwell_timer.is_some());
+    });
+
+    cx.executor().advance_clock(Duration::from_millis(
+        multibot_core::workspaces::FREQUENT_DWELL_MS as u64,
+    ));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        let store = &v.sidebar_state.workspace_store;
+        assert!(v.sidebar_state.frequent_dwell_timer.is_none());
+        assert_eq!(store.session_meta[&keys[3]].frequent_visits_ms.len(), 1);
+        for key in &keys[..3] {
+            assert!(
+                store
+                    .session_meta
+                    .get(key)
+                    .is_none_or(|meta| meta.frequent_visits_ms.is_empty()),
+                "{key} was ranked in Frequent while only passing through"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn ctrl_tab_dwell_cancelled_when_leaving_before_ten_seconds(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    let keys = cx
+        .update_window(handle, |_, window, cx| {
+            let keys = view.update(cx, |v, cx| {
+                v.sidebar_state.workspace_store = WorkspaceStore::new();
+                v.connection.sessions = (0..2)
+                    .map(|i| SessionSummary {
+                        id: format!("dwell-cancel-{i}"),
+                        title: format!("Session {i}"),
+                        agent: AgentKind::Claude,
+                        updated_at_ms: 10_000 - i as i64,
+                        ..Default::default()
+                    })
+                    .collect();
+                let keys: Vec<_> = v
+                    .connection
+                    .sessions
+                    .iter()
+                    .map(|s| v.session_key_for(s))
+                    .collect();
+                v.select_session(v.connection.sessions[0].clone(), cx);
+                keys
+            });
+            window.press("ctrl-tab", cx);
+            window.render_frame(cx);
+            keys
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.active_sidebar_item_key().as_deref(), Some(keys[1].as_str()));
+        assert!(v.sidebar_state.frequent_dwell_timer.is_some());
+    });
+
+    // Leaving the chat before the dwell finishes throws the pending visit away.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| v.set_main_surface(crate::state::MainSurface::Inbox));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.sidebar_state.frequent_dwell_timer.is_none());
+        assert!(
+            v.sidebar_state
+                .workspace_store
+                .session_meta
+                .get(&keys[1])
+                .is_none_or(|meta| meta.frequent_visits_ms.is_empty()),
+            "a cancelled dwell must never reach Frequent"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn workspace_cycle_auto_restore_waits_for_dwell_before_frequent(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    let (keys, workspaces) = cx
+        .update_window(handle, |_, window, cx| {
+            let setup = view.update(cx, |v, cx| {
+                v.sidebar_state.workspace_store = WorkspaceStore::new();
+                v.connection.sessions = (0..3)
+                    .map(|i| SessionSummary {
+                        id: format!("ws-dwell-{i}"),
+                        title: format!("Workspace session {i}"),
+                        agent: AgentKind::Claude,
+                        updated_at_ms: 10_000 - i as i64,
+                        ..Default::default()
+                    })
+                    .collect();
+                let keys: Vec<_> = v
+                    .connection
+                    .sessions
+                    .iter()
+                    .map(|s| v.session_key_for(s))
+                    .collect();
+                let workspaces: Vec<String> = ["One", "Two", "Three"]
+                    .iter()
+                    .map(|name| {
+                        v.sidebar_state
+                            .workspace_store
+                            .create_workspace(name, None)
+                            .unwrap()
+                            .id
+                    })
+                    .collect();
+                for (key, workspace) in keys.iter().zip(&workspaces) {
+                    v.sidebar_state
+                        .workspace_store
+                        .assign_session_workspace(key, workspace);
+                }
+                v.sidebar_state.active_workspace_id = workspaces[0].clone();
+                v.select_session(v.connection.sessions[0].clone(), cx);
+                (keys, workspaces)
+            });
+            window.render_frame(cx);
+            setup
+        })
+        .unwrap();
+
+    // Two quick workspace hops: the auto-restored chats are only passed through.
+    for expected in [&workspaces[1], &workspaces[2]] {
+        cx.update_window(handle, |_, window, cx| {
+            window.press("alt-right", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(&v.sidebar_state.active_workspace_id, expected);
+            for key in &keys {
+                assert!(
+                    v.sidebar_state
+                        .workspace_store
+                        .session_meta
+                        .get(key)
+                        .is_none_or(|meta| meta.frequent_visits_ms.is_empty()),
+                    "{key} was ranked in Frequent while only passing through"
+                );
+            }
+        });
+    }
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.active_sidebar_item_key().as_deref(), Some(keys[2].as_str()));
+    });
+
+    cx.executor().advance_clock(Duration::from_millis(
+        multibot_core::workspaces::FREQUENT_DWELL_MS as u64,
+    ));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        let store = &v.sidebar_state.workspace_store;
+        assert_eq!(store.session_meta[&keys[2]].frequent_visits_ms.len(), 1);
+        for key in &keys[..2] {
+            assert!(
+                store
+                    .session_meta
+                    .get(key)
+                    .is_none_or(|meta| meta.frequent_visits_ms.is_empty()),
+                "{key} was ranked in Frequent while only passing through"
+            );
+        }
+    });
 }
 
 #[gpui_kit::test]
