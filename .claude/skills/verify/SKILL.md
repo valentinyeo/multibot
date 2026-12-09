@@ -80,6 +80,7 @@ The feature map is the maintained source. Read [features/README.md](features/REA
 - [VPS Computer browser](features/vps-computer-browser.md): `browser status`, `tabs`, `new-tab`, `navigate`, `close-tab`, human-tab safety.
 - [Sessions and mentions](features/sessions-and-mentions.md): `sessions list`, `sessions send`, unread and mention state.
 - [Desktop updates and workspaces](features/desktop-updates-and-workspaces.md): release assets, manifest checksums, `laptop1` profile persistence, legacy isolation.
+- [Desktop Computer View](features/computer-view.md): the pane's own SSH forward to the host's noVNC desktop, its scaled load, and its full teardown.
 
 The commands each recipe uses, in the order you will reach for them:
 
@@ -99,6 +100,13 @@ HOME="$VERIFY_HOME" timeout 5 ~/.multibot/multibotd --stdio
 ~/.multibot/multibotd browser --session "$MULTIBOT_SESSION_ID" close-tab <target_id>
 
 ~/.local/bin/lh shell 'Get-Content "$env:APPDATA\Multibot\workspaces.json"'
+
+ss -ltnp | grep -E '127.0.0.1:(5900|6080)'
+curl -fsSI http://127.0.0.1:6080/vnc.html | head -n 1
+
+~/.local/bin/lh shell 'Get-CimInstance Win32_Process -Filter "Name=''ssh.exe''" | Select-Object ProcessId,CommandLine'
+~/.local/bin/lh shell 'Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Select-Object Id,ProcessName'
+~/.local/bin/lh shell 'Get-Content "$env:APPDATA\Multibot\last-gpu.txt"'
 ```
 
 Every `browser` call takes `--session <id>` before the subcommand. `new-tab` returns the `target_id` you pass to `close-tab`.

@@ -39,7 +39,14 @@ use gpui_kit::{
     div, px,
 };
 
+use multibot_core::SshHostConfig;
+
 use crate::theme::{self, RADIUS_CHIP};
+
+/// The SSH forward the pane opens for itself. Kept in its own file so the child-process
+/// lifecycle (spawn, probe, kill) stays out of the pane's UI code.
+#[path = "computer_tunnel.rs"]
+mod computer_tunnel;
 
 /// Folder under the Multibot data dir that holds the Computer View's WebView2 profile.
 /// Always a child folder, so the legacy `%APPDATA%\ZigShell` install is never touched.
@@ -273,6 +280,19 @@ fn authority_host(authority: &str) -> &str {
     trimmed.split(':').next().unwrap_or(trimmed)
 }
 
+/// True when the URL's authority is exactly `127.0.0.1:<port>`, which is the shape the
+/// pane's own SSH forward serves.
+fn url_points_at_loopback_port(url: &SafeUrl, port: u16) -> bool {
+    let Some((_, rest)) = url.as_str().split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let Some((host, authority_port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    host == "127.0.0.1" && authority_port.parse::<u16>().is_ok_and(|value| value == port)
+}
+
 /// Resolves the WebView2 user-data-dir.
 ///
 /// Honors `MULTIBOT_DATA_DIR` for isolated test profiles (the same override the settings
@@ -374,6 +394,9 @@ pub(crate) struct ComputerViewOpen {
     /// Measured position and size of the surface, refreshed by the prepaint hook.
     pub bounds: Option<PaneRect>,
     backend_state: BackendState,
+    /// SSH forward feeding the pane's own noVNC page. `None` when the pane shows a
+    /// hand-typed address, and gone with the pane on close.
+    tunnel: Option<computer_tunnel::ComputerTunnel>,
 }
 
 impl ComputerViewOpen {
@@ -426,6 +449,26 @@ impl Drop for ComputerViewState {
         if let Self::Open(open) = self {
             open.backend_state.teardown();
         }
+    }
+}
+
+/// What a finished connect hands back when its attempt is already stale.
+///
+/// The caller drops it after releasing the `App` borrow: tearing down a WebView2 sends
+/// Win32 messages back into the GPUI window procedure, and killing the forward is a
+/// child-process wait. Neither may happen inside a click or key handler.
+#[derive(Default)]
+struct StaleConnect {
+    backend: Option<BackendState>,
+    tunnel: Option<computer_tunnel::ComputerTunnel>,
+}
+
+impl StaleConnect {
+    /// Releases whatever a stale (or failed) connect produced.
+    fn release(self) {
+        let Self { backend, tunnel } = self;
+        let _ = backend;
+        drop(tunnel);
     }
 }
 
@@ -767,8 +810,9 @@ impl crate::app::MultibotView {
         cx.notify();
     }
 
-    /// Opens the pane on the session's configured URL when it has one, else on the
-    /// connect prompt. Opening alone never starts a browser process.
+    /// Opens the pane on the active host's own desktop when one is configured, else on
+    /// the connect prompt. A configured host gets its SSH forward straight away;
+    /// without one, opening the pane alone starts nothing.
     pub(crate) fn open_computer_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.computer.is_open() {
             return;
@@ -798,6 +842,7 @@ impl crate::app::MultibotView {
             _input_sub: input_sub,
             bounds: None,
             backend_state: BackendState::Detached,
+            tunnel: None,
         };
         self.computer = ComputerViewState::Open(Box::new(open));
         url_input.update(cx, |state, cx| {
@@ -811,6 +856,11 @@ impl crate::app::MultibotView {
         window.focus(&input_focus, cx);
         let _ = focus_handle;
         cx.notify();
+        // A configured host gets its desktop straight away: opening the pane opens the
+        // forward and loads that host's own noVNC page, with no address to type.
+        if let Some(host) = self.active_computer_ssh_host(cx) {
+            self.start_computer_tunnel_connect(host, window, cx);
+        }
     }
 
     /// Closes the pane and destroys the backend, so a closed Computer View owns no
@@ -835,7 +885,8 @@ impl crate::app::MultibotView {
             let backend = std::mem::replace(&mut open.backend_state, BackendState::Detached);
             self.retired_computer_backends.retire(backend);
         }
-        // Dropping the state also drops the URL input entity and its subscription.
+        // Dropping the state also drops the URL input entity, its subscription and the
+        // SSH forward, so a closed pane owns no ssh child.
         self.computer = ComputerViewState::Closed;
     }
 
@@ -860,18 +911,26 @@ impl crate::app::MultibotView {
 
     /// Installs the outcome of connect attempt `generation` if it is still the current
     /// attempt on an open pane. A stale attempt (pane closed, or a newer connect began)
-    /// changes nothing and hands its backend back, so the caller can drop it outside
-    /// any `App` borrow.
+    /// changes nothing and hands its backend and tunnel back, so the caller can drop
+    /// them outside any `App` borrow.
+    ///
+    /// `display_url` is the address the pane shows and remembers; the URL the webview
+    /// navigated to may carry a password fragment and never lands in either place.
     #[must_use]
     fn finish_computer_connect(
         &mut self,
         generation: u64,
-        url: SafeUrl,
+        display_url: SafeUrl,
+        remember: bool,
         created: Result<BackendState, String>,
-    ) -> Option<BackendState> {
+        tunnel: Option<computer_tunnel::ComputerTunnel>,
+    ) -> StaleConnect {
         let current = generation == self.computer_connect_generation;
         let Some(open) = self.computer.open_mut().filter(|_| current) else {
-            return created.ok();
+            return StaleConnect {
+                backend: created.ok(),
+                tunnel,
+            };
         };
         match created {
             Ok(mut backend) => {
@@ -880,16 +939,21 @@ impl crate::app::MultibotView {
                     backend.set_bounds(bounds);
                 }
                 open.backend_state = backend;
-                open.url = Some(url.clone());
+                open.url = Some(display_url.clone());
                 open.status = ComputerStatus::Loaded;
-                self.remember_computer_url(&url);
+                open.tunnel = tunnel;
+                self.remember_computer_url(&display_url, remember);
+                StaleConnect::default()
             }
             Err(error) => {
                 open.backend_state = BackendState::Detached;
                 open.status = ComputerStatus::Failed(error);
+                StaleConnect {
+                    backend: None,
+                    tunnel,
+                }
             }
         }
-        None
     }
 
     /// Finishes attempt `generation` with a fresh preview backend, the way the Windows
@@ -897,8 +961,8 @@ impl crate::app::MultibotView {
     #[cfg(all(test, not(target_os = "windows")))]
     pub(crate) fn finish_preview_connect(&mut self, generation: u64, url: SafeUrl) -> bool {
         let created = Ok(BackendState::Preview(PreviewBackend::new()));
-        self.finish_computer_connect(generation, url, created)
-            .is_none()
+        let stale = self.finish_computer_connect(generation, url, true, created, None);
+        stale.backend.is_none() && stale.tunnel.is_none()
     }
 
     /// The bounds connect attempt `generation` should create its webview at, or `None`
@@ -932,7 +996,8 @@ impl crate::app::MultibotView {
         let parent = match windows_backend::ParentWindow::capture(window) {
             Ok(parent) => parent,
             Err(error) => {
-                let _ = self.finish_computer_connect(generation, url, Err(error));
+                let stale = self.finish_computer_connect(generation, url, true, Err(error), None);
+                stale.release();
                 return;
             }
         };
@@ -952,12 +1017,14 @@ impl crate::app::MultibotView {
             )
             .map(|backend| BackendState::WebView2(Box::new(backend)));
             let stale = this.update(cx, |view, cx| {
-                let stale = view.finish_computer_connect(generation, url, created);
+                let stale = view.finish_computer_connect(generation, url, true, created, None);
                 cx.notify();
                 stale
             });
-            // Dropped here, after `update` released the `App` borrow.
-            drop(stale);
+            // Released here, after `update` let go of the `App` borrow.
+            if let Ok(stale) = stale {
+                stale.release();
+            }
         })
         .detach();
     }
@@ -973,14 +1040,204 @@ impl crate::app::MultibotView {
     ) {
         let generation = self.begin_computer_connect();
         let created = Ok(BackendState::Preview(PreviewBackend::new()));
-        let stale = self.finish_computer_connect(generation, url, created);
-        debug_assert!(stale.is_none(), "a synchronous connect is always current");
+        let stale = self.finish_computer_connect(generation, url, true, created, None);
+        // A synchronous connect always wins its generation, so nothing can be stranded.
+        stale.release();
         cx.notify();
     }
 
     /// Records a successful connection so the next open can offer the same address.
-    fn remember_computer_url(&mut self, url: &SafeUrl) {
-        self.last_computer_url = Some(url.clone());
+    ///
+    /// A tunnel address is never remembered: it is an ephemeral loopback port that stops
+    /// forwarding the moment the pane closes, so re-opening always builds a fresh forward
+    /// instead of offering a dead one. Only addresses the user typed last.
+    fn remember_computer_url(&mut self, url: &SafeUrl, remember: bool) {
+        if remember {
+            self.last_computer_url = Some(url.clone());
+            return;
+        }
+        if self
+            .last_computer_url
+            .as_ref()
+            .is_some_and(|url| url.host() == "127.0.0.1")
+        {
+            self.last_computer_url = None;
+        }
+    }
+
+    /// The SSH host whose desktop the pane should open by itself.
+    ///
+    /// Only a window that owns persisted user state gets one, so a headless GPUI test
+    /// keeps the connect prompt it asserts on. The session's host wins, then the
+    /// connected host, then the only configured host.
+    pub(crate) fn active_computer_ssh_host(&self, cx: &gpui_kit::App) -> Option<SshHostConfig> {
+        if !self.is_disk_persistence_enabled(cx) {
+            return None;
+        }
+        let hosts = &self.settings.ssh_hosts;
+        let active = self
+            .selection
+            .selected_session_host
+            .as_deref()
+            .or(self.connection.connected_host.as_deref());
+        if let Some(active) = active
+            && let Some(host) = hosts.iter().find(|host| {
+                host.name.eq_ignore_ascii_case(active) || host.hostname.eq_ignore_ascii_case(active)
+            })
+        {
+            return Some(host.clone());
+        }
+        if hosts.len() == 1 {
+            return hosts.first().cloned();
+        }
+        None
+    }
+
+    /// Opens the host's noVNC desktop behind a fresh SSH forward.
+    ///
+    /// The forward and the password fetch both block, so they run on a blocking thread
+    /// while the pane keeps painting its `Connecting…` state.
+    fn start_computer_tunnel_connect(
+        &mut self,
+        host: SshHostConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.begin_computer_connect();
+        self.drop_computer_tunnel();
+        cx.notify();
+
+        #[cfg(target_os = "windows")]
+        let parent = match windows_backend::ParentWindow::capture(window) {
+            Ok(parent) => parent,
+            Err(error) => {
+                self.fail_computer_connect(generation, error);
+                cx.notify();
+                return;
+            }
+        };
+        #[cfg(target_os = "windows")]
+        let scale_factor = window.scale_factor();
+        let runtime = self.runtime.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            drop(runtime.spawn_blocking(move || {
+                let _ = tx.send(computer_tunnel::ComputerTunnel::open(
+                    &host,
+                    computer_tunnel::DEFAULT_REMOTE_NOVNC_PORT,
+                ));
+            }));
+            let Ok(opened) = rx.await else {
+                return;
+            };
+            let (tunnel, password) = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    let _ = this.update_in(cx, |view, _, cx| {
+                        view.fail_computer_connect(generation, error);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let (display_url, navigate_url) =
+                computer_tunnel::build_novnc_urls(tunnel.local_port(), password.as_deref());
+            let prepared = this.update_in(cx, |view, window, cx| {
+                view.prepare_tunnel_connect(generation, &display_url, window, cx)
+            });
+            let Ok(Some(bounds)) = prepared else {
+                // Stale: the pane closed or a newer connect started. The forward dies
+                // here, outside the `App` borrow.
+                drop(tunnel);
+                return;
+            };
+            // Windows places the WebView2 child at these bounds; the preview surface
+            // paints the pane itself and ignores them.
+            #[cfg(not(target_os = "windows"))]
+            let _ = bounds;
+            #[cfg(target_os = "windows")]
+            let created = WebView2Backend::create(
+                &parent,
+                &navigate_url,
+                webview2_data_dir(),
+                bounds,
+                scale_factor,
+            )
+            .map(|backend| BackendState::WebView2(Box::new(backend)));
+            #[cfg(not(target_os = "windows"))]
+            let created = {
+                // Nothing to navigate here: the preview surface paints the pane itself.
+                let _ = &navigate_url;
+                Ok(BackendState::Preview(PreviewBackend::new()))
+            };
+            let stale = this.update_in(cx, |view, _, cx| {
+                let stale = view.finish_computer_connect(
+                    generation,
+                    display_url,
+                    false,
+                    created,
+                    Some(tunnel),
+                );
+                cx.notify();
+                stale
+            });
+            if let Ok(stale) = stale {
+                // Released here, after `update_in` let go of the `App` borrow.
+                stale.release();
+            }
+        })
+        .detach();
+    }
+
+    /// Puts the forward's real address in the URL bar and reports the bounds the webview
+    /// must be created at, or `None` when this attempt is already stale.
+    fn prepare_tunnel_connect(
+        &mut self,
+        generation: u64,
+        url: &SafeUrl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneRect> {
+        if generation != self.computer_connect_generation {
+            return None;
+        }
+        let input = self.computer.open()?.url_input.clone();
+        input.update(cx, |state, cx| state.set_value(url.as_str(), window, cx));
+        self.computer
+            .open()
+            .map(|open| open.bounds.unwrap_or_default())
+    }
+
+    /// Marks attempt `generation` failed, unless a newer attempt or a close won first.
+    fn fail_computer_connect(&mut self, generation: u64, error: String) {
+        if generation != self.computer_connect_generation {
+            return;
+        }
+        if let Some(open) = self.computer.open_mut() {
+            open.status = ComputerStatus::Failed(error);
+        }
+    }
+
+    /// Kills the pane's SSH forward, if it has one.
+    fn drop_computer_tunnel(&mut self) {
+        if let Some(open) = self.computer.open_mut() {
+            open.tunnel = None;
+        }
+    }
+
+    /// True when `url` points at the port the pane's own forward serves, so the address
+    /// shown in the bar keeps the tunnel it belongs to.
+    fn computer_url_uses_tunnel(&self, url: &SafeUrl) -> bool {
+        let Some(port) = self
+            .computer
+            .open()
+            .and_then(|open| open.tunnel.as_ref())
+            .map(computer_tunnel::ComputerTunnel::local_port)
+        else {
+            return false;
+        };
+        url_points_at_loopback_port(url, port)
     }
 
     /// Navigates an already-validated URL, creating the backend when there is none.
@@ -990,6 +1247,11 @@ impl crate::app::MultibotView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A hand-typed address replaces the auto-opened forward unless it points at the
+        // port that forward serves.
+        if !self.computer_url_uses_tunnel(&url) {
+            self.drop_computer_tunnel();
+        }
         let Some(open) = self.computer.open_mut() else {
             return;
         };
@@ -1001,7 +1263,7 @@ impl crate::app::MultibotView {
         let navigated = result.is_ok();
         if navigated {
             let url = url.clone();
-            self.remember_computer_url(&url);
+            self.remember_computer_url(&url, true);
         }
         if let Some(open) = self.computer.open_mut() {
             match result {
@@ -1041,18 +1303,32 @@ impl crate::app::MultibotView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(open) = self.computer.open_mut() else {
+        let Some(open) = self.computer.open() else {
             return;
         };
-        if !open.backend_state.is_live() {
-            if let Some(url) = open.url.clone() {
-                self.navigate_computer_view_with_window(url, window, cx);
-            } else {
-                self.connect_computer_view_with_window(window, cx);
+        let live = open.backend_state.is_live();
+        let loaded = open.url.clone();
+        let failed = matches!(&open.status, ComputerStatus::Failed(_));
+        if !live {
+            // Nothing connected yet, or the last attempt failed: a configured host gets
+            // a fresh forward instead of a dead ephemeral port.
+            if (loaded.is_none() || failed)
+                && let Some(host) = self.active_computer_ssh_host(cx)
+            {
+                self.start_computer_tunnel_connect(host, window, cx);
+                return;
+            }
+            match loaded {
+                Some(url) => self.navigate_computer_view_with_window(url, window, cx),
+                None => self.connect_computer_view_with_window(window, cx),
             }
             return;
         }
-        let result = open.backend_state.reload();
+        let result = self
+            .computer
+            .open()
+            .map(|open| open.backend_state.reload())
+            .unwrap_or(Ok(()));
         if let Some(open) = self.computer.open_mut() {
             match result {
                 Ok(()) => open.status = ComputerStatus::Loaded,
@@ -1684,6 +1960,31 @@ mod tests {
         assert!(backend.reload().is_ok());
         backend.teardown();
         assert!(!backend.is_live());
+    }
+
+    #[test]
+    fn only_the_forwards_own_port_keeps_the_tunnel() {
+        let url = |text: &str| validate_url(text).unwrap();
+        assert!(url_points_at_loopback_port(
+            &url("http://127.0.0.1:43117/vnc.html?autoconnect=1&resize=scale"),
+            43117
+        ));
+        assert!(url_points_at_loopback_port(
+            &url("http://127.0.0.1:43117"),
+            43117
+        ));
+        assert!(!url_points_at_loopback_port(
+            &url("http://127.0.0.1:43118/vnc.html"),
+            43117
+        ));
+        assert!(!url_points_at_loopback_port(
+            &url("http://localhost:43117/vnc.html"),
+            43117
+        ));
+        assert!(!url_points_at_loopback_port(
+            &url("https://vnc.example.com"),
+            43117
+        ));
     }
 }
 

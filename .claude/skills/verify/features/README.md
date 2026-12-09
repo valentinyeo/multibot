@@ -47,3 +47,4 @@ Keep implementation detail out. Name only user paths, stable handles, commands, 
 - [VPS Computer browser](./vps-computer-browser.md): shared Chrome tab control through `multibotd browser`, including human-tab safety.
 - [Sessions and mentions](./sessions-and-mentions.md): session listing, cross-session mention delivery, and unread state.
 - [Desktop updates and workspaces](./desktop-updates-and-workspaces.md): release assets and manifest checksums, Windows profile persistence, and legacy isolation.
+- [Desktop Computer View](./computer-view.md): the pane's own SSH forward to the host's noVNC desktop, its scaled load, and its full teardown on close.
