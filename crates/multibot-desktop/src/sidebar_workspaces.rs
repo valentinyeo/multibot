@@ -180,7 +180,7 @@ impl MultibotView {
     }
 
     /// Puts `key` on top of Ctrl+K's recents without marking it read, for switches the user
-    /// did not aim at one row (a workspace jump, a newly created room).
+    /// did not aim at one row (a newly created room).
     pub(crate) fn record_view_keeping_unread(&mut self, key: &str, cx: &mut Context<Self>) {
         self.sidebar_state
             .workspace_store
@@ -484,12 +484,17 @@ impl MultibotView {
         let Some(key) = remembered.or_else(|| order.first().cloned()) else {
             return;
         };
-        self.record_view_keeping_unread(&key, cx);
+        // Recents move now, but `Frequent` waits for the dwell so passing through a
+        // workspace does not rank its auto-selected session.
+        self.sidebar_state
+            .workspace_store
+            .record_recent_view_only(&key, now_unix_ms());
         if let Some(item) = self.room_sidebar_item(&key).cloned() {
             self.open_room(item.host, item.summary.id, cx);
         } else if let Some((host, session)) = self.host_for_session_key(&key) {
             self.select_session_on_host(host, session, cx);
         }
+        self.schedule_frequent_dwell(key, cx);
     }
 
     pub(crate) fn switch_workspace_digit(&mut self, digit: u8, cx: &mut Context<Self>) {

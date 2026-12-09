@@ -438,6 +438,7 @@ impl MultibotView {
 
     /// Shows a room in the main column and asks its server for the thread.
     pub(crate) fn open_room(&mut self, host: String, room_id: String, cx: &mut Context<Self>) {
+        self.cancel_frequent_dwell();
         self.remember_departed_item(Some(&room_session_key(&host, &room_id)));
         if !self.is_room_open(&host, &room_id) {
             self.clear_active_session_view(cx);

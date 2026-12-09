@@ -2335,6 +2335,25 @@ fn sidebar_order_ignores_views_and_dwell_but_tracks_message_input() {
 }
 
 #[test]
+fn record_recent_view_only_moves_recents_and_leaves_frequent_alone() {
+    let mut store = WorkspaceStore::new();
+    let key = "h:claude:pass-through";
+    store.record_frequent_visit(key, 500);
+    store.record_recent_view_only("h:claude:earlier", 1_000);
+    store.record_recent_view_only(key, 2_000);
+
+    let recents: Vec<_> = store
+        .recent_views
+        .iter()
+        .map(|entry| (entry.session_key.as_str(), entry.viewed_at_ms))
+        .collect();
+    assert_eq!(recents, [(key, 2_000), ("h:claude:earlier", 1_000)]);
+    assert_eq!(store.session_meta[key].frequent_visits_ms, vec![500]);
+    assert_eq!(store.session_meta[key].last_used_ms, 500);
+    assert!(!store.session_meta.contains_key("h:claude:earlier"));
+}
+
+#[test]
 fn sidebar_frequent_ranks_by_rolling_count_then_latest_activity() {
     let now = 20 * 24 * 60 * 60 * 1000;
     let sessions = [
