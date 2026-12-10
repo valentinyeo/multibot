@@ -144,6 +144,8 @@ pub struct MultibotView {
     pub(crate) shell_host: crate::shell_host::ShellHost,
     /// Lazy-loaded Computer View pane (MBRU-7). Owns no webview while closed.
     pub(crate) computer: ComputerViewState,
+    /// Computer View's share of the chat column and the live state of a divider drag.
+    pub(crate) computer_split: crate::computer_view::ComputerSplitState,
     /// Last Computer View URL this window connected to, offered again on reopen. A
     /// remembered address never starts a browser on its own.
     pub(crate) last_computer_url: Option<crate::computer_view::SafeUrl>,
@@ -501,6 +503,8 @@ impl MultibotView {
         #[cfg(any(windows, test))]
         let browser =
             crate::browser_pane::DesktopBrowserPane::with_split_ratio(settings.browser_split_ratio);
+        let computer_split =
+            crate::computer_view::ComputerSplitState::with_ratio(settings.computer_split_ratio);
         #[cfg(target_os = "windows")]
         let native_title_bar_dark =
             Some(gpui_kit::component::ThemeMode::from(window.appearance()).is_dark());
@@ -541,6 +545,7 @@ impl MultibotView {
             browser,
             shell_host: crate::shell_host::ShellHost::default(),
             computer: ComputerViewState::default(),
+            computer_split,
             last_computer_url: None,
             computer_connect_generation: 0,
             retired_computer_backends: Default::default(),
@@ -952,13 +957,18 @@ impl Render for MultibotView {
                         } else {
                             surface
                         };
-                        surface
-                    })
-                    // Slice 5 — Computer View docks as a right-hand split beside the chat.
-                    // Mounted only while open, so a closed pane adds no layout node, no
-                    // webview and no browser process.
-                    .when(self.main_surface == MainSurface::Chat, |el| {
-                        el.when_some(self.render_computer_view(cx), |el, pane| el.child(pane))
+                        // Slice 5 — Computer View docks as a draggable right-hand split.
+                        // A closed pane returns `None`, so it mounts no wrapper, no divider
+                        // and no layout node (Hard Invariant #4).
+                        if self.main_surface == MainSurface::Chat {
+                            if let Some(pane) = self.render_computer_view(cx) {
+                                self.render_chat_computer_split(surface, pane, cx)
+                            } else {
+                                surface
+                            }
+                        } else {
+                            surface
+                        }
                     }),
             )
             .when(self.main_surface == MainSurface::Settings, |el| {

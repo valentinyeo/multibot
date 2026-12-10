@@ -149,12 +149,13 @@ fn wait_for_terminal_output(
 // =====================================================================
 
 /// Ids the pane mounts while it is open, and which must be absent when it closes.
-const COMPUTER_VIEW_IDS: [&str; 5] = [
+const COMPUTER_VIEW_IDS: [&str; 6] = [
     "computer-pane",
     "computer-header",
     "computer-status",
     "computer-url-input",
     "computer-close",
+    "computer-split-divider",
 ];
 
 fn assert_computer_view_unmounted(window: &mut gpui_kit::Window) {

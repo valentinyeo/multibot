@@ -140,6 +140,7 @@ pub(crate) struct PaletteEntry {
 pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) -> bool {
     let MultibotSettings {
         browser_split_ratio: a_split,
+        computer_split_ratio: a_computer_split,
         voice: a_voice,
         gpu: a_gpu,
         ssh_hosts: a_hosts,
@@ -156,6 +157,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
     } = a;
     let MultibotSettings {
         browser_split_ratio: b_split,
+        computer_split_ratio: b_computer_split,
         voice: b_voice,
         gpu: b_gpu,
         ssh_hosts: b_hosts,
@@ -171,6 +173,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         theme: b_theme,
     } = b;
     a_split == b_split
+        && a_computer_split == b_computer_split
         && a_voice == b_voice
         && a_gpu == b_gpu
         && a_hosts == b_hosts

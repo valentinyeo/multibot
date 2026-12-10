@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point};
 
 #[gpui_kit::test]
 fn daily_driver_shell_and_computer_view_share_the_split(cx: &mut TestAppContext) {
@@ -458,4 +459,158 @@ fn computer_view_teardown_drops_the_backend_after_the_handler(cx: &mut TestAppCo
     })
     .unwrap();
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn computer_view_drag_layout_clamps_resets_and_saves(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_settings(
+        cx,
+        MultibotSettings::default(),
+        gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(1440.), px(900.)),
+            ))),
+            ..Default::default()
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        let session = make_session("split-computer", AgentKind::Claude, "Split Chat", false);
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session, cx);
+        });
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_computer_view(window, cx));
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.find("computer-split-divider").visible());
+        let sidebar = window.find("sidebar-open").bounds().size.width;
+        let initial_pane = window.find("computer-pane").bounds().size.width;
+        let initial_chat = window.find("computer-split-chat").bounds().size.width;
+        let start = window.find("computer-split-divider").bounds().center();
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: start,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        let target = start - point(px(140.), px(0.));
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: target,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(view.read(cx).computer_split.dragging);
+        assert_eq!(
+            view.read(cx).settings.computer_split_ratio,
+            None,
+            "moving the divider must not save settings"
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: target,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.find("computer-pane").bounds().size.width > initial_pane);
+        assert!(
+            window.find("computer-split-chat").bounds().size.width < initial_chat
+        );
+        assert_eq!(window.find("sidebar-open").bounds().size.width, sidebar);
+        let wider_pane = window.find("computer-pane").bounds().size.width;
+        let narrower_chat = window.find("computer-split-chat").bounds().size.width;
+        let start = window.find("computer-split-divider").bounds().center();
+        window.drag(start, start + point(px(240.), px(0.)), cx);
+        window.render_frame(cx);
+        assert!(window.find("computer-pane").bounds().size.width < wider_pane);
+        assert!(window.find("computer-split-chat").bounds().size.width > narrower_chat);
+        assert_eq!(window.find("sidebar-open").bounds().size.width, sidebar);
+        for target_x in [0., 1439.] {
+            let start = window.find("computer-split-divider").bounds().center();
+            window.drag(start, point(px(target_x), start.y), cx);
+            window.render_frame(cx);
+            assert!(
+                window.find("computer-pane").bounds().size.width
+                    >= px(multibot_core::browser_pane::MIN_BROWSER_SPLIT_PANE_PX - 0.5)
+            );
+            assert!(
+                window.find("computer-split-chat").bounds().size.width
+                    >= px(multibot_core::browser_pane::MIN_BROWSER_SPLIT_PANE_PX - 0.5)
+            );
+            assert_eq!(window.find("sidebar-open").bounds().size.width, sidebar);
+            let v = view.read(cx);
+            assert!(!v.computer_split.dragging);
+            assert_eq!(
+                v.settings.computer_split_ratio,
+                Some(v.computer_split.ratio)
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        view.read(cx).settings.save_to(&path).unwrap();
+        assert_eq!(
+            MultibotSettings::load_from(&path)
+                .unwrap()
+                .computer_split_ratio,
+            Some(view.read(cx).computer_split.ratio)
+        );
+        window.double_click("computer-split-divider", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).computer_split.ratio,
+            multibot_core::browser_pane::DEFAULT_SPLIT_RATIO
+        );
+        assert_eq!(
+            view.read(cx).settings.computer_split_ratio,
+            Some(multibot_core::browser_pane::DEFAULT_SPLIT_RATIO)
+        );
+        assert_eq!(window.find("sidebar-open").bounds().size.width, sidebar);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn computer_view_close_cancels_active_drag(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let session = make_session("drag-close", AgentKind::Claude, "Drag Close", false);
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session, cx);
+        });
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_computer_view(window, cx));
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let start = window.find("computer-split-divider").bounds().center();
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: start,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(view.read(cx).computer_split.dragging);
+        // Closing mid-drag must hand the mouse back and leave no divider behind.
+        view.update(cx, |v, cx| v.close_computer_view(cx));
+        window.render_frame(cx);
+        assert!(!view.read(cx).computer_split.dragging);
+        assert_computer_view_unmounted(window);
+    })
+    .unwrap();
 }

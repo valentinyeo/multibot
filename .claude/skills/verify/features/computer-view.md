@@ -10,6 +10,7 @@ Computer View is the right-hand pane beside the chat that shows the active host'
 - `computer-manual-url` connects to a typed address instead, replacing the forward.
 - `computer-reload` retries the forward when the last attempt failed.
 - `computer-gpu` keeps the desktop's rendering off the NVIDIA adapter.
+- `computer-resize` drags the divider between chat and the pane to widen or narrow it, double-clicks the divider to reset the width, and remembers the width across restarts.
 
 ## How to get to it (user POV)
 

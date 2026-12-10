@@ -203,7 +203,7 @@ impl MultibotView {
 pub(crate) mod native;
 
 #[cfg(windows)]
-mod windows {
+pub(crate) mod windows {
     use super::{Context, MultibotView, Window, native};
     use crate::theme;
     use gpui_kit::{
@@ -313,7 +313,7 @@ mod windows {
         }
     }
 
-    pub(super) fn parent_handle(window: &Window) -> Option<usize> {
+    pub(crate) fn parent_handle(window: &Window) -> Option<usize> {
         match HasWindowHandle::window_handle(window).ok()?.as_raw() {
             RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as usize),
             _ => None,

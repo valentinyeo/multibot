@@ -132,6 +132,34 @@ fn shared_browser_pane_split_sync_respects_active_drag(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn shared_computer_view_split_sync_respects_active_drag(cx: &mut TestAppContext) {
+    let (handle_a, view_a) = open_test_view_with_entity(cx);
+    let (handle_b, view_b) = open_test_view_with_entity(cx);
+    cx.update_window(handle_a, |_, _, cx| {
+        view_a.update(cx, |v, cx| {
+            v.computer_split.ratio = 0.7;
+            v.persist_computer_split(cx);
+        });
+    })
+    .unwrap();
+    cx.update_window(handle_b, |_, _, cx| {
+        view_b.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            assert_eq!(v.computer_split.ratio, 0.7);
+            v.computer_split.dragging = true;
+            v.computer_split.ratio = 0.6;
+            let store = cx.global_mut::<SharedAppStore>();
+            store.settings.computer_split_ratio = Some(0.8);
+            store.bump_revision();
+            v.sync_from_shared_store(cx);
+            assert_eq!(v.settings.computer_split_ratio, Some(0.8));
+            assert_eq!(v.computer_split.ratio, 0.6);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn shared_multi_host_reconnect_clears_only_reconnected_host_requests(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     let (_rx_a, _shutdown_a) = cx.update(|cx| install_test_host(cx, "host-a"));
