@@ -251,6 +251,14 @@ impl MultibotView {
                         multibot_core::browser_pane::clamp_split_ratio(ratio, 0.0)
                     });
             }
+            // A window that is mid-drag keeps its own width: another window's save must
+            // never yank the divider out from under the pointer.
+            if !self.computer_split.dragging {
+                self.computer_split.ratio = self.settings.computer_split_ratio.map_or(
+                    multibot_core::browser_pane::DEFAULT_SPLIT_RATIO,
+                    |ratio| multibot_core::browser_pane::clamp_split_ratio(ratio, 0.0),
+                );
+            }
             if visible_changed {
                 self.sidebar_state.set_mode(self.settings.sidebar_mode);
                 self.cleanup_unmounted_surface_state();

@@ -1119,13 +1119,13 @@ pub(super) fn capture_directory() -> Result<tempfile::TempDir> {
         .tempdir_in(isolated_root()?)?)
 }
 
-pub(super) fn set_mouse_capture(parent: usize) {
+pub(crate) fn set_mouse_capture(parent: usize) {
     unsafe {
         SetCapture(parent as HWND);
     }
 }
 
-pub(super) fn release_mouse_capture() {
+pub(crate) fn release_mouse_capture() {
     unsafe {
         ReleaseCapture();
     }

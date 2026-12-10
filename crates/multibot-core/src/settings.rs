@@ -118,6 +118,9 @@ impl SshHostConfig {
 pub struct MultibotSettings {
     #[serde(default)]
     pub browser_split_ratio: Option<f32>,
+    /// Computer View's share of the chat column, so a resized pane survives a restart.
+    #[serde(default)]
+    pub computer_split_ratio: Option<f32>,
     #[serde(default)]
     pub voice: crate::voice::VoiceSettings,
     #[serde(default)]
@@ -150,6 +153,7 @@ impl Default for MultibotSettings {
     fn default() -> Self {
         Self {
             browser_split_ratio: None,
+            computer_split_ratio: None,
             voice: crate::voice::VoiceSettings::default(),
             gpu: GpuPreference::default(),
             ssh_hosts: Vec::new(),

@@ -63,9 +63,9 @@ pub(crate) const MAX_URL_LEN: usize = 2048;
 /// Compact strip above the surface.
 const COMPUTER_HEADER_HEIGHT_PX: f32 = 34.0;
 
-/// Width of the split pane. Fixed so opening it never disturbs the chat column's own
-/// layout maths, and so GPUI resolves it without a measurement pass.
-pub(crate) const COMPUTER_PANE_WIDTH_PX: f32 = 520.0;
+/// Width of the drag handle between the chat column and the Computer View pane. The
+/// handle draws the hairline the pane used to own, so the pane still shows one edge.
+const COMPUTER_SPLIT_HANDLE_WIDTH_PX: f32 = 6.0;
 
 /// Where the surface body sits, in window-client logical pixels. The origin matters:
 /// the WebView2 child window is placed in the parent window's client coordinates, so
@@ -76,6 +76,60 @@ pub(crate) struct PaneRect {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+/// Computer View's share of the chat column, and the live state of a drag on its
+/// divider.
+///
+/// The pane stores a ratio rather than a pixel width so the same setting reads the
+/// same on a laptop and an ultrawide, and so the split follows a window resize. It
+/// mirrors the browser pane's split state deliberately: one shape, one set of clamps.
+pub(crate) struct ComputerSplitState {
+    /// Share of the split container the pane takes, clamped on every use.
+    pub(crate) ratio: f32,
+    /// True between the divider's mouse-down and the drag's mouse-up.
+    pub(crate) dragging: bool,
+    /// Measured split container, refreshed by the divider's canvas.
+    pub(crate) container_bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
+}
+
+impl Default for ComputerSplitState {
+    fn default() -> Self {
+        Self {
+            ratio: multibot_core::browser_pane::DEFAULT_SPLIT_RATIO,
+            dragging: false,
+            container_bounds: None,
+        }
+    }
+}
+
+impl ComputerSplitState {
+    /// Reads the saved share, clamping a value written by another build or edited by
+    /// hand. `None` means the user has never dragged the divider.
+    pub(crate) fn with_ratio(ratio: Option<f32>) -> Self {
+        Self {
+            ratio: ratio.map_or(multibot_core::browser_pane::DEFAULT_SPLIT_RATIO, |ratio| {
+                multibot_core::browser_pane::clamp_split_ratio(ratio, 0.0)
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Ends a drag and, on Windows, hands the mouse back from the native webview
+    /// child window that a drag over the pane would otherwise keep capturing.
+    pub(crate) fn cancel_drag(&mut self) {
+        if self.dragging {
+            self.dragging = false;
+            #[cfg(windows)]
+            crate::browser_pane::native::release_mouse_capture();
+        }
+    }
+}
+
+impl Drop for ComputerSplitState {
+    fn drop(&mut self) {
+        self.cancel_drag();
+    }
 }
 
 /// [`PaneRect`] in physical pixels, never zero-sized.
@@ -880,6 +934,9 @@ impl crate::app::MultibotView {
     /// next render releases it outside the `App` borrow.
     pub(crate) fn teardown_computer_view(&mut self) {
         // A connect still creating its webview must not land in this pane or a later one.
+        // A drag that is still running lets go of the mouse here too, so a pane closed
+        // mid-drag never leaves the window capturing it.
+        self.computer_split.cancel_drag();
         self.computer_connect_generation = self.computer_connect_generation.wrapping_add(1);
         if let Some(open) = self.computer.open_mut() {
             let backend = std::mem::replace(&mut open.backend_state, BackendState::Detached);
@@ -1608,13 +1665,14 @@ impl crate::app::MultibotView {
         let weak = cx.entity().downgrade();
         Some(
             v_flex()
-                .w(px(COMPUTER_PANE_WIDTH_PX))
+                // The split wrapper owns the width and the divider draws the edge, so the
+                // pane fills whatever the drag leaves it.
+                .w_full()
+                .min_w_0()
                 .h_full()
                 .flex_shrink_0()
                 .min_h_0()
                 .bg(theme::bg_canvas())
-                .border_l_1()
-                .border_color(theme::border_subtle())
                 .track_focus(&focus_handle)
                 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                     this.handle_computer_view_key_down(ev, window, cx);
@@ -1661,6 +1719,182 @@ impl crate::app::MultibotView {
                 .test_support()
                 .into_any_element(),
         )
+    }
+}
+
+impl crate::app::MultibotView {
+    /// Saves the Computer View width the user settled on, into this window's settings
+    /// and every other window sharing the same store.
+    pub(crate) fn persist_computer_split(&mut self, cx: &mut Context<Self>) {
+        self.settings.computer_split_ratio = Some(self.computer_split.ratio);
+        self.sync_settings_to_shared(cx);
+        if self.is_disk_persistence_enabled(cx)
+            && let Err(error) = self.settings.save()
+        {
+            self.notice = Some(format!("Could not save computer pane width: {error}"));
+        }
+    }
+
+    fn finish_computer_split_drag(&mut self, cx: &mut Context<Self>) {
+        if self.computer_split.dragging {
+            self.computer_split.cancel_drag();
+            self.persist_computer_split(cx);
+            cx.notify();
+        }
+    }
+
+    /// Lays the chat surface and the Computer View pane side by side with a draggable
+    /// divider between them, the same split the docked browser pane uses.
+    ///
+    /// Dragging writes a ratio and nothing else: settings are saved once, on mouse-up,
+    /// so a drag across the window never hits the disk.
+    pub(crate) fn render_chat_computer_split(
+        &self,
+        surface: gpui_kit::AnyElement,
+        pane: gpui_kit::AnyElement,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        use gpui_kit::{
+            MouseExitEvent, MouseMoveEvent, MouseUpEvent, component::h_flex,
+            prelude::FluentBuilder, relative,
+        };
+        use multibot_core::browser_pane::{
+            DEFAULT_SPLIT_RATIO, clamp_split_ratio, split_ratio_from_pointer_x,
+        };
+
+        let geometry_view = cx.entity().downgrade();
+        let pointer_view = geometry_view.clone();
+        let dragging = self.computer_split.dragging;
+        let geometry = gpui_kit::canvas(
+            move |bounds, _, cx| {
+                let _ = geometry_view.update(cx, |view, cx| {
+                    if view.computer_split.container_bounds != Some(bounds) {
+                        view.computer_split.container_bounds = Some(bounds);
+                        cx.notify();
+                    }
+                });
+            },
+            move |_, _, window, _| {
+                if !dragging {
+                    return;
+                }
+                let view = pointer_view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if !phase.capture() {
+                        return;
+                    }
+                    let _ = view.update(cx, |view, cx| {
+                        if !view.computer_split.dragging {
+                            return;
+                        }
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            view.computer_split.cancel_drag();
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(bounds) = view.computer_split.container_bounds {
+                            // Exclude the handle itself so both content panes keep their
+                            // minimum width.
+                            view.computer_split.ratio = split_ratio_from_pointer_x(
+                                event.position.x.as_f32() + COMPUTER_SPLIT_HANDLE_WIDTH_PX / 2.0,
+                                bounds.left().as_f32() + COMPUTER_SPLIT_HANDLE_WIDTH_PX,
+                                bounds.size.width.as_f32() - COMPUTER_SPLIT_HANDLE_WIDTH_PX,
+                            );
+                            cx.notify();
+                        }
+                    });
+                });
+                let view = pointer_view.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase.capture() && event.button == MouseButton::Left {
+                        let _ = view.update(cx, |view, cx| view.finish_computer_split_drag(cx));
+                    }
+                });
+                let view = pointer_view.clone();
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase.capture() {
+                        let _ = view.update(cx, |view, cx| {
+                            view.computer_split.cancel_drag();
+                            cx.notify();
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        let divider = div()
+            .id("computer-split-divider")
+            .test_support()
+            .group("computer-split-divider")
+            .w(px(COMPUTER_SPLIT_HANDLE_WIDTH_PX))
+            .h_full()
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h_full()
+                    .bg(theme::border_subtle())
+                    .group_hover("computer-split-divider", |el| {
+                        el.w(px(2.0)).bg(theme::accent_blue())
+                    })
+                    .when(dragging, |el| el.w(px(2.0)).bg(theme::accent_blue())),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        view.computer_split.cancel_drag();
+                        view.computer_split.ratio = DEFAULT_SPLIT_RATIO;
+                        view.persist_computer_split(cx);
+                    } else {
+                        view.computer_split.dragging = true;
+                        #[cfg(windows)]
+                        if let Some(parent) = crate::browser_pane::windows::parent_handle(window) {
+                            crate::browser_pane::native::set_mouse_capture(parent);
+                        }
+                        #[cfg(not(windows))]
+                        let _ = window;
+                    }
+                    cx.notify();
+                }),
+            );
+        let ratio = self.computer_split.ratio;
+        let pane = div()
+            .h_full()
+            .flex_shrink_0()
+            .min_w_0()
+            .w(relative(ratio))
+            .when_some(self.computer_split.container_bounds, |el, bounds| {
+                let width = (bounds.size.width.as_f32() - COMPUTER_SPLIT_HANDLE_WIDTH_PX).max(0.0);
+                el.w(px(width * clamp_split_ratio(ratio, width)))
+            })
+            .child(pane);
+        h_flex()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(
+                div()
+                    .id("computer-split-chat")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(surface),
+            )
+            .child(divider)
+            .child(pane)
+            .child(geometry)
+            .into_any_element()
     }
 }
 
