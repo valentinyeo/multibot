@@ -241,6 +241,11 @@ impl ChatScrollTracker {
         if let PendingScrollTarget::UnreadDivider(i) = &mut self.pending_scroll {
             *i += added_messages;
         }
+        if self.divider_scroll_target.take().is_some()
+            && let Some(i) = self.unread_divider_msg_idx
+        {
+            self.pending_scroll = PendingScrollTarget::UnreadDivider(i);
+        }
     }
 }
 
@@ -710,6 +715,21 @@ mod tests {
         assert!(scroll.is_scroll_settling());
         scroll.pending_scroll = PendingScrollTarget::None;
         assert!(!scroll.is_scroll_settling());
+    }
+
+    #[test]
+    fn prepending_rearms_pending_divider_scroll_target_with_shifted_index() {
+        let mut scroll = ChatScrollTracker {
+            follow_bottom: false,
+            pending_scroll: PendingScrollTarget::None,
+            unread_divider_msg_idx: Some(5),
+            divider_scroll_target: Some(3),
+            ..ChatScrollTracker::default()
+        };
+        scroll.prepended(12);
+        assert_eq!(scroll.unread_divider_msg_idx, Some(17));
+        assert_eq!(scroll.divider_scroll_target, None);
+        assert_eq!(scroll.pending_scroll, PendingScrollTarget::UnreadDivider(17));
     }
 
     #[test]
