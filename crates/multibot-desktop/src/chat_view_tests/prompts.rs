@@ -85,6 +85,104 @@ fn prose_option_fallback_only_matches_latest_assistant_outside_code_blocks() {
     assert!(detect_trailing_prose_options(&five_items).is_none());
 }
 
+#[test]
+fn prose_options_reject_question_lists_and_generic_colon_headings() {
+    fn assistant_tail(text: &str) -> Vec<ChatMessage> {
+        vec![ChatMessage {
+            id: "a-tail".into(),
+            role: MessageRole::Assistant,
+            text: text.into(),
+            ..Default::default()
+        }]
+    }
+
+    // Exact user repro (MBRU-443): two numbered questions under a decisions heading.
+    let decisions = "Two decisions for you:\n\n1. Should a test that passes all four rules be called \"ship\" by the code alone, with no say from Opus?\n2. Which orders bar should the ship rule use: at least 20% more and 5 more orders, or at least 30% more and 8 more?";
+    assert!(
+        detect_trailing_prose_options(&assistant_tail(decisions)).is_none(),
+        "numbered questions must never become clickable option buttons"
+    );
+
+    // A lettered list of questions is not a picker either.
+    assert!(
+        detect_trailing_prose_options(&assistant_tail(
+            "A) Should we ship today?\nB) Which branch?"
+        ))
+        .is_none()
+    );
+
+    // Question marks wrapped in quotes or bold still count as questions.
+    assert!(
+        detect_trailing_prose_options(&assistant_tail(
+            "Which way?\n1. \"Should we keep it?\"\n2. **Or drop it?**"
+        ))
+        .is_none()
+    );
+
+    // Generic colon headings introducing statements are not pickers.
+    for heading in [
+        "Next steps:\n1. Run CI\n2. Merge PR",
+        "What changed:\n1. Fixed cache\n2. Added tests",
+        "Two decisions for you:\n1. Ship rule ownership\n2. Orders threshold",
+    ] {
+        assert!(
+            detect_trailing_prose_options(&assistant_tail(heading)).is_none(),
+            "colon heading {heading:?} must not render option buttons"
+        );
+    }
+
+    // An explicit choice cue with real answer options still renders.
+    let choose = detect_trailing_prose_options(&assistant_tail(
+        "Choose an option:\n1. Fast path\n2. Thorough path",
+    ))
+    .expect("explicit choice cue with answers must still match");
+    assert_eq!(choose.len(), 2);
+    assert_eq!(
+        (choose[0].label.as_str(), choose[0].title.as_str()),
+        ("1", "Fast path")
+    );
+    assert_eq!(
+        (choose[1].label.as_str(), choose[1].title.as_str()),
+        ("2", "Thorough path")
+    );
+    assert_eq!(
+        detect_trailing_prose_options(&assistant_tail(
+            "Pick one:\n1. Keep cache\n2. Rebuild index"
+        ))
+        .map(|opts| opts.len()),
+        Some(2)
+    );
+}
+
+#[test]
+fn numbered_lists_need_a_real_choice_cue_above_them() {
+    fn detect(text: &str) -> Option<Vec<ProseOption>> {
+        detect_trailing_prose_options(&[ChatMessage {
+            id: "a-cue".into(),
+            role: MessageRole::Assistant,
+            text: text.to_string(),
+            ..Default::default()
+        }])
+    }
+
+    // A bare colon heading with no pick word is not a choice cue.
+    for heading in ["Two questions:", "Open items:", "Summary:"] {
+        assert!(
+            detect(&format!("{heading}\n1. Linux\n2. Windows")).is_none(),
+            "heading {heading:?} must not render option buttons"
+        );
+    }
+
+    // Explicit pick words do count as a choice cue.
+    for heading in ["Select one:", "Would you like to:", "Do you want to:"] {
+        assert_eq!(
+            detect(&format!("{heading}\n1. Linux\n2. Windows")).map(|opts| opts.len()),
+            Some(2),
+            "heading {heading:?} must still render option buttons"
+        );
+    }
+}
+
 #[gpui_kit::test]
 fn interactive_option_cards_and_copy_latest_code(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);

@@ -269,23 +269,49 @@ pub(super) fn parse_prose_option_line(line: &str) -> Option<(char, String)> {
     }
 }
 
+/// A multiple-choice option is an answer or an action, never a question. A title
+/// that still ends in `?` once wrapper punctuation is trimmed marks the list as a
+/// list of questions, so it must never become clickable option buttons.
+pub(super) fn prose_option_is_question(title: &str) -> bool {
+    title
+        .trim()
+        .trim_end_matches(['"', '\'', ')', ']', '*', '_', '`'])
+        .trim()
+        .ends_with('?')
+}
+
 pub(super) fn has_numbered_choice_cue(line: &str) -> bool {
     let trimmed = line.trim();
-    if trimmed.ends_with('?') || trimmed.ends_with(':') {
+    if trimmed.ends_with('?') {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
+    // Colon headings such as "Two decisions for you:" or "Next steps:" introduce
+    // questions or plain statements, never a single-choice picker.
+    if lower.contains("questions")
+        || lower.contains("decisions")
+        || lower.contains("next steps")
+        || lower.contains("what changed")
+        || lower.contains("open items")
+    {
+        return false;
+    }
     lower.contains("choose")
         || lower.contains("select")
-        || lower.contains("which option")
+        || lower.contains("pick")
+        || lower.contains("option")
         || lower.contains("prefer")
+        || lower.contains("which")
         || lower.contains("would you like")
+        || lower.contains("do you want")
+        || lower.contains("how should")
 }
 
 /// Strictly gated trailing prose option detector:
 /// - ONLY inspects the **latest** message and ONLY if `role == MessageRole::Assistant`.
 /// - Yields (`None`) when a valid structured `MessageBlock::QuestionPrompt` is present.
 /// - Strictly ignores fenced code blocks (`` ``` `` / `~~~`).
+/// - Rejects any list whose items are questions: an option is an answer, never a question.
 /// - Requires sequential `A..D` or `1..4` (count `2..=4`), rejecting 5+ item lists.
 pub(crate) fn detect_trailing_prose_options(messages: &[ChatMessage]) -> Option<Vec<ProseOption>> {
     let (hidden, _) = compute_hidden_and_reaction_masks(messages);
@@ -372,6 +398,12 @@ pub(crate) fn detect_trailing_prose_options(messages: &[ChatMessage]) -> Option<
     }
 
     if matched_rev.len() < 2 || matched_rev.len() > MAX_PROMPT_OPTIONS {
+        return None;
+    }
+    if matched_rev
+        .iter()
+        .any(|(_, title)| prose_option_is_question(title))
+    {
         return None;
     }
     matched_rev.reverse();
