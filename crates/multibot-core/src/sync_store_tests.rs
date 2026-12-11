@@ -1188,3 +1188,183 @@ fn reconcile_synced_hosts_is_case_insensitive_on_hostname_and_distinguishes_port
     );
     assert!(!reconcile_synced_hosts(&state, &mut hosts));
 }
+
+fn meta_entity(id: &str, updated_at_ms: i64, value: SessionMeta) -> SyncEntity<SessionMeta> {
+    SyncEntity {
+        id: id.into(),
+        updated_at_ms,
+        deleted_at_ms: None,
+        value: Some(value),
+    }
+}
+
+fn meta_state(entities: Vec<SyncEntity<SessionMeta>>) -> SyncedSidebarState {
+    let mut state = SyncedSidebarState::default();
+    for entity in entities {
+        state.session_meta.insert(entity.id.clone(), entity);
+    }
+    state
+}
+
+#[test]
+fn stale_pin_never_erases_another_devices_human_activity() {
+    let chat = "VPS:claude:product";
+    // Device A worked in the chat; device B only pinned it later with an older activity clock.
+    let device_a = meta_state(vec![meta_entity(
+        chat,
+        100,
+        SessionMeta {
+            last_input_ms: Some(9_000),
+            last_used_ms: 9_000,
+            frequent_visits_ms: vec![1_000, 9_000],
+            ..Default::default()
+        },
+    )]);
+    let device_b = meta_state(vec![meta_entity(
+        chat,
+        500,
+        SessionMeta {
+            pinned: true,
+            last_input_ms: Some(2_000),
+            last_used_ms: 2_000,
+            frequent_visits_ms: vec![2_000, 3_000],
+            ..Default::default()
+        },
+    )]);
+
+    let merged = merge_sidebar_state(&device_a, &device_b);
+    let value = merged.session_meta[chat].value.as_ref().unwrap();
+    assert!(value.pinned, "the newer pin still wins");
+    assert_eq!(merged.session_meta[chat].updated_at_ms, 500);
+    assert_eq!(
+        value.last_input_ms,
+        Some(9_000),
+        "device B's stale clock must not erase device A's newer message"
+    );
+    assert_eq!(value.last_used_ms, 9_000);
+    assert_eq!(
+        value.frequent_visits_ms,
+        vec![1_000, 2_000, 3_000, 9_000],
+        "both devices' visits survive"
+    );
+
+    assert_eq!(merged, merge_sidebar_state(&device_b, &device_a));
+    assert_eq!(merged, merge_sidebar_state(&merged, &merged));
+}
+
+#[test]
+fn session_meta_activity_merge_is_commutative_and_idempotent() {
+    let one = "VPS:claude:one";
+    let two = "VPS:claude:two";
+    let device_a = meta_state(vec![
+        meta_entity(
+            one,
+            100,
+            SessionMeta {
+                last_input_ms: None,
+                last_used_ms: 40,
+                frequent_visits_ms: vec![50, 10, 30],
+                ..Default::default()
+            },
+        ),
+        meta_entity(
+            two,
+            100,
+            SessionMeta {
+                last_input_ms: Some(70),
+                last_used_ms: 70,
+                frequent_visits_ms: vec![70],
+                ..Default::default()
+            },
+        ),
+    ]);
+    let device_b = meta_state(vec![
+        meta_entity(
+            one,
+            300,
+            SessionMeta {
+                pinned: true,
+                last_input_ms: Some(60),
+                last_used_ms: 20,
+                frequent_visits_ms: vec![20, 50],
+                ..Default::default()
+            },
+        ),
+        meta_entity(
+            two,
+            300,
+            SessionMeta {
+                last_input_ms: Some(80),
+                last_used_ms: 10,
+                frequent_visits_ms: vec![],
+                ..Default::default()
+            },
+        ),
+    ]);
+
+    let merged = merge_sidebar_state(&device_a, &device_b);
+    assert_eq!(merged, merge_sidebar_state(&device_b, &device_a));
+    assert_eq!(merged, merge_sidebar_state(&merged, &merged));
+
+    // A device that only pinned still keeps the other device's newer message and every visit.
+    let one_meta = merged.session_meta[one].value.as_ref().unwrap();
+    assert!(one_meta.pinned);
+    assert_eq!(one_meta.last_input_ms, Some(60));
+    assert_eq!(one_meta.frequent_visits_ms, vec![10, 20, 30, 50]);
+    assert_eq!(one_meta.last_used_ms, 40);
+
+    let two_meta = merged.session_meta[two].value.as_ref().unwrap();
+    assert_eq!(two_meta.last_input_ms, Some(80));
+    assert_eq!(two_meta.last_used_ms, 70);
+    assert_eq!(two_meta.frequent_visits_ms, vec![70]);
+}
+
+#[test]
+fn session_meta_visit_merge_keeps_only_the_newest_cap_and_respects_tombstones() {
+    let chat = "VPS:claude:chat";
+    let cap = crate::workspaces::FREQUENT_MAX_VISITS;
+    let older: Vec<i64> = (0..cap as i64).collect();
+    let newer: Vec<i64> = (cap as i64..cap as i64 + 8).collect();
+    let live = meta_state(vec![meta_entity(
+        chat,
+        100,
+        SessionMeta {
+            frequent_visits_ms: older.clone(),
+            ..Default::default()
+        },
+    )]);
+    let other = meta_state(vec![meta_entity(
+        chat,
+        200,
+        SessionMeta {
+            frequent_visits_ms: newer.clone(),
+            ..Default::default()
+        },
+    )]);
+    let merged = merge_sidebar_state(&live, &other);
+    let visits = &merged.session_meta[chat]
+        .value
+        .as_ref()
+        .unwrap()
+        .frequent_visits_ms;
+    assert_eq!(visits.len(), cap);
+    // The newest stamps survive and the oldest are evicted first.
+    assert_eq!(visits.first().copied(), Some(8));
+    assert_eq!(visits.last().copied(), newer.last().copied());
+
+    // A tombstone still wins on its newer clock, and merging must not resurrect a value.
+    let tombstone = SyncEntity {
+        id: chat.into(),
+        updated_at_ms: 400,
+        deleted_at_ms: Some(400),
+        value: None,
+    };
+    let mut deleted_state = SyncedSidebarState::default();
+    deleted_state
+        .session_meta
+        .insert(chat.to_string(), tombstone);
+    let merged = merge_sidebar_state(&live, &deleted_state);
+    assert!(merged.session_meta[chat].value.is_none());
+    assert_eq!(merged.session_meta[chat].deleted_at_ms, Some(400));
+    assert_eq!(merged, merge_sidebar_state(&deleted_state, &live));
+}

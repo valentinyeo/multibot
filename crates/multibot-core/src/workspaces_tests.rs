@@ -748,7 +748,9 @@ fn woken_chat_never_joins_or_tops_frequent_or_favorites() {
         }
         assert_eq!(
             inbox_order(&store, &InboxSplit::Frequent, &inputs, now),
-            vec![inputs[2].key.clone(), inputs[1].key.clone()]
+            // A message typed 2s ago outranks a passive open 1s ago, and the woken chat
+            // never joins `Frequent` at all.
+            vec![inputs[1].key.clone(), inputs[2].key.clone()]
         );
         assert!(inbox_order(&store, &InboxSplit::Favorites, &inputs, now).is_empty());
         assert_eq!(
@@ -2354,48 +2356,33 @@ fn record_recent_view_only_moves_recents_and_leaves_frequent_alone() {
 }
 
 #[test]
-fn sidebar_frequent_ranks_by_rolling_count_then_latest_activity() {
+fn sidebar_frequent_decays_stale_visit_counts_below_fresh_work() {
     let now = 20 * 24 * 60 * 60 * 1000;
+    let minute = 60_000_i64;
+    let hour = 60 * minute;
+    let day = 24 * hour;
     let sessions = [
-        make_session("new", AgentKind::Claude, "New", now, false, false),
-        make_session("most", AgentKind::Claude, "Most", now - 100, false, false),
-        make_session(
-            "tie-old",
-            AgentKind::Claude,
-            "Tie old",
-            now - 200,
-            false,
-            false,
-        ),
-        make_session(
-            "tie-new",
-            AgentKind::Claude,
-            "Tie new",
-            now - 150,
-            false,
-            false,
-        ),
-        make_session(
-            "unvisited",
-            AgentKind::Claude,
-            "Unvisited",
-            now,
-            false,
-            false,
-        ),
+        make_session("stale", AgentKind::Claude, "Stale", now - day, false, false),
+        make_session("typed", AgentKind::Claude, "Typed", now - day, false, false),
+        make_session("visits", AgentKind::Claude, "Visits", now - day, false, false),
+        make_session("idle", AgentKind::Claude, "Idle", now, false, false),
     ];
     let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
     let k = |i: usize| inputs[i].key.clone();
     for auto_sort in [true, false] {
         let mut store = WorkspaceStore::new();
         store.auto_sort = auto_sort;
-        store.record_session_view(&k(0), now);
-        for offset in [500, 400, 300] {
-            store.record_session_view(&k(1), now - offset);
+        // Twenty opens, all five days ago.
+        for index in 0..20_i64 {
+            store.record_frequent_visit(&k(0), now - 5 * day - index * hour);
         }
-        for i in [2, 3] {
-            store.record_session_view(&k(i), now - 500);
-            store.record_session_input(&k(i), now - 400);
+        // One message an hour ago plus two opens today.
+        store.record_session_input(&k(1), now - hour);
+        store.record_frequent_visit(&k(1), now - 3 * minute);
+        store.record_frequent_visit(&k(1), now - 2 * minute);
+        // Three opens on separate minutes today.
+        for index in 1..=3_i64 {
+            store.record_frequent_visit(&k(2), now - index * minute);
         }
         store.toggle_pin(&k(0), false);
         store.toggle_group_for_session(&k(2), DEFAULT_WORKSPACE_ID, None, "Group");
@@ -2410,12 +2397,13 @@ fn sidebar_frequent_ranks_by_rolling_count_then_latest_activity() {
                 None,
                 now,
             );
-            assert_eq!(layout.flat_display_order, vec![k(1), k(3), k(2), k(0)]);
+            assert_eq!(layout.flat_display_order, vec![k(1), k(2), k(0)]);
             if workspace_id == ALL_WORKSPACES_ID {
                 assert_eq!(layout.ctrl_digit_order, layout.flat_display_order);
             } else {
                 assert!(layout.ctrl_digit_order.is_empty());
             }
+            // Frequent ignores pins, groups and manual order.
             assert!(layout.groups.is_empty());
             assert!(layout.pinned_tiles.is_empty());
         }
@@ -2423,16 +2411,17 @@ fn sidebar_frequent_ranks_by_rolling_count_then_latest_activity() {
 }
 
 #[test]
-fn sidebar_frequent_uses_inclusive_fourteen_day_window() {
+fn sidebar_frequent_decays_visits_and_inputs_inside_the_rolling_window() {
     let now = 20 * 24 * 60 * 60 * 1000;
-    let cutoff = now - 14 * 24 * 60 * 60 * 1000;
+    let minute = 60_000_i64;
+    let day = 24 * 60 * minute;
     let sessions: Vec<_> = (0..6)
         .map(|i| {
             make_session(
                 &format!("s{i}"),
                 AgentKind::Claude,
                 "Chat",
-                now,
+                now - 30 * day,
                 false,
                 false,
             )
@@ -2441,16 +2430,16 @@ fn sidebar_frequent_uses_inclusive_fourteen_day_window() {
     let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
     let k = |i: usize| inputs[i].key.clone();
     let mut store = WorkspaceStore::new();
-    store.record_frequent_visit(&k(0), cutoff);
-    store.record_frequent_visit(&k(1), cutoff - 1);
-    store.record_frequent_visit(&k(2), now + 1);
-    // Existing input-only metadata remains useful after upgrading.
-    store.session_meta.entry(k(3)).or_default().last_input_ms = Some(cutoff);
-    store.session_meta.entry(k(4)).or_default().last_input_ms = Some(cutoff - 1);
-    for offset in [3, 2, 1] {
-        store.record_frequent_visit(&k(5), cutoff - offset);
-    }
-    store.record_frequent_visit(&k(5), now - 1);
+    store.record_frequent_visit(&k(0), now - minute);
+    // Inside the 14-day window but far too decayed to rank.
+    store.record_frequent_visit(&k(1), now - 13 * day);
+    store.record_frequent_visit(&k(2), now - 15 * day);
+    // Older stores recorded input without a visit; today's still counts.
+    store.session_meta.entry(k(3)).or_default().last_input_ms = Some(now - minute);
+    store.session_meta.entry(k(4)).or_default().last_input_ms = Some(now - 15 * day);
+    // A clock-skewed visit from another device counts as fresh, not as an expiry.
+    store.record_frequent_visit(&k(5), now + 1);
+
     let layout = store.compute_sidebar_layout_with_options(
         ALL_WORKSPACES_ID,
         WorkspaceView::Frequent,
@@ -2459,16 +2448,30 @@ fn sidebar_frequent_uses_inclusive_fourteen_day_window() {
         None,
         now,
     );
-    assert_eq!(layout.flat_display_order, vec![k(0), k(3), k(5)]);
-    let expired = store.compute_sidebar_layout_with_options(
-        ALL_WORKSPACES_ID,
-        WorkspaceView::Frequent,
-        &inputs,
-        false,
-        None,
-        now + 2,
+    assert_eq!(layout.flat_display_order, vec![k(3), k(5), k(0)]);
+    assert_eq!(
+        frequent_score(&store.session_meta[&k(1)].frequent_visits_ms, None, now),
+        0
     );
-    assert_eq!(expired.flat_display_order, vec![k(2), k(5)]);
+    assert_eq!(
+        frequent_score(&store.session_meta[&k(2)].frequent_visits_ms, None, now),
+        0
+    );
+}
+
+#[test]
+fn frequent_score_halves_every_day_and_stops_at_the_rolling_window() {
+    let day = 24 * 60 * 60 * 1000_i64;
+    let now = 100 * day;
+    assert_eq!(frequent_score(&[], Some(now), now), 4_000);
+    assert_eq!(frequent_score(&[], Some(now - day), now), 2_000);
+    assert_eq!(frequent_score(&[], Some(now - 2 * day), now), 1_000);
+    assert_eq!(frequent_score(&[now], None, now), 1_000);
+    assert_eq!(frequent_score(&[now - day], None, now), 500);
+    let expired = now - SIDEBAR_FREQUENT_WINDOW_MS - 1;
+    assert_eq!(frequent_score(&[expired], None, now), 0);
+    assert_eq!(frequent_score(&[], Some(expired), now), 0);
+    assert_eq!(frequent_score(&[], None, now), 0);
 }
 
 #[test]
@@ -2574,9 +2577,10 @@ fn sidebar_navigation_order_includes_sessions_beyond_digit_shortcuts() {
 }
 
 #[test]
-fn frequent_24h_input_and_6h_dwell_exact_boundaries() {
+fn frequent_48h_input_12h_visit_and_3_visit_habit_boundaries() {
     let now = 100_000_000_i64;
-    // Input exact 24h boundary
+    let hour = 60 * 60 * 1000_i64;
+    // Input stays in Frequent for 48h.
     assert!(qualifies_for_frequent(
         &[],
         Some(now - FREQUENT_INPUT_WINDOW_MS),
@@ -2605,7 +2609,7 @@ fn frequent_24h_input_and_6h_dwell_exact_boundaries() {
     // Emits only once per period
     assert_eq!(tracker.poll_visit(30_000), None);
 
-    // One visit at the exact 6h boundary qualifies; one just outside does not.
+    // One open qualifies for 12h.
     assert!(qualifies_for_frequent(
         &[now - FREQUENT_VISIT_WINDOW_MS],
         None,
@@ -2613,6 +2617,16 @@ fn frequent_24h_input_and_6h_dwell_exact_boundaries() {
     ));
     assert!(!qualifies_for_frequent(
         &[now - FREQUENT_VISIT_WINDOW_MS - 1],
+        None,
+        now
+    ));
+
+    // Three opens on separate minutes make a daily-driver habit that survives past 12h.
+    let habit = vec![now - 3 * hour, now - 2 * hour, now - hour];
+    assert!(qualifies_for_frequent(&habit, None, now));
+    // Two opens, however recent, are not a habit on their own.
+    assert!(!qualifies_for_frequent(
+        &[now - 20 * hour, now - 19 * hour],
         None,
         now
     ));
@@ -2690,6 +2704,113 @@ fn frequent_ranks_by_latest_open_or_message_and_ignores_bot_replies() {
         .is_empty());
     store.record_session_view(&fresh_input[0].key, now - 5 * minute);
     assert_eq!(ids(&store, &InboxSplit::Frequent, &fresh_input), ["d"]);
+}
+
+#[test]
+fn cross_device_human_message_lifts_a_chat_into_both_frequent_views() {
+    let minute = 60_000_i64;
+    let day = 24 * 60 * minute;
+    let now = 100 * day;
+    // Android messaged this chat 30 minutes ago; this laptop last touched it two days ago.
+    let mut product = make_session("product", AgentKind::Claude, "HT Product", now - 3 * day, false, false);
+    product.last_human_input_ms = Some(now - 30 * minute);
+    let stale = make_session("stale", AgentKind::Claude, "Stale", now - 5 * day, false, false);
+    let inputs = [make_input("h", &product), make_input("h", &stale)];
+    let k = |i: usize| inputs[i].key.clone();
+
+    let mut store = WorkspaceStore::new();
+    store.session_meta.entry(k(0)).or_default().last_input_ms = Some(now - 2 * day);
+    store.record_frequent_visit(&k(0), now - 2 * day);
+    // The stale chat is a genuine daily driver from three days ago, so it still qualifies.
+    for days in [4, 3, 2] {
+        store.record_frequent_visit(&k(1), now - days * day);
+    }
+
+    let inbox = store.query_inbox(&InboxSplit::Frequent, &inputs, false, "", now);
+    assert_eq!(
+        inbox.iter().map(|r| r.session_id.as_str()).collect::<Vec<_>>(),
+        ["product", "stale"],
+        "a message from another device puts the chat on top immediately"
+    );
+
+    let layout = store.compute_sidebar_layout_with_options(
+        ALL_WORKSPACES_ID,
+        WorkspaceView::Frequent,
+        &inputs,
+        false,
+        None,
+        now,
+    );
+    assert_eq!(layout.flat_display_order, vec![k(0), k(1)]);
+
+    // The other device's message is real activity everywhere, not only in Frequent.
+    let all = store.query_inbox(&InboxSplit::All, &inputs, false, "", now);
+    assert_eq!(all[0].session_id, "product");
+    assert_eq!(all[0].sort_ms, now - 30 * minute);
+}
+
+#[test]
+fn rapid_clicks_collapse_to_one_visit_and_never_outrank_real_work() {
+    let minute = 60_000_i64;
+    let now = 100 * 24 * 60 * minute;
+    // Ten clicks inside ten seconds are one visit, not ten.
+    let spam: Vec<i64> = (0..10_i64).map(|index| now - 10_000 + index * 1_000).collect();
+    assert_eq!(frequent_score(&spam, None, now), 1_000);
+    // Three opens on three separate minutes do count three times.
+    let habit = vec![now - 3 * minute, now - 2 * minute, now - minute];
+    let habit_score = frequent_score(&habit, None, now);
+    assert!(habit_score > 2_900, "three separate opens all count: {habit_score}");
+    // One message beats a burst of clicks.
+    let typed = frequent_score(&[], Some(now - 30 * minute), now);
+    assert!(typed > 3_800 && typed > habit_score);
+    // A single visit an hour ago weighs about the same as the whole burst, because the
+    // burst is one visit rather than ten.
+    let single_visit = frequent_score(&[now - 60 * minute], None, now);
+    assert!(single_visit > 900 && single_visit < 1_000, "{single_visit}");
+}
+
+#[test]
+fn automated_noise_never_enters_frequent() {
+    let hour = 60 * 60 * 1000_i64;
+    let now = 100 * 24 * hour;
+    for origin in [TurnOrigin::CrossSession, TurnOrigin::System, TurnOrigin::Background] {
+        let mut bot = make_session("meeting", AgentKind::Claude, "Daily meeting", now, false, false);
+        bot.updated_at_ms = now;
+        bot.last_assistant_ms = Some(now);
+        bot.last_turn_origin = origin;
+        bot.last_human_input_ms = None;
+        let inputs = [make_input("h", &bot)];
+        let store = WorkspaceStore::new();
+        assert!(
+            store
+                .query_inbox(&InboxSplit::Frequent, &inputs, false, "", now)
+                .is_empty(),
+            "{origin:?} chatter must never enter the Frequent split"
+        );
+        assert_eq!(
+            store
+                .compute_sidebar_layout_with_options(
+                    ALL_WORKSPACES_ID,
+                    WorkspaceView::Frequent,
+                    &inputs,
+                    false,
+                    None,
+                    now,
+                )
+                .total_visible_sessions(),
+            0,
+            "{origin:?} chatter must never enter the Frequent view"
+        );
+        // It is still listed, just not as frequent.
+        assert_eq!(
+            store
+                .query_inbox(&InboxSplit::All, &inputs, false, "", now)
+                .len(),
+            1
+        );
+    }
+    assert_eq!(frequent_score(&[], None, now), 0);
+    assert!(!qualifies_for_frequent(&[], None, now));
 }
 
 #[test]
@@ -5339,7 +5460,8 @@ fn due_reminders_never_enter_or_outrank_frequent_and_sort_by_wake_time_in_all() 
 
     let frequent = store.query_inbox(&InboxSplit::Frequent, &inputs, false, "", now);
     let ids: Vec<_> = frequent.iter().map(|r| r.session_id.as_str()).collect();
-    assert_eq!(ids, ["recent", "typed"]);
+    // One real message beats a single passive open, however recent the open was.
+    assert_eq!(ids, ["typed", "recent"]);
 
     // Both reminders woke 2 minutes ago; the chat opened 1 minute ago stays above them.
     let all = store.query_inbox(&InboxSplit::All, &inputs, false, "", now);

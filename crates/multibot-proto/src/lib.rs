@@ -500,6 +500,11 @@ pub struct SessionSummary {
     pub needs_attention: bool,
     #[serde(default)]
     pub last_turn_origin: TurnOrigin,
+    /// Newest message the user typed themselves, across every device that talks to this
+    /// daemon. Automated cross-session, cron, meeting and bot turns never move it, so
+    /// `Frequent` can rank on real human work even after hundreds of automated turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_human_input_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation: Option<EscalationSignal>,
     #[serde(default)]
@@ -551,6 +556,7 @@ impl Default for SessionSummary {
             todos_total: 0,
             needs_attention: false,
             last_turn_origin: TurnOrigin::Human,
+            last_human_input_ms: None,
             escalation: None,
             waiting_for_permission: false,
             effective_permission: None,
@@ -1241,6 +1247,32 @@ mod tests {
                 session
             );
         }
+    }
+
+    #[test]
+    fn last_human_input_is_optional_and_roundtrips() {
+        let legacy = serde_json::to_value(SessionSummary::default()).unwrap();
+        assert!(legacy.get("last_human_input_ms").is_none());
+        assert_eq!(
+            serde_json::from_value::<SessionSummary>(legacy.clone())
+                .unwrap()
+                .last_human_input_ms,
+            None
+        );
+
+        let typed = SessionSummary {
+            last_human_input_ms: Some(1_700_000_000_000),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&typed).unwrap();
+        assert_eq!(wire["last_human_input_ms"], 1_700_000_000_000_i64);
+        assert_eq!(
+            serde_json::from_value::<SessionSummary>(wire).unwrap(),
+            typed
+        );
+
+        // A summary from an older daemon simply omits the key.
+        assert!(legacy.get("last_human_input_ms").is_none());
     }
 
     #[test]
@@ -1938,6 +1970,7 @@ mod tests {
             todos_total: 2,
             needs_attention: true,
             last_turn_origin: TurnOrigin::CrossSession,
+            last_human_input_ms: Some(124_000),
             escalation: Some(EscalationSignal::Notify),
             waiting_for_permission: false,
             effective_permission: None,

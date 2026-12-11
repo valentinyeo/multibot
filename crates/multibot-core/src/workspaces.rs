@@ -23,8 +23,20 @@ pub const MAX_PALETTE_RECENT_SESSIONS: usize = 5;
 pub const PALETTE_MOST_USED_LIMIT: usize = 10;
 pub const MAX_RECENT_VIEWS: usize = 64;
 
-pub const FREQUENT_INPUT_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
-pub const FREQUENT_VISIT_WINDOW_MS: i64 = 6 * 60 * 60 * 1000;
+/// Half-life of one interaction's weight: every day older halves its pull on `Frequent`.
+pub const FREQUENT_HALF_LIFE_MS: i64 = 24 * 60 * 60 * 1000;
+/// A message you typed is worth four passive opens, because typing is deliberate work.
+pub const FREQUENT_HUMAN_INPUT_WEIGHT: f64 = 4.0;
+/// One settled open of a chat.
+pub const FREQUENT_VISIT_WEIGHT: f64 = 1.0;
+/// Visits inside the same minute collapse to one, so rapid double-clicks cannot inflate a score.
+pub const FREQUENT_VISIT_BUCKET_MS: i64 = 60 * 1000;
+/// A message today or yesterday from any device keeps a chat in `Frequent`.
+pub const FREQUENT_INPUT_WINDOW_MS: i64 = 48 * 60 * 60 * 1000;
+/// One settled open in the last half day is enough on its own.
+pub const FREQUENT_VISIT_WINDOW_MS: i64 = 12 * 60 * 60 * 1000;
+/// Distinct-bucket opens that mark a chat as a recurring daily-driver habit.
+pub const FREQUENT_HABIT_MIN_VISITS: usize = 3;
 pub const FREQUENT_DWELL_MS: i64 = 10 * 1000;
 pub const FREQUENT_MAX_VISITS: usize = 128;
 pub const SIDEBAR_FREQUENT_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
@@ -831,6 +843,8 @@ pub struct InboxRow {
     pub last_visit_ms: i64,
     pub sort_ms: i64,
     pub frequent_key_ms: i64,
+    /// Time-decayed frecency used to rank the Inbox `Frequent` split.
+    pub frequent_score: u64,
 }
 
 /// Tracks focused user-selected dwell periods so visits are recorded once after `>= 10s`.
@@ -898,22 +912,89 @@ impl FrontPeriodTracker {
     }
 }
 
-/// Inclusive 24h input recency check (`stamp >= now_ms - 24h`).
-pub fn is_frequent_input_recent(last_input_ms: Option<i64>, now_ms: i64) -> bool {
+/// Inclusive 48h input recency check (`stamp >= now_ms - 48h`).
+pub fn is_frequent_input_recent(effective_input_ms: Option<i64>, now_ms: i64) -> bool {
     let cutoff = now_ms.saturating_sub(FREQUENT_INPUT_WINDOW_MS);
-    last_input_ms.is_some_and(|t| t >= cutoff)
+    effective_input_ms.is_some_and(|t| t >= cutoff)
 }
 
-/// Qualifies for Frequent split if the user typed within 24h OR opened it within 6h.
-pub fn qualifies_for_frequent(visits: &[i64], last_input_ms: Option<i64>, now_ms: i64) -> bool {
-    let cutoff = now_ms.saturating_sub(FREQUENT_VISIT_WINDOW_MS);
-    is_frequent_input_recent(last_input_ms, now_ms) || visits.iter().any(|&v| v >= cutoff)
+/// The newest real human message anywhere: this device's stored input and the daemon's
+/// server-authoritative `last_human_input_ms`, whichever is newer.
+pub fn effective_human_input_ms(
+    meta_last_input_ms: Option<i64>,
+    summary_last_human_input_ms: Option<i64>,
+) -> Option<i64> {
+    [meta_last_input_ms, summary_last_human_input_ms]
+        .into_iter()
+        .flatten()
+        .max()
 }
 
-/// Order key for the Frequent split: the user's latest interaction, typed or opened.
-pub fn frequent_order_key(visits: &[i64], last_input_ms: Option<i64>) -> i64 {
+/// Weight of one interaction `ts_ms` when scored at `now_ms`. Clock skew clamps to fresh,
+/// and anything older than the rolling window weighs nothing.
+pub fn frequent_decay_weight(ts_ms: i64, now_ms: i64) -> f64 {
+    if ts_ms < now_ms.saturating_sub(SIDEBAR_FREQUENT_WINDOW_MS) {
+        return 0.0;
+    }
+    let age_ms = now_ms.saturating_sub(ts_ms).max(0);
+    0.5_f64.powf(age_ms as f64 / FREQUENT_HALF_LIFE_MS as f64)
+}
+
+/// Exponentially time-decayed frecency, as a deterministic fixed-point integer so ordering
+/// stays total and no `NaN` can reach a comparator.
+///
+/// Real human messages and settled opens both decay with a 24h half-life inside the rolling
+/// 14-day window. Visits are collapsed per [`FREQUENT_VISIT_BUCKET_MS`] so ten clicks inside
+/// ten seconds count once, while three opens an hour apart count three times.
+pub fn frequent_score(visits: &[i64], effective_input_ms: Option<i64>, now_ms: i64) -> u64 {
+    let cutoff = now_ms.saturating_sub(SIDEBAR_FREQUENT_WINDOW_MS);
+    let mut raw = 0.0;
+    // Sorting keeps the floating-point sum in one fixed order, so two devices holding the
+    // same visits always agree on the score.
+    let mut in_window: Vec<i64> = visits.iter().copied().filter(|&v| v >= cutoff).collect();
+    in_window.sort_unstable();
+    let mut seen_buckets: HashSet<i64> = HashSet::new();
+    for visit in in_window.iter().rev() {
+        // Newest visit per bucket wins, so an accidental double-click adds nothing.
+        if !seen_buckets.insert(visit.div_euclid(FREQUENT_VISIT_BUCKET_MS)) {
+            continue;
+        }
+        raw += FREQUENT_VISIT_WEIGHT * frequent_decay_weight(*visit, now_ms);
+    }
+    if let Some(input_ms) = effective_input_ms.filter(|&t| t >= cutoff) {
+        raw += FREQUENT_HUMAN_INPUT_WEIGHT * frequent_decay_weight(input_ms, now_ms);
+    }
+    (raw * 1000.0).round() as u64
+}
+
+/// Qualifies for the Inbox `Frequent` split when the user typed in the last 48h, opened the
+/// chat in the last 12h, or opened it on three separate minutes inside the rolling window.
+/// A chat driven only by cron, meetings, bot replies or cross-session prompts qualifies never.
+pub fn qualifies_for_frequent(
+    visits: &[i64],
+    effective_input_ms: Option<i64>,
+    now_ms: i64,
+) -> bool {
+    if is_frequent_input_recent(effective_input_ms, now_ms) {
+        return true;
+    }
+    let visit_cutoff = now_ms.saturating_sub(FREQUENT_VISIT_WINDOW_MS);
+    if visits.iter().any(|&v| v >= visit_cutoff) {
+        return true;
+    }
+    let habit_cutoff = now_ms.saturating_sub(SIDEBAR_FREQUENT_WINDOW_MS);
+    let habit_buckets: HashSet<i64> = visits
+        .iter()
+        .filter(|&&v| v >= habit_cutoff)
+        .map(|&v| v.div_euclid(FREQUENT_VISIT_BUCKET_MS))
+        .collect();
+    habit_buckets.len() >= FREQUENT_HABIT_MIN_VISITS
+}
+
+/// Recency key for `Frequent`: the user's latest interaction, typed or opened.
+pub fn frequent_order_key(visits: &[i64], effective_input_ms: Option<i64>) -> i64 {
     let visit_ms = visits.iter().copied().max().unwrap_or(0);
-    last_input_ms.unwrap_or(0).max(visit_ms)
+    effective_input_ms.unwrap_or(0).max(visit_ms)
 }
 
 // =============================================================================
@@ -3040,7 +3121,7 @@ impl WorkspaceStore {
         struct Candidate {
             orig_pos: usize,
             manual_order: Option<usize>,
-            frequent_count: usize,
+            frequent_score: u64,
             row: SidebarRow,
         }
 
@@ -3075,27 +3156,25 @@ impl WorkspaceStore {
                 continue;
             }
 
-            let mut frequent_count = 0;
+            let effective_input_ms = effective_human_input_ms(
+                meta.and_then(|m| m.last_input_ms),
+                input.summary.last_human_input_ms,
+            );
+            let mut score = 0;
             let mut last_frequent_visit_ms = 0;
             match workspace_view {
                 WorkspaceView::All => {}
                 WorkspaceView::Frequent => {
                     let cutoff = now_ms.saturating_sub(SIDEBAR_FREQUENT_WINDOW_MS);
                     let visits = meta.map(|m| m.frequent_visits_ms.as_slice()).unwrap_or(&[]);
-                    for &visit in visits {
-                        if (cutoff..=now_ms).contains(&visit) {
-                            frequent_count += 1;
-                            last_frequent_visit_ms = last_frequent_visit_ms.max(visit);
-                        }
-                    }
-                    // Older stores tracked input without recording a visit.
-                    if meta
-                        .and_then(|m| m.last_input_ms)
-                        .is_some_and(|t| (cutoff..=now_ms).contains(&t))
-                    {
-                        frequent_count = frequent_count.max(1);
-                    }
-                    if frequent_count == 0 {
+                    last_frequent_visit_ms = visits
+                        .iter()
+                        .copied()
+                        .filter(|&visit| visit >= cutoff)
+                        .max()
+                        .unwrap_or(0);
+                    score = frequent_score(visits, effective_input_ms, now_ms);
+                    if score == 0 {
                         continue;
                     }
                 }
@@ -3138,10 +3217,12 @@ impl WorkspaceStore {
                 }
             });
             let muted = meta.map(|m| m.muted).unwrap_or(false);
-            // Passive visits feed Recents/Frequent, not sidebar activity order.
+            // Passive visits feed Recents/Frequent, not sidebar activity order, but a message
+            // the user typed on another device is real activity everywhere.
             let used_ms = meta
                 .and_then(|m| m.last_input_ms)
                 .unwrap_or(0)
+                .max(effective_input_ms.unwrap_or(0))
                 .max(
                     input
                         .summary
@@ -3179,7 +3260,7 @@ impl WorkspaceStore {
             let cand = Candidate {
                 orig_pos,
                 manual_order: eff_manual_order,
-                frequent_count,
+                frequent_score: score,
                 row,
             };
 
@@ -3235,8 +3316,8 @@ impl WorkspaceStore {
         // Frequent is ranked independently of workspace pins, groups and manual order.
         if workspace_view == WorkspaceView::Frequent {
             ungrouped_recents.sort_by(|a, b| {
-                b.frequent_count
-                    .cmp(&a.frequent_count)
+                b.frequent_score
+                    .cmp(&a.frequent_score)
                     .then_with(|| b.row.used_ms.cmp(&a.row.used_ms))
                     .then_with(|| a.orig_pos.cmp(&b.orig_pos))
             });
@@ -3947,10 +4028,13 @@ impl WorkspaceStore {
             };
 
             let visits = meta.map(|m| m.frequent_visits_ms.as_slice()).unwrap_or(&[]);
-            let last_input = meta.and_then(|m| m.last_input_ms);
+            let effective_input = effective_human_input_ms(
+                meta.and_then(|m| m.last_input_ms),
+                input.summary.last_human_input_ms,
+            );
 
             let matches_split = match split {
-                InboxSplit::Frequent => qualifies_for_frequent(visits, last_input, now_ms),
+                InboxSplit::Frequent => qualifies_for_frequent(visits, effective_input, now_ms),
                 InboxSplit::All => true,
                 InboxSplit::Favorites => self.favorites.contains(&input.key),
                 InboxSplit::Workspace(wid) => eff_ws_id == *wid,
@@ -3999,6 +4083,7 @@ impl WorkspaceStore {
                 .copied()
                 .unwrap_or(0)
                 .max(meta.map(|m| m.last_used_ms).unwrap_or(0))
+                .max(effective_input.unwrap_or(0))
                 .max(visits.iter().copied().max().unwrap_or(0));
             // A woken chat sorts as if it had activity at its wake time, so newer
             // activity anywhere else moves above it.
@@ -4006,7 +4091,13 @@ impl WorkspaceStore {
                 .and_then(|m| m.remind_at_ms.filter(|&at| at <= now_ms).or(m.woke_at_ms))
                 .unwrap_or(0);
             let sort_ms = last_activity_ms.max(last_visit_ms).max(wake_ms);
-            let frequent_key_ms = frequent_order_key(visits, last_input).max(last_visit_ms);
+            let frequent_key_ms = frequent_order_key(visits, effective_input).max(last_visit_ms);
+            // Only the `Frequent` split ranks on frecency, so the other splits skip the scan.
+            let frequent_score = if *split == InboxSplit::Frequent {
+                frequent_score(visits, effective_input, now_ms)
+            } else {
+                0
+            };
 
             rows.push(InboxRow {
                 reminder_note: meta.and_then(|m| m.reminder_note.clone()),
@@ -4030,13 +4121,16 @@ impl WorkspaceStore {
                 last_visit_ms,
                 sort_ms,
                 frequent_key_ms,
+                frequent_score,
             });
         }
 
         let is_frequent = *split == InboxSplit::Frequent;
         rows.sort_by(|a, b| {
             let primary = if is_frequent {
-                b.frequent_key_ms.cmp(&a.frequent_key_ms)
+                b.frequent_score
+                    .cmp(&a.frequent_score)
+                    .then_with(|| b.frequent_key_ms.cmp(&a.frequent_key_ms))
             } else {
                 b.sort_ms.cmp(&a.sort_ms)
             };

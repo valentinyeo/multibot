@@ -17,6 +17,10 @@ pub struct SessionMetaEntry {
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    /// Newest message a person typed into this chat through the daemon, across every
+    /// device. Automated cross-session and cron prompts never set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_human_input_ms: Option<i64>,
     #[serde(default)]
     pub updated_at_ms: i64,
 }
@@ -80,6 +84,13 @@ impl MetadataStore {
 
     pub fn get(&self, session_id: &str) -> Option<&SessionMetaEntry> {
         self.sessions.get(session_id)
+    }
+
+    /// Records a human prompt monotonically, so a late or out-of-order write can never
+    /// move the timestamp backwards.
+    pub fn record_human_input(&mut self, session_id: &str, ts_ms: i64) {
+        let entry = self.sessions.entry(session_id.to_string()).or_default();
+        entry.last_human_input_ms = Some(entry.last_human_input_ms.unwrap_or(i64::MIN).max(ts_ms));
     }
 }
 
@@ -325,6 +336,32 @@ mod tests {
         for key in metadata.sessions.keys() {
             assert!(archive.archived.contains_key(key));
         }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn human_input_timestamp_is_monotonic_and_survives_reload() {
+        let home = std::env::temp_dir().join(format!(
+            "multibot-human-input-{}-{}",
+            std::process::id(),
+            ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&home);
+        MetadataStore::update(&home, |store| {
+            store.record_human_input("chat", 500);
+            store.record_human_input("chat", 900);
+            // A late write that lands out of order must never move the clock backwards.
+            store.record_human_input("chat", 700);
+        })
+        .unwrap();
+        let loaded = MetadataStore::load(&home);
+        assert_eq!(
+            loaded.get("chat").unwrap().last_human_input_ms,
+            Some(900)
+        );
+        // The rest of the entry keeps its defaults, so a human prompt never invents a title.
+        assert_eq!(loaded.get("chat").unwrap().title, None);
+        assert_eq!(loaded.get("chat").unwrap().updated_at_ms, 0);
         fs::remove_dir_all(home).unwrap();
     }
 }

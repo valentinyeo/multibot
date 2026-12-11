@@ -99,6 +99,29 @@ pub fn summarize_session(
     };
     let meta_entry = ctx.metadata.get(&id);
 
+    // The newest message the person actually typed. Automated `[Message from ...]`, cron and
+    // `[agent-loop]` turns never count, so a burst of them cannot bury real work, and a chat
+    // driven only by automation reports `None`.
+    let tail_human_input_ms = if provider.kind() == AgentKind::Shell {
+        None
+    } else {
+        tail.messages
+            .iter()
+            .rev()
+            .filter(|msg| msg.role == MessageRole::User)
+            .filter(|msg| classify_user_turn(&msg.text) == TurnOrigin::Human)
+            .find_map(|msg| msg.timestamp_ms)
+    };
+    // The daemon's own `metadata.json` keeps the timestamp when more than a tail slice of
+    // automated turns has scrolled the user's message out of the file tail.
+    let last_human_input_ms = [
+        meta_entry.and_then(|m| m.last_human_input_ms),
+        tail_human_input_ms,
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+
     let cwd = meta_entry
         .and_then(|m| m.cwd.clone())
         .or_else(|| tail.cwd.clone())
@@ -167,6 +190,7 @@ pub fn summarize_session(
         todos_total,
         needs_attention,
         last_turn_origin,
+        last_human_input_ms,
         escalation: tail.escalation,
         archived: ctx.is_archived(&id, path),
         archive_kill_process: ctx
@@ -184,7 +208,7 @@ pub fn summarize_session(
     }
 }
 
-pub(super) fn classify_user_turn(text: &str) -> TurnOrigin {
+pub(crate) fn classify_user_turn(text: &str) -> TurnOrigin {
     let text = text.trim_start();
     if text.starts_with("[Message from ") {
         TurnOrigin::CrossSession

@@ -862,3 +862,99 @@ fn reply_noise_drops_code_spans_and_urls_without_a_regex() {
     assert_eq!(strip_reply_noise("should we deploy?"), "should we deploy?");
     assert_eq!(strip_reply_noise("no noise here"), "no noise here");
 }
+
+#[test]
+fn last_human_input_tracks_real_user_turns_not_automated_noise() {
+    let dir = unique_temp_dir("summary-human-input");
+    let active = HashSet::new();
+    let live = LiveActivity::default();
+    let server_workspaces = ServerWorkspaceIndex::default();
+    let archive = ArchiveStore::default();
+    let empty_meta = MetadataStore::default();
+    let ctx = DiscoveryContext {
+        active_session_ids: &active,
+        active_session_pids: &std::collections::HashMap::new(),
+        connected_session_ids: &active,
+        metadata: &empty_meta,
+        archive: &archive,
+        live: &live,
+        include_archived: true,
+        server_workspaces: &server_workspaces,
+    };
+
+    // One real message, then five automated cross-session turns and a reply.
+    let human_iso = "2026-01-02T03:04:05.000Z";
+    let automated_iso = "2026-01-02T03:04:09.000Z";
+    let human_ms = parse_iso_ms(human_iso).unwrap();
+    let path = dir.join("human-input.jsonl");
+    let mut payload = format!(
+        "{}\n",
+        json!({"type":"user","uuid":"u-human","timestamp":human_iso,"message":{"content":"Fix the frequent engine"}})
+    );
+    for index in 0..5 {
+        payload.push_str(&format!(
+            "{}\n",
+            json!({
+                "type":"user",
+                "uuid": format!("u-auto-{index}"),
+                "timestamp": automated_iso,
+                "message": {"content": "[Message from CLI]: run the tests"}
+            })
+        ));
+    }
+    payload.push_str(&format!(
+        "{}\n",
+        json!({"type":"assistant","uuid":"a-1","timestamp":automated_iso,"message":{"content":"Done."}})
+    ));
+    fs::write(&path, payload).unwrap();
+
+    let summary = summarize_session(&ClaudeProvider, &path, now_ms(), &ctx);
+    assert_eq!(summary.last_turn_origin, TurnOrigin::CrossSession);
+    assert_eq!(
+        summary.last_human_input_ms,
+        Some(human_ms),
+        "the newest human message must survive five automated turns after it"
+    );
+
+    // An automated-only chat has no human input at all, so it never enters `Frequent`.
+    let cron = dir.join("automated-only.jsonl");
+    let mut payload = String::new();
+    for index in 0..5 {
+        payload.push_str(&format!(
+            "{}\n",
+            json!({
+                "type":"user",
+                "uuid": format!("cron-{index}"),
+                "timestamp": automated_iso,
+                "message": {"content": format!("[ci-done] worker {index} finished")}
+            })
+        ));
+    }
+    fs::write(&cron, payload).unwrap();
+    let summary = summarize_session(&ClaudeProvider, &cron, now_ms(), &ctx);
+    assert_eq!(summary.last_human_input_ms, None);
+
+    // The daemon's metadata keeps the timestamp once automated turns push it out of the tail.
+    let mut meta = MetadataStore::default();
+    meta.record_human_input("automated-only", 555_000);
+    // An older stamp for the chat with a real transcript must not win.
+    meta.record_human_input("human-input", 1);
+    let ctx_with_meta = DiscoveryContext {
+        active_session_ids: &active,
+        active_session_pids: &std::collections::HashMap::new(),
+        connected_session_ids: &active,
+        metadata: &meta,
+        archive: &archive,
+        live: &live,
+        include_archived: true,
+        server_workspaces: &server_workspaces,
+    };
+    let summary = summarize_session(&ClaudeProvider, &cron, now_ms(), &ctx_with_meta);
+    assert_eq!(summary.last_human_input_ms, Some(555_000));
+
+    // The transcript's newer human turn still wins over an older metadata stamp.
+    let summary = summarize_session(&ClaudeProvider, &path, now_ms(), &ctx_with_meta);
+    assert_eq!(summary.last_human_input_ms, Some(human_ms));
+
+    let _ = fs::remove_dir_all(&dir);
+}

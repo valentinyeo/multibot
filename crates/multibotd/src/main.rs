@@ -543,6 +543,21 @@ impl Daemon {
                 client_request_id,
             } => {
                 sessions.user_turn(&session_id);
+                // A person typing through any device counts as human activity for `Frequent`,
+                // whichever host it reaches. Automated cross-session and cron turns replayed
+                // through this same request never count.
+                if providers::classify_user_turn(&text) == multibot_proto::TurnOrigin::Human {
+                    let home = home.clone();
+                    let session = session_id.clone();
+                    let ts_ms = now_ms();
+                    let _ = disk_tx.send(Box::new(move || {
+                        if let Err(err) = MetadataStore::update(&home, |store| {
+                            store.record_human_input(&session, ts_ms)
+                        }) {
+                            eprintln!("record human input failed: {err:#}");
+                        }
+                    }));
+                }
                 let result = async {
                     match sessions
                         .forward_user_operation(
