@@ -645,6 +645,57 @@ pub(crate) fn computer_host_sync_decision(
     }
 }
 
+/// What a render should do about the session that owns the pane.
+///
+/// Computer View is per session, like the docked browser pane: the backend lives only
+/// while its own session is on screen, and the session keeps its open preference so
+/// returning restores the pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComputerSessionSync {
+    /// The pane already matches the active session, or no session is selected.
+    Keep,
+    /// The active session never wanted the pane, so hide it and remember that the
+    /// session that owned it still does.
+    CloseAndKeepPreference,
+    /// The active session wants the pane and it is closed, so reopen it.
+    ReopenForActiveSession,
+    /// The pane is open for a session that also wants it, so hand it to the active one.
+    AttachAndSyncHost,
+}
+
+/// Decides whether the pane keeps, hides, reopens or changes hands on a render.
+///
+/// `room_open` covers a room covering the chat column: a session-owned pane goes, but a
+/// sessionless one (headless tests) is left alone. A `None` active session means no
+/// session is selected, which leaves the pane exactly as the user left it.
+pub(crate) fn computer_session_sync_decision(
+    pane_open: bool,
+    owner_session: Option<&str>,
+    active_session: Option<&str>,
+    active_session_wants_open: bool,
+    room_open: bool,
+) -> ComputerSessionSync {
+    if room_open {
+        return if pane_open && owner_session.is_some() {
+            ComputerSessionSync::CloseAndKeepPreference
+        } else {
+            ComputerSessionSync::Keep
+        };
+    }
+    match active_session {
+        None => ComputerSessionSync::Keep,
+        Some(_) if !active_session_wants_open => {
+            if pane_open {
+                ComputerSessionSync::CloseAndKeepPreference
+            } else {
+                ComputerSessionSync::Keep
+            }
+        }
+        Some(_) if pane_open => ComputerSessionSync::AttachAndSyncHost,
+        Some(_) => ComputerSessionSync::ReopenForActiveSession,
+    }
+}
+
 /// The pane's whole lifecycle in one type.
 ///
 /// `Closed` carries no URL string, no focus handle, no input entity and no backend,
@@ -676,6 +727,9 @@ pub(crate) struct ComputerViewOpen {
     /// The host that forward points at. `Some` only while the pane is following a host,
     /// so switching sessions can retarget it and a hand-typed address is never replaced.
     pub tunnel_host: Option<SshHostConfig>,
+    /// The session that opened this pane, so switching sessions can tell whose pane this
+    /// is. `None` for a pane opened with no session selected.
+    pub owner_session_key: Option<String>,
 }
 
 impl ComputerViewOpen {
@@ -1132,6 +1186,21 @@ impl crate::app::MultibotView {
     /// the connect prompt. A configured host gets its SSH forward straight away;
     /// without one, opening the pane alone starts nothing.
     pub(crate) fn open_computer_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_computer_view_inner(window, cx, true);
+    }
+
+    /// Opens the pane and records that the active session wants it open.
+    ///
+    /// `focus_url_input` is true for an explicit open, so the first keystroke is the
+    /// address. It is false when a render restores the pane on return to a session, which
+    /// keeps the keyboard in the composer and skips the extra notification: the frame
+    /// that restored the pane already paints it.
+    fn open_computer_view_inner(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        focus_url_input: bool,
+    ) {
         if self.computer.is_open() {
             return;
         }
@@ -1139,6 +1208,10 @@ impl crate::app::MultibotView {
         // surface back instead of docking beside something invisible.
         if self.main_surface != crate::state::MainSurface::Chat {
             self.set_main_surface(crate::state::MainSurface::Chat);
+        }
+        let owner_session_key = self.active_computer_session_key();
+        if let Some(key) = owner_session_key.as_ref() {
+            self.computer_open_sessions.insert(key.clone());
         }
         let focus_handle = cx.focus_handle();
         let url_input = cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_COMPUTER_URL));
@@ -1162,6 +1235,7 @@ impl crate::app::MultibotView {
             backend_state: BackendState::Detached,
             tunnel: None,
             tunnel_host: None,
+            owner_session_key,
         };
         self.computer = ComputerViewState::Open(Box::new(open));
         url_input.update(cx, |state, cx| {
@@ -1169,13 +1243,15 @@ impl crate::app::MultibotView {
                 state.set_value(safe.as_str(), window, cx);
             }
         });
-        // Focus lands in the URL bar so the first keystroke is the address, not a Tab.
-        let input_focus = url_input.read(cx).focus_handle(cx);
-        self.shell_host.focus_parent();
-        self.restore_parent_window_focus(window);
-        window.focus(&input_focus, cx);
+        if focus_url_input {
+            // Focus lands in the URL bar so the first keystroke is the address, not a Tab.
+            let input_focus = url_input.read(cx).focus_handle(cx);
+            self.shell_host.focus_parent();
+            self.restore_parent_window_focus(window);
+            window.focus(&input_focus, cx);
+            cx.notify();
+        }
         let _ = focus_handle;
-        cx.notify();
         // A configured host gets its desktop straight away: opening the pane opens the
         // forward and loads that host's own noVNC page, with no address to type.
         if let Some(host) = self.active_computer_ssh_host(cx) {
@@ -1183,9 +1259,35 @@ impl crate::app::MultibotView {
         }
     }
 
+    /// The session key that would own a pane opened right now.
+    ///
+    /// A room covers the chat column and owns no session split, so it reports `None`.
+    /// Shell sessions have a real selection and do share the split with the pane.
+    pub(crate) fn active_computer_session_key(&self) -> Option<String> {
+        if self.rooms.open.is_some() {
+            return None;
+        }
+        self.selection
+            .selected_session
+            .as_ref()
+            .map(|session| self.session_key_for(session))
+    }
+
     /// Closes the pane and destroys the backend, so a closed Computer View owns no
     /// process, no thread and no native window.
     pub(crate) fn close_computer_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An explicit close forgets the preference too, so coming back to this session
+        // later does not reopen a pane the user just dismissed.
+        let owner = self
+            .computer
+            .open()
+            .and_then(|open| open.owner_session_key.clone());
+        if let Some(key) = owner {
+            self.computer_open_sessions.remove(&key);
+        }
+        if let Some(key) = self.active_computer_session_key() {
+            self.computer_open_sessions.remove(&key);
+        }
         self.teardown_computer_view();
         // Hand the keyboard back now rather than when the retired webview finishes
         // dropping, so shortcuts work the instant the pane is gone.
@@ -1741,6 +1843,57 @@ impl crate::app::MultibotView {
             return;
         };
         open.backend_state.set_bounds(bounds);
+    }
+
+    /// Keeps the pane on the session that owns it. Called from `render` before the pane
+    /// itself is built, so a hide or a restore lands on the very same frame.
+    ///
+    /// A session that never opened the pane gets a clean full-width chat with no webview
+    /// and no SSH forward, while the session that did open it keeps its preference and
+    /// gets the pane back on return (Hard Invariant #4).
+    pub(crate) fn sync_computer_view_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active_computer_session_key();
+        let owner = self
+            .computer
+            .open()
+            .and_then(|open| open.owner_session_key.clone());
+        // A pane already owned by the active session counts as wanted even when its key
+        // moved (a session's host label settles once the daemon connects), so the pane
+        // never closes under the session that just opened it.
+        let wants_open = active.as_ref().is_some_and(|key| {
+            self.computer_open_sessions.contains(key) || owner.as_ref() == Some(key)
+        });
+        let decision = computer_session_sync_decision(
+            self.computer.is_open(),
+            owner.as_deref(),
+            active.as_deref(),
+            wants_open,
+            self.rooms.open.is_some(),
+        );
+        match decision {
+            ComputerSessionSync::Keep => {}
+            ComputerSessionSync::CloseAndKeepPreference => {
+                self.teardown_computer_view();
+                self.restore_parent_window_focus(window);
+                self.release_retired_computer_backends(cx);
+            }
+            ComputerSessionSync::ReopenForActiveSession => {
+                self.open_computer_view_inner(window, cx, false);
+            }
+            ComputerSessionSync::AttachAndSyncHost => {
+                if let Some(open) = self.computer.open_mut() {
+                    open.owner_session_key.clone_from(&active);
+                }
+                if let Some(key) = active {
+                    self.computer_open_sessions.insert(key);
+                }
+                self.sync_computer_view_host(window, cx);
+            }
+        }
     }
 
     /// Retargets an open Computer View when the active session moves to another VPS.
@@ -2303,6 +2456,67 @@ mod tests {
         assert_eq!(
             computer_status_label(&ComputerStatus::Failed("boom".into()), Some(&hetzner)),
             "Could not connect: boom"
+        );
+    }
+
+    #[test]
+    fn computer_view_is_owned_by_the_session_that_opened_it() {
+        use ComputerSessionSync as Sync;
+        // Session A opened the pane and we switch to session B, which never did: the
+        // pane goes so B holds no webview, and A keeps its preference in the set.
+        assert_eq!(
+            computer_session_sync_decision(true, Some("a"), Some("b"), false, false),
+            Sync::CloseAndKeepPreference
+        );
+        // Back on A, which still wants it open, and no pane is mounted: restore it.
+        assert_eq!(
+            computer_session_sync_decision(false, None, Some("a"), true, false),
+            Sync::ReopenForActiveSession
+        );
+        // A and C both want it open: hand the live pane to C instead of rebuilding it,
+        // so two sessions on the same host keep one seamless connection.
+        assert_eq!(
+            computer_session_sync_decision(true, Some("a"), Some("c"), true, false),
+            Sync::AttachAndSyncHost
+        );
+        // A session that wants the pane and already owns it has nothing to change.
+        assert_eq!(
+            computer_session_sync_decision(true, Some("a"), Some("a"), true, false),
+            Sync::AttachAndSyncHost
+        );
+        // A session with no preference and no pane renders a plain full-width chat.
+        assert_eq!(
+            computer_session_sync_decision(false, None, Some("b"), false, false),
+            Sync::Keep
+        );
+    }
+
+    #[test]
+    fn computer_view_sessionless_and_room_panes_are_left_alone() {
+        use ComputerSessionSync as Sync;
+        // No session selected (headless tests): whatever the pane is doing stays as is.
+        assert_eq!(
+            computer_session_sync_decision(true, None, None, false, false),
+            Sync::Keep
+        );
+        assert_eq!(
+            computer_session_sync_decision(false, None, None, false, false),
+            Sync::Keep
+        );
+        // A room covers the chat column, so a session-owned pane is hidden and its
+        // session keeps the preference for when the room closes.
+        assert_eq!(
+            computer_session_sync_decision(true, Some("a"), None, false, true),
+            Sync::CloseAndKeepPreference
+        );
+        // A sessionless pane is not owned by anyone, so a room leaves it untouched.
+        assert_eq!(
+            computer_session_sync_decision(true, None, None, false, true),
+            Sync::Keep
+        );
+        assert_eq!(
+            computer_session_sync_decision(false, None, Some("a"), true, true),
+            Sync::Keep
         );
     }
 

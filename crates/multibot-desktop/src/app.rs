@@ -154,6 +154,10 @@ pub struct MultibotView {
     pub(crate) computer_connect_generation: u64,
     /// Computer View backends waiting to be dropped outside the `App` borrow.
     pub(crate) retired_computer_backends: crate::computer_view::RetiredBackends,
+    /// Sessions that want Computer View open. The pane itself lives only while its own
+    /// session is on screen, so leaving a session hides the pane but keeps this
+    /// preference and returning to that session restores it (Hard Invariant #4).
+    pub(crate) computer_open_sessions: HashSet<String>,
     pub(crate) connection: ViewConnectionState,
     pub(crate) selection: SessionSelectionState,
     pub(crate) history: TranscriptState,
@@ -549,6 +553,7 @@ impl MultibotView {
             last_computer_url: None,
             computer_connect_generation: 0,
             retired_computer_backends: Default::default(),
+            computer_open_sessions: HashSet::new(),
             connection: ViewConnectionState {
                 connected_host,
                 connection_status,
@@ -860,12 +865,15 @@ impl Render for MultibotView {
             self.sidebar_state.rename = None;
             self.sidebar_state.new_workspace_draft = None;
         }
+        // Computer View belongs to the session that opened it: leaving that session hides
+        // the pane without forgetting the preference, and returning reopens it. Runs even
+        // while the pane is closed so a returning session is restored on this frame, and
+        // before the docked browser pane so that pane sees the settled state below.
+        if self.main_surface == MainSurface::Chat {
+            self.sync_computer_view_session(window, cx);
+        }
         #[cfg(windows)]
         self.sync_browser_pane(window, cx);
-        // An open Computer View follows the active session onto its own VPS host.
-        if self.main_surface == MainSurface::Chat && self.computer.is_open() {
-            self.sync_computer_view_host(window, cx);
-        }
         self.sync_embedded_shell(window, cx);
         let current_sig = self.focus_layout_signature();
         let prev_sig = self
