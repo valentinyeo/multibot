@@ -86,7 +86,7 @@ fn main() -> Result<()> {
         .stack_size(512 * 1024)
         .spawn(move || {
             let stdout = std::io::stdout();
-            let mut writer = BufWriter::with_capacity(16 * 1024, stdout.lock());
+            let mut writer = BufWriter::with_capacity(8 * 1024, stdout.lock());
             while let Some(ev) = out_rx.blocking_recv() {
                 if serde_json::to_writer(&mut writer, &ev).is_err() {
                     break;
@@ -347,13 +347,7 @@ impl Daemon {
             ClientRequest::SyncPeers {
                 self_name,
                 peers: peer_hosts,
-            } => {
-                if let Err(error) =
-                    crate::peers::PeerRegistry::save(home.as_path(), self_name, peer_hosts)
-                {
-                    eprintln!("Cannot save peer hosts: {error:#}");
-                }
-            }
+            } => save_peers_cold(home.as_path(), self_name, peer_hosts),
             ClientRequest::GetRepoFavicon { cwd } => {
                 let home = home.clone();
                 let tx = out_tx.clone();
@@ -1012,7 +1006,9 @@ fn compute_binary_hash() -> String {
         return String::new();
     };
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    // Small chunks keep the daemon's peak RSS down: this buffer is fully written by the first
+    // read, and the daemon pays for it on whichever stack calls it during startup.
+    let mut buf = [0u8; 8 * 1024];
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
@@ -1025,6 +1021,23 @@ fn compute_binary_hash() -> String {
         "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
     )
+}
+
+/// Saves the peer hosts Desktop shares once per connection, out of line.
+///
+/// Serializing a host list and writing a file must never sit inside the daemon's async request
+/// handler, whose frame a daemon carries for every client request. A bad write is a warning, never
+/// a dead daemon.
+#[cold]
+#[inline(never)]
+fn save_peers_cold(
+    home: &std::path::Path,
+    self_name: String,
+    peers: Vec<multibot_proto::PeerHost>,
+) {
+    if let Err(error) = peers::PeerRegistry::save(home, self_name, peers) {
+        eprintln!("Cannot save peer hosts: {error:#}");
+    }
 }
 
 fn read_hostname() -> String {

@@ -30,6 +30,10 @@ const SLOT_WAIT: Duration = Duration::from_secs(5);
 const PEER_LIST_TIMEOUT: Duration = Duration::from_secs(8);
 const PEER_SEND_TIMEOUT: Duration = Duration::from_secs(55);
 
+/// How long a scan keeps looking for the session socket of a hub it just started.
+const HUB_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+const HUB_DISCOVERY_POLL: Duration = Duration::from_millis(50);
+
 /// How long a client waits for each reply.
 ///
 /// The discovery-backed requests scan sessions and queue behind one another on the daemon, so
@@ -200,6 +204,16 @@ impl std::fmt::Display for StaleSocket {
     }
 }
 impl std::error::Error for StaleSocket {}
+
+/// A socket that refused or vanished, which means the daemon behind it retired since the scan.
+fn is_stale_socket_err(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<StaleSocket>().is_some()
+}
+
+/// Only an explicit opt-out keeps the CLI from starting a hub of its own.
+fn hub_spawn_disabled() -> bool {
+    std::env::var("MULTIBOT_DISABLE_HUB").as_deref() == Ok("1")
+}
 
 async fn rpc(path: &Path, request: &Request) -> Result<Reply> {
     let timeout = rpc_timeout(request);
@@ -554,7 +568,18 @@ impl Local {
             .map(|(path, _)| path)
     }
 
-    async fn next_depth(&self, from: &str) -> Result<u8> {
+    async fn next_depth(&self, home: &Path, from: &str) -> Result<u8> {
+        match self.depth_request(from).await {
+            // The hub retired between the scan and this request: rediscover, which starts a fresh
+            // hub when the old one just left, then ask once more.
+            Err(error) if is_stale_socket_err(&error) => {
+                discover_local_servers(home).await?.depth_request(from).await
+            }
+            result => result,
+        }
+    }
+
+    async fn depth_request(&self, from: &str) -> Result<u8> {
         // Any daemon answers: the depth chain is keyed by the sender handle, not by ownership.
         let path = self
             .server_for(from, from)
@@ -574,6 +599,80 @@ impl Local {
     }
 }
 
+/// Local sessions and their sockets, starting a detached hub when this host runs none.
+///
+/// A wakeup arrives exactly when nothing is connected: an agent-loop timer fires, a background
+/// worker finishes, or a peer VPS forwards a message while every laptop and phone is off. Without
+/// a hub there is no session socket to deliver to, so the first wakeup would be dropped. Only an
+/// empty host pays for the start, and `MULTIBOT_DISABLE_HUB=1` keeps the instant error.
+async fn discover_local_servers(home: &Path) -> Result<Local> {
+    let local = Local::scan(home).await;
+    if !local.servers.is_empty() || hub_spawn_disabled() {
+        return Ok(local);
+    }
+    tokio::task::spawn_blocking(crate::hub::ensure_running).await??;
+    let deadline = Instant::now() + HUB_DISCOVERY_TIMEOUT;
+    loop {
+        let local = Local::scan(home).await;
+        if !local.servers.is_empty() || Instant::now() >= deadline {
+            return Ok(local);
+        }
+        tokio::time::sleep(HUB_DISCOVERY_POLL).await;
+    }
+}
+
+/// Sends one local message and reports the daemon's detail line.
+async fn send_local_once(
+    local: &Local,
+    from: &str,
+    target: &str,
+    text: &str,
+    depth: Option<u8>,
+    from_user: bool,
+) -> Result<String> {
+    let server = local
+        .server_for(from, target)
+        .context("No running multibotd session socket; connect Multibot first")?;
+    match rpc(
+        server,
+        &Request::Send {
+            from: from.to_string(),
+            target: target.to_string(),
+            text: text.to_string(),
+            depth,
+            from_user,
+        },
+    )
+    .await?
+    {
+        Reply::Sent { detail } => Ok(detail),
+        Reply::Error { message } => bail!(message),
+        _ => bail!("Unexpected session response"),
+    }
+}
+
+/// Sends one local message, retrying once against a freshly discovered server when the daemon
+/// retired between the scan and the write. A wakeup must never be lost to a hub restart.
+async fn send_local(
+    home: &Path,
+    local: &Local,
+    from: &str,
+    target: &str,
+    text: &str,
+    depth: Option<u8>,
+    from_user: bool,
+) -> Result<String> {
+    match send_local_once(local, from, target, text, depth, from_user).await {
+        Err(error) if is_stale_socket_err(&error) => {
+            let fresh = discover_local_servers(home).await?;
+            send_local_once(&fresh, from, target, text, depth, from_user).await
+        }
+        result => result,
+    }
+}
+
+/// Kept out of `main`'s frame: a daemon never runs a `sessions` subcommand.
+#[inline(never)]
 pub(crate) fn cli(args: &[String]) -> Result<()> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
@@ -612,7 +711,7 @@ async fn list(home: &Path, args: &[String]) -> Result<()> {
             other => bail!("Unknown sessions list option {other}; use --help"),
         }
     }
-    let local = Local::scan(home).await;
+    let local = discover_local_servers(home).await?;
     let mut sessions = local.sessions.clone();
     if !local_only {
         sessions.extend(peer_sessions(home).await);
@@ -672,7 +771,7 @@ async fn send(home: &Path, args: &[String]) -> Result<()> {
         args.len() == 3 || (args.len() == 5 && args[3] == "--from"),
         "Usage: sessions send <target> <message> [--from <sender>]"
     );
-    let local = Local::scan(home).await;
+    let local = discover_local_servers(home).await?;
     let metadata = providers::MetadataStore::load(home);
     let from = if args.len() == 5 {
         args[4].clone()
@@ -698,10 +797,10 @@ async fn send(home: &Path, args: &[String]) -> Result<()> {
     match registry.split_target(&args[1]) {
         TargetScope::Local(target) => {
             let target = resolve(&local.sessions, target, &metadata)?.id.clone();
-            deliver_local(&local, from, target, text).await
+            deliver_local(home, &local, from, target, text).await
         }
         TargetScope::Peer { peer, target } => {
-            let depth = local.next_depth(&from).await?;
+            let depth = local.next_depth(home, &from).await?;
             let remote_from = registry.format_remote_from(&from);
             send_to_peer(&peer, &remote_from, target, &text, depth).await
         }
@@ -709,7 +808,7 @@ async fn send(home: &Path, args: &[String]) -> Result<()> {
             // A local session costs no SSH round trip at all.
             Ok(target) => {
                 let target = target.id.clone();
-                deliver_local(&local, from, target, text).await
+                deliver_local(home, &local, from, target, text).await
             }
             // A local clash is the user's to settle, and with no peers there is nowhere else to
             // look.
@@ -719,7 +818,7 @@ async fn send(home: &Path, args: &[String]) -> Result<()> {
                 match found.as_slice() {
                     [] => bail!("No local or peer session matching '{raw}'"),
                     [(peer, session)] => {
-                        let depth = local.next_depth(&from).await?;
+                        let depth = local.next_depth(home, &from).await?;
                         let remote_from = registry.format_remote_from(&from);
                         send_to_peer(peer, &remote_from, &session.id, &text, depth).await
                     }
@@ -771,29 +870,18 @@ async fn find_peer_session(home: &Path, raw: &str) -> Vec<(PeerHost, SessionSumm
     if by_id.is_empty() { by_title } else { by_id }
 }
 
-async fn deliver_local(local: &Local, from: String, target: String, text: String) -> Result<()> {
-    let server = local
-        .server_for(&from, &target)
-        .context("No running multibotd session socket; connect Multibot first")?;
-    match rpc(
-        server,
-        &Request::Send {
-            from,
-            target,
-            text,
-            depth: None,
-            from_user: false,
-        },
-    )
-    .await?
-    {
-        Reply::Sent { detail } => {
-            println!("{detail}");
-            Ok(())
-        }
-        Reply::Error { message } => bail!(message),
-        _ => bail!("Unexpected session response"),
-    }
+async fn deliver_local(
+    home: &Path,
+    local: &Local,
+    from: String,
+    target: String,
+    text: String,
+) -> Result<()> {
+    println!(
+        "{}",
+        send_local(home, local, &from, &target, &text, None, false).await?
+    );
+    Ok(())
 }
 
 async fn send_to_peer(
@@ -847,7 +935,7 @@ async fn peer_rpc(home: &Path) -> Result<()> {
 async fn peer_rpc_reply(home: &Path, request: PeerRpcRequest) -> Result<PeerRpcReply> {
     match request {
         PeerRpcRequest::ListLocal => Ok(PeerRpcReply::List {
-            sessions: Local::scan(home).await.sessions,
+            sessions: discover_local_servers(home).await?.sessions,
         }),
         PeerRpcRequest::SendLocal {
             from,
@@ -856,28 +944,11 @@ async fn peer_rpc_reply(home: &Path, request: PeerRpcRequest) -> Result<PeerRpcR
             depth,
             from_user,
         } => {
-            let local = Local::scan(home).await;
+            let local = discover_local_servers(home).await?;
             let metadata = providers::MetadataStore::load(home);
             let target = resolve(&local.sessions, &target, &metadata)?.id.clone();
-            let server = local
-                .server_for(&from, &target)
-                .context("No running multibotd session socket; connect Multibot first")?;
-            match rpc(
-                server,
-                &Request::Send {
-                    from,
-                    target,
-                    text,
-                    depth,
-                    from_user,
-                },
-            )
-            .await?
-            {
-                Reply::Sent { detail } => Ok(PeerRpcReply::Sent { detail }),
-                Reply::Error { message } => bail!(message),
-                _ => bail!("Unexpected session response"),
-            }
+            let detail = send_local(home, &local, &from, &target, &text, depth, from_user).await?;
+            Ok(PeerRpcReply::Sent { detail })
         }
     }
 }

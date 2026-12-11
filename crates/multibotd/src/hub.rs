@@ -172,6 +172,20 @@ pub(crate) fn connect() -> Result<UnixStream> {
     }
 }
 
+/// Starts the shared hub when this host has none, so a wakeup from an agent, a timer or a peer
+/// VPS still lands while every laptop and phone is off.
+///
+/// `connect` already spawns a detached hub under the lock and waits for its handshake, and that
+/// handshake only answers after `Daemon::new` bound the daemon's session socket. Dropping the
+/// probe stream then leaves the hub with a fresh idle grace window, long enough for the caller to
+/// deliver the wakeup and for the woken session to start work.
+pub(crate) fn ensure_running() -> Result<()> {
+    // Dropping the probe closes the connection, so the hub falls back to its idle grace window
+    // instead of staying pinned by a client that already left.
+    let _probe = connect()?;
+    Ok(())
+}
+
 pub(crate) fn bridge(mut stream: UnixStream) -> Result<()> {
     let mut input = stream.try_clone()?;
     let stdin = std::thread::Builder::new().name("hub-stdin".into()).spawn(

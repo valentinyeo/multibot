@@ -571,3 +571,61 @@ assert sys.stdin.read() == ''
     late.close().await;
     wait_stopped(&home).await;
 }
+
+/// Runs one `sessions list --local --json` exactly the way an agent wakeup, a finished background
+/// worker or a peer VPS does, with no Desktop client attached.
+async fn sessions_list_local(home: &Home, idle_ms: &str) -> String {
+    let mut command = Command::new(std::path::Path::new(env!("CARGO_BIN_EXE_multibotd")));
+    command
+        .args(["sessions", "list", "--local", "--json"])
+        .env("HOME", &home.0)
+        .env("MULTIBOT_HUB_IDLE_MS", idle_ms)
+        .env("MULTIBOT_AGY_ACP", "0")
+        .env_remove("MULTIBOT_DISABLE_HUB")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("TMUX")
+        .env("TMUX_TMPDIR", &home.0)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", home.0.join(".local/bin").display()),
+        )
+        .kill_on_drop(true);
+    let output = command.output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "sessions list failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn sessions_cli_auto_starts_hub_when_no_client_is_connected() {
+    let home = Home::new();
+    let hub_socket = home.0.join(".multibot/hub.sock");
+    let sessions = home.0.join(".multibot/sessions");
+    // Every laptop and phone is off: no hub, and therefore no session socket to wake.
+    assert!(!hub_socket.exists());
+    assert!(!sessions.exists());
+
+    let first = sessions_list_local(&home, "1500").await;
+    assert_eq!(first.trim(), "[]", "a host with no chat lists nothing");
+    assert!(hub_socket.exists(), "the CLI must leave a live hub behind");
+    assert!(
+        fs::read_dir(&sessions)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "sock")),
+        "the started hub must publish its session socket"
+    );
+    wait_stopped(&home).await;
+
+    // The hub retired while nothing was connected. The next wakeup must start a fresh one.
+    assert!(!hub_socket.exists());
+    let second = sessions_list_local(&home, "500").await;
+    assert_eq!(second.trim(), "[]");
+    assert!(hub_socket.exists(), "a second wakeup must auto-start a hub");
+    // A short idle grace leaves no stray test hub behind.
+    wait_stopped(&home).await;
+}
