@@ -119,6 +119,7 @@ impl ProcessManager {
                     native_session_id: None,
                     workspace: session.workspace.clone(),
                     archived: None,
+                    last_human_input_ms: None,
                     updated_at_ms: now_ms(),
                 },
             );
@@ -296,6 +297,7 @@ impl ProcessManager {
                     native_session_id: None,
                     workspace: None,
                     archived: None,
+                    last_human_input_ms: None,
                     updated_at_ms: ts,
                 },
             );
