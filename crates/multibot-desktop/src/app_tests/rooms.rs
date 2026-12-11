@@ -927,6 +927,214 @@ fn room_editor_rows_stay_put_while_open_and_refresh_on_reopen(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn edit_room_lists_current_members_first_then_newest_sessions(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    push(
+        cx,
+        &rt,
+        ServerEvent::Sessions {
+            sessions: vec![
+                session_at("bot-a", 1_000),
+                session_at("bot-c", 9_000),
+            ],
+        },
+    );
+    open_sample_room(cx, handle, &rt, &mut rx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_room_editor(Some(ROOM.into()), window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            editor_ids(&view, cx),
+            ["bot-a", "bot-b", "bot-c"],
+            "checked members first, offline members next, then newest sessions"
+        );
+        assert!(window.find("room-editor-member-bot-b").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn room_editor_search_filters_candidates_and_preserves_checked_selection(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    push(
+        cx,
+        &rt,
+        ServerEvent::Sessions {
+            sessions: vec![
+                make_session("alpha", AgentKind::Claude, "Alpha Bot", false),
+                make_session("beta", AgentKind::Codex, "Beta Bot", false),
+                make_session("gamma", AgentKind::Claude, "Gamma Bot", false),
+            ],
+        },
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_room_editor(None, window, cx));
+        window.render_frame(cx);
+        window.click("room-editor-member-alpha", cx);
+        window.render_frame(cx);
+
+        // A query with no match keeps the modal usable and says so.
+        focus_room_editor_search(&view, window, cx);
+        window.input("zzz", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("room-editor-member-alpha").is_none());
+        assert!(view.read(cx).room_editor_candidates().len() == 3, "rows stay snapshotted");
+        assert!(text_inside(
+            window,
+            "room-editor-members",
+            "No matching sessions."
+        ));
+
+        // Escape clears a typed query without closing the modal.
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::RoomEditor);
+        assert_eq!(view.read(cx).room_editor_search_query(cx), "");
+        assert!(window.find("room-editor-member-alpha").visible());
+
+        // Filtering hides the checked Alpha row without unchecking it.
+        focus_room_editor_search(&view, window, cx);
+        window.input("gam", cx);
+        window.render_frame(cx);
+        assert!(window.find("room-editor-member-gamma").visible());
+        assert!(window.try_find("room-editor-member-alpha").is_none());
+        assert!(window.try_find("room-editor-member-beta").is_none());
+        window.click("room-editor-member-gamma", cx);
+        window.render_frame(cx);
+
+        focus_room_editor_search(&view, window, cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::RoomEditor);
+        assert!(window.find("room-editor-member-alpha").visible());
+        assert_eq!(
+            view.read(cx).rooms.editor.as_ref().unwrap().selected,
+            ["alpha", "gamma"],
+            "a hidden checked row stays selected"
+        );
+
+        let name = view.read(cx).rooms.name_input.clone().unwrap();
+        name.update(cx, |input, cx| input.set_value("Search crew", window, cx));
+        window.render_frame(cx);
+        window.click("room-editor-submit", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+    })
+    .unwrap();
+    let requests = drain(&mut rx);
+    assert!(
+        requests.iter().any(|r| matches!(
+            r,
+            ClientRequest::CreateRoom { name, member_session_ids }
+                if name == "Search crew" && member_session_ids == &["alpha", "gamma"]
+        )),
+        "both checked bots survive the filter: {requests:?}"
+    );
+}
+
+fn focus_room_editor_search(
+    view: &Entity<MultibotView>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    let search = view.read(cx).rooms.search_input.clone().unwrap();
+    search.update(cx, |input, cx| input.focus(window, cx));
+}
+
+#[test]
+fn filter_room_candidates_matches_every_token_case_insensitively() {
+    let rows = [
+        room_candidate("bot-alpha", "Alpha Bot", AgentKind::Claude),
+        room_candidate("bot-beta", "Beta Bot", AgentKind::Codex),
+        room_candidate("bot-gamma", "Gamma Runner", AgentKind::Claude),
+    ];
+    let ids = |query: &str| -> Vec<String> {
+        MultibotView::filter_room_candidates(&rows, query)
+            .into_iter()
+            .map(|row| row.session_id.clone())
+            .collect()
+    };
+
+    assert_eq!(ids(""), ["bot-alpha", "bot-beta", "bot-gamma"]);
+    assert_eq!(ids("   "), ["bot-alpha", "bot-beta", "bot-gamma"]);
+    assert_eq!(ids("GAM"), ["bot-gamma"]);
+    assert_eq!(ids("beta bot"), ["bot-beta"]);
+    assert_eq!(ids("bot-gamma"), ["bot-gamma"]);
+    assert_eq!(ids(&AgentKind::Codex.label().to_lowercase()), ["bot-beta"]);
+    assert!(ids("alpha codex").is_empty(), "every token must match");
+    assert!(ids("nothing here").is_empty());
+}
+
+fn room_candidate(session_id: &str, title: &str, agent: AgentKind) -> crate::rooms::RoomCandidate {
+    crate::rooms::RoomCandidate {
+        session_id: session_id.into(),
+        session_key: format!("{HOST}:{session_id}"),
+        title: title.into(),
+        agent,
+    }
+}
+
+#[gpui_kit::test]
+fn room_editor_scroll_wheel_does_not_scroll_background_chat(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.main_surface = MainSurface::Chat;
+            v.selection.selected_session =
+                Some(make_session("chat-1", AgentKind::Claude, "Chat", false));
+            v.history.messages = (0..40)
+                .map(|index| ChatMessage {
+                    id: format!("wheel-{index}"),
+                    role: MessageRole::User,
+                    text: format!("Message {index}\nSecond line\nThird line"),
+                    ..Default::default()
+                })
+                .collect();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let chat = view.read(cx).chat_state.scroll_handle.clone();
+        assert!(
+            chat.max_offset().y > px(0.0),
+            "the chat behind the modal must scroll for this test to prove anything"
+        );
+
+        // Control: the same wheel over the chat does move it.
+        window.scroll(
+            "chat-scroll",
+            ScrollDelta::Pixels(point(px(0.0), px(400.0))),
+            cx,
+        );
+        assert_ne!(
+            chat.offset().y,
+            -chat.max_offset().y,
+            "a wheel over the chat scrolls it"
+        );
+
+        view.update(cx, |v, cx| v.open_room_editor(None, window, cx));
+        window.render_frame(cx);
+        let before = chat.offset();
+        window.scroll(
+            "room-editor-scroll",
+            ScrollDelta::Pixels(point(px(0.0), px(400.0))),
+            cx,
+        );
+        assert_eq!(
+            chat.offset().y,
+            before.y,
+            "a wheel over the room editor must not scroll the chat behind it"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn room_composer_sends_room_message_with_mention_text(cx: &mut TestAppContext) {
     let (handle, view, rt, mut rx, _shutdown) = setup(cx);
     open_sample_room(cx, handle, &rt, &mut rx);

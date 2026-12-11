@@ -359,6 +359,18 @@ impl MultibotView {
                 // 1. Topmost overlay: expanded table modal
                 this.table_modal_state.close();
                 this.focus_active_surface_default(window, cx);
+            } else if this.active_modal == ActiveModal::RoomEditor {
+                if !this.room_editor_search_query(cx).is_empty() {
+                    if let Some(search) = this.rooms.search_input.clone() {
+                        search.update(cx, |state, cx| {
+                            state.set_value("", window, cx);
+                            state.focus(window, cx);
+                        });
+                    }
+                    cx.notify();
+                } else {
+                    this.close_room_editor(window, cx);
+                }
             } else if this.active_modal != ActiveModal::None {
                 // 2. Modal dialogs (Command Palette / F1 Shortcuts)
                 this.close_palette();
