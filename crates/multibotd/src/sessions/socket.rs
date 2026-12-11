@@ -1,5 +1,6 @@
 use super::*;
-use crate::peers::{PeerHost, PeerRegistry, PeerRpcReply, PeerRpcRequest, TargetScope, call_peer};
+use crate::peers::{PeerRegistry, PeerRpcReply, PeerRpcRequest, TargetScope, call_peer};
+use multibot_proto::PeerHost;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use std::{
