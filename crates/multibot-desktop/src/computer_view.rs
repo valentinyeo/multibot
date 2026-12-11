@@ -60,6 +60,171 @@ pub(crate) const DEFAULT_COMPUTER_URL: &str = "http://localhost:6080";
 /// Refuse absurdly long URLs before they reach a webview or a log line.
 pub(crate) const MAX_URL_LEN: usize = 2048;
 
+/// Clipboard bridge injected into the pane's noVNC page.
+///
+/// noVNC never reads `navigator.clipboard`. It only sends text when
+/// `#noVNC_clipboard_text` fires `change`, and it only writes remote text into that same
+/// textarea. WebView2 is a hosted Chromium, so `Ctrl+V` and `Ctrl+C` do nothing at all
+/// against the remote desktop. This script closes both directions:
+///
+/// * host to remote: `Ctrl+V` (and every click on the remote screen) copies the Windows
+///   clipboard into the textarea and fires `change`, which is exactly what noVNC's own
+///   `UI.clipboardSend` listens for. The raw chord is held back, then replayed on the
+///   canvas once `ClientCutText` has had time to reach `x11vnc`.
+/// * remote to host: writing the textarea's value is what noVNC's `UI.clipboardReceive`
+///   does on a remote copy, so a setter hook trims that write into
+///   `navigator.clipboard.writeText`.
+///
+/// Scoped to loopback `vnc.html` pages so it can never touch an unrelated address the
+/// user typed into the pane.
+pub(crate) const NOVNC_CLIPBOARD_BRIDGE_JS: &str = r#"
+(function () {
+  'use strict';
+  if (location.hostname !== '127.0.0.1' && location.hostname !== 'localhost') return;
+  if (!location.pathname.endsWith('/vnc.html')) return;
+
+  var lastSentFromHost = null;
+  var replayingPaste = false;
+  var remoteHookInstalled = false;
+  var screenWatched = false;
+
+  function clipboardBox() {
+    return document.getElementById('noVNC_clipboard_text');
+  }
+
+  function screenElement() {
+    return document.getElementById('noVNC_container') ||
+      document.getElementById('noVNC_screen');
+  }
+
+  function canvasElement() {
+    var screen = screenElement();
+    return (screen && screen.querySelector('canvas')) ||
+      document.querySelector('#noVNC_screen canvas');
+  }
+
+  function valueDescriptor() {
+    return Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+  }
+
+  function pushClipboardToVnc(text) {
+    var box = clipboardBox();
+    if (!box || typeof text !== 'string') return false;
+    lastSentFromHost = text;
+    var descriptor = valueDescriptor();
+    if (descriptor && descriptor.set) {
+      descriptor.set.call(box, text);
+    } else {
+      box.value = text;
+    }
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+
+  function syncHostClipboard() {
+    if (!navigator.clipboard || !navigator.clipboard.readText) return;
+    navigator.clipboard.readText().then(function (text) {
+      if (typeof text !== 'string' || text.length < 1) return;
+      if (text === lastSentFromHost) return;
+      pushClipboardToVnc(text);
+    }).catch(function () {});
+  }
+
+  function replayCtrlVOn(canvas) {
+    var keys = [
+      ['keydown', 'Control', 'ControlLeft', 17, true],
+      ['keydown', 'v', 'KeyV', 86, true],
+      ['keyup', 'v', 'KeyV', 86, true],
+      ['keyup', 'Control', 'ControlLeft', 17, false]
+    ];
+    replayingPaste = true;
+    try {
+      for (var i = 0; i < keys.length; i++) {
+        var spec = keys[i];
+        canvas.dispatchEvent(new KeyboardEvent(spec[0], {
+          key: spec[1],
+          code: spec[2],
+          keyCode: spec[3],
+          which: spec[3],
+          ctrlKey: spec[4],
+          bubbles: true,
+          cancelable: true
+        }));
+      }
+    } finally {
+      replayingPaste = false;
+    }
+  }
+
+  function installRemoteClipboardHook() {
+    if (remoteHookInstalled) return;
+    var box = clipboardBox();
+    if (!box || !(box instanceof HTMLTextAreaElement)) return;
+    var descriptor = valueDescriptor();
+    if (!descriptor || !descriptor.get || !descriptor.set) return;
+    Object.defineProperty(box, 'value', {
+      configurable: true,
+      get: function () {
+        return descriptor.get.call(this);
+      },
+      set: function (value) {
+        descriptor.set.call(this, value);
+        if (typeof value !== 'string' || value.length < 1) return;
+        if (value === lastSentFromHost) return;
+        if (!navigator.clipboard || !navigator.clipboard.writeText) return;
+        lastSentFromHost = value;
+        navigator.clipboard.writeText(value).catch(function () {});
+      }
+    });
+    remoteHookInstalled = true;
+  }
+
+  function watchRemoteScreen() {
+    if (screenWatched) return;
+    var screen = screenElement();
+    if (!screen) return;
+    screen.addEventListener('pointerdown', function () {
+      syncHostClipboard();
+    }, true);
+    screenWatched = true;
+  }
+
+  function onKeyDown(event) {
+    if (replayingPaste) return;
+    var target = event.target;
+    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+    if (!event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+    var key = (event.key || '').toLowerCase();
+    if (event.code !== 'KeyV' && key !== 'v') return;
+    var canvas = canvasElement();
+    if (!canvas) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (!navigator.clipboard || !navigator.clipboard.readText) return;
+    navigator.clipboard.readText().then(function (text) {
+      if (typeof text !== 'string' || text.length < 1) return;
+      pushClipboardToVnc(text);
+      setTimeout(function () {
+        replayCtrlVOn(canvas);
+      }, 60);
+    }).catch(function () {});
+  }
+
+  function boot() {
+    installRemoteClipboardHook();
+    watchRemoteScreen();
+  }
+
+  window.addEventListener('focus', syncHostClipboard);
+  window.addEventListener('keydown', onKeyDown, true);
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();
+"#;
+
 /// Compact strip above the surface.
 const COMPUTER_HEADER_HEIGHT_PX: f32 = 34.0;
 
@@ -423,6 +588,61 @@ impl ComputerStatus {
     }
 }
 
+/// The status line's text, naming the host while the pane is following one.
+///
+/// A pane on a hand-typed address says exactly what it always said, so the tunnel host
+/// never appears for a URL the user chose.
+pub(crate) fn computer_status_label(
+    status: &ComputerStatus,
+    tunnel_host: Option<&SshHostConfig>,
+) -> String {
+    let Some(host) = tunnel_host else {
+        return status.label();
+    };
+    match status {
+        ComputerStatus::Loaded => format!("Connected · {}", host.name),
+        ComputerStatus::Connecting => format!("Connecting · {}", host.name),
+        ComputerStatus::NeedsUrl | ComputerStatus::Failed(_) => status.label(),
+    }
+}
+
+/// True when two configured hosts point at the same machine over the same account.
+///
+/// Names and hostnames compare case-insensitively because a user retyping
+/// `VPS Hetzner` and `vps hetzner` means the same host, and a reconnect that keeps the
+/// same tunnel would be a visible stall for nothing.
+pub(crate) fn computer_hosts_match(a: &SshHostConfig, b: &SshHostConfig) -> bool {
+    a.name.eq_ignore_ascii_case(&b.name)
+        && a.hostname.eq_ignore_ascii_case(&b.hostname)
+        && a.user == b.user
+        && a.port == b.port
+}
+
+/// What a render should do about the host the pane follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComputerHostSync {
+    /// Closed pane, hand-typed address, or already on the session's host.
+    Idle,
+    /// The active session moved to another host, so the forward must follow it.
+    Reconnect,
+}
+
+/// Decides whether the pane follows the active session onto another host.
+///
+/// A pane with no tunnel host is showing an address the user typed, and following the
+/// session would silently throw that address away.
+pub(crate) fn computer_host_sync_decision(
+    tunnel_host: Option<&SshHostConfig>,
+    active_host: Option<&SshHostConfig>,
+) -> ComputerHostSync {
+    match (tunnel_host, active_host) {
+        (Some(current), Some(next)) if !computer_hosts_match(current, next) => {
+            ComputerHostSync::Reconnect
+        }
+        _ => ComputerHostSync::Idle,
+    }
+}
+
 /// The pane's whole lifecycle in one type.
 ///
 /// `Closed` carries no URL string, no focus handle, no input entity and no backend,
@@ -451,6 +671,9 @@ pub(crate) struct ComputerViewOpen {
     /// SSH forward feeding the pane's own noVNC page. `None` when the pane shows a
     /// hand-typed address, and gone with the pane on close.
     tunnel: Option<computer_tunnel::ComputerTunnel>,
+    /// The host that forward points at. `Some` only while the pane is following a host,
+    /// so switching sessions can retarget it and a hand-typed address is never replaced.
+    pub tunnel_host: Option<SshHostConfig>,
 }
 
 impl ComputerViewOpen {
@@ -511,7 +734,6 @@ impl Drop for ComputerViewState {
 /// The caller drops it after releasing the `App` borrow: tearing down a WebView2 sends
 /// Win32 messages back into the GPUI window procedure, and killing the forward is a
 /// child-process wait. Neither may happen inside a click or key handler.
-#[derive(Default)]
 struct StaleConnect {
     backend: Option<BackendState>,
     tunnel: Option<computer_tunnel::ComputerTunnel>,
@@ -523,6 +745,25 @@ impl StaleConnect {
         let Self { backend, tunnel } = self;
         let _ = backend;
         drop(tunnel);
+    }
+
+    #[cfg(test)]
+    fn holds_backend(&self) -> bool {
+        self.backend.as_ref().is_some_and(BackendState::is_live)
+    }
+}
+
+/// Puts `next` in the pane's backend slot and hands back whatever live backend it
+/// replaced.
+///
+/// Overwriting the slot directly would drop a live `WebView2Backend` inside the GPUI
+/// `App` borrow, and destroying that child window re-enters the borrow and panics. A
+/// replaced backend therefore always travels back to the caller in [`StaleConnect`].
+fn replace_computer_backend(slot: &mut BackendState, next: BackendState) -> StaleConnect {
+    let replaced = std::mem::replace(slot, next);
+    StaleConnect {
+        backend: replaced.is_live().then_some(replaced),
+        tunnel: None,
     }
 }
 
@@ -689,6 +930,11 @@ mod windows_backend {
                 Err(error) => Err(format!("No native window to attach to: {error}")),
             }
         }
+
+        /// The GPUI window's HWND, copied out so a teardown can hand the keyboard back.
+        pub(crate) fn hwnd(&self) -> usize {
+            self.0.hwnd.get() as usize
+        }
     }
 
     impl HasWindowHandle for ParentWindow {
@@ -707,6 +953,9 @@ mod windows_backend {
     pub(crate) struct WebView2Backend {
         webview: Option<wry::WebView>,
         context: Option<wry::WebContext>,
+        /// The GPUI window this webview is a child of, kept so the drop can give the
+        /// keyboard back to it.
+        parent_hwnd: usize,
         #[cfg(test)]
         data_dir: PathBuf,
         bounds: Option<PaneRect>,
@@ -743,12 +992,21 @@ mod windows_backend {
                 ))
                 .with_devtools(false)
                 .with_hotkeys_zoom(false)
+                // WebView2 defaults to focused, so a finished async initialization calls
+                // `MoveFocus(PROGRAMMATIC)` and pulls Win32 keyboard focus off the GPUI
+                // window, which kills every Multibot shortcut and the composer.
+                .with_focused(false)
+                // Auto-allow the clipboard-read permission so the noVNC bridge can read
+                // the Windows clipboard on Ctrl+V.
+                .with_clipboard(true)
+                .with_initialization_script(super::NOVNC_CLIPBOARD_BRIDGE_JS)
                 .with_additional_browser_args(BROWSER_ARGS)
                 .build_as_child(parent)
                 .map_err(|error| format!("Could not start WebView2: {error}"))?;
             Ok(Self {
                 webview: Some(webview),
                 context: Some(context),
+                parent_hwnd: parent.hwnd(),
                 #[cfg(test)]
                 data_dir,
                 bounds: Some(bounds),
@@ -803,6 +1061,10 @@ mod windows_backend {
             // so `msedgewebview2.exe` sees a clean shutdown and exits.
             self.webview = None;
             self.context = None;
+            // Destroying the child window leaves Win32 focus on a dead HWND, so every
+            // keystroke in Multibot stays dead. Give it back to the GPUI window. This
+            // runs from a retired-backend drop outside the `App` borrow by design.
+            crate::browser_pane::native::focus(self.parent_hwnd);
         }
     }
 
@@ -857,7 +1119,7 @@ impl crate::app::MultibotView {
     /// `Ctrl+K → Toggle Computer View` and the chat `...` menu.
     pub(crate) fn toggle_computer_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.computer.is_open() {
-            self.close_computer_view(cx);
+            self.close_computer_view(window, cx);
         } else {
             self.open_computer_view(window, cx);
         }
@@ -897,6 +1159,7 @@ impl crate::app::MultibotView {
             bounds: None,
             backend_state: BackendState::Detached,
             tunnel: None,
+            tunnel_host: None,
         };
         self.computer = ComputerViewState::Open(Box::new(open));
         url_input.update(cx, |state, cx| {
@@ -907,6 +1170,7 @@ impl crate::app::MultibotView {
         // Focus lands in the URL bar so the first keystroke is the address, not a Tab.
         let input_focus = url_input.read(cx).focus_handle(cx);
         self.shell_host.focus_parent();
+        self.restore_parent_window_focus(window);
         window.focus(&input_focus, cx);
         let _ = focus_handle;
         cx.notify();
@@ -919,11 +1183,29 @@ impl crate::app::MultibotView {
 
     /// Closes the pane and destroys the backend, so a closed Computer View owns no
     /// process, no thread and no native window.
-    pub(crate) fn close_computer_view(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_computer_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.teardown_computer_view();
+        // Hand the keyboard back now rather than when the retired webview finishes
+        // dropping, so shortcuts work the instant the pane is gone.
+        self.restore_parent_window_focus(window);
         self.release_retired_computer_backends(cx);
         self.focus.pending_focus_input = true;
         cx.notify();
+    }
+
+    /// Hands Win32 keyboard focus back to the GPUI window.
+    ///
+    /// The Computer View webview is a real Win32 child window. While it holds focus every
+    /// keystroke goes to the remote desktop, so the composer, `Ctrl+K`, `Esc` and every
+    /// other chord in Multibot go deaf. A click inside the webview never reaches GPUI, and
+    /// a click anywhere in the GPUI chrome does, which is exactly when this runs.
+    pub(crate) fn restore_parent_window_focus(&self, window: &Window) {
+        #[cfg(windows)]
+        if let Some(parent) = crate::browser_pane::windows::parent_handle(window) {
+            crate::browser_pane::native::focus(parent);
+        }
+        #[cfg(not(windows))]
+        let _ = window;
     }
 
     /// Drops the pane's state without a notification. Used by surface transitions that
@@ -995,18 +1277,19 @@ impl crate::app::MultibotView {
                 if let Some(bounds) = open.bounds {
                     backend.set_bounds(bounds);
                 }
-                open.backend_state = backend;
+                let replaced = replace_computer_backend(&mut open.backend_state, backend);
                 open.url = Some(display_url.clone());
                 open.status = ComputerStatus::Loaded;
                 open.tunnel = tunnel;
                 self.remember_computer_url(&display_url, remember);
-                StaleConnect::default()
+                replaced
             }
             Err(error) => {
-                open.backend_state = BackendState::Detached;
+                let replaced =
+                    replace_computer_backend(&mut open.backend_state, BackendState::Detached);
                 open.status = ComputerStatus::Failed(error);
                 StaleConnect {
-                    backend: None,
+                    backend: replaced.backend,
                     tunnel,
                 }
             }
@@ -1017,9 +1300,13 @@ impl crate::app::MultibotView {
     /// connect task finishes with a WebView2 one. True when the backend was installed.
     #[cfg(all(test, not(target_os = "windows")))]
     pub(crate) fn finish_preview_connect(&mut self, generation: u64, url: SafeUrl) -> bool {
+        let current = generation == self.computer_connect_generation;
         let created = Ok(BackendState::Preview(PreviewBackend::new()));
         let stale = self.finish_computer_connect(generation, url, true, created, None);
-        stale.backend.is_none() && stale.tunnel.is_none()
+        // A preview backend holds no native window, so releasing a replaced one here is
+        // safe; the helper exists only on this platform.
+        stale.release();
+        current && self.computer.is_open()
     }
 
     /// The bounds connect attempt `generation` should create its webview at, or `None`
@@ -1161,7 +1448,16 @@ impl crate::app::MultibotView {
         cx: &mut Context<Self>,
     ) {
         let generation = self.begin_computer_connect();
+        // A host switch replaces a live webview. Park it first so it drops outside the
+        // `App` borrow, exactly as closing the pane does.
+        self.retire_computer_backend();
+        self.release_retired_computer_backends(cx);
         self.drop_computer_tunnel();
+        // Recorded before the spawn, so a render that lands mid-connect sees the pane
+        // already following this host and never starts a duplicate reconnect.
+        if let Some(open) = self.computer.open_mut() {
+            open.tunnel_host = Some(host.clone());
+        }
         cx.notify();
 
         #[cfg(target_os = "windows")]
@@ -1276,11 +1572,21 @@ impl crate::app::MultibotView {
         }
     }
 
-    /// Kills the pane's SSH forward, if it has one.
+    /// Kills the pane's SSH forward, if it has one, and stops following its host.
     fn drop_computer_tunnel(&mut self) {
         if let Some(open) = self.computer.open_mut() {
             open.tunnel = None;
+            open.tunnel_host = None;
         }
+    }
+
+    /// Moves the pane's backend into [`RetiredBackends`], leaving an empty slot.
+    fn retire_computer_backend(&mut self) {
+        let Some(open) = self.computer.open_mut() else {
+            return;
+        };
+        let backend = std::mem::replace(&mut open.backend_state, BackendState::Detached);
+        self.retired_computer_backends.retire(backend);
     }
 
     /// True when `url` points at the port the pane's own forward serves, so the address
@@ -1435,6 +1741,26 @@ impl crate::app::MultibotView {
         open.backend_state.set_bounds(bounds);
     }
 
+    /// Retargets an open Computer View when the active session moves to another VPS.
+    ///
+    /// Only a pane that is already following a host moves. A hand-typed address stays
+    /// exactly where the user put it. The new host is recorded before the forward starts,
+    /// so every render during the connect sees the pane already on that host and starts
+    /// no second forward.
+    pub(crate) fn sync_computer_view_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tunnel_host = self
+            .computer
+            .open()
+            .and_then(|open| open.tunnel_host.clone());
+        let desired = self.active_computer_ssh_host(cx);
+        if let Some(next_host) = desired
+            && computer_host_sync_decision(tunnel_host.as_ref(), Some(&next_host))
+                == ComputerHostSync::Reconnect
+        {
+            self.start_computer_tunnel_connect(next_host, window, cx);
+        }
+    }
+
     /// Escape closes the pane only while the URL field has focus, so the global
     /// `CloseOverlay` still owns Escape everywhere else.
     pub(crate) fn handle_computer_view_key_down(
@@ -1453,7 +1779,7 @@ impl crate::app::MultibotView {
             return false;
         }
         if ev.keystroke.key.eq_ignore_ascii_case("escape") {
-            self.close_computer_view(cx);
+            self.close_computer_view(window, cx);
             window.prevent_default();
             cx.stop_propagation();
             return true;
@@ -1493,7 +1819,7 @@ impl crate::app::MultibotView {
             ComputerStatus::NeedsUrl => theme::text_muted(),
             _ => theme::text_secondary(),
         };
-        let status_label = status.label();
+        let status_label = computer_status_label(&status, open.tunnel_host.as_ref());
 
         let header = h_flex()
             .id("computer-header")
@@ -1574,8 +1900,8 @@ impl crate::app::MultibotView {
                         "Close Computer",
                         "browser.toggle",
                     ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.close_computer_view(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_computer_view(window, cx);
                     })),
             );
 
@@ -1679,7 +2005,7 @@ impl crate::app::MultibotView {
                 }))
                 .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
                     if this.active_modal == crate::state::ActiveModal::None {
-                        this.close_computer_view(cx);
+                        this.close_computer_view(window, cx);
                         window.prevent_default();
                         cx.stop_propagation();
                     }
@@ -1687,7 +2013,7 @@ impl crate::app::MultibotView {
                 .capture_action(
                     cx.listener(|this, _: &crate::app::CloseOverlay, window, cx| {
                         if this.active_modal == crate::state::ActiveModal::None {
-                            this.close_computer_view(cx);
+                            this.close_computer_view(window, cx);
                             window.prevent_default();
                             cx.stop_propagation();
                         }
@@ -1904,6 +2230,145 @@ mod tests {
 
     fn expect_ok(input: &str) -> SafeUrl {
         validate_url(input).unwrap_or_else(|error| panic!("{input} must validate: {error:?}"))
+    }
+
+    fn test_host(name: &str, hostname: &str, user: &str, port: u16) -> SshHostConfig {
+        SshHostConfig {
+            name: name.to_string(),
+            hostname: hostname.to_string(),
+            user: user.to_string(),
+            port,
+            identity_file: None,
+        }
+    }
+
+    #[test]
+    fn computer_hosts_match_checks_name_endpoint_user_and_port() {
+        let hetzner = test_host("VPS Hetzner", "hetzner.example.com", "valentin", 22);
+        assert!(computer_hosts_match(
+            &hetzner,
+            &test_host("vps hetzner", "HETZNER.example.com", "valentin", 22)
+        ));
+        assert!(!computer_hosts_match(
+            &hetzner,
+            &test_host("VPS Contabo", "hetzner.example.com", "valentin", 22)
+        ));
+        assert!(!computer_hosts_match(
+            &hetzner,
+            &test_host("VPS Hetzner", "contabo.example.com", "valentin", 22)
+        ));
+        assert!(!computer_hosts_match(
+            &hetzner,
+            &test_host("VPS Hetzner", "hetzner.example.com", "root", 22)
+        ));
+        assert!(!computer_hosts_match(
+            &hetzner,
+            &test_host("VPS Hetzner", "hetzner.example.com", "valentin", 2222)
+        ));
+    }
+
+    #[test]
+    fn computer_status_label_includes_tunnel_host_only_when_tunneled() {
+        let hetzner = test_host("VPS Hetzner", "hetzner.example.com", "valentin", 22);
+        let contabo = test_host("VPS Contabo", "contabo.example.com", "valentin", 22);
+        // A hand-typed address keeps every word the pane always said.
+        assert_eq!(
+            computer_status_label(&ComputerStatus::Loaded, None),
+            "Connected"
+        );
+        assert_eq!(
+            computer_status_label(&ComputerStatus::Connecting, None),
+            "Connecting…"
+        );
+        assert_eq!(
+            computer_status_label(&ComputerStatus::NeedsUrl, None),
+            "Enter a URL to start"
+        );
+        // A tunnelled pane names the host it is looking at.
+        assert_eq!(
+            computer_status_label(&ComputerStatus::Loaded, Some(&hetzner)),
+            "Connected · VPS Hetzner"
+        );
+        assert_eq!(
+            computer_status_label(&ComputerStatus::Connecting, Some(&contabo)),
+            "Connecting · VPS Contabo"
+        );
+        // A prompt or a failure reads the same with or without a host.
+        assert_eq!(
+            computer_status_label(&ComputerStatus::NeedsUrl, Some(&hetzner)),
+            "Enter a URL to start"
+        );
+        assert_eq!(
+            computer_status_label(&ComputerStatus::Failed("boom".into()), Some(&hetzner)),
+            "Could not connect: boom"
+        );
+    }
+
+    #[test]
+    fn switching_session_host_triggers_tunnel_host_change_only_for_tunneled_pane() {
+        let hetzner = test_host("VPS Hetzner", "hetzner.example.com", "valentin", 22);
+        let contabo = test_host("VPS Contabo", "contabo.example.com", "valentin", 22);
+        // Same host: nothing to do, so a normal render never restarts the forward.
+        assert_eq!(
+            computer_host_sync_decision(Some(&hetzner), Some(&hetzner)),
+            ComputerHostSync::Idle
+        );
+        // Another host while following one: the forward must follow the session.
+        assert_eq!(
+            computer_host_sync_decision(Some(&hetzner), Some(&contabo)),
+            ComputerHostSync::Reconnect
+        );
+        // A hand-typed address is never clobbered by a session switch.
+        assert_eq!(
+            computer_host_sync_decision(None, Some(&contabo)),
+            ComputerHostSync::Idle
+        );
+        // No host on either side leaves the pane alone.
+        assert_eq!(
+            computer_host_sync_decision(Some(&hetzner), None),
+            ComputerHostSync::Idle
+        );
+    }
+
+    #[test]
+    fn replace_computer_backend_returns_replaced_live_backend_in_stale_connect() {
+        let mut slot = BackendState::Detached;
+        // The first connect replaces an empty slot, so it strands nothing.
+        assert!(!replace_computer_backend(&mut slot, BackendState::Detached).holds_backend());
+        #[cfg(not(target_os = "windows"))]
+        {
+            let first =
+                replace_computer_backend(&mut slot, BackendState::Preview(PreviewBackend::new()));
+            assert!(!first.holds_backend());
+            assert!(slot.is_live());
+            // A host switch replaces a live backend, and it travels back in the stale
+            // handoff instead of being dropped inside the `App` borrow.
+            let replaced =
+                replace_computer_backend(&mut slot, BackendState::Preview(PreviewBackend::new()));
+            assert!(replaced.holds_backend());
+        }
+    }
+
+    #[test]
+    fn novnc_clipboard_bridge_is_scoped_to_loopback_vnc_html() {
+        let script = NOVNC_CLIPBOARD_BRIDGE_JS;
+        // Scoped to the pane's own forward, so a typed address never gets the bridge.
+        assert!(script.contains("'127.0.0.1'"));
+        assert!(script.contains("'localhost'"));
+        assert!(script.contains("/vnc.html"));
+        assert!(script.contains("location.hostname"));
+        // Host to remote rides noVNC's own change handler, so the paste reaches X11.
+        assert!(script.contains("noVNC_clipboard_text"));
+        assert!(script.contains("new Event('change'"));
+        // Both paste chords are bridged, and a right-click paste sees a fresh clipboard.
+        assert!(script.contains("KeyV"));
+        assert!(script.contains("pointerdown"));
+        assert!(script.contains("clipboard.readText"));
+        // Remote to host copies back through the textarea setter noVNC writes.
+        assert!(script.contains("clipboard.writeText"));
+        assert!(script.contains("Object.defineProperty"));
+        // Nothing fires before the page has a DOM.
+        assert!(script.contains("DOMContentLoaded"));
     }
 
     #[test]

@@ -226,7 +226,7 @@ fn reopening_computer_view_offers_the_last_url_without_starting_a_backend(cx: &m
         window.render_frame(cx);
         assert_eq!(view.read(cx).computer.backend_handle_count(), 1);
         view.update(cx, |v, cx| {
-            v.close_computer_view(cx);
+            v.close_computer_view(window, cx);
         });
         window.render_frame(cx);
         assert_eq!(view.read(cx).computer.backend_handle_count(), 0);
@@ -404,7 +404,7 @@ fn computer_view_stale_connects_never_install_a_backend(cx: &mut TestAppContext)
                 v.computer.open().unwrap().status,
                 ComputerStatus::Connecting
             );
-            v.close_computer_view(cx);
+            v.close_computer_view(window, cx);
             assert!(!v.finish_preview_connect(closed, url.clone()));
             assert!(!v.computer.is_open());
             v.open_computer_view(window, cx);
@@ -607,7 +607,7 @@ fn computer_view_close_cancels_active_drag(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(view.read(cx).computer_split.dragging);
         // Closing mid-drag must hand the mouse back and leave no divider behind.
-        view.update(cx, |v, cx| v.close_computer_view(cx));
+        view.update(cx, |v, cx| v.close_computer_view(window, cx));
         window.render_frame(cx);
         assert!(!view.read(cx).computer_split.dragging);
         assert_computer_view_unmounted(window);
