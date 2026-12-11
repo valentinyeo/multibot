@@ -359,14 +359,28 @@ fn sender_label(from: &str, sessions: &[SessionSummary]) -> String {
         })
 }
 
+/// Quotes a sender handle that carries whitespace, so the receiver's reply command keeps it as
+/// one argument. `VPS Hetzner:8ba97a3b` becomes `"VPS Hetzner:8ba97a3b"`; a plain id stays as is.
+pub(crate) fn format_reply_target(from: &str) -> String {
+    if from.chars().any(char::is_whitespace) {
+        format!(
+            "\"{}\"",
+            from.replace('\\', "\\\\").replace('"', "\\\"")
+        )
+    } else {
+        from.to_string()
+    }
+}
+
 /// Builds the envelope a receiving agent reads, including the exact command it replies with.
 ///
 /// Without the hint a Claude receiver reaches for its own subagent-only `SendMessage` tool
 /// and the answer never leaves the chat.
 pub(crate) fn cross_session_envelope(sender: &str, text: &str, depth: u8, from: &str) -> String {
     let reply_hint = if !from.is_empty() && from != "CLI" {
+        let reply_to = format_reply_target(from);
         format!(
-            " Reply via `\"$MULTIBOT_BIN\" sessions send {from} \"<message>\"` (list sessions with `\"$MULTIBOT_BIN\" sessions list`)."
+            " Reply via `\"$MULTIBOT_BIN\" sessions send {reply_to} \"<message>\"` (list sessions with `\"$MULTIBOT_BIN\" sessions list`)."
         )
     } else {
         String::new()
@@ -478,6 +492,18 @@ mod tests {
             let envelope = cross_session_envelope("CLI", "ping", 1, from);
             assert!(!envelope.contains("sessions send"), "{from:?}: {envelope}");
         }
+    }
+
+    #[test]
+    fn a_sender_with_a_space_in_its_name_replies_with_a_quoted_target() {
+        let envelope =
+            cross_session_envelope("Hub (abc-123)", "ping", 1, "VPS Hetzner:abc-123");
+        assert!(
+            envelope.contains("sessions send \"VPS Hetzner:abc-123\" \"<message>\""),
+            "{envelope}"
+        );
+        // A plain local id keeps the unquoted command every existing chat has seen.
+        assert_eq!(format_reply_target("abc-123"), "abc-123");
     }
 
     #[tokio::test]
