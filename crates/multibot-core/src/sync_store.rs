@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::favicons::{list_favicon_hashes, valid_favicon_basename};
 use crate::settings::SshHostConfig;
 use crate::workspaces::{
-    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, InboxSplitSettings, STARRED_WORKSPACE_ID, SessionGroup,
-    SessionMeta, UnreadBoundary, WaitingEntry, Workspace, WorkspaceStore,
+    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, FREQUENT_MAX_VISITS, InboxSplitSettings,
+    STARRED_WORKSPACE_ID, SessionGroup, SessionMeta, UnreadBoundary, WaitingEntry, Workspace,
+    WorkspaceStore,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +131,57 @@ fn merge_entities<T: Clone + Serialize>(
     merged
 }
 
+/// Newest `FREQUENT_MAX_VISITS` distinct visit stamps from both devices.
+fn merge_visit_timestamps(local: &[i64], remote: &[i64]) -> Vec<i64> {
+    let mut merged: Vec<i64> = local.iter().chain(remote).copied().collect();
+    merged.sort_unstable();
+    merged.dedup();
+    if merged.len() > FREQUENT_MAX_VISITS {
+        let drop_count = merged.len() - FREQUENT_MAX_VISITS;
+        merged.drain(..drop_count);
+    }
+    merged
+}
+
+/// Merges `session_meta` without letting a device that only pinned or moved a chat erase
+/// another device's newer human activity.
+///
+/// Configuration fields (`workspace_id`, `pinned`, `group_id`, `muted`, ...) keep whole-struct
+/// last-write-wins. Activity fields are monotonic instead: `last_input_ms` and `last_used_ms`
+/// take the maximum, and `frequent_visits_ms` unions both sides. The result stays commutative,
+/// associative and idempotent, because each field is merged with a symmetric operator and the
+/// LWW winner already breaks clock ties by canonical JSON.
+fn merge_session_meta_entities(
+    local: &BTreeMap<String, SyncEntity<SessionMeta>>,
+    remote: &BTreeMap<String, SyncEntity<SessionMeta>>,
+) -> BTreeMap<String, SyncEntity<SessionMeta>> {
+    let mut merged = local.clone();
+    for (id, remote_entity) in remote {
+        let Some(local_entity) = local.get(id) else {
+            merged.insert(id.clone(), remote_entity.clone());
+            continue;
+        };
+        let mut winner = merge_entity(local_entity, remote_entity);
+        if winner.deleted_at_ms.is_none()
+            && let (Some(local_value), Some(remote_value)) =
+                (local_entity.value.as_ref(), remote_entity.value.as_ref())
+            && let Some(value) = winner.value.as_mut()
+        {
+            value.last_input_ms = [local_value.last_input_ms, remote_value.last_input_ms]
+                .into_iter()
+                .flatten()
+                .max();
+            value.last_used_ms = local_value.last_used_ms.max(remote_value.last_used_ms);
+            value.frequent_visits_ms = merge_visit_timestamps(
+                &local_value.frequent_visits_ms,
+                &remote_value.frequent_visits_ms,
+            );
+        }
+        merged.insert(id.clone(), winner);
+    }
+    merged
+}
+
 /// Merge each item independently. Equal-clock deletes win; other ties use canonical JSON order.
 /// Favicon names are immutable content addresses; conflicting manifests use lexical hash order.
 pub fn merge_sidebar_state(
@@ -148,7 +200,7 @@ pub fn merge_sidebar_state(
         hosts: merge_entities(&local.hosts, &remote.hosts),
         workspaces: merge_entities(&local.workspaces, &remote.workspaces),
         groups: merge_entities(&local.groups, &remote.groups),
-        session_meta: merge_entities(&local.session_meta, &remote.session_meta),
+        session_meta: merge_session_meta_entities(&local.session_meta, &remote.session_meta),
         favorites: merge_entities(&local.favorites, &remote.favorites),
         inbox_splits: match (&local.inbox_splits, &remote.inbox_splits) {
             (Some(local), Some(remote)) => Some(merge_entity(local, remote)),

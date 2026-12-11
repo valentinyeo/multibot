@@ -289,6 +289,7 @@ pub use storage::*;
 mod discovery;
 pub use discovery::*;
 mod summary;
+pub(crate) use summary::classify_user_turn;
 pub use summary::*;
 mod history;
 pub use history::*;
