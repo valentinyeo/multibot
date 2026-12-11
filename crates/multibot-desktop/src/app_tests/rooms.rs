@@ -1075,7 +1075,166 @@ fn room_candidate(session_id: &str, title: &str, agent: AgentKind) -> crate::roo
         session_key: format!("{HOST}:{session_id}"),
         title: title.into(),
         agent,
+        host: HOST.into(),
     }
+}
+
+#[test]
+fn filter_room_candidates_matches_the_server_name_too() {
+    let rows = [
+        crate::rooms::RoomCandidate {
+            session_id: "VPS Hetzner:endless-id".into(),
+            session_key: "vps hetzner:claude:endless-id".into(),
+            title: "endless-testing".into(),
+            agent: AgentKind::Codex,
+            host: "VPS Hetzner".into(),
+        },
+        room_candidate("valentinyeo-id", "valentinyeo.com", AgentKind::Claude),
+    ];
+    let ids = |query: &str| -> Vec<String> {
+        MultibotView::filter_room_candidates(&rows, query)
+            .into_iter()
+            .map(|row| row.session_id.clone())
+            .collect()
+    };
+    assert_eq!(ids("hetzner"), ["VPS Hetzner:endless-id"]);
+    assert_eq!(ids("contabo"), ["valentinyeo-id"]);
+    assert_eq!(ids("contabo hetzner"), Vec::<String>::new());
+}
+
+#[test]
+fn room_member_host_and_id_parses_local_and_cross_host_members() {
+    let room_host = "VPS Contabo";
+    assert_eq!(
+        crate::rooms::room_member_host_and_id(room_host, "d72676d5-71b7"),
+        ("VPS Contabo", "d72676d5-71b7")
+    );
+    assert_eq!(
+        crate::rooms::room_member_host_and_id(room_host, "VPS Hetzner:d72676d5-71b7"),
+        ("VPS Hetzner", "d72676d5-71b7")
+    );
+    // A member of the room's own host that happens to contain a colon keeps its id whole.
+    assert_eq!(
+        crate::rooms::room_member_host_and_id(room_host, "VPS Hetzner:"),
+        ("VPS Contabo", "VPS Hetzner:")
+    );
+    assert_eq!(
+        crate::rooms::room_member_host_and_id(room_host, ":abc"),
+        ("VPS Contabo", ":abc")
+    );
+}
+
+const ROOM_HOST: &str = "VPS Contabo";
+const PEER_HOST: &str = "VPS Hetzner";
+
+/// Feeds an event for a named host through the production App-scope path.
+fn push_host(
+    cx: &mut TestAppContext,
+    rt: &Arc<tokio::runtime::Runtime>,
+    host: &str,
+    event: ServerEvent,
+) {
+    cx.update(|cx| {
+        MultibotView::apply_host_bridge_event_to_app(
+            host,
+            1,
+            UiBridgeEvent::Server(event),
+            rt,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn room_editor_lists_sessions_across_all_connected_hosts_and_submits_peer_member_ids(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = view.read_with(cx, |v, _| v.runtime.clone());
+    let (mut rx_room_host, _shutdown) = cx.update(|cx| install_test_host(cx, ROOM_HOST));
+    cx.update(|cx| install_test_host(cx, PEER_HOST));
+    cx.run_until_parked();
+    push_host(
+        cx,
+        &rt,
+        ROOM_HOST,
+        ServerEvent::Sessions {
+            sessions: vec![session_at("valentinyeo-id", 2_000)],
+        },
+    );
+    push_host(
+        cx,
+        &rt,
+        PEER_HOST,
+        ServerEvent::Sessions {
+            sessions: vec![session_at("endless-id", 3_000)],
+        },
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // The room host is this window's active server, exactly as when a chat is open.
+        view.update(cx, |v, _| {
+            v.selection.selected_session_host = Some(ROOM_HOST.to_string());
+        });
+        view.update(cx, |v, cx| v.open_room_editor(None, window, cx));
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).rooms.editor.as_ref().map(|e| e.host.clone()),
+            Some(ROOM_HOST.to_string())
+        );
+        // Both servers appear, the peer under its `<host>:<session id>` member id.
+        assert_eq!(
+            editor_ids(&view, cx),
+            ["VPS Hetzner:endless-id", "valentinyeo-id"]
+        );
+        assert!(window.find("room-editor-member-valentinyeo-id").visible());
+        assert!(
+            window
+                .find("room-editor-member-VPS Hetzner:endless-id")
+                .visible()
+        );
+        // The existing agent pill names the server a remote bot runs on.
+        assert!(text_inside(
+            window,
+            "room-editor-panel",
+            "VPS Hetzner · Claude"
+        ));
+
+        // Searching by server narrows the checklist to that server.
+        let rows: Vec<String> = MultibotView::filter_room_candidates(
+            view.read(cx).room_editor_candidates(),
+            "hetzner",
+        )
+        .into_iter()
+        .map(|candidate| candidate.session_id.clone())
+        .collect();
+        assert_eq!(rows, ["VPS Hetzner:endless-id"]);
+
+        view.update(cx, |v, cx| {
+            v.toggle_room_member("valentinyeo-id", cx);
+            v.toggle_room_member("VPS Hetzner:endless-id", cx);
+            cx.notify();
+        });
+        let input = view.read(cx).rooms.name_input.clone().unwrap();
+        input.update(cx, |input, cx| input.set_value("Personal Brand", window, cx));
+        view.update(cx, |v, cx| v.submit_room_editor(window, cx));
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+    })
+    .unwrap();
+
+    let requests = drain(&mut rx_room_host);
+    assert!(
+        requests.iter().any(|r| matches!(
+            r,
+            ClientRequest::CreateRoom { name, member_session_ids }
+                if name == "Personal Brand"
+                    && member_session_ids == &["valentinyeo-id", "VPS Hetzner:endless-id"]
+        )),
+        "submit sends the room host both local and peer member ids: {requests:?}"
+    );
 }
 
 #[gpui_kit::test]

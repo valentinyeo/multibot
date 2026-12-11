@@ -768,6 +768,9 @@ impl ProcessManager {
             .map(|capture| capture.turn.clone());
         let refreshed = room_turn
             .as_ref()
+            // A turn another VPS owns has no room here: its prompt was rendered on that host and
+            // must arrive exactly as delivered.
+            .filter(|turn| turn.reply_to_peer.is_none())
             .map(|turn| crate::rooms::RoomStore::new(&self.home).prompt(turn))
             .transpose();
         let refreshed = match refreshed {

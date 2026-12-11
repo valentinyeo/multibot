@@ -1,6 +1,12 @@
 use super::*;
 use crate::rooms::{RoomStore, RoomTurn};
+#[cfg(unix)]
+use crate::peers::{PeerRegistry, PeerRpcRequest, call_peer};
 use std::io::{Read, Seek, SeekFrom};
+
+/// How long one room reply may wait on the host that owns the room.
+#[cfg(unix)]
+const ROOM_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct RoomCapture {
     pub(super) turn: RoomTurn,
@@ -11,6 +17,7 @@ pub(super) struct RoomCapture {
 }
 
 impl ProcessManager {
+    /// Runs a room turn for the member the turn names, which always lives on this host.
     pub(crate) async fn send_room_prompt(
         self: &Arc<Self>,
         turn: RoomTurn,
@@ -18,9 +25,35 @@ impl ProcessManager {
         text: &str,
     ) -> Result<(String, Option<String>)> {
         let session_id = turn.member.session_id.clone();
-        let agent = turn.member.agent;
-        self.send_prompt(&session_id, agent, cwd, text, None, Some(turn))
+        self.send_room_prompt_for_session(&session_id, turn, cwd, text)
             .await
+    }
+
+    /// Runs one room turn against `target_session_id`.
+    ///
+    /// A cross-server member keeps its `"<host>:<session id>"` member id in `turn.member`, so the
+    /// reply still matches the room over there, while the prompt goes to this host's bare id.
+    pub(crate) async fn send_room_prompt_for_session(
+        self: &Arc<Self>,
+        target_session_id: &str,
+        turn: RoomTurn,
+        cwd: Option<&str>,
+        text: &str,
+    ) -> Result<(String, Option<String>)> {
+        let agent = turn.member.agent;
+        self.send_prompt(target_session_id, agent, cwd, text, None, Some(turn))
+            .await
+    }
+
+    /// Posts a finished room reply into the room this host owns.
+    pub(crate) fn complete_room_reply(&self, turn: &RoomTurn, text: &str) -> Result<()> {
+        if let Some(message) = RoomStore::new(&self.home).complete(turn, text)? {
+            let _ = self.out_tx.send(ServerEvent::RoomMessageAppend {
+                room_id: message.room_id.clone(),
+                message,
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn reserve_room_turn(
@@ -196,22 +229,42 @@ impl ProcessManager {
         if capture.text.trim().is_empty() {
             return;
         }
-        match RoomStore::new(&self.home).complete(&capture.turn, &capture.text) {
-            Ok(Some(message)) => {
-                let _ = self.out_tx.send(ServerEvent::RoomMessageAppend {
-                    room_id: message.room_id.clone(),
-                    message,
-                });
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = self.out_tx.send(ServerEvent::Error {
-                    code: "room_reply_failed".into(),
-                    message: error.to_string(),
-                });
-            }
+        if let Some(origin) = capture.turn.reply_to_peer.clone() {
+            // This daemon ran the turn for a room another VPS owns, so the reply travels back.
+            forward_room_reply(&self.home, &origin, capture.turn, capture.text);
+        } else if let Err(error) = self.complete_room_reply(&capture.turn, &capture.text) {
+            let _ = self.out_tx.send(ServerEvent::Error {
+                code: "room_reply_failed".into(),
+                message: error.to_string(),
+            });
         }
     }
+}
+
+/// Sends one finished room reply to the host that owns the room. Detached, so a slow or down
+/// peer host never holds this turn's output loop open.
+#[cfg(unix)]
+#[cold]
+#[inline(never)]
+fn forward_room_reply(home: &Path, origin: &str, turn: RoomTurn, text: String) {
+    let home = home.to_path_buf();
+    let origin = origin.to_string();
+    tokio::spawn(async move {
+        let registry = PeerRegistry::load(&home);
+        let Some(peer) = registry.find_peer(&origin) else {
+            eprintln!("Room reply dropped: unknown server {origin}");
+            return;
+        };
+        let request = PeerRpcRequest::RoomReply { turn, text };
+        if let Err(error) = call_peer(peer, &request, ROOM_REPLY_TIMEOUT).await {
+            eprintln!("Room reply to {origin} failed: {error:#}");
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn forward_room_reply(_home: &Path, origin: &str, _turn: RoomTurn, _text: String) {
+    eprintln!("Room reply to {origin} dropped: cross-server rooms need SSH");
 }
 
 #[cfg(test)]

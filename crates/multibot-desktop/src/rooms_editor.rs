@@ -1,5 +1,5 @@
-//! Create / edit room modal: a name field and a checklist of live sessions on one server.
-use super::{RoomEditor, RoomsViewState};
+//! Create / edit room modal: a name field and a checklist of live sessions on every server.
+use super::{RoomEditor, RoomsViewState, room_member_host_and_id};
 use crate::app::MultibotView;
 use crate::icons::{self, lucide_icon};
 use crate::state::ActiveModal;
@@ -30,6 +30,8 @@ pub(crate) struct RoomCandidate {
     pub session_key: String,
     pub title: String,
     pub agent: AgentKind,
+    /// The server that runs this bot.
+    pub host: String,
 }
 
 impl RoomsViewState {
@@ -140,8 +142,8 @@ impl MultibotView {
             .unwrap_or_default()
     }
 
-    /// Rows whose title, agent label or session id match every whitespace-separated token of
-    /// `query`, case-insensitively. A blank query keeps every row in snapshot order.
+    /// Rows whose title, server, agent label or session id match every whitespace-separated
+    /// token of `query`, case-insensitively. A blank query keeps every row in snapshot order.
     pub(crate) fn filter_room_candidates<'a>(
         candidates: &'a [RoomCandidate],
         query: &str,
@@ -156,8 +158,12 @@ impl MultibotView {
                 let title = candidate.title.to_lowercase();
                 let agent = candidate.agent.label().to_lowercase();
                 let session_id = candidate.session_id.to_lowercase();
+                let host = candidate.host.to_lowercase();
                 tokens.iter().all(|token| {
-                    title.contains(token) || agent.contains(token) || session_id.contains(token)
+                    title.contains(token)
+                        || agent.contains(token)
+                        || session_id.contains(token)
+                        || host.contains(token)
                 })
             })
             .collect()
@@ -213,7 +219,9 @@ impl MultibotView {
             .unwrap_or_default()
     }
 
-    /// Checklist rows frozen at open: the room's current members first, then newest sessions.
+    /// Checklist rows frozen at open: the room's current members first, then newest sessions,
+    /// across every connected server. A bot on another server joins under its
+    /// `"<host>:<session id>"` member id; a bot here keeps its bare session id.
     fn snapshot_room_editor_candidates(
         &self,
         host: &str,
@@ -233,16 +241,17 @@ impl MultibotView {
         let mut rows: Vec<(RoomCandidate, i64, bool)> = self
             .session_inputs()
             .into_iter()
-            .filter(|s| {
-                s.host.eq_ignore_ascii_case(host)
-                    && !s.summary.archived
-                    && s.summary.agent != AgentKind::Shell
-            })
+            .filter(|s| !s.summary.archived && s.summary.agent != AgentKind::Shell)
             .map(|s| {
-                let checked = member_ids.contains(&s.summary.id);
+                let session_id = if s.host.eq_ignore_ascii_case(host) {
+                    s.summary.id.clone()
+                } else {
+                    format!("{}:{}", s.host, s.summary.id)
+                };
+                let checked = member_ids.contains(&session_id);
                 (
                     RoomCandidate {
-                        session_id: s.summary.id.clone(),
+                        session_id,
                         title: self
                             .sidebar_state
                             .workspace_store
@@ -250,6 +259,7 @@ impl MultibotView {
                             .to_string(),
                         session_key: s.key.clone(),
                         agent: s.summary.agent,
+                        host: s.host.to_string(),
                     },
                     s.summary.updated_at_ms,
                     checked,
@@ -262,16 +272,19 @@ impl MultibotView {
                     .iter()
                     .any(|(row, _, _)| row.session_id == member.session_id)
                 {
+                    let (member_host, member_id) =
+                        room_member_host_and_id(host, &member.session_id);
                     rows.push((
                         RoomCandidate {
                             session_key: canonical_session_key(
-                                host,
+                                member_host,
                                 member.agent,
-                                &member.session_id,
+                                member_id,
                             ),
                             session_id: member.session_id,
                             title: member.display_name,
                             agent: member.agent,
+                            host: member_host.to_string(),
                         },
                         i64::MIN,
                         true,
@@ -316,15 +329,15 @@ impl MultibotView {
             .unwrap_or_default();
         let multi_host = self.connected_host_count() > 1;
         let subtitle = match (multi_host, selected_count) {
-            (true, 0) => format!("Bots on {host} · Pick at least one."),
-            (true, count) => format!("Bots on {host} · {count} selected"),
+            (true, 0) => "Bots across your servers. Pick at least one.".to_string(),
+            (true, count) => format!("Bots across your servers · {count} selected"),
             (false, 0) => "Bots in this room. Pick at least one.".to_string(),
             (false, count) => format!("Bots in this room · {count} selected"),
         };
         let mut list = v_flex().id("room-editor-members").test_support().gap_0p5();
         if candidates.is_empty() || filtered.is_empty() {
             let note = if candidates.is_empty() {
-                "No live sessions on this server yet."
+                "No live sessions yet."
             } else {
                 "No matching sessions."
             };
@@ -404,7 +417,11 @@ impl MultibotView {
                             .bg(theme::chip_bg())
                             .text_xs()
                             .text_color(theme::text_muted())
-                            .child(candidate.agent.label()),
+                            .child(if candidate.host.eq_ignore_ascii_case(&host) {
+                                candidate.agent.label().to_string()
+                            } else {
+                                format!("{} · {}", candidate.host, candidate.agent.label())
+                            }),
                     ),
             );
         }

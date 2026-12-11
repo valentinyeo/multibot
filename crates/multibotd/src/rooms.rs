@@ -1,4 +1,6 @@
 use anyhow::{Result, anyhow, ensure};
+#[cfg(unix)]
+use crate::peers::{PeerRegistry, PeerRpcReply, PeerRpcRequest, call_peer};
 use multibot_proto::{
     AgentKind, RoomMember, RoomMessage, RoomSenderKind, RoomSummary, SessionSummary,
 };
@@ -12,12 +14,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 const MAX_TEXT: usize = 64 * 1024;
 const MAX_MEMBERS: usize = 64;
+/// How long a listing or one remote room turn may wait on a peer VPS.
+#[cfg(unix)]
+const PEER_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+#[cfg(unix)]
+const PEER_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RoomTurn {
     pub room_id: String,
     pub parent_id: String,
     pub member: RoomMember,
+    /// Set when another VPS runs this turn: the host that owns the room, which gets the reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_peer: Option<String>,
 }
 
 #[derive(Clone)]
@@ -31,6 +41,47 @@ pub(crate) fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Splits a room member id into the server that runs that bot and its bare session id.
+///
+/// A bare id belongs to the host that owns the room; `"<peer host>:<session id>"` names the
+/// other VPS. The host qualifies only when what follows it is a real session id, so a chat
+/// title that happens to contain a colon stays a title.
+pub(crate) fn split_member_host_and_id(member_session_id: &str) -> (Option<&str>, &str) {
+    if let Some((host, inner)) = member_session_id.split_once(':')
+        && !host.trim().is_empty()
+        && valid_id(inner)
+    {
+        (Some(host), inner)
+    } else {
+        (None, member_session_id)
+    }
+}
+
+/// A room member is a local session or a `"<peer host>:<session id>"` pair. Room ids stay
+/// stricter and use [`valid_id`] alone.
+pub(crate) fn valid_member_id(id: &str) -> bool {
+    valid_id(id)
+        || id.split_once(':').is_some_and(|(host, inner)| {
+            !host.trim().is_empty()
+                && host.len() <= 128
+                && !host.chars().any(char::is_control)
+                && valid_id(inner)
+        })
+}
+
+/// Every distinct peer host these member ids name, in first-seen order.
+fn member_peer_hosts<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for id in ids {
+        if let (Some(host), _) = split_member_host_and_id(id)
+            && !hosts.iter().any(|known| known.eq_ignore_ascii_case(host))
+        {
+            hosts.push(host.to_string());
+        }
+    }
+    hosts
 }
 
 fn stamp() -> u64 {
@@ -249,7 +300,7 @@ impl RoomStore {
             let mut members = Vec::new();
             for id in ids {
                 ensure!(
-                    valid_id(id) && seen.insert(id),
+                    valid_member_id(id) && seen.insert(id),
                     "Invalid or duplicate member ID"
                 );
                 // Keep unavailable existing members editable without silently dropping them.
@@ -393,6 +444,7 @@ impl RoomStore {
                             room_id: id.into(),
                             parent_id: message.id.clone(),
                             member,
+                            reply_to_peer: None,
                         },
                         prompt,
                     )
@@ -402,9 +454,23 @@ impl RoomStore {
         })
     }
 
+    /// The peer hosts this room's members live on, so one send asks only them.
+    pub(crate) fn room_peer_hosts(&self, id: &str) -> Result<Vec<String>> {
+        ensure!(valid_id(id), "Invalid room ID");
+        self.locked(|rooms| {
+            let room = rooms
+                .iter()
+                .find(|r| r.id == id)
+                .ok_or_else(|| anyhow!("Room not found"))?;
+            Ok(member_peer_hosts(
+                room.members.iter().map(|m| m.session_id.as_str()),
+            ))
+        })
+    }
+
     pub(crate) fn prompt(&self, turn: &RoomTurn) -> Result<String> {
         ensure!(
-            valid_id(&turn.room_id) && valid_id(&turn.member.session_id),
+            valid_id(&turn.room_id) && valid_member_id(&turn.member.session_id),
             "Invalid room scope"
         );
         self.locked(|rooms| {
@@ -427,7 +493,7 @@ impl RoomStore {
 
     pub(crate) fn complete(&self, turn: &RoomTurn, text: &str) -> Result<Option<RoomMessage>> {
         ensure!(
-            valid_id(&turn.room_id) && valid_id(&turn.member.session_id),
+            valid_id(&turn.room_id) && valid_member_id(&turn.member.session_id),
             "Invalid room scope"
         );
         ensure!(
@@ -495,6 +561,16 @@ fn slug(title: &str) -> String {
     }
 }
 
+/// The member an explicit `@Name{id}` names. Desktop sends the bare session id it can read
+/// from a chat key, so a member on another server is found by its own id or by that bare part.
+fn member_by_mention_id<'a>(members: &'a [RoomMember], id: &str) -> Option<&'a RoomMember> {
+    members.iter().find(|m| m.session_id == id).or_else(|| {
+        members
+            .iter()
+            .find(|m| split_member_host_and_id(&m.session_id).1 == id)
+    })
+}
+
 fn mentions(text: &str, members: &[RoomMember]) -> Result<HashSet<String>> {
     let mut found = HashSet::new();
     let mut fence: Option<(char, usize)> = None;
@@ -543,7 +619,7 @@ fn mentions(text: &str, members: &[RoomMember]) -> Result<HashSet<String>> {
                     let titled = name.len() <= 256
                         && name.trim() == name
                         && !name.contains(['@', '\n', '[', ']', '}'])
-                        && members.iter().any(|m| m.session_id == id);
+                        && member_by_mention_id(members, id).is_some();
                     if name.is_empty()
                         || (!titled
                             && !members
@@ -558,7 +634,7 @@ fn mentions(text: &str, members: &[RoomMember]) -> Result<HashSet<String>> {
                     Some((id, end + 1))
                 });
                 if let Some((id, end)) = explicit {
-                    if let Some(member) = members.iter().find(|m| m.session_id == id) {
+                    if let Some(member) = member_by_mention_id(members, id) {
                         found.insert(member.session_id.clone());
                     }
                     offset += 1 + end;
@@ -659,6 +735,9 @@ fn room_prompt(room: &RoomSummary, history: &[RoomMessage], member: &str, text: 
 
 #[derive(Clone)]
 pub(crate) struct Rooms {
+    /// Only SSH-capable hosts can reach a room member on another server.
+    #[cfg(unix)]
+    home: PathBuf,
     store: RoomStore,
     sessions: crate::sessions::Sessions,
     manager: std::sync::Arc<crate::process::ProcessManager>,
@@ -674,6 +753,8 @@ impl Rooms {
     ) -> Self {
         Self {
             store: RoomStore::new(&home),
+            #[cfg(unix)]
+            home,
             sessions,
             manager,
             events,
@@ -700,15 +781,15 @@ impl Rooms {
     ) -> Result<()> {
         use multibot_proto::{ClientRequest, ServerEvent};
         let store = self.store.clone();
-        let sessions = if matches!(
-            &request,
-            ClientRequest::CreateRoom { .. }
-                | ClientRequest::UpdateRoomMembers { .. }
-                | ClientRequest::SendRoomMessage { .. }
-        ) {
-            self.sessions.list().await?
-        } else {
-            Vec::new()
+        let sessions = match &request {
+            ClientRequest::CreateRoom {
+                member_session_ids, ..
+            }
+            | ClientRequest::UpdateRoomMembers {
+                member_session_ids, ..
+            } => self.member_sessions(member_session_ids).await?,
+            ClientRequest::SendRoomMessage { room_id, .. } => self.send_sessions(room_id).await?,
+            _ => Vec::new(),
         };
         let (event, deliveries) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut deliveries = Vec::new();
@@ -771,18 +852,135 @@ impl Rooms {
         }
         for (turn, prompt, cwd) in deliveries {
             let member = turn.member.display_name.clone();
-            if let Err(error) = self
-                .manager
-                .send_room_prompt(turn, cwd.as_deref(), &prompt)
-                .await
-            {
-                let _ = reply.send(ServerEvent::Error {
-                    code: "room_delivery_failed".into(),
-                    message: format!("{member}: {error:#}"),
-                });
+            let member_session_id = turn.member.session_id.clone();
+            let peer = match split_member_host_and_id(&member_session_id) {
+                (Some(host), inner) => Some((host.to_string(), inner.to_string())),
+                (None, _) => None,
+            };
+            match peer {
+                None => {
+                    if let Err(error) = self
+                        .manager
+                        .send_room_prompt(turn, cwd.as_deref(), &prompt)
+                        .await
+                    {
+                        let _ = reply.send(ServerEvent::Error {
+                            code: "room_delivery_failed".into(),
+                            message: format!("{member}: {error:#}"),
+                        });
+                    }
+                }
+                Some((host, inner)) => {
+                    // One SSH round trip can take seconds, so a peer turn never holds the
+                    // daemon's request loop. Its failure still reaches Desktop.
+                    let rooms = self.clone();
+                    let reply = reply.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = rooms
+                            .deliver_to_peer(&host, &inner, turn, prompt, cwd)
+                            .await
+                        {
+                            let _ = reply.send(ServerEvent::Error {
+                                code: "room_delivery_failed".into(),
+                                message: format!("{member}: {error:#}"),
+                            });
+                        }
+                    });
+                }
             }
         }
         Ok(())
+    }
+
+    /// Local sessions plus the chats of every peer host these member ids name, so one
+    /// checklist serves every connected server. Members on this host keep their bare id; a
+    /// peer's chat arrives as `"<peer host>:<session id>"`. A room whose members all live
+    /// here pays no SSH round trip at all.
+    async fn member_sessions(&self, member_session_ids: &[String]) -> Result<Vec<SessionSummary>> {
+        let mut sessions = self.sessions.list().await?;
+        let hosts = member_peer_hosts(member_session_ids.iter().map(String::as_str));
+        self.append_peer_sessions(&hosts, &mut sessions).await;
+        Ok(sessions)
+    }
+
+    /// The same list, keyed by the members of an existing room.
+    async fn send_sessions(&self, room_id: &str) -> Result<Vec<SessionSummary>> {
+        let store = self.store.clone();
+        let room_id = room_id.to_string();
+        let hosts =
+            tokio::task::spawn_blocking(move || store.room_peer_hosts(&room_id)).await??;
+        let mut sessions = self.sessions.list().await?;
+        self.append_peer_sessions(&hosts, &mut sessions).await;
+        Ok(sessions)
+    }
+
+    /// Asks only the named peers, in parallel, for the chats a cross-server room can reach.
+    #[cfg(unix)]
+    #[cold]
+    #[inline(never)]
+    async fn append_peer_sessions(&self, hosts: &[String], sessions: &mut Vec<SessionSummary>) {
+        if hosts.is_empty() {
+            return;
+        }
+        for (host, list) in crate::peers::peer_sessions_of(&self.home, hosts, PEER_LIST_TIMEOUT).await
+        {
+            sessions.extend(list.into_iter().map(|session| SessionSummary {
+                id: format!("{host}:{}", session.id),
+                ..session
+            }));
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn append_peer_sessions(&self, _hosts: &[String], _sessions: &mut Vec<SessionSummary>) {}
+
+    /// Hands one room turn to the VPS that runs that member, naming this host so the reply
+    /// comes back to the room this daemon owns.
+    #[cfg(unix)]
+    #[cold]
+    #[inline(never)]
+    async fn deliver_to_peer(
+        &self,
+        host: &str,
+        target_session_id: &str,
+        mut turn: RoomTurn,
+        prompt: String,
+        cwd: Option<String>,
+    ) -> Result<()> {
+        let registry = PeerRegistry::load(&self.home);
+        let peer = registry
+            .find_peer(host)
+            .ok_or_else(|| anyhow!("Unknown server {host}"))?;
+        ensure!(
+            !registry.self_name.is_empty(),
+            "No name for this server; reconnect Multibot Desktop"
+        );
+        turn.reply_to_peer = Some(registry.self_name.clone());
+        let request = PeerRpcRequest::RoomTurn {
+            turn,
+            target_session_id: target_session_id.to_string(),
+            prompt,
+            cwd,
+        };
+        match call_peer(peer, &request, PEER_TURN_TIMEOUT).await? {
+            PeerRpcReply::Sent { .. } => Ok(()),
+            PeerRpcReply::Error { message } => Err(anyhow!(message)),
+            PeerRpcReply::List { .. } => Err(anyhow!("Unexpected peer answer")),
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn deliver_to_peer(
+        &self,
+        host: &str,
+        _target_session_id: &str,
+        _turn: RoomTurn,
+        _prompt: String,
+        _cwd: Option<String>,
+    ) -> Result<()> {
+        Err(anyhow!(
+            "Cannot reach the bot on {host}: cross-server rooms need SSH"
+        ))
     }
 }
 

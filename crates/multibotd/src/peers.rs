@@ -209,8 +209,8 @@ fn write_atomic(path: &Path, wire: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// One peer request, answered on the peer's own daemon. `ListLocal` and `SendLocal` reach local
-/// sockets only, so a peer can never hand work back to a third host and loop.
+/// One peer request, answered on the peer's own daemon. Every variant reaches local sockets
+/// only, so a peer can never hand work back to a third host and loop.
 #[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -224,6 +224,19 @@ pub(crate) enum PeerRpcRequest {
         depth: Option<u8>,
         #[serde(default)]
         from_user: bool,
+    },
+    /// Run one room turn here: that bot lives on this host, the room does not.
+    RoomTurn {
+        turn: crate::rooms::RoomTurn,
+        target_session_id: String,
+        prompt: String,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// Post one finished room reply into the room on the host that owns it.
+    RoomReply {
+        turn: crate::rooms::RoomTurn,
+        text: String,
     },
 }
 
@@ -240,6 +253,37 @@ pub(crate) enum PeerRpcReply {
     Error {
         message: String,
     },
+}
+
+/// Asks only the named peers for their sessions, in parallel. An unknown or offline peer is
+/// skipped: one unreachable box must never break a room on this host.
+#[cfg(unix)]
+#[cold]
+#[inline(never)]
+pub(crate) async fn peer_sessions_of(
+    home: &Path,
+    names: &[String],
+    timeout: std::time::Duration,
+) -> Vec<(String, Vec<multibot_proto::SessionSummary>)> {
+    let registry = PeerRegistry::load(home);
+    let mut tasks = tokio::task::JoinSet::new();
+    for name in names {
+        let Some(peer) = registry.find_peer(name).cloned() else {
+            continue;
+        };
+        tasks.spawn(async move {
+            let reply = call_peer(&peer, &PeerRpcRequest::ListLocal, timeout).await;
+            (peer, reply)
+        });
+    }
+    let mut found = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        let Ok((peer, Ok(PeerRpcReply::List { sessions }))) = joined else {
+            continue;
+        };
+        found.push((peer.name, sessions));
+    }
+    found
 }
 
 /// Asks one peer to do one thing over SSH. Every dynamic value travels as a JSON line on stdin;
