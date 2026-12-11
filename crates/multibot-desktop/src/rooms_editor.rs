@@ -7,7 +7,7 @@ use crate::theme::{self, RADIUS_CHIP, RADIUS_MODAL, RADIUS_ROW};
 use gpui_kit::base::TestTextExt;
 use gpui_kit::{
     AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    Role, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
+    Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window,
     component::{
         Disableable, Sizable,
         button::{Button, ButtonVariants},
@@ -21,6 +21,7 @@ use gpui_kit::{
 };
 use multibot_core::workspaces::canonical_session_key;
 use multibot_proto::{AgentKind, ClientRequest};
+use std::collections::BTreeSet;
 
 /// One checklist row: a live session, or a member whose session is currently offline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +78,16 @@ impl MultibotView {
             input.set_value(name, window, cx);
             input.focus(window, cx);
         });
+        // The checklist search starts empty and never steals focus from the name field.
+        let search = self
+            .rooms
+            .search_input
+            .get_or_insert_with(|| {
+                cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions…"))
+            })
+            .clone();
+        search.update(cx, |input, cx| input.set_value("", window, cx));
+        self.rooms.editor_scroll_handle = ScrollHandle::default();
         self.rooms.editor = Some(RoomEditor {
             host,
             room_id,
@@ -118,6 +129,45 @@ impl MultibotView {
             .as_ref()
             .map(|input| input.read(cx).value().trim().to_string())
             .unwrap_or_default()
+    }
+
+    /// The trimmed checklist search query, empty when the search box is blank.
+    pub(crate) fn room_editor_search_query(&self, cx: &gpui_kit::App) -> String {
+        self.rooms
+            .search_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Rows whose title, agent label or session id match every whitespace-separated token of
+    /// `query`, case-insensitively. A blank query keeps every row in snapshot order.
+    pub(crate) fn filter_room_candidates<'a>(
+        candidates: &'a [RoomCandidate],
+        query: &str,
+    ) -> Vec<&'a RoomCandidate> {
+        let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        if tokens.is_empty() {
+            return candidates.iter().collect();
+        }
+        candidates
+            .iter()
+            .filter(|candidate| {
+                let title = candidate.title.to_lowercase();
+                let agent = candidate.agent.label().to_lowercase();
+                let session_id = candidate.session_id.to_lowercase();
+                tokens.iter().all(|token| {
+                    title.contains(token) || agent.contains(token) || session_id.contains(token)
+                })
+            })
+            .collect()
+    }
+
+    /// How many servers this window lists sessions for, at least one.
+    fn connected_host_count(&self) -> usize {
+        let inputs = self.session_inputs();
+        let hosts: BTreeSet<&str> = inputs.iter().map(|input| input.host).collect();
+        hosts.len().max(1)
     }
 
     /// Sends `CreateRoom` / `UpdateRoomMembers`. A created room opens when it comes back.
@@ -163,43 +213,79 @@ impl MultibotView {
             .unwrap_or_default()
     }
 
-    /// Live, non-shell sessions on `host` in recency order, then members whose session is offline.
+    /// Checklist rows frozen at open: the room's current members first, then newest sessions.
     fn snapshot_room_editor_candidates(
         &self,
         host: &str,
         room_id: Option<&str>,
         cx: &gpui_kit::App,
     ) -> Vec<RoomCandidate> {
-        let mut rows: Vec<RoomCandidate> = self
+        let room = room_id.and_then(|id| self.find_room(host, id, cx));
+        let member_ids: Vec<String> = room
+            .as_ref()
+            .map(|room| {
+                room.members
+                    .iter()
+                    .map(|member| member.session_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut rows: Vec<(RoomCandidate, i64, bool)> = self
             .session_inputs()
             .into_iter()
             .filter(|s| {
-                s.host == host && !s.summary.archived && s.summary.agent != AgentKind::Shell
+                s.host.eq_ignore_ascii_case(host)
+                    && !s.summary.archived
+                    && s.summary.agent != AgentKind::Shell
             })
-            .map(|s| RoomCandidate {
-                session_id: s.summary.id.clone(),
-                title: self
-                    .sidebar_state
-                    .workspace_store
-                    .effective_title(&s.key, &s.summary.title)
-                    .to_string(),
-                session_key: s.key.clone(),
-                agent: s.summary.agent,
+            .map(|s| {
+                let checked = member_ids.contains(&s.summary.id);
+                (
+                    RoomCandidate {
+                        session_id: s.summary.id.clone(),
+                        title: self
+                            .sidebar_state
+                            .workspace_store
+                            .effective_title(&s.key, &s.summary.title)
+                            .to_string(),
+                        session_key: s.key.clone(),
+                        agent: s.summary.agent,
+                    },
+                    s.summary.updated_at_ms,
+                    checked,
+                )
             })
             .collect();
-        if let Some(room) = room_id.and_then(|id| self.find_room(host, id, cx)) {
+        if let Some(room) = room {
             for member in room.members {
-                if !rows.iter().any(|r| r.session_id == member.session_id) {
-                    rows.push(RoomCandidate {
-                        session_key: canonical_session_key(host, member.agent, &member.session_id),
-                        session_id: member.session_id,
-                        title: member.display_name,
-                        agent: member.agent,
-                    });
+                if !rows
+                    .iter()
+                    .any(|(row, _, _)| row.session_id == member.session_id)
+                {
+                    rows.push((
+                        RoomCandidate {
+                            session_key: canonical_session_key(
+                                host,
+                                member.agent,
+                                &member.session_id,
+                            ),
+                            session_id: member.session_id,
+                            title: member.display_name,
+                            agent: member.agent,
+                        },
+                        i64::MIN,
+                        true,
+                    ));
                 }
             }
         }
-        rows
+        rows.sort_by(|(a, a_ms, a_checked), (b, b_ms, b_checked)| {
+            b_checked
+                .cmp(a_checked)
+                .then_with(|| b_ms.cmp(a_ms))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        rows.into_iter().map(|(row, _, _)| row).collect()
     }
 
     pub(crate) fn render_room_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -216,18 +302,43 @@ impl MultibotView {
             .unwrap_or_default();
         let valid = self.rooms.editor_valid(&self.room_editor_name(cx));
         let candidates = self.room_editor_candidates();
+        let query = self.room_editor_search_query(cx);
+        let filtered: Vec<RoomCandidate> = Self::filter_room_candidates(candidates, &query)
+            .into_iter()
+            .cloned()
+            .collect();
+        let selected_count = selected.len();
+        let host = self
+            .rooms
+            .editor
+            .as_ref()
+            .map(|editor| editor.host.clone())
+            .unwrap_or_default();
+        let multi_host = self.connected_host_count() > 1;
+        let subtitle = match (multi_host, selected_count) {
+            (true, 0) => format!("Bots on {host} · Pick at least one."),
+            (true, count) => format!("Bots on {host} · {count} selected"),
+            (false, 0) => "Bots in this room. Pick at least one.".to_string(),
+            (false, count) => format!("Bots in this room · {count} selected"),
+        };
         let mut list = v_flex().id("room-editor-members").test_support().gap_0p5();
-        if candidates.is_empty() {
+        if candidates.is_empty() || filtered.is_empty() {
+            let note = if candidates.is_empty() {
+                "No live sessions on this server yet."
+            } else {
+                "No matching sessions."
+            };
             list = list.child(
                 div()
                     .px_3()
                     .py_2()
                     .text_sm()
                     .text_color(theme::text_muted())
-                    .child("No live sessions on this server yet."),
+                    .child(note)
+                    .test_text(note),
             );
         }
-        for candidate in candidates {
+        for candidate in filtered {
             let checked = selected.contains(&candidate.session_id);
             let toggle_id = candidate.session_id.clone();
             list = list.child(
@@ -298,11 +409,16 @@ impl MultibotView {
             );
         }
         let name_input = self.rooms.name_input.clone();
+        let search_input = self.rooms.search_input.clone();
+        // `.occlude()` is what actually stops the mouse wheel reaching the chat behind the
+        // modal; the `on_scroll` handlers only stop the event from bubbling any further.
         div()
             .id("room-editor-backdrop")
             .test_support()
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.58))
             .flex()
             .items_center()
@@ -325,6 +441,8 @@ impl MultibotView {
                     .border_color(theme::border_subtle())
                     .p_5()
                     .gap_4()
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
@@ -371,17 +489,52 @@ impl MultibotView {
                                 .child(Input::new(&input)),
                         )
                     })
+                    .when_some(search_input, |el, input| {
+                        el.child(
+                            div()
+                                .id("room-editor-search")
+                                .test_support()
+                                .capture_key_down(cx.listener(
+                                    |this, ev: &KeyDownEvent, window, cx| {
+                                        let key = ev.keystroke.key.as_str();
+                                        if key.eq_ignore_ascii_case("escape") {
+                                            if this.room_editor_search_query(cx).is_empty() {
+                                                this.close_room_editor(window, cx);
+                                            } else if let Some(search) =
+                                                this.rooms.search_input.clone()
+                                            {
+                                                search.update(cx, |state, cx| {
+                                                    state.set_value("", window, cx);
+                                                    state.focus(window, cx);
+                                                });
+                                                cx.notify();
+                                            }
+                                        } else if key.eq_ignore_ascii_case("enter") {
+                                            this.submit_room_editor(window, cx);
+                                        } else {
+                                            cx.notify();
+                                            return;
+                                        }
+                                        cx.stop_propagation();
+                                        window.prevent_default();
+                                    },
+                                ))
+                                .child(Input::new(&input)),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme::text_muted())
-                            .child("Bots in this room. Pick at least one."),
+                            .child(subtitle),
                     )
                     .child(
                         div()
                             .id("room-editor-scroll")
+                            .test_support()
                             .max_h(px(320.0))
                             .overflow_y_scroll()
+                            .track_scroll(&self.rooms.editor_scroll_handle)
                             .child(list),
                     )
                     .child(

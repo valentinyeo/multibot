@@ -120,11 +120,16 @@ impl MultibotView {
                     .focus_handle(cx)
                     .is_focused(window))
             || (self.active_modal == ActiveModal::RoomEditor
-                && self
+                && (self
                     .rooms
                     .name_input
                     .as_ref()
-                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window)))
+                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+                    || self
+                        .rooms
+                        .search_input
+                        .as_ref()
+                        .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))))
             || (self.table_modal_state.is_open()
                 && self
                     .table_modal_state
@@ -197,11 +202,23 @@ impl MultibotView {
             self.inputs
                 .shortcuts_search_input
                 .update(cx, |state, cx| state.focus(window, cx));
-        } else if self.active_modal == ActiveModal::RoomEditor
-            && let Some(input) = self.rooms.name_input.as_ref()
-        {
-            self.shell_host.focus_parent();
-            input.update(cx, |state, cx| state.focus(window, cx));
+        } else if self.active_modal == ActiveModal::RoomEditor {
+            // Keep whichever editor field already has focus, so returning to the window while
+            // typing in the checklist search does not jump back to the room name field.
+            let search_focused = self
+                .rooms
+                .search_input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+            let input = if search_focused {
+                self.rooms.search_input.as_ref()
+            } else {
+                self.rooms.name_input.as_ref()
+            };
+            if let Some(input) = input {
+                self.shell_host.focus_parent();
+                input.update(cx, |state, cx| state.focus(window, cx));
+            }
         } else if self.active_modal == ActiveModal::None
             && self.is_group_rename_mounted()
             && let Some(rename) = &self.sidebar_state.group_rename
@@ -287,11 +304,16 @@ impl MultibotView {
                     .focus_handle(cx)
                     .is_focused(window))
             || (self.active_modal != ActiveModal::RoomEditor
-                && self
+                && (self
                     .rooms
                     .name_input
                     .as_ref()
-                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window)))
+                    .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+                    || self
+                        .rooms
+                        .search_input
+                        .as_ref()
+                        .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))))
             || (!self.table_modal_state.is_open()
                 && self
                     .table_modal_state

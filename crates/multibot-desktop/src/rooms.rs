@@ -14,7 +14,7 @@ mod view;
 use crate::app::MultibotView;
 use crate::mention_picker::{MentionTarget, mention_detail};
 use crate::state::{MainSurface, SharedAppStore};
-use editor::RoomCandidate;
+pub(crate) use editor::RoomCandidate;
 use gpui_kit::{Context, Entity, ScrollHandle, Window, component::input::InputState};
 use multibot_core::workspaces::{
     PaletteCategory, PaletteCommandSpec, WorkspaceStore, canonical_session_key, room_session_key,
@@ -143,11 +143,15 @@ pub(crate) struct RoomsViewState {
     pub loading: bool,
     pub editor: Option<RoomEditor>,
     pub name_input: Option<Entity<InputState>>,
+    /// Filters the editor checklist by session title, agent or session id.
+    pub search_input: Option<Entity<InputState>>,
     /// `(host, name)` of a `CreateRoom` this window sent; its `RoomCreated` opens the room.
     pub pending_create: Option<(String, String)>,
     pub menu_open: bool,
     pub confirm_delete: bool,
     pub scroll_handle: ScrollHandle,
+    /// Keeps the editor checklist's scroll position while the modal stays open.
+    pub editor_scroll_handle: ScrollHandle,
     /// Set by [`MultibotView::sync_room_harness`]; its commands were last requested.
     pub harness: Option<RoomHarness>,
     /// Whether the shared composer currently shows the room placeholder.
