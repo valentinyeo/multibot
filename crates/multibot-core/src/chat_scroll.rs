@@ -62,7 +62,7 @@ pub fn find_first_unread_message_idx(
 
 /// First loaded message newer than the saved read time, or `None` when that time sits
 /// outside this slice (every loaded message is newer than it).
-fn first_message_after_timestamp(messages: &[ChatMessage], last_read_ms: u64) -> Option<usize> {
+fn first_message_after_timestamp(messages: &[ChatMessage], last_read_ms: i64) -> Option<usize> {
     let last_read_idx = messages
         .iter()
         .rposition(|msg| msg.timestamp_ms.is_some_and(|ts| ts <= last_read_ms))?;
@@ -599,7 +599,7 @@ mod tests {
             .map(|i| ChatMessage {
                 id: format!("tail-{i}"),
                 role: if i % 2 == 0 { User } else { Assistant },
-                timestamp_ms: Some(10_000 + i as u64 * 100),
+                timestamp_ms: Some(10_000 + i as i64 * 100),
                 ..Default::default()
             })
             .collect();

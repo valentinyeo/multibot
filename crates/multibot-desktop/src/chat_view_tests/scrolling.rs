@@ -831,7 +831,7 @@ fn chat_scroll_offpage_unread_boundary_lands_on_the_newest_reply(cx: &mut TestAp
                     MessageRole::Assistant
                 },
                 text: format!("Tail message {i}\nSecond line\nThird line"),
-                timestamp_ms: Some(10_000 + i as u64 * 100),
+                timestamp_ms: Some(10_000 + i as i64 * 100),
                 ..Default::default()
             })
             .collect();
