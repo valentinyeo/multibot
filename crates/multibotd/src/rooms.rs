@@ -51,6 +51,8 @@ pub(crate) fn valid_id(id: &str) -> bool {
 pub(crate) fn split_member_host_and_id(member_session_id: &str) -> (Option<&str>, &str) {
     if let Some((host, inner)) = member_session_id.split_once(':')
         && !host.trim().is_empty()
+        && host.len() <= 128
+        && !host.chars().any(char::is_control)
         && valid_id(inner)
     {
         (Some(host), inner)

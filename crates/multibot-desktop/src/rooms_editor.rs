@@ -355,6 +355,11 @@ impl MultibotView {
         }
         for candidate in filtered {
             let checked = selected.contains(&candidate.session_id);
+            let chip_label = if candidate.host.eq_ignore_ascii_case(&host) {
+                candidate.agent.label().to_string()
+            } else {
+                format!("{} · {}", candidate.host, candidate.agent.label())
+            };
             let toggle_id = candidate.session_id.clone();
             list = list.child(
                 h_flex()
@@ -419,11 +424,8 @@ impl MultibotView {
                             .bg(theme::chip_bg())
                             .text_xs()
                             .text_color(theme::text_muted())
-                            .child(if candidate.host.eq_ignore_ascii_case(&host) {
-                                candidate.agent.label().to_string()
-                            } else {
-                                format!("{} · {}", candidate.host, candidate.agent.label())
-                            }),
+                            .child(chip_label.clone())
+                            .test_text(chip_label),
                     ),
             );
         }

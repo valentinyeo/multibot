@@ -1089,7 +1089,13 @@ fn filter_room_candidates_matches_the_server_name_too() {
             agent: AgentKind::Codex,
             host: "VPS Hetzner".into(),
         },
-        room_candidate("valentinyeo-id", "valentinyeo.com", AgentKind::Claude),
+        crate::rooms::RoomCandidate {
+            session_id: "valentinyeo-id".into(),
+            session_key: format!("{HOST}:valentinyeo-id"),
+            title: "valentinyeo.com".into(),
+            agent: AgentKind::Claude,
+            host: "VPS Contabo".into(),
+        },
     ];
     let ids = |query: &str| -> Vec<String> {
         MultibotView::filter_room_candidates(&rows, query)
