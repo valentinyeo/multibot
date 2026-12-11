@@ -1,9 +1,10 @@
 use super::*;
+use crate::peers::{PeerHost, PeerRegistry, PeerRpcReply, PeerRpcRequest, TargetScope, call_peer};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    io::Write,
+    io::{BufRead, Read, Write},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -23,6 +24,10 @@ const MAX_CONCURRENT_REQUESTS: usize = 16;
 const MAX_QUEUED_CONNECTIONS: usize = 64;
 /// How long an accepted connection waits for a free slot before it is refused.
 const SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a listing may wait on one peer, and a forwarded send.
+const PEER_LIST_TIMEOUT: Duration = Duration::from_secs(8);
+const PEER_SEND_TIMEOUT: Duration = Duration::from_secs(55);
 
 /// How long a client waits for each reply.
 ///
@@ -83,6 +88,11 @@ pub(crate) enum Request {
     ArchiveStop {
         session_id: String,
     },
+    /// The depth one send would inherit. A peer send asks this first so the 4-hop limit followed
+    /// the conversation across hosts instead of resetting at the SSH boundary.
+    NextDepth {
+        from: String,
+    },
     Send {
         from: String,
         target: String,
@@ -125,6 +135,9 @@ pub(crate) enum Reply {
     Stopped,
     Sent {
         detail: String,
+    },
+    Depth {
+        depth: u8,
     },
     Error {
         message: String,
@@ -364,6 +377,9 @@ impl Sessions {
                                     router.manager.stop_session(&session_id).await;
                                     Ok(Reply::Stopped)
                                 }
+                                Request::NextDepth { from } => Ok(Reply::Depth {
+                                    depth: router.start_depth(&from, false)?,
+                                }),
                                 Request::Send {
                                     from,
                                     target,
@@ -495,10 +511,76 @@ impl Sessions {
     }
 }
 
+/// Local sessions and the sockets that hold them, read in one pass.
+struct Local {
+    sessions: Vec<SessionSummary>,
+    servers: Vec<(PathBuf, HashSet<String>)>,
+}
+
+impl Local {
+    /// Reads every local daemon socket once. A host that runs no chat is a legal, empty result.
+    async fn scan(home: &Path) -> Self {
+        let mut servers = Vec::new();
+        let mut sessions = HashMap::new();
+        for path in paths(home) {
+            if let Ok(Reply::List {
+                sessions: list,
+                owned,
+            }) = rpc(&path, &Request::List).await
+            {
+                for session in list {
+                    if owned.contains(&session.id) {
+                        sessions.insert(session.id.clone(), session);
+                    } else {
+                        sessions.entry(session.id.clone()).or_insert(session);
+                    }
+                }
+                servers.push((path, owned));
+            }
+        }
+        let mut sessions: Vec<_> = sessions.into_values().collect();
+        sessions.sort_by(|a, b| a.title.cmp(&b.title).then(a.id.cmp(&b.id)));
+        Self { sessions, servers }
+    }
+
+    /// The daemon that holds the sender, else the target's, else the first one answering.
+    fn server_for(&self, from: &str, target: &str) -> Option<&PathBuf> {
+        self.servers
+            .iter()
+            .find(|(_, owned)| owned.contains(from))
+            .or_else(|| self.servers.iter().find(|(_, owned)| owned.contains(target)))
+            .or_else(|| self.servers.first())
+            .map(|(path, _)| path)
+    }
+
+    async fn next_depth(&self, from: &str) -> Result<u8> {
+        // Any daemon answers: the depth chain is keyed by the sender handle, not by ownership.
+        let path = self
+            .server_for(from, from)
+            .context("No running multibotd session socket; connect Multibot first")?;
+        match rpc(
+            path,
+            &Request::NextDepth {
+                from: from.to_string(),
+            },
+        )
+        .await?
+        {
+            Reply::Depth { depth } => Ok(depth),
+            Reply::Error { message } => bail!(message),
+            _ => bail!("Unexpected session response"),
+        }
+    }
+}
+
 pub(crate) fn cli(args: &[String]) -> Result<()> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "multibotd sessions list [--json]\nmultibotd sessions send <target-name-or-id> <message> [--from <sender>]"
+            "multibotd sessions list [--local] [--json]\n\
+             multibotd sessions send <target-name-or-id> <message> [--from <sender>]\n\n\
+             A target may name the host it lives on: sessions send \"VPS Hetzner:<id>\" \"<message>\"\n\
+             `sessions list` prints peer chats with that host-qualified id, ready to paste back.\n\
+             --local skips peer hosts."
         );
         return Ok(());
     }
@@ -507,106 +589,296 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
         .enable_all()
         .build()?
         .block_on(async {
-            let mut servers = Vec::new();
-            let mut sessions = HashMap::new();
-            for path in paths(&home) {
-                if let Ok(Reply::List {
-                    sessions: list,
-                    owned,
-                }) = rpc(&path, &Request::List).await
-                {
-                    for session in list {
-                        if owned.contains(&session.id) {
-                            sessions.insert(session.id.clone(), session);
-                        } else {
-                            sessions.entry(session.id.clone()).or_insert(session);
-                        }
-                    }
-                    servers.push((path, owned));
-                }
-            }
-            ensure!(
-                !servers.is_empty(),
-                "No running multibotd session socket; connect Multibot first"
-            );
-            let mut sessions: Vec<_> = sessions.into_values().collect();
-            sessions.sort_by(|a, b| a.title.cmp(&b.title).then(a.id.cmp(&b.id)));
             match args[0].as_str() {
-                "list" => {
-                    ensure!(
-                        args.len() == 1 || (args.len() == 2 && args[1] == "--json"),
-                        "Usage: sessions list [--json]"
-                    );
-                    let stdout = std::io::stdout();
-                    let mut out = stdout.lock();
-                    if args.len() == 2 {
-                        serde_json::to_writer(&mut out, &sessions)?;
-                        writeln!(out)?;
-                    } else {
-                        for s in sessions {
-                            writeln!(
-                                out,
-                                "{}\t{}\t{}\t{}\t{}",
-                                s.title,
-                                s.id,
-                                s.agent.label(),
-                                s.cwd.as_deref().unwrap_or(""),
-                                if s.working { "working" } else { "idle" }
-                            )?;
-                        }
-                    }
-                }
-                "send" => {
-                    ensure!(
-                        args.len() == 3 || (args.len() == 5 && args[3] == "--from"),
-                        "Usage: sessions send <target> <message> [--from <sender>]"
-                    );
-                    let from = if args.len() == 5 {
-                        args[4].clone()
-                    } else {
-                        std::env::var("MULTIBOT_SESSION_ID").unwrap_or_else(|_| "CLI".into())
-                    };
-                    let metadata = providers::MetadataStore::load(&home);
-                    let from = if sessions.iter().any(|s| {
-                        s.id == from
-                            || s.title.eq_ignore_ascii_case(&from)
-                            || metadata
-                                .get(&s.id)
-                                .and_then(|m| m.native_session_id.as_deref())
-                                == Some(from.as_str())
-                    }) {
-                        resolve(&sessions, &from, &metadata)?.id.clone()
-                    } else {
-                        from
-                    };
-                    let target = resolve(&sessions, &args[1], &metadata)?;
-                    // The sender's daemon owns the inherited depth, even when the target is elsewhere.
-                    let server = servers
-                        .iter()
-                        .find(|(_, ids)| ids.contains(&from))
-                        .or_else(|| servers.iter().find(|(_, ids)| ids.contains(&target.id)))
-                        .unwrap_or(&servers[0]);
-                    match rpc(
-                        &server.0,
-                        &Request::Send {
-                            from,
-                            target: target.id.clone(),
-                            text: args[2].clone(),
-                            depth: None,
-                            from_user: false,
-                        },
-                    )
-                    .await?
-                    {
-                        Reply::Sent { detail } => println!("{detail}"),
-                        Reply::Error { message } => bail!(message),
-                        _ => bail!("Unexpected session response"),
-                    }
+                "list" => list(&home, args).await,
+                "send" => send(&home, args).await,
+                // Serves one request from a peer daemon; it never reaches another host.
+                "peer-rpc" => {
+                    ensure!(args.len() == 1, "Usage: sessions peer-rpc");
+                    peer_rpc(&home).await
                 }
                 _ => bail!("Unknown sessions command; use --help"),
             }
-            Ok(())
         })
+}
+
+async fn list(home: &Path, args: &[String]) -> Result<()> {
+    let (mut json, mut local_only) = (false, false);
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--local" => local_only = true,
+            other => bail!("Unknown sessions list option {other}; use --help"),
+        }
+    }
+    let local = Local::scan(home).await;
+    let mut sessions = local.sessions.clone();
+    if !local_only {
+        sessions.extend(peer_sessions(home).await);
+    }
+    ensure!(
+        !local.servers.is_empty() || !sessions.is_empty(),
+        "No running multibotd session socket; connect Multibot first"
+    );
+    sessions.sort_by(|a, b| a.title.cmp(&b.title).then(a.id.cmp(&b.id)));
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if json {
+        serde_json::to_writer(&mut out, &sessions)?;
+        writeln!(out)?;
+    } else {
+        for session in sessions {
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}",
+                session.title,
+                session.id,
+                session.agent.label(),
+                session.cwd.as_deref().unwrap_or(""),
+                if session.working { "working" } else { "idle" }
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Sessions every peer reports, each id prefixed with its host so the printed value can be pasted
+/// straight back into `sessions send`. An offline or unreachable peer is skipped: one dead VPS
+/// must never break a local listing.
+async fn peer_sessions(home: &Path) -> Vec<SessionSummary> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for peer in PeerRegistry::load(home).peers {
+        tasks.spawn(async move {
+            let reply = call_peer(&peer, &PeerRpcRequest::ListLocal, PEER_LIST_TIMEOUT).await;
+            (peer, reply)
+        });
+    }
+    let mut sessions = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        let Ok((peer, Ok(PeerRpcReply::List { sessions: remote }))) = joined else {
+            continue;
+        };
+        sessions.extend(remote.into_iter().map(|session| SessionSummary {
+            id: format!("{}:{}", peer.name, session.id),
+            ..session
+        }));
+    }
+    sessions
+}
+
+async fn send(home: &Path, args: &[String]) -> Result<()> {
+    ensure!(
+        args.len() == 3 || (args.len() == 5 && args[3] == "--from"),
+        "Usage: sessions send <target> <message> [--from <sender>]"
+    );
+    let local = Local::scan(home).await;
+    let metadata = providers::MetadataStore::load(home);
+    let from = if args.len() == 5 {
+        args[4].clone()
+    } else {
+        std::env::var("MULTIBOT_SESSION_ID").unwrap_or_else(|_| "CLI".into())
+    };
+    // A local sender resolves to its canonical id, so the receiving daemon can name the chat and
+    // inherit its depth chain.
+    let from = if local.sessions.iter().any(|s| {
+        s.id == from
+            || s.title.eq_ignore_ascii_case(&from)
+            || metadata
+                .get(&s.id)
+                .and_then(|m| m.native_session_id.as_deref())
+                == Some(from.as_str())
+    }) {
+        resolve(&local.sessions, &from, &metadata)?.id.clone()
+    } else {
+        from
+    };
+    let registry = PeerRegistry::load(home);
+    let text = args[2].clone();
+    match registry.split_target(&args[1]) {
+        TargetScope::Local(target) => {
+            let target = resolve(&local.sessions, target, &metadata)?.id.clone();
+            deliver_local(&local, from, target, text).await
+        }
+        TargetScope::Peer { peer, target } => {
+            let depth = local.next_depth(&from).await?;
+            let remote_from = registry.format_remote_from(&from);
+            send_to_peer(&peer, &remote_from, target, &text, depth).await
+        }
+        TargetScope::SearchAll(raw) => match resolve(&local.sessions, raw, &metadata) {
+            // A local session costs no SSH round trip at all.
+            Ok(target) => {
+                let target = target.id.clone();
+                deliver_local(&local, from, target, text).await
+            }
+            // A local clash is the user's to settle, and with no peers there is nowhere else to
+            // look.
+            Err(error) if is_ambiguous(&error) || registry.peers.is_empty() => Err(error),
+            Err(_) => {
+                let found = find_peer_session(home, raw).await;
+                match found.as_slice() {
+                    [] => bail!("No local or peer session matching '{raw}'"),
+                    [(peer, session)] => {
+                        let depth = local.next_depth(&from).await?;
+                        let remote_from = registry.format_remote_from(&from);
+                        send_to_peer(peer, &remote_from, &session.id, &text, depth).await
+                    }
+                    many => {
+                        let options: Vec<String> = many
+                            .iter()
+                            .map(|(peer, session)| format!("{}:{}", peer.name, session.id))
+                            .collect();
+                        bail!(
+                            "Ambiguous target '{raw}' across hosts: {}",
+                            options.join(", ")
+                        )
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// The resolver carries no typed error kind, so this is the one place that reads its message.
+fn is_ambiguous(error: &anyhow::Error) -> bool {
+    error.to_string().starts_with("Ambiguous")
+}
+
+/// Every peer's copy of a bare-name target. Exact ids win over titles, so a full UUID never loses
+/// to a chat that merely shares its text.
+async fn find_peer_session(home: &Path, raw: &str) -> Vec<(PeerHost, SessionSummary)> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for peer in PeerRegistry::load(home).peers {
+        let raw = raw.to_string();
+        tasks.spawn(async move {
+            let reply = call_peer(&peer, &PeerRpcRequest::ListLocal, PEER_LIST_TIMEOUT).await;
+            (peer, raw, reply)
+        });
+    }
+    let (mut by_id, mut by_title) = (Vec::new(), Vec::new());
+    while let Some(joined) = tasks.join_next().await {
+        let Ok((peer, raw, Ok(PeerRpcReply::List { sessions }))) = joined else {
+            continue;
+        };
+        for session in sessions {
+            if session.id == raw {
+                by_id.push((peer.clone(), session));
+            } else if session.title.eq_ignore_ascii_case(&raw) {
+                by_title.push((peer.clone(), session));
+            }
+        }
+    }
+    if by_id.is_empty() { by_title } else { by_id }
+}
+
+async fn deliver_local(local: &Local, from: String, target: String, text: String) -> Result<()> {
+    let server = local
+        .server_for(&from, &target)
+        .context("No running multibotd session socket; connect Multibot first")?;
+    match rpc(
+        server,
+        &Request::Send {
+            from,
+            target,
+            text,
+            depth: None,
+            from_user: false,
+        },
+    )
+    .await?
+    {
+        Reply::Sent { detail } => {
+            println!("{detail}");
+            Ok(())
+        }
+        Reply::Error { message } => bail!(message),
+        _ => bail!("Unexpected session response"),
+    }
+}
+
+async fn send_to_peer(
+    peer: &PeerHost,
+    from: &str,
+    target: &str,
+    text: &str,
+    depth: u8,
+) -> Result<()> {
+    let request = PeerRpcRequest::SendLocal {
+        from: from.to_string(),
+        target: target.to_string(),
+        text: text.to_string(),
+        depth: Some(depth),
+        from_user: false,
+    };
+    match call_peer(peer, &request, PEER_SEND_TIMEOUT).await? {
+        PeerRpcReply::Sent { detail } => {
+            println!("{detail}");
+            Ok(())
+        }
+        PeerRpcReply::Error { message } => bail!(message),
+        PeerRpcReply::List { .. } => bail!("Unexpected session response"),
+    }
+}
+
+/// Serves one peer request read from stdin. It reaches local sockets only, so a peer can never
+/// bounce a message on to a third host. A business error still prints a JSON reply, so the caller
+/// shows the real message instead of a generic SSH failure.
+async fn peer_rpc(home: &Path) -> Result<()> {
+    let mut line = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_REQUEST_BYTES + 1)
+        .read_until(b'\n', &mut line)?;
+    ensure!(line.len() as u64 <= MAX_REQUEST_BYTES, "Request too large");
+    let reply = match serde_json::from_slice::<PeerRpcRequest>(&line) {
+        Ok(request) => peer_rpc_reply(home, request)
+            .await
+            .unwrap_or_else(|error| PeerRpcReply::Error {
+                message: error.to_string(),
+            }),
+        Err(error) => PeerRpcReply::Error {
+            message: format!("Invalid peer request: {error}"),
+        },
+    };
+    println!("{}", serde_json::to_string(&reply)?);
+    Ok(())
+}
+
+async fn peer_rpc_reply(home: &Path, request: PeerRpcRequest) -> Result<PeerRpcReply> {
+    match request {
+        PeerRpcRequest::ListLocal => Ok(PeerRpcReply::List {
+            sessions: Local::scan(home).await.sessions,
+        }),
+        PeerRpcRequest::SendLocal {
+            from,
+            target,
+            text,
+            depth,
+            from_user,
+        } => {
+            let local = Local::scan(home).await;
+            let metadata = providers::MetadataStore::load(home);
+            let target = resolve(&local.sessions, &target, &metadata)?.id.clone();
+            let server = local
+                .server_for(&from, &target)
+                .context("No running multibotd session socket; connect Multibot first")?;
+            match rpc(
+                server,
+                &Request::Send {
+                    from,
+                    target,
+                    text,
+                    depth,
+                    from_user,
+                },
+            )
+            .await?
+            {
+                Reply::Sent { detail } => Ok(PeerRpcReply::Sent { detail }),
+                Reply::Error { message } => bail!(message),
+                _ => bail!("Unexpected session response"),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -621,6 +893,108 @@ mod tests {
             depth: None,
             from_user: false,
         }
+    }
+
+    #[test]
+    fn depth_and_peer_messages_round_trip_on_the_wire() {
+        let request = Request::NextDepth { from: "hub".into() };
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"op":"next_depth","from":"hub"}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<Reply>(r#"{"result":"depth","depth":3}"#).unwrap(),
+            Reply::Depth { depth: 3 }
+        ));
+        let request = PeerRpcRequest::SendLocal {
+            from: "VPS Contabo:hub".into(),
+            target: "abc-123".into(),
+            text: "ping".into(),
+            depth: Some(2),
+            from_user: false,
+        };
+        let wire = serde_json::to_string(&request).unwrap();
+        assert!(wire.contains(r#""op":"send_local""#), "{wire}");
+        assert!(matches!(
+            serde_json::from_str::<PeerRpcRequest>(&wire).unwrap(),
+            PeerRpcRequest::SendLocal {
+                depth: Some(2),
+                from_user: false,
+                ..
+            }
+        ));
+        // A sender that predates the depth field still decodes.
+        assert!(matches!(
+            serde_json::from_str::<PeerRpcRequest>(
+                r#"{"op":"send_local","from":"a","target":"b","text":"c"}"#
+            )
+            .unwrap(),
+            PeerRpcRequest::SendLocal {
+                depth: None,
+                from_user: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<PeerRpcRequest>(r#"{"op":"list_local"}"#).unwrap(),
+            PeerRpcRequest::ListLocal
+        ));
+        let reply = PeerRpcReply::List {
+            sessions: Vec::new(),
+        };
+        let wire = serde_json::to_string(&reply).unwrap();
+        assert_eq!(wire, r#"{"result":"list","sessions":[]}"#);
+        assert!(matches!(
+            serde_json::from_str::<PeerRpcReply>(&wire).unwrap(),
+            PeerRpcReply::List { sessions } if sessions.is_empty()
+        ));
+        assert!(matches!(
+            serde_json::from_str::<PeerRpcReply>(r#"{"result":"error","message":"nope"}"#).unwrap(),
+            PeerRpcReply::Error { message } if message == "nope"
+        ));
+    }
+
+    #[tokio::test]
+    async fn depth_reply_tracks_the_chain_and_refuses_the_fifth_hop() {
+        let home = std::env::temp_dir().join(format!(
+            "multibot-socket-depth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(home.join(".multibot/queues")).unwrap();
+        let (out, _) = tokio::sync::mpsc::unbounded_channel();
+        let (disk, _) = std::sync::mpsc::channel();
+        let router = Sessions::new(home.clone(), ProcessManager::new(home.clone(), out), disk);
+        let guard = router.listen().await.unwrap();
+        // `hub` last received a depth-2 message, so its next send inherits hop 3.
+        router.admit("other", "hub", 2, true, false).unwrap();
+        let reply = rpc(
+            &guard.0,
+            &Request::NextDepth {
+                from: "hub".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(reply, Reply::Depth { depth: 3 }));
+        router.admit("other", "hub", 4, true, false).unwrap();
+        let reply = rpc(
+            &guard.0,
+            &Request::NextDepth {
+                from: "hub".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reply,
+            Reply::Error { message } if message.contains("depth limit")
+        ));
+        drop(guard);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

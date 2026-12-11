@@ -8,6 +8,7 @@ mod crash;
 mod feedback;
 #[cfg(unix)]
 mod hub;
+mod peers;
 mod process;
 mod project_dirs;
 mod providers;
@@ -340,6 +341,18 @@ impl Daemon {
                     nonce,
                     server_time_ms: now_ms(),
                 });
+            }
+            // Desktop shares the user's other hosts once per connection. A bad file write is a
+            // warning, never a dead daemon.
+            ClientRequest::SyncPeers {
+                self_name,
+                peers: peer_hosts,
+            } => {
+                if let Err(error) =
+                    crate::peers::PeerRegistry::save(home.as_path(), self_name, peer_hosts)
+                {
+                    eprintln!("Cannot save peer hosts: {error:#}");
+                }
             }
             ClientRequest::GetRepoFavicon { cwd } => {
                 let home = home.clone();

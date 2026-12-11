@@ -469,6 +469,22 @@ pub enum EscalationSignal {
     Silent,
 }
 
+/// Another host the user configured, which this daemon may reach over the passwordless SSH the
+/// user already has. Desktop shares these so `multibotd sessions` can find a chat running on a
+/// peer VPS instead of reporting it offline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerHost {
+    pub name: String,
+    pub hostname: String,
+    pub user: String,
+    #[serde(default = "default_peer_ssh_port")]
+    pub port: u16,
+}
+
+fn default_peer_ssh_port() -> u16 {
+    22
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -853,6 +869,12 @@ pub enum ClientRequest {
         agent: AgentKind,
         #[serde(default)]
         cwd: Option<String>,
+    },
+    /// Shares the user's other configured SSH hosts with this daemon so `multibotd sessions`
+    /// can discover and message sessions running on peer VPSes.
+    SyncPeers {
+        self_name: String,
+        peers: Vec<PeerHost>,
     },
 }
 
@@ -2306,6 +2328,52 @@ mod project_dir_tests {
                 path: "/p/x".into(),
                 created: false,
                 cloned: false,
+            }
+        );
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+
+    fn host() -> PeerHost {
+        PeerHost {
+            name: "VPS Hetzner".into(),
+            hostname: "hetzner.example".into(),
+            user: "dev".into(),
+            port: 2222,
+        }
+    }
+
+    #[test]
+    fn sync_peers_round_trips_and_defaults_the_port() {
+        let request = ClientRequest::SyncPeers {
+            self_name: "VPS Contabo".into(),
+            peers: vec![host()],
+        };
+        assert_eq!(
+            decode_line::<ClientRequest>(&encode_line(&request).unwrap()).unwrap(),
+            request
+        );
+        assert_eq!(
+            decode_line::<ClientRequest>(
+                r#"{"op":"sync_peers","self_name":"VPS Contabo","peers":[{"name":"VPS Hetzner","hostname":"hetzner.example","user":"dev","port":2222}]}"#
+            )
+            .unwrap(),
+            request
+        );
+        assert_eq!(
+            decode_line::<ClientRequest>(
+                r#"{"op":"sync_peers","self_name":"VPS Contabo","peers":[{"name":"VPS Hetzner","hostname":"hetzner.example","user":"dev"}]}"#
+            )
+            .unwrap(),
+            ClientRequest::SyncPeers {
+                self_name: "VPS Contabo".into(),
+                peers: vec![PeerHost {
+                    port: 22,
+                    ..host()
+                }],
             }
         );
     }

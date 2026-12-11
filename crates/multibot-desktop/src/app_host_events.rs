@@ -1,5 +1,38 @@
 use super::*;
 
+/// The peer hosts a daemon should learn about, so `multibotd sessions` can reach a chat running
+/// on another VPS. The connected host itself is left out: it already knows where it lives.
+/// Hosts that point at the same endpoint are collapsed to the first configured one.
+pub(crate) fn build_sync_peers_request(
+    host_label: &str,
+    ssh_hosts: &[multibot_core::SshHostConfig],
+) -> Option<ClientRequest> {
+    fn endpoint(host: &multibot_core::SshHostConfig) -> (String, String, u16) {
+        (host.hostname.to_ascii_lowercase(), host.user.clone(), host.port)
+    }
+    let self_host = ssh_hosts.iter().find(|host| {
+        host.name.eq_ignore_ascii_case(host_label)
+            || host.hostname.eq_ignore_ascii_case(host_label)
+    })?;
+    let self_endpoint = endpoint(self_host);
+    let mut seen = std::collections::HashSet::new();
+    let peers = ssh_hosts
+        .iter()
+        .filter(|host| endpoint(host) != self_endpoint)
+        .filter(|host| seen.insert(endpoint(host)))
+        .map(|host| multibot_proto::PeerHost {
+            name: host.name.clone(),
+            hostname: host.hostname.clone(),
+            user: host.user.clone(),
+            port: host.port,
+        })
+        .collect();
+    Some(ClientRequest::SyncPeers {
+        self_name: self_host.name.clone(),
+        peers,
+    })
+}
+
 impl MultibotView {
     pub(crate) fn workspace_folders_changed(&mut self, cx: &mut Context<Self>) {
         let sessions = if cx.has_global::<SharedAppStore>()
@@ -178,13 +211,23 @@ impl MultibotView {
                         binary_hash,
                         ..
                     } => {
-                        if let Some(tx) = cx
+                        let daemon_tx = cx
                             .global::<SharedAppStore>()
                             .host_connections
                             .get(host_label)
-                            .and_then(|entry| entry.daemon_tx.as_ref())
-                        {
+                            .and_then(|entry| entry.daemon_tx.clone());
+                        if let Some(tx) = &daemon_tx {
                             crate::crash_capture::upload_pending(host_label, tx);
+                            // A daemon from another build cannot decode this operation and is about
+                            // to be replaced anyway, so the next connection shares the hosts.
+                            if daemon_version.as_str() == multibot_proto::build_version()
+                                && let Some(request) = build_sync_peers_request(
+                                    host_label,
+                                    &cx.global::<SharedAppStore>().settings.ssh_hosts,
+                                )
+                            {
+                                let _ = tx.send(request);
+                            }
                         }
                         let expected_ver = multibot_proto::build_version();
                         let upgrade_job = {
@@ -595,5 +638,70 @@ impl MultibotView {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(name: &str, hostname: &str, port: u16) -> multibot_core::SshHostConfig {
+        multibot_core::SshHostConfig {
+            name: name.into(),
+            hostname: hostname.into(),
+            user: "dev".into(),
+            port,
+            identity_file: None,
+        }
+    }
+
+    fn peer(name: &str, hostname: &str, port: u16) -> multibot_proto::PeerHost {
+        multibot_proto::PeerHost {
+            name: name.into(),
+            hostname: hostname.into(),
+            user: "dev".into(),
+            port,
+        }
+    }
+
+    #[test]
+    fn peer_sync_leaves_out_the_connected_host_and_repeats_of_its_endpoint() {
+        let hosts = vec![
+            host("VPS Contabo", "contabo.example", 22),
+            host("VPS Hetzner", "hetzner.example", 22),
+            host("Hetzner again", "HETZNER.example", 22),
+            host("Inne CRO", "cro.example", 2222),
+        ];
+        assert_eq!(
+            build_sync_peers_request("VPS Hetzner", &hosts),
+            Some(ClientRequest::SyncPeers {
+                self_name: "VPS Hetzner".into(),
+                peers: vec![
+                    peer("VPS Contabo", "contabo.example", 22),
+                    peer("Inne CRO", "cro.example", 2222),
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn peer_sync_matches_the_host_by_hostname_and_stays_silent_off_the_host_list() {
+        let hosts = vec![
+            host("VPS Contabo", "contabo.example", 22),
+            host("VPS Hetzner", "hetzner.example", 22),
+            host("VPS Hetzner alt", "hetzner.example", 2222),
+        ];
+        assert_eq!(
+            build_sync_peers_request("CONTABO.example", &hosts),
+            Some(ClientRequest::SyncPeers {
+                self_name: "VPS Contabo".into(),
+                peers: vec![
+                    peer("VPS Hetzner", "hetzner.example", 22),
+                    peer("VPS Hetzner alt", "hetzner.example", 2222),
+                ],
+            })
+        );
+        // The local daemon has no host row, so it has nothing to share or be told about.
+        assert_eq!(build_sync_peers_request("localhost", &hosts), None);
     }
 }
