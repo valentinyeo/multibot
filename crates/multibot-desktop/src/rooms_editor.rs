@@ -272,19 +272,21 @@ impl MultibotView {
                     .iter()
                     .any(|(row, _, _)| row.session_id == member.session_id)
                 {
-                    let (member_host, member_id) =
-                        room_member_host_and_id(host, &member.session_id);
+                    let (session_key, member_host) = {
+                        let (member_host, member_id) =
+                            room_member_host_and_id(host, &member.session_id);
+                        (
+                            canonical_session_key(member_host, member.agent, member_id),
+                            member_host.to_string(),
+                        )
+                    };
                     rows.push((
                         RoomCandidate {
-                            session_key: canonical_session_key(
-                                member_host,
-                                member.agent,
-                                member_id,
-                            ),
+                            session_key,
                             session_id: member.session_id,
                             title: member.display_name,
                             agent: member.agent,
-                            host: member_host.to_string(),
+                            host: member_host,
                         },
                         i64::MIN,
                         true,
