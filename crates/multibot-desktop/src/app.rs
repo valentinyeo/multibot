@@ -862,6 +862,10 @@ impl Render for MultibotView {
         }
         #[cfg(windows)]
         self.sync_browser_pane(window, cx);
+        // An open Computer View follows the active session onto its own VPS host.
+        if self.main_surface == MainSurface::Chat && self.computer.is_open() {
+            self.sync_computer_view_host(window, cx);
+        }
         self.sync_embedded_shell(window, cx);
         let current_sig = self.focus_layout_signature();
         let prev_sig = self
@@ -916,8 +920,14 @@ impl Render for MultibotView {
             .track_focus(&self.focus.root_focus_handle)
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(|this, _, window, _| {
                     this.shell_host.focus_parent();
+                    // A click inside the Computer View webview never reaches GPUI, and a
+                    // click anywhere in the chrome does. That is exactly when Win32 focus
+                    // must come back from the WebView2 child window.
+                    if this.computer.is_open() {
+                        this.restore_parent_window_focus(window);
+                    }
                 }),
             )
             .relative()

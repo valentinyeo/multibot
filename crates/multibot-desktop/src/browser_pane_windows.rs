@@ -1034,7 +1034,7 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     }
 }
 
-pub(super) fn focus(hwnd: usize) {
+pub(crate) fn focus(hwnd: usize) {
     unsafe {
         let hwnd = hwnd as HWND;
         let thread = GetWindowThreadProcessId(hwnd, null_mut());
