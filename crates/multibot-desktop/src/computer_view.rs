@@ -76,7 +76,9 @@ pub(crate) const MAX_URL_LEN: usize = 2048;
 ///   `navigator.clipboard.writeText`.
 ///
 /// Scoped to loopback `vnc.html` pages so it can never touch an unrelated address the
-/// user typed into the pane.
+/// user typed into the pane. Only the Windows backend injects it, and the tests assert on
+/// it everywhere, so a Linux build carries no unused copy.
+#[cfg(any(test, target_os = "windows"))]
 pub(crate) const NOVNC_CLIPBOARD_BRIDGE_JS: &str = r#"
 (function () {
   'use strict';
