@@ -21,6 +21,13 @@ pub enum UnreadVisit {
     },
 }
 
+/// Index of the message the `New` divider sits on, i.e. the first one the user has
+/// not read yet.
+///
+/// A saved boundary only places the divider when it falls inside the loaded slice. A
+/// long chat loads just its newest tail page, so a chat left unread for a while has a
+/// boundary older than every loaded message; the divider then belongs on the newest
+/// reply, never near the top of the loaded window.
 pub fn find_first_unread_message_idx(
     messages: &[ChatMessage],
     previous_boundary: Option<&UnreadBoundary>,
@@ -34,41 +41,67 @@ pub fn find_first_unread_message_idx(
         if let Some(id) = &boundary.last_read_assistant_id
             && let Some(i) = messages.iter().position(|msg| msg.id == *id)
         {
-            return if i + 1 < messages.len() {
-                Some(i + 1)
-            } else {
-                manual.then_some(0)
-            };
+            if i + 1 < messages.len() {
+                return Some(i + 1);
+            }
+            // The saved cutoff is the newest loaded message: a read chat ends here,
+            // while a manual unread points at the newest reply below it.
+            if !manual {
+                return None;
+            }
+            return newest_reply_idx(messages, manual);
         }
         if boundary.last_read_ms > 0
-            && let Some(i) = messages.iter().enumerate().find_map(|(i, msg)| {
-                (i > 0
-                    && msg
-                        .timestamp_ms
-                        .is_some_and(|ts| ts > boundary.last_read_ms))
-                .then_some(i)
-            })
+            && let Some(idx) = first_message_after_timestamp(messages, boundary.last_read_ms)
         {
-            return Some(i);
+            return Some(idx);
         }
     }
-    if manual {
-        return (!messages.is_empty()).then_some(0);
-    }
-    if let Some(i) = messages
+    newest_reply_idx(messages, manual)
+}
+
+/// First loaded message newer than the saved read time, or `None` when that time sits
+/// outside this slice (every loaded message is newer than it).
+fn first_message_after_timestamp(messages: &[ChatMessage], last_read_ms: i64) -> Option<usize> {
+    let last_read_idx = messages
+        .iter()
+        .rposition(|msg| msg.timestamp_ms.is_some_and(|ts| ts <= last_read_ms))?;
+    messages
+        .iter()
+        .enumerate()
+        .skip(last_read_idx + 1)
+        .find_map(|(i, msg)| {
+            msg.timestamp_ms
+                .is_some_and(|ts| ts > last_read_ms)
+                .then_some(i)
+        })
+        .or_else(|| (last_read_idx + 1 < messages.len()).then_some(last_read_idx + 1))
+}
+
+/// Newest reply in the loaded slice: the first assistant message after the last user
+/// turn, else the last assistant message, else (manual unread only) the last message.
+fn newest_reply_idx(messages: &[ChatMessage], manual: bool) -> Option<usize> {
+    if let Some(last_user) = messages
         .iter()
         .rposition(|msg| msg.role == MessageRole::User)
-    {
-        messages
+        && let Some(idx) = messages
             .iter()
             .enumerate()
-            .skip(i + 1)
+            .skip(last_user + 1)
             .find_map(|(i, msg)| (msg.role == MessageRole::Assistant).then_some(i))
-    } else {
-        messages
-            .iter()
-            .rposition(|msg| msg.role == MessageRole::Assistant)
+    {
+        return Some(idx);
     }
+    if let Some(idx) = messages
+        .iter()
+        .rposition(|msg| msg.role == MessageRole::Assistant)
+    {
+        return Some(idx);
+    }
+    if manual {
+        return messages.len().checked_sub(1);
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +116,9 @@ pub struct ChatScrollTracker {
     pub unread_divider_msg_id: Option<String>,
     /// Visible row the view still has to align to the top once it is laid out.
     pub divider_scroll_target: Option<usize>,
+    /// A `Bottom` request the view has not enforced yet. Until it does, an offset of
+    /// `y = 0` is layout, not the user scrolling up.
+    pub bottom_scroll_pending: bool,
 }
 
 impl Default for ChatScrollTracker {
@@ -96,11 +132,21 @@ impl Default for ChatScrollTracker {
             unread_divider_msg_idx: None,
             unread_divider_msg_id: None,
             divider_scroll_target: None,
+            bottom_scroll_pending: false,
         }
     }
 }
 
 impl ChatScrollTracker {
+    /// True while a programmatic scroll is still on its way, so position sampling and
+    /// older-page backfill must not read the transient offset as user intent.
+    pub fn is_scroll_settling(&self) -> bool {
+        self.pending_scroll != PendingScrollTarget::None
+            || self.bottom_scroll_pending
+            || self.divider_scroll_target.is_some()
+            || matches!(self.unread_visit, UnreadVisit::Unread { .. })
+    }
+
     pub fn open_visit(&mut self, unread_visit: UnreadVisit) {
         *self = Self {
             unread_visit,
@@ -158,6 +204,7 @@ impl ChatScrollTracker {
 
     pub fn jump_to_bottom(&mut self) {
         self.divider_scroll_target = None;
+        self.bottom_scroll_pending = false;
         self.unread_visit = UnreadVisit::Read;
         self.follow_bottom = true;
         self.scrolled_up = false;
@@ -193,6 +240,11 @@ impl ChatScrollTracker {
         }
         if let PendingScrollTarget::UnreadDivider(i) = &mut self.pending_scroll {
             *i += added_messages;
+        }
+        if self.divider_scroll_target.take().is_some()
+            && let Some(i) = self.unread_divider_msg_idx
+        {
+            self.pending_scroll = PendingScrollTarget::UnreadDivider(i);
         }
     }
 }
@@ -399,9 +451,11 @@ mod tests {
             manual_unread: Some(true),
             ..Default::default()
         };
+        // Manual unread on a multi-message chat lands on the newest reply, never on the
+        // first message at the top of the chat.
         assert_eq!(
             find_first_unread_message_idx(&messages, Some(&boundary), false),
-            Some(0)
+            Some(3)
         );
         assert_eq!(
             find_first_unread_message_idx(&[], Some(&boundary), true),
@@ -425,9 +479,11 @@ mod tests {
             manual_unread: Some(true),
             ..boundary.clone()
         };
+        // A manual unread whose cutoff is already the newest message opens on that
+        // newest reply, not on index 0 at the top of the chat.
         assert_eq!(
             find_first_unread_message_idx(&messages, Some(&manual), true),
-            Some(0)
+            Some(3)
         );
         let boundary = UnreadBoundary {
             last_read_ms: 300,
@@ -533,6 +589,147 @@ mod tests {
             scroll.pending_scroll,
             PendingScrollTarget::UnreadDivider(12)
         );
+    }
+
+    /// The newest tail page of a long chat: every loaded message is newer than a
+    /// cutoff left behind while the chat sat idle, and the newest reply closes it.
+    fn long_chat_tail() -> Vec<ChatMessage> {
+        use multibot_proto::MessageRole::{Assistant, User};
+        let mut messages: Vec<ChatMessage> = (0..40)
+            .map(|i| ChatMessage {
+                id: format!("tail-{i}"),
+                role: if i % 2 == 0 { User } else { Assistant },
+                timestamp_ms: Some(10_000 + i as i64 * 100),
+                ..Default::default()
+            })
+            .collect();
+        messages.push(ChatMessage {
+            id: "newest-prompt".into(),
+            role: User,
+            timestamp_ms: Some(20_000),
+            ..Default::default()
+        });
+        messages.push(ChatMessage {
+            id: "newest-reply".into(),
+            role: Assistant,
+            timestamp_ms: Some(20_100),
+            ..Default::default()
+        });
+        messages
+    }
+
+    #[test]
+    fn offpage_read_cutoff_lands_on_the_newest_reply() {
+        let messages = long_chat_tail();
+        let boundary = UnreadBoundary {
+            last_read_assistant_id: Some("trimmed-out-of-the-tail".into()),
+            last_read_ms: 500,
+            manual_unread: Some(false),
+        };
+        // Landing on index 1 would drop the user above their own latest prompt.
+        assert_eq!(
+            find_first_unread_message_idx(&messages, Some(&boundary), true),
+            Some(41)
+        );
+        let mut scroll = ChatScrollTracker::default();
+        scroll.open_visit(UnreadVisit::Unread {
+            previous_boundary: Some(boundary),
+        });
+        scroll.history_loaded(&messages, false);
+        assert_eq!(
+            scroll.pending_scroll,
+            PendingScrollTarget::UnreadDivider(41)
+        );
+        assert_eq!(scroll.unread_divider_msg_idx, Some(41));
+        assert!(!scroll.follow_bottom);
+    }
+
+    #[test]
+    fn in_window_read_cutoff_still_lands_exactly_after_it() {
+        let messages = long_chat_tail();
+        let boundary = UnreadBoundary {
+            last_read_assistant_id: Some("trimmed-out-of-the-tail".into()),
+            last_read_ms: messages[5].timestamp_ms.unwrap(),
+            manual_unread: None,
+        };
+        assert_eq!(
+            find_first_unread_message_idx(&messages, Some(&boundary), true),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn manual_unread_on_a_long_chat_lands_on_the_newest_reply() {
+        let messages = long_chat_tail();
+        let cutoff_at_the_end = UnreadBoundary {
+            last_read_assistant_id: Some("newest-reply".into()),
+            last_read_ms: 20_100,
+            manual_unread: Some(true),
+        };
+        assert_eq!(
+            find_first_unread_message_idx(&messages, Some(&cutoff_at_the_end), false),
+            Some(41)
+        );
+        let manual = UnreadBoundary {
+            manual_unread: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            find_first_unread_message_idx(&messages, Some(&manual), false),
+            Some(41)
+        );
+        let users: Vec<ChatMessage> = messages
+            .into_iter()
+            .filter(|msg| msg.role == MessageRole::User)
+            .collect();
+        assert_eq!(
+            find_first_unread_message_idx(&users, Some(&manual), true),
+            Some(users.len() - 1)
+        );
+    }
+
+    #[test]
+    fn bottom_scroll_keeps_the_tracker_settling_until_the_view_enforces_it() {
+        let mut scroll = ChatScrollTracker::default();
+        scroll.open_visit(UnreadVisit::Read);
+        assert!(!scroll.bottom_scroll_pending);
+        assert!(scroll.is_scroll_settling());
+        scroll.pending_scroll = PendingScrollTarget::None;
+        assert!(!scroll.is_scroll_settling());
+        scroll.bottom_scroll_pending = true;
+        assert!(scroll.is_scroll_settling());
+        scroll.bottom_scroll_pending = false;
+        scroll.divider_scroll_target = Some(3);
+        assert!(scroll.is_scroll_settling());
+        scroll.divider_scroll_target = None;
+        scroll.open_visit(UnreadVisit::Unread {
+            previous_boundary: None,
+        });
+        assert!(scroll.is_scroll_settling());
+        scroll.pending_scroll = PendingScrollTarget::None;
+        scroll.unread_visit = UnreadVisit::Read;
+        assert!(!scroll.is_scroll_settling());
+        scroll.bottom_scroll_pending = true;
+        scroll.jump_to_bottom();
+        assert!(!scroll.bottom_scroll_pending);
+        assert!(scroll.is_scroll_settling());
+        scroll.pending_scroll = PendingScrollTarget::None;
+        assert!(!scroll.is_scroll_settling());
+    }
+
+    #[test]
+    fn prepending_rearms_pending_divider_scroll_target_with_shifted_index() {
+        let mut scroll = ChatScrollTracker {
+            follow_bottom: false,
+            pending_scroll: PendingScrollTarget::None,
+            unread_divider_msg_idx: Some(5),
+            divider_scroll_target: Some(3),
+            ..ChatScrollTracker::default()
+        };
+        scroll.prepended(12);
+        assert_eq!(scroll.unread_divider_msg_idx, Some(17));
+        assert_eq!(scroll.divider_scroll_target, None);
+        assert_eq!(scroll.pending_scroll, PendingScrollTarget::UnreadDivider(17));
     }
 
     #[test]

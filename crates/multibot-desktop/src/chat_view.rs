@@ -227,8 +227,11 @@ impl MultibotView {
     fn load_history_near_top(&mut self, cx: &mut Context<Self>) {
         let handle = &self.chat_state.scroll_handle;
         let top_distance = f32::from(-handle.offset().y).max(0.0);
+        // Opening a long unread chat starts at y = 0 before the divider aligns, which
+        // must not read as the reader asking for older pages.
         if self.has_unloaded_older_history()
-            && !self.chat_state.scroll.follow_bottom
+            && !self.chat_state.scroll.is_scroll_settling()
+            && self.chat_state.scroll.scrolled_up
             && !self.is_loading_older_history()
             && f32::from(handle.max_offset().y) > 0.0
             && top_distance <= 200.0
@@ -259,14 +262,19 @@ impl MultibotView {
             });
         match std::mem::take(&mut self.chat_state.scroll.pending_scroll) {
             // GPUI latches this request and applies it against the NEW layout's scroll_max.
-            PendingScrollTarget::Bottom => self.chat_state.scroll_handle.scroll_to_bottom(),
+            PendingScrollTarget::Bottom => {
+                self.chat_state.scroll_handle.scroll_to_bottom();
+                self.chat_state.scroll.bottom_scroll_pending = true;
+            }
             PendingScrollTarget::UnreadDivider(_) => {
                 if let Some(idx) = unread_visible_idx {
+                    self.chat_state.scroll.bottom_scroll_pending = false;
                     self.chat_state.scroll_handle.scroll_to_top_of_item(idx);
                     self.chat_state.scroll.divider_scroll_target = Some(idx);
                 } else {
                     self.chat_state.scroll.jump_to_bottom();
                     self.chat_state.scroll.pending_scroll = PendingScrollTarget::None;
+                    self.chat_state.scroll.bottom_scroll_pending = true;
                     self.chat_state.scroll_handle.scroll_to_bottom();
                 }
             }
@@ -280,12 +288,18 @@ impl MultibotView {
                     let handle = &this.chat_state.scroll_handle;
                     let size = handle.bounds().size;
                     let content_height = handle.max_offset().y;
+                    // A latched bottom scroll has to land before anything samples the
+                    // offset: a document still sitting at y = 0 reads as "scrolled up"
+                    // and would trap the chat at its top.
+                    let applied_bottom = this.chat_state.scroll.bottom_scroll_pending;
                     // Focus styling can resize content; don't undo keyboard message navigation.
-                    if (size != this.chat_state.viewport_size
-                        || (content_height != this.chat_state.scroll_content_height
-                            && this.chat_state.focused_message_idx.is_none()))
-                        && this.chat_state.scroll.follow_bottom
+                    if applied_bottom
+                        || ((size != this.chat_state.viewport_size
+                            || (content_height != this.chat_state.scroll_content_height
+                                && this.chat_state.focused_message_idx.is_none()))
+                            && this.chat_state.scroll.follow_bottom)
                     {
+                        let handle = &this.chat_state.scroll_handle;
                         let offset = Point {
                             x: handle.offset().x,
                             y: -handle.max_offset().y,
@@ -294,6 +308,7 @@ impl MultibotView {
                             handle.set_offset(offset);
                             cx.notify();
                         }
+                        this.chat_state.scroll.bottom_scroll_pending = false;
                     }
                     this.chat_state.viewport_size = size;
                     this.chat_state.scroll_content_height = content_height;
@@ -325,7 +340,9 @@ impl MultibotView {
                         offset.y -= handle.max_offset().y - old_max;
                         handle.set_offset(offset);
                         cx.notify();
-                    } else if this.chat_state.scroll.divider_scroll_target.is_none() {
+                    } else if !applied_bottom
+                        && this.chat_state.scroll.divider_scroll_target.is_none()
+                    {
                         let handle = &this.chat_state.scroll_handle;
                         let distance = f32::from(handle.max_offset().y + handle.offset().y);
                         if this.chat_state.scroll.sync_position(distance) {
