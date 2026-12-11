@@ -614,3 +614,110 @@ fn computer_view_close_cancels_active_drag(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn computer_view_is_per_session_and_auto_reopens_on_return(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let session_a = make_session("per-session-a", AgentKind::Claude, "Session A", false);
+        let session_b = make_session("per-session-b", AgentKind::Claude, "Session B", false);
+        let key_a = view.update(cx, |v, cx| {
+            v.connection.sessions = vec![session_a.clone(), session_b.clone()];
+            v.select_session(session_a.clone(), cx);
+            v.session_key_for(&session_a)
+        });
+        let key_b = view.update(cx, |v, _| v.session_key_for(&session_b));
+        assert_ne!(key_a, key_b);
+
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_computer_view(window, cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).computer.is_open());
+        assert!(window.find("computer-pane").visible());
+        view.update(cx, |v, cx| {
+            v.computer
+                .open()
+                .unwrap()
+                .url_input
+                .update(cx, |input, cx| {
+                    input.set_value("localhost:6080", window, cx);
+                });
+            v.connect_computer_view_with_window(window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).computer.backend_handle_count(), 1);
+        assert!(
+            view.read(cx).computer_open_sessions.contains(&key_a),
+            "opening Computer View must remember session A"
+        );
+
+        // Session B never opened the pane, so it gets a clean full-width chat with no
+        // live backend, while session A keeps its preference.
+        view.update(cx, |v, cx| v.select_session(session_b.clone(), cx));
+        window.render_frame(cx);
+        assert!(!view.read(cx).computer.is_open());
+        assert_eq!(view.read(cx).computer.backend_handle_count(), 0);
+        assert_computer_view_unmounted(window);
+        assert!(
+            view.read(cx).computer_open_sessions.contains(&key_a),
+            "leaving a session must not forget that it had Computer View open"
+        );
+
+        // Back on session A the pane comes back on the same frame, without dragging the
+        // keyboard into the URL bar.
+        view.update(cx, |v, cx| v.select_session(session_a.clone(), cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).computer.is_open());
+        assert!(window.find("computer-pane").visible());
+        let url_input = view.read(cx).computer.open().unwrap().url_input.clone();
+        assert!(
+            !url_input.read(cx).focus_handle(cx).is_focused(window),
+            "auto-restoring must leave focus out of the URL bar"
+        );
+
+        // Leaving the chat column for Inbox or Settings still destroys the backend and
+        // still keeps session A's preference.
+        for surface in [MainSurface::Inbox, MainSurface::Settings] {
+            view.update(cx, |v, cx| {
+                v.set_main_surface(surface);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(
+                !view.read(cx).computer.is_open(),
+                "{surface:?} must hold no Computer View"
+            );
+            assert_eq!(view.read(cx).computer.backend_handle_count(), 0);
+            assert_computer_view_unmounted(window);
+            assert!(view.read(cx).computer_open_sessions.contains(&key_a));
+
+            view.update(cx, |v, cx| {
+                v.set_main_surface(MainSurface::Chat);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(
+                view.read(cx).computer.is_open(),
+                "returning from {surface:?} must reopen session A's Computer View"
+            );
+            assert!(window.find("computer-pane").visible());
+        }
+        // An explicit close drops the preference, so a later return stays closed.
+        window.click("computer-close", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).computer.is_open());
+        assert_computer_view_unmounted(window);
+        assert!(
+            !view.read(cx).computer_open_sessions.contains(&key_a),
+            "an explicit close must forget session A's preference"
+        );
+
+        view.update(cx, |v, cx| v.select_session(session_b.clone(), cx));
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.select_session(session_a.clone(), cx));
+        window.render_frame(cx);
+        assert!(!view.read(cx).computer.is_open());
+        assert_computer_view_unmounted(window);
+    })
+    .unwrap();
+}
