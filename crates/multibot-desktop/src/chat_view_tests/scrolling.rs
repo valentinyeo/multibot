@@ -791,3 +791,172 @@ fn selecting_unread_chat_from_stale_cache_scrolls_to_new_divider(cx: &mut TestAp
         .unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn chat_scroll_offpage_unread_boundary_lands_on_the_newest_reply(cx: &mut TestAppContext) {
+    use multibot_core::{
+        cache::{CacheKey, CachedSession},
+        workspaces::{UnreadBoundary, canonical_session_key},
+    };
+    use multibot_proto::ServerEvent;
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        let session = SessionSummary {
+            id: "offpage-unread".into(),
+            agent: AgentKind::Claude,
+            needs_attention: true,
+            last_assistant_id: Some("newest-reply".into()),
+            last_assistant_ms: Some(20_100),
+            updated_at_ms: 20_100,
+            ..Default::default()
+        };
+        // A 21 MB chat ships only its newest tail, so every loaded message is newer than
+        // the cutoff the user left behind while the chat sat idle.
+        let stale_tail: Vec<ChatMessage> = (0..3)
+            .map(|i| ChatMessage {
+                id: format!("stale-{i}"),
+                role: MessageRole::User,
+                text: format!("Cached tail message {i}"),
+                timestamp_ms: Some(1_000 + i),
+                ..Default::default()
+            })
+            .collect();
+        let mut tail: Vec<ChatMessage> = (0..40)
+            .map(|i| ChatMessage {
+                id: format!("tail-{i}"),
+                role: if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
+                text: format!("Tail message {i}\nSecond line\nThird line"),
+                timestamp_ms: Some(10_000 + i as u64 * 100),
+                ..Default::default()
+            })
+            .collect();
+        tail.push(ChatMessage {
+            id: "newest-prompt".into(),
+            role: MessageRole::User,
+            text: "The prompt that woke this chat".into(),
+            timestamp_ms: Some(20_000),
+            ..Default::default()
+        });
+        tail.push(ChatMessage {
+            id: "newest-reply".into(),
+            role: MessageRole::Assistant,
+            text: "Start of the unread reply.\n\n".repeat(100),
+            timestamp_ms: Some(20_100),
+            ..Default::default()
+        });
+        let file_size = 21 * 1024 * 1024;
+        view.update(cx, |v, cx| {
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.history.chat_cache.put(
+                CacheKey::new("local", session.agent, &session.id),
+                CachedSession {
+                    messages: stale_tail,
+                    oldest_offset: 10_000,
+                    consumed_offset: file_size,
+                    file_size,
+                    has_more: true,
+                    ..Default::default()
+                },
+            );
+            let key = canonical_session_key("local", session.agent, &session.id);
+            v.sidebar_state.workspace_store.unread_boundaries.insert(
+                key,
+                UnreadBoundary {
+                    last_read_assistant_id: Some("trimmed-out-of-the-tail".into()),
+                    last_read_ms: 500,
+                    manual_unread: Some(false),
+                },
+            );
+            v.open_session_on_host("local".into(), session.clone(), false, cx);
+        });
+        while rx.try_recv().is_ok() {}
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            let event = ServerEvent::History {
+                session_id: session.id.clone(),
+                messages: tail,
+                oldest_offset: Some(10_000),
+                latest_offset: Some(file_size),
+                has_more: true,
+                file_size: Some(file_size),
+                file_mtime_ms: None,
+                probe_sha256: None,
+                todos: vec![],
+            };
+            v.handle_daemon_server_event(event, cx);
+        });
+        window.render_frame(cx);
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        assert_eq!(
+            view.read(cx).chat_state.scroll.unread_divider_msg_idx,
+            Some(41),
+            "an off-page cutoff must land on the newest reply, not near the top of the tail"
+        );
+        let divider = window.find("chat-unread-divider");
+        assert!(divider.visible());
+        assert_eq!(divider.bounds().top(), scroll.bounds().top());
+        assert!(
+            scroll.offset().y < px(-500.0),
+            "opening must not leave the chat at its top, got {:?}",
+            scroll.offset().y
+        );
+        assert!(view.read(cx).chat_state.scroll.scrolled_up);
+        assert!(!view.read(cx).chat_state.scroll.follow_bottom);
+        assert!(
+            rx.try_recv().is_err(),
+            "opening must not fetch older pages before the divider settles"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn chat_scroll_second_same_height_chat_still_opens_at_the_bottom(cx: &mut TestAppContext) {
+    use multibot_core::cache::{CacheKey, CachedSession};
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        // Both chats render the same number of same-height rows, so the view's recorded
+        // content height does not change when the second one opens.
+        for id in ["first-bottom", "second-bottom"] {
+            let session = SessionSummary {
+                id: id.into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            let key = CacheKey::new("local", session.agent, &session.id);
+            let messages: Vec<ChatMessage> = chat_scroll_messages()
+                .into_iter()
+                .map(|mut message| {
+                    message.id = format!("{id}-{}", message.id);
+                    message
+                })
+                .collect();
+            view.update(cx, |v, cx| {
+                v.history.chat_cache.put(
+                    key,
+                    CachedSession {
+                        messages,
+                        ..Default::default()
+                    },
+                );
+                v.open_session_on_host("local".into(), session, false, cx);
+            });
+            window.render_frame(cx);
+            let scroll = view.read(cx).chat_state.scroll_handle.clone();
+            assert!(scroll.max_offset().y > px(100.0));
+            assert_eq!(
+                scroll.offset().y,
+                -scroll.max_offset().y,
+                "opening {id} must land at the bottom"
+            );
+            assert!(view.read(cx).chat_state.scroll.follow_bottom);
+        }
+    })
+    .unwrap();
+}

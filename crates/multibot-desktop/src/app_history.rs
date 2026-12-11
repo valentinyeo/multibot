@@ -642,7 +642,7 @@ impl MultibotView {
             .as_ref()
             .is_some_and(|s| s.id == *session_id);
         let added_count = if is_active {
-            if self.chat_state.scroll.pending_scroll == PendingScrollTarget::None {
+            if !self.chat_state.scroll.is_scroll_settling() {
                 let handle = &self.chat_state.scroll_handle;
                 let distance = f32::from(handle.max_offset().y + handle.offset().y);
                 self.chat_state.scroll.sync_position(distance);
