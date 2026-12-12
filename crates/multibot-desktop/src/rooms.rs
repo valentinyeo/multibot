@@ -45,6 +45,22 @@ pub(crate) const ROOM_PLACEHOLDER: &str = "Message room · @mention to target on
 pub(crate) const CHAT_PLACEHOLDER: &str = "Message this session · Enter to send";
 const ROOM_HISTORY_LIMIT: usize = 200;
 
+/// The server and bare session id behind a room member. A member on another VPS is stored as
+/// `"<peer host>:<session id>"`; a bare id belongs to the host that owns the room.
+pub(crate) fn room_member_host_and_id<'a>(
+    room_host: &'a str,
+    member_session_id: &'a str,
+) -> (&'a str, &'a str) {
+    if let Some((host, inner)) = member_session_id.split_once(':')
+        && !host.trim().is_empty()
+        && !inner.is_empty()
+    {
+        (host, inner)
+    } else {
+        (room_host, member_session_id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OpenRoom {
     pub host: String,
@@ -126,7 +142,10 @@ pub(crate) fn place_rooms_with_members(
             let members: Vec<String> = room
                 .members
                 .iter()
-                .map(|m| canonical_session_key(host, m.agent, &m.session_id))
+                .map(|m| {
+                    let (member_host, id) = room_member_host_and_id(host, &m.session_id);
+                    canonical_session_key(member_host, m.agent, id)
+                })
                 .collect();
             changed |= store.reconcile_room_workspace(&room_session_key(host, &room.id), &members);
         }
@@ -501,7 +520,8 @@ impl MultibotView {
             .members
             .iter()
             .filter(|m| {
-                let key = canonical_session_key(&host, m.agent, &m.session_id);
+                let (member_host, id) = room_member_host_and_id(&host, &m.session_id);
+                let key = canonical_session_key(member_host, m.agent, id);
                 input
                     .tokens()
                     .iter()
@@ -514,21 +534,17 @@ impl MultibotView {
         }) else {
             return;
         };
+        let (member_host, member_id) = room_member_host_and_id(&host, &member.session_id);
         let cwd = self
             .connection
             .host_sessions
             .iter()
-            .find(|(h, s)| *h == host && s.id == member.session_id)
+            .find(|(h, s)| h == member_host && s.id == member_id)
             .map(|(_, s)| s)
-            .or_else(|| {
-                self.connection
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == member.session_id)
-            })
+            .or_else(|| self.connection.sessions.iter().find(|s| s.id == member_id))
             .and_then(|s| s.cwd.clone());
         let harness = RoomHarness {
-            host,
+            host: member_host.to_string(),
             agent: member.agent,
             cwd,
         };
@@ -620,7 +636,8 @@ impl MultibotView {
         member: &RoomMember,
         room_name: &str,
     ) -> MentionTarget {
-        let key = canonical_session_key(host, member.agent, &member.session_id);
+        let (member_host, member_id) = room_member_host_and_id(host, &member.session_id);
+        let key = canonical_session_key(member_host, member.agent, member_id);
         let live = self.find_session_by_key(&key);
         let title = live.as_ref().map_or(&member.display_name, |s| &s.title);
         let mut name = self.mention_name(&key, title);
@@ -636,7 +653,7 @@ impl MultibotView {
             detail: mention_detail(
                 member.agent,
                 live.as_ref().and_then(|s| s.cwd.as_deref()),
-                host,
+                member_host,
             ),
             workspace: self
                 .mention_workspace(&key)

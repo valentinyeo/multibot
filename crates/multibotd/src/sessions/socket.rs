@@ -42,6 +42,7 @@ const HUB_DISCOVERY_POLL: Duration = Duration::from_millis(50);
 fn rpc_timeout(request: &Request) -> Duration {
     match request {
         Request::List | Request::Send { .. } => Duration::from_secs(50),
+        Request::RoomTurn { .. } | Request::RoomReply { .. } => Duration::from_secs(50),
         _ => Duration::from_secs(5),
     }
 }
@@ -109,6 +110,19 @@ pub(crate) enum Request {
         /// automated agent-to-agent send so older peers stay wire-compatible.
         #[serde(default)]
         from_user: bool,
+    },
+    /// Runs one room turn here, for a room another VPS owns.
+    RoomTurn {
+        turn: crate::rooms::RoomTurn,
+        target_session_id: String,
+        prompt: String,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// Posts one finished room reply into the room this host owns.
+    RoomReply {
+        turn: crate::rooms::RoomTurn,
+        text: String,
     },
 }
 #[derive(Serialize, Deserialize)]
@@ -420,6 +434,36 @@ impl Sessions {
                                     };
                                     Ok(Reply::Sent { detail })
                                 }
+                                Request::RoomTurn {
+                                    turn,
+                                    target_session_id,
+                                    prompt,
+                                    cwd,
+                                } => {
+                                    // The bare session id on this host, never a `<host>:<id>` pair.
+                                    ensure!(
+                                        crate::rooms::valid_id(&target_session_id),
+                                        "Invalid room turn target"
+                                    );
+                                    router
+                                        .manager
+                                        .send_room_prompt_for_session(
+                                            &target_session_id,
+                                            turn,
+                                            cwd.as_deref(),
+                                            &prompt,
+                                        )
+                                        .await?;
+                                    Ok(Reply::Sent {
+                                        detail: "room turn accepted".into(),
+                                    })
+                                }
+                                Request::RoomReply { turn, text } => {
+                                    router.manager.complete_room_reply(&turn, &text)?;
+                                    Ok(Reply::Sent {
+                                        detail: "room reply posted".into(),
+                                    })
+                                }
                             }
                         }
                         .await;
@@ -556,6 +600,11 @@ impl Local {
         let mut sessions: Vec<_> = sessions.into_values().collect();
         sessions.sort_by(|a, b| a.title.cmp(&b.title).then(a.id.cmp(&b.id)));
         Self { sessions, servers }
+    }
+
+    /// The daemon any local socket answers on, for work that is not tied to one session.
+    fn any_server(&self) -> Option<&PathBuf> {
+        self.servers.first().map(|(path, _)| path)
     }
 
     /// The daemon that holds the sender, else the target's, else the first one answering.
@@ -950,6 +999,42 @@ async fn peer_rpc_reply(home: &Path, request: PeerRpcRequest) -> Result<PeerRpcR
             let detail = send_local(home, &local, &from, &target, &text, depth, from_user).await?;
             Ok(PeerRpcReply::Sent { detail })
         }
+        PeerRpcRequest::RoomTurn {
+            turn,
+            target_session_id,
+            prompt,
+            cwd,
+        } => {
+            // A sleeping hub behind this host is woken here, exactly as a `sessions` call does.
+            let local = discover_local_servers(home).await?;
+            let server = local
+                .server_for(&target_session_id, &target_session_id)
+                .context("No running multibotd session socket; connect Multibot first")?
+                .clone();
+            let request = Request::RoomTurn {
+                turn,
+                target_session_id,
+                prompt,
+                cwd,
+            };
+            match rpc(&server, &request).await? {
+                Reply::Sent { detail } => Ok(PeerRpcReply::Sent { detail }),
+                Reply::Error { message } => bail!(message),
+                _ => bail!("Unexpected session response"),
+            }
+        }
+        PeerRpcRequest::RoomReply { turn, text } => {
+            let local = discover_local_servers(home).await?;
+            let server = local
+                .any_server()
+                .context("No running multibotd session socket; connect Multibot first")?
+                .clone();
+            match rpc(&server, &Request::RoomReply { turn, text }).await? {
+                Reply::Sent { detail } => Ok(PeerRpcReply::Sent { detail }),
+                Reply::Error { message } => bail!(message),
+                _ => bail!("Unexpected session response"),
+            }
+        }
     }
 }
 
@@ -965,6 +1050,99 @@ mod tests {
             depth: None,
             from_user: false,
         }
+    }
+
+    fn room_turn() -> crate::rooms::RoomTurn {
+        crate::rooms::RoomTurn {
+            room_id: "r-1".into(),
+            parent_id: "m-1".into(),
+            member: multibot_proto::RoomMember {
+                session_id: "VPS Hetzner:abc".into(),
+                alias: "endless".into(),
+                display_name: "Endless".into(),
+                agent: AgentKind::Codex,
+            },
+            reply_to_peer: Some("VPS Contabo".into()),
+        }
+    }
+
+    #[test]
+    fn room_turns_and_replies_round_trip_on_the_wire() {
+        let request = PeerRpcRequest::RoomTurn {
+            turn: room_turn(),
+            target_session_id: "abc".into(),
+            prompt: "hi".into(),
+            cwd: None,
+        };
+        let wire = serde_json::to_string(&request).unwrap();
+        assert!(wire.contains(r#""op":"room_turn""#), "{wire}");
+        match serde_json::from_str::<PeerRpcRequest>(&wire).unwrap() {
+            PeerRpcRequest::RoomTurn {
+                turn,
+                target_session_id,
+                prompt,
+                cwd,
+            } => {
+                assert_eq!(target_session_id, "abc");
+                assert_eq!(prompt, "hi");
+                assert_eq!(cwd, None);
+                assert_eq!(turn.member.session_id, "VPS Hetzner:abc");
+                assert_eq!(turn.reply_to_peer.as_deref(), Some("VPS Contabo"));
+            }
+            _ => panic!("expected a room turn, got {wire}"),
+        }
+
+        let reply = PeerRpcRequest::RoomReply {
+            turn: room_turn(),
+            text: "done".into(),
+        };
+        let wire = serde_json::to_string(&reply).unwrap();
+        assert!(wire.contains(r#""op":"room_reply""#), "{wire}");
+        assert!(matches!(
+            serde_json::from_str::<PeerRpcRequest>(&wire).unwrap(),
+            PeerRpcRequest::RoomReply { text, .. } if text == "done"
+        ));
+
+        let request = Request::RoomTurn {
+            turn: room_turn(),
+            target_session_id: "abc".into(),
+            prompt: "hi".into(),
+            cwd: Some("/srv/app".into()),
+        };
+        let wire = serde_json::to_string(&request).unwrap();
+        assert!(wire.contains(r#""op":"room_turn""#), "{wire}");
+        match serde_json::from_str::<Request>(&wire).unwrap() {
+            Request::RoomTurn {
+                target_session_id,
+                prompt,
+                cwd,
+                ..
+            } => {
+                assert_eq!(target_session_id, "abc");
+                assert_eq!(prompt, "hi");
+                assert_eq!(cwd.as_deref(), Some("/srv/app"));
+            }
+            _ => panic!("expected a room turn request, got {wire}"),
+        }
+        let request = Request::RoomReply {
+            turn: room_turn(),
+            text: "done".into(),
+        };
+        let wire = serde_json::to_string(&request).unwrap();
+        assert!(wire.contains(r#""op":"room_reply""#), "{wire}");
+        assert!(matches!(
+            serde_json::from_str::<Request>(&wire).unwrap(),
+            Request::RoomReply { text, .. } if text == "done"
+        ));
+        // A turn the owning host queued itself carries no reply address at all.
+        let mut local = room_turn();
+        local.reply_to_peer = None;
+        let wire = serde_json::to_string(&Request::RoomReply {
+            turn: local,
+            text: "done".into(),
+        })
+        .unwrap();
+        assert!(!wire.contains("reply_to_peer"), "{wire}");
     }
 
     #[test]
@@ -1071,7 +1249,20 @@ mod tests {
 
     #[test]
     fn discovery_clients_outwait_the_server_handler_that_serves_them() {
-        for request in [send_request(), Request::List] {
+        for request in [
+            send_request(),
+            Request::List,
+            Request::RoomTurn {
+                turn: room_turn(),
+                target_session_id: "abc".into(),
+                prompt: "hi".into(),
+                cwd: None,
+            },
+            Request::RoomReply {
+                turn: room_turn(),
+                text: "done".into(),
+            },
+        ] {
             assert!(rpc_timeout(&request) >= Duration::from_secs(15));
             assert!(
                 rpc_timeout(&request) > REQUEST_TIMEOUT,

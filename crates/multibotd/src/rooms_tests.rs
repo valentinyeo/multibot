@@ -183,6 +183,141 @@ fn completed_reply_is_scoped_deduplicated_and_never_fans_out() {
 }
 
 #[test]
+fn member_ids_accept_local_and_cross_host_sessions_only_when_the_host_is_real() {
+    for id in ["session-0", "abc-123", "a_b"] {
+        assert!(valid_member_id(id), "{id}");
+        assert_eq!(split_member_host_and_id(id), (None, id));
+    }
+    assert_eq!(
+        split_member_host_and_id("VPS Hetzner:session-0"),
+        (Some("VPS Hetzner"), "session-0")
+    );
+    assert!(valid_member_id("VPS Hetzner:session-0"));
+    assert!(valid_member_id(&format!(
+        "{}:d72676d5-71b7-483f-94d8-3ceeadec1ade",
+        "h".repeat(128)
+    )));
+    for id in [
+        "",
+        ":",
+        ":session-0",
+        "VPS Hetzner:",
+        "VPS Hetzner:../x",
+        "VPS\nHetzner:session-0",
+        "a:b:c",
+    ] {
+        assert!(!valid_member_id(id), "{id}");
+        assert_eq!(split_member_host_and_id(id).0, None, "{id}");
+    }
+    assert!(!valid_member_id(&format!(
+        "{}:session-0",
+        "h".repeat(129)
+    )));
+}
+
+fn cross_host_sessions() -> Vec<SessionSummary> {
+    vec![
+        SessionSummary {
+            id: "alpha".into(),
+            title: "Alpha".into(),
+            agent: AgentKind::Claude,
+            ..Default::default()
+        },
+        SessionSummary {
+            id: "VPS Hetzner:beta".into(),
+            title: "Endless".into(),
+            agent: AgentKind::Codex,
+            ..Default::default()
+        },
+    ]
+}
+
+#[test]
+fn a_room_holds_and_replies_across_a_local_and_a_cross_host_member() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let sessions = cross_host_sessions();
+    let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
+    let created = store
+        .edit(None, Some("Cross"), &ids, &sessions)
+        .unwrap();
+    assert_eq!(
+        created
+            .members
+            .iter()
+            .map(|m| m.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "VPS Hetzner:beta"]
+    );
+    assert_eq!(created.members[1].alias, "endless");
+
+    // An explicit id routes to the bot on the other server.
+    let (message, turns) = store
+        .post(&created.id, "@Endless{VPS Hetzner:beta} ship it", &sessions)
+        .unwrap();
+    assert_eq!(message.targets, ["VPS Hetzner:beta"]);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].0.member.session_id, "VPS Hetzner:beta");
+    assert_eq!(turns[0].0.reply_to_peer, None);
+    assert!(turns[0].1.contains("New human message:\n@Endless{VPS Hetzner:beta} ship it"));
+    // A queued turn on this host still refreshes against the cross-host member id.
+    assert!(
+        store
+            .prompt(&turns[0].0)
+            .unwrap()
+            .contains("@Endless{VPS Hetzner:beta} ship it")
+    );
+
+    let reply = store
+        .complete(&turns[0].0, "Shipped")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.sender_session_id.as_deref(), Some("VPS Hetzner:beta"));
+    assert_eq!(reply.sender_name, "Endless");
+    assert_eq!(reply.sender_agent, Some(AgentKind::Codex));
+
+    // Its alias routes there too, and a bare explicit id resolves to the member on the peer.
+    assert_eq!(
+        store.post(&created.id, "@endless again", &sessions).unwrap().0.targets,
+        ["VPS Hetzner:beta"]
+    );
+    assert_eq!(
+        store
+            .post(&created.id, "@Endless{beta} again", &sessions)
+            .unwrap()
+            .0
+            .targets,
+        ["VPS Hetzner:beta"]
+    );
+    let edited = store.edit(Some(&created.id), None, &ids, &sessions).unwrap();
+    assert_eq!(edited.members.len(), 2);
+    assert!(
+        store
+            .edit(
+                Some(&created.id),
+                None,
+                &["VPS Nowhere:ghost".into()],
+                &sessions
+            )
+            .is_err(),
+        "a host with no live session cannot join"
+    );
+    assert_eq!(store.room_peer_hosts(&created.id).unwrap(), ["VPS Hetzner"]);
+}
+
+#[test]
+fn room_peer_hosts_lists_each_remote_server_once() {
+    assert_eq!(
+        member_peer_hosts(["alpha", "VPS Hetzner:beta"]),
+        ["VPS Hetzner"]
+    );
+    assert_eq!(
+        member_peer_hosts(["vps hetzner:beta", "VPS Hetzner:gamma", "alpha"]),
+        ["vps hetzner"]
+    );
+}
+
+#[test]
 fn format_room_timestamp_is_iso_8601_utc_or_empty() {
     assert_eq!(
         format_room_timestamp(1_700_000_000_000),

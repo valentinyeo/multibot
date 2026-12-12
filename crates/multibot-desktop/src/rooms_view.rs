@@ -1,4 +1,5 @@
 //! Rooms UI: the shared multi-bot thread.
+use super::room_member_host_and_id;
 use crate::app::MultibotView;
 use crate::icons::{self, lucide_icon};
 use crate::slash_picker::composer_popup;
@@ -290,14 +291,15 @@ impl MultibotView {
         if id.is_empty() {
             return None;
         }
+        let (member_host, member_id) = room_member_host_and_id(host, id);
         let agent = message.sender_agent.unwrap_or(AgentKind::Claude);
-        let candidate = canonical_session_key(host, agent, id);
+        let candidate = canonical_session_key(member_host, agent, member_id);
         if self.host_for_session_key(&candidate).is_some() {
             return Some(candidate);
         }
         self.session_inputs()
             .into_iter()
-            .find(|s| s.host == host && s.summary.id == id)
+            .find(|s| s.host == member_host && s.summary.id == member_id)
             .map(|s| s.key)
     }
 
@@ -345,7 +347,10 @@ impl MultibotView {
         let key = message
             .sender_session_id
             .as_deref()
-            .map(|id| canonical_session_key(host, agent, id))
+            .map(|id| {
+                let (member_host, member_id) = room_member_host_and_id(host, id);
+                canonical_session_key(member_host, agent, member_id)
+            })
             .unwrap_or_default();
         let target_key = self.resolve_room_sender_session_key(host, message);
         let sender = message.sender_name.clone();
