@@ -167,13 +167,15 @@ pub fn start(
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         if disk.send(Box::new(move || {
                             let mut sessions = old.clone();
+                            let metadata = MetadataStore::load(&home);
                             crate::subworkers::populate(
                                 &mut sessions,
-                                &MetadataStore::load(&home),
+                                &metadata,
                                 &process.active_session_pids(),
                             );
+                            crate::board_pulse::populate(&home, &mut sessions, &metadata);
                             let changed = sessions.iter().zip(&old)
-                                .any(|(new, old)| new.subworkers != old.subworkers);
+                                .any(|(new, old)| new.subworkers != old.subworkers || new.board_pulse != old.board_pulse);
                             let _ = tx.send(changed);
                         })).is_err() {
                             return;

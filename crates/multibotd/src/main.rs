@@ -1,5 +1,6 @@
 #[cfg(unix)]
 mod browser_bridge;
+mod board_pulse;
 mod commands;
 #[cfg(unix)]
 mod computer_browser;

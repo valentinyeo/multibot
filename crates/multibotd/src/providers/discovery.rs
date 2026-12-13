@@ -331,6 +331,7 @@ pub fn discover_live_sessions_with_ctx(
     // The transcript limit must never hide a live terminal.
     sessions.extend(shells);
     crate::subworkers::populate(&mut sessions, ctx.metadata, ctx.active_session_pids);
+    crate::board_pulse::populate(home, &mut sessions, ctx.metadata);
     repo_favicon::populate(home, &mut sessions);
     sessions.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
     sessions
