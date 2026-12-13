@@ -66,6 +66,7 @@ use gpui_kit::{
         button::{Button, ButtonCustomVariant, ButtonVariants},
         h_flex,
         input::{InputEvent, InputState, TextareaState},
+        label::Label,
     },
     div,
     prelude::FluentBuilder,
@@ -89,7 +90,8 @@ use multibot_core::{
 };
 use multibot_gpu::{GpuRuntimeReport, read_gpu_report_file};
 use multibot_proto::{
-    AgentKind, ChatMessage, ClientRequest, MessageRole, SearchHit, ServerEvent, SessionSummary,
+    AgentKind, BoardPulse, ChatMessage, ClientRequest, MessageRole, SearchHit, ServerEvent,
+    SessionSummary,
 };
 use multibot_updater::{
     AtomicSwapper, CheckOutcome, DEFAULT_POLL_INTERVAL, DefaultFileSwapper, DefaultProcessLauncher,
@@ -170,6 +172,66 @@ pub struct MultibotView {
     /// Open room, its thread and the room editor modal (MBRU-10).
     pub(crate) rooms: crate::rooms::RoomsViewState,
     pub(crate) notice: Option<String>,
+}
+
+/// The single-line board-pulse pill text shown beside the worker counter.
+pub(crate) fn board_pulse_label(pulse: &BoardPulse) -> String {
+    format!(
+        "Open {} · Done {}/{}/{} · Loop {}",
+        pulse.open,
+        pulse.done_1h,
+        pulse.done_3h,
+        pulse.done_12h,
+        if pulse.loop_armed { "on" } else { "off" }
+    )
+}
+
+/// A stalled board stands out: work is open and nothing is watching it.
+pub(crate) fn board_pulse_is_warning(pulse: &BoardPulse) -> bool {
+    !pulse.loop_armed && pulse.open > 0
+}
+
+fn board_pulse_loop_line(pulse: &BoardPulse) -> String {
+    if !pulse.loop_armed {
+        return "Loop: off".to_string();
+    }
+    if pulse.loop_name.is_empty() && pulse.loop_every.is_empty() {
+        return "Loop: armed".to_string();
+    }
+    let mut line = String::from("Loop: ");
+    if pulse.loop_name.is_empty() {
+        line.push_str("every ");
+        line.push_str(&pulse.loop_every);
+    } else {
+        line.push_str(&pulse.loop_name);
+        if !pulse.loop_every.is_empty() {
+            line.push_str(" every ");
+            line.push_str(&pulse.loop_every);
+        }
+    }
+    line.push_str(" (armed)");
+    line
+}
+
+/// Hover breakdown for the board-pulse pill.
+pub(crate) fn board_pulse_tooltip(pulse: &BoardPulse) -> String {
+    let board = if pulse.board.is_empty() {
+        "Board pulse".to_string()
+    } else {
+        format!("Board {}", pulse.board)
+    };
+    format!(
+        "{board}\nOpen: {} (Todo {}, Doing {}, Review {}, Other {})\nDone (1h / 3h / 12h): {} / {} / {}\n{}",
+        pulse.open,
+        pulse.todo,
+        pulse.doing,
+        pulse.review,
+        pulse.other,
+        pulse.done_1h,
+        pulse.done_3h,
+        pulse.done_12h,
+        board_pulse_loop_line(pulse)
+    )
 }
 
 impl MultibotView {
@@ -671,6 +733,31 @@ impl MultibotView {
             } else {
                 None
             };
+        // The live pills only sit beside the title, never beside the rename input.
+        let show_pills = header_rename_draft.is_none();
+        let board_pulse = if show_pills {
+            self.selection
+                .selected_session
+                .as_ref()
+                .and_then(|session| session.board_pulse.as_ref())
+        } else {
+            None
+        };
+        let worker_labels: Vec<String> = if show_pills {
+            self.selection
+                .selected_session
+                .as_ref()
+                .map(|session| {
+                    session
+                        .subworkers
+                        .iter()
+                        .map(|worker| worker.label.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         h_flex()
             .w_full()
@@ -686,76 +773,156 @@ impl MultibotView {
                     .min_w_0()
                     .items_center()
                     .gap_1()
-                    .child(if let Some(draft) = header_rename_draft {
+                    .child(
                         h_flex()
-                            .id("header-rename-input")
-                            .test_support()
-                            .h(px(32.0))
-                            .px_4()
                             .items_center()
                             .justify_center()
-                            .rounded(RADIUS_CHIP)
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::accent_blue())
+                            .gap_2()
                             .max_w_full()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .line_height(px(18.0))
-                                    .text_center()
-                                    .text_color(theme::text_primary())
-                                    .child(draft),
-                            )
-                    } else {
-                        h_flex()
-                            .id("header-title-pill")
-                            .test_support()
-                            .h(px(32.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::bg_hover()))
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new("Show chat info")
-                                    .build(window, cx)
-                            })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_chat_info(window, cx)
-                                }),
-                            )
-                            .px_4()
-                            .items_center()
-                            .justify_center()
-                            .rounded(RADIUS_CHIP)
-                            .bg(theme::bg_surface())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .max_w_full()
-                            .when_some(
-                                self.selection.selected_session.as_ref().and_then(|session| {
-                                    self.render_session_favicon_image(
-                                        &self.session_key_for(session),
-                                        "header",
-                                        16.0,
-                                    )
-                                }),
-                                |el, favicon| el.gap_2().child(favicon),
-                            )
-                            .child(
-                                div()
-                                    .id("header-title-text")
+                            .child(if let Some(draft) = header_rename_draft {
+                                h_flex()
+                                    .id("header-rename-input")
                                     .test_support()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .line_height(px(18.0))
-                                    .text_center()
-                                    .text_color(theme::text_primary())
-                                    .child(title.clone().test_text(title)),
-                            )
-                    })
+                                    .h(px(32.0))
+                                    .px_4()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(RADIUS_CHIP)
+                                    .bg(theme::bg_surface())
+                                    .border_1()
+                                    .border_color(theme::accent_blue())
+                                    .max_w_full()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .line_height(px(18.0))
+                                            .text_center()
+                                            .text_color(theme::text_primary())
+                                            .child(draft),
+                                    )
+                            } else {
+                                h_flex()
+                                    .id("header-title-pill")
+                                    .test_support()
+                                    .h(px(32.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_hover()))
+                                    .tooltip(|window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new("Show chat info")
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_chat_info(window, cx)
+                                    }))
+                                    .px_4()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(RADIUS_CHIP)
+                                    .bg(theme::bg_surface())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .max_w_full()
+                                    .when_some(
+                                        self.selection.selected_session.as_ref().and_then(
+                                            |session| {
+                                                self.render_session_favicon_image(
+                                                    &self.session_key_for(session),
+                                                    "header",
+                                                    16.0,
+                                                )
+                                            },
+                                        ),
+                                        |el, favicon| el.gap_2().child(favicon),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("header-title-text")
+                                            .test_support()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .line_height(px(18.0))
+                                            .text_center()
+                                            .text_color(theme::text_primary())
+                                            .child(title.clone().test_text(title)),
+                                    )
+                            })
+                            .when(!worker_labels.is_empty(), |el| {
+                                let count = worker_labels.len();
+                                let tooltip = format!(
+                                    "{count} active {}\n{}",
+                                    if count == 1 { "subworker" } else { "subworkers" },
+                                    worker_labels.join("\n")
+                                );
+                                el.child(
+                                    h_flex()
+                                        .id("header-subworkers")
+                                        .test_support()
+                                        .h(px(32.0))
+                                        .px_2p5()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_1()
+                                        .rounded(RADIUS_CHIP)
+                                        .bg(theme::bg_surface())
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                tooltip.clone(),
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .child(
+                                            lucide_icon(icons::BOT, 13.0)
+                                                .text_color(theme::text_muted()),
+                                        )
+                                        .child(
+                                            Label::new(count.to_string())
+                                                .text_xs()
+                                                .text_color(theme::text_secondary()),
+                                        ),
+                                )
+                            })
+                            .when_some(board_pulse, |el, pulse| {
+                                let warning = board_pulse_is_warning(pulse);
+                                let label = board_pulse_label(pulse);
+                                let tooltip = board_pulse_tooltip(pulse);
+                                let (border, text) = if warning {
+                                    (theme::accent_amber(), theme::accent_amber())
+                                } else {
+                                    (theme::border_subtle(), theme::text_secondary())
+                                };
+                                el.child(
+                                    h_flex()
+                                        .id("header-board-pulse")
+                                        .test_support()
+                                        .h(px(32.0))
+                                        .px_3()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .rounded(RADIUS_CHIP)
+                                        .bg(theme::bg_surface())
+                                        .border_1()
+                                        .border_color(border)
+                                        .aria_value(if warning { "warning" } else { "normal" })
+                                        .tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                tooltip.clone(),
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .child(
+                                            Label::new(label)
+                                                .text_xs()
+                                                .text_color(text),
+                                        ),
+                                )
+                            }),
+                    )
                     .when_some(self.render_update_pill(cx), |el, pill| el.child(pill)),
             )
             .child(

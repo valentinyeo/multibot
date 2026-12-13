@@ -55,6 +55,8 @@ impl CachedHostSnapshot {
         for session in &mut self.sessions {
             session.working = false;
             session.subworkers.clear();
+            // Board telemetry is live data; a cached snapshot must never show a stale pill.
+            session.board_pulse = None;
             session.shell_attached = None;
             session.waiting_for_permission = false;
         }
@@ -202,6 +204,7 @@ mod tests {
                 sessions: vec![SessionSummary {
                     working: true,
                     subworkers: vec![Default::default()],
+                    board_pulse: Some(Default::default()),
                     shell_attached: Some(true),
                     waiting_for_permission: true,
                     needs_attention: true,
@@ -215,6 +218,7 @@ mod tests {
         let session = &restored.hosts["host"].sessions[0];
         assert!(!session.working);
         assert!(session.subworkers.is_empty());
+        assert_eq!(session.board_pulse, None);
         assert_eq!(session.shell_attached, None);
         assert!(!session.waiting_for_permission);
         assert!(session.needs_attention);

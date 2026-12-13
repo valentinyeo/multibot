@@ -485,6 +485,37 @@ fn default_peer_ssh_port() -> u16 {
     22
 }
 
+/// Live board-pulse telemetry written by board-watching agent loops on the host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardPulse {
+    #[serde(default)]
+    pub board: String,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub open: u32,
+    #[serde(default)]
+    pub todo: u32,
+    #[serde(default)]
+    pub doing: u32,
+    #[serde(default)]
+    pub review: u32,
+    #[serde(default)]
+    pub other: u32,
+    #[serde(default)]
+    pub done_1h: u32,
+    #[serde(default)]
+    pub done_3h: u32,
+    #[serde(default)]
+    pub done_12h: u32,
+    #[serde(default)]
+    pub loop_armed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loop_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loop_every: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -500,6 +531,9 @@ pub struct SessionSummary {
     pub working: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subworkers: Vec<SubworkerInfo>,
+    /// Live board-pulse file the daemon read for this chat, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_pulse: Option<BoardPulse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_attached: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -564,6 +598,7 @@ impl Default for SessionSummary {
             updated_at_ms: 0,
             working: false,
             subworkers: Vec::new(),
+            board_pulse: None,
             shell_attached: None,
             last_assistant_id: None,
             last_assistant_preview: None,
@@ -1492,6 +1527,47 @@ mod tests {
     }
 
     #[test]
+    fn board_pulse_is_backward_compatible_and_roundtrips() {
+        let legacy = r#"{"id":"old","agent":"claude","title":"Old","cwd":null,"source_path":"old.jsonl","updated_at_ms":0,"working":false}"#;
+        let mut session: SessionSummary = serde_json::from_str(legacy).unwrap();
+        assert_eq!(session.board_pulse, None);
+        assert!(
+            serde_json::to_value(&session)
+                .unwrap()
+                .get("board_pulse")
+                .is_none()
+        );
+        session.board_pulse = Some(BoardPulse {
+            board: "13556".into(),
+            updated_at_ms: 1_797_082_745_670,
+            open: 2,
+            doing: 2,
+            done_12h: 2,
+            loop_armed: true,
+            loop_name: "vstack-board".into(),
+            loop_every: "5m".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            serde_json::from_value::<SessionSummary>(serde_json::to_value(&session).unwrap())
+                .unwrap(),
+            session
+        );
+        let minimal: BoardPulse = serde_json::from_str(r#"{"open":3}"#).unwrap();
+        assert_eq!(
+            minimal,
+            BoardPulse {
+                open: 3,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(minimal).unwrap(),
+            serde_json::json!({"board":"","updated_at_ms":0,"open":3,"todo":0,"doing":0,"review":0,"other":0,"done_1h":0,"done_3h":0,"done_12h":0,"loop_armed":false})
+        );
+    }
+
+    #[test]
     fn shell_agent_wire_label_and_glyph() {
         assert_eq!(
             serde_json::to_string(&AgentKind::Shell).unwrap(),
@@ -1984,6 +2060,7 @@ mod tests {
             updated_at_ms: 999,
             working: false,
             subworkers: Vec::new(),
+            board_pulse: None,
             shell_attached: None,
             last_assistant_id: Some("m-rich".into()),
             last_assistant_preview: Some("Summary".into()),

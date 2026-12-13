@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::{board_pulse_is_warning, board_pulse_label, board_pulse_tooltip};
 // ------------------------------------------------------------------------
 // Pure Unit Tests
 // ------------------------------------------------------------------------
@@ -1199,4 +1200,179 @@ fn markdown_tables_and_mermaid_reuse_parses_across_redraws_and_zoom(cx: &mut Tes
         assert!(v.chat_state.markdown_parse_count.load(Ordering::SeqCst) > parses);
         assert!(v.chat_state.markdown_cache.borrow().misses > misses);
     });
+}
+
+// ------------------------------------------------------------------------
+// Board-pulse header telemetry (MBRU-453)
+// ------------------------------------------------------------------------
+
+#[test]
+fn board_pulse_label_warning_and_tooltip_read_the_pulse() {
+    let on = multibot_proto::BoardPulse {
+        board: "13556".into(),
+        open: 2,
+        todo: 1,
+        doing: 1,
+        review: 0,
+        other: 0,
+        done_1h: 0,
+        done_3h: 0,
+        done_12h: 2,
+        loop_armed: true,
+        loop_name: "vstack-board".into(),
+        loop_every: "5m".into(),
+        ..Default::default()
+    };
+    assert_eq!(board_pulse_label(&on), "Open 2 · Done 0/0/2 · Loop on");
+    assert!(!board_pulse_is_warning(&on));
+    assert_eq!(
+        board_pulse_tooltip(&on),
+        "Board 13556\nOpen: 2 (Todo 1, Doing 1, Review 0, Other 0)\n\
+         Done (1h / 3h / 12h): 0 / 0 / 2\nLoop: vstack-board every 5m (armed)"
+    );
+
+    let stalled = multibot_proto::BoardPulse {
+        loop_armed: false,
+        open: 2,
+        ..on.clone()
+    };
+    assert_eq!(board_pulse_label(&stalled), "Open 2 · Done 0/0/2 · Loop off");
+    assert!(board_pulse_is_warning(&stalled));
+    assert!(board_pulse_tooltip(&stalled).ends_with("Loop: off"));
+
+    let idle = multibot_proto::BoardPulse {
+        open: 0,
+        ..stalled.clone()
+    };
+    assert!(!board_pulse_is_warning(&idle));
+
+    let unnamed = multibot_proto::BoardPulse {
+        loop_armed: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        board_pulse_tooltip(&unnamed),
+        "Board pulse\nOpen: 0 (Todo 0, Doing 0, Review 0, Other 0)\n\
+         Done (1h / 3h / 12h): 0 / 0 / 0\nLoop: armed"
+    );
+    let every_only = multibot_proto::BoardPulse {
+        loop_armed: true,
+        loop_every: "5m".into(),
+        ..Default::default()
+    };
+    assert!(board_pulse_tooltip(&every_only).ends_with("Loop: every 5m (armed)"));
+    let named_only = multibot_proto::BoardPulse {
+        loop_armed: true,
+        loop_name: "vstack-board".into(),
+        ..Default::default()
+    };
+    assert!(board_pulse_tooltip(&named_only).ends_with("Loop: vstack-board (armed)"));
+}
+
+#[gpui_kit::test]
+fn chat_header_renders_board_pulse_pill_beside_workers_and_hides_when_absent(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "board-pulse-header".into(),
+                title: "Board pulse header".into(),
+                ..Default::default()
+            };
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("header-title-pill").is_some());
+        assert!(window.try_find("header-subworkers").is_none());
+        assert!(window.try_find("header-board-pulse").is_none());
+
+        // Workers plus an armed loop: both pills appear and the board reads calm.
+        view.update(cx, |v, cx| {
+            let session = v.selection.selected_session.as_mut().unwrap();
+            session.subworkers = vec![
+                multibot_proto::SubworkerInfo {
+                    pid: 101,
+                    label: "MBRU-453".into(),
+                    ..Default::default()
+                },
+                multibot_proto::SubworkerInfo {
+                    pid: 102,
+                    label: "MBRU-454".into(),
+                    ..Default::default()
+                },
+            ];
+            session.board_pulse = Some(multibot_proto::BoardPulse {
+                board: "13556".into(),
+                open: 2,
+                done_12h: 2,
+                loop_armed: true,
+                loop_name: "vstack-board".into(),
+                loop_every: "5m".into(),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("header-subworkers").visible());
+        let pulse = window.find("header-board-pulse");
+        assert!(pulse.visible());
+        assert_eq!(pulse.value(), Some("normal"));
+        let title = window.find("header-title-pill").bounds();
+        let workers = window.find("header-subworkers").bounds();
+        assert!(workers.origin.x >= title.right());
+        assert!(pulse.bounds().origin.x >= workers.right());
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Open 2 · Done 0/0/2 · Loop on")
+        );
+
+        // A stalled board turns amber without moving the pill.
+        view.update(cx, |v, cx| {
+            v.selection
+                .selected_session
+                .as_mut()
+                .unwrap()
+                .board_pulse
+                .as_mut()
+                .unwrap()
+                .loop_armed = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find("header-board-pulse").value(), Some("warning"));
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Open 2 · Done 0/0/2 · Loop off")
+        );
+
+        // Nothing open means nothing is stalled, so the pill calms down again.
+        view.update(cx, |v, cx| {
+            v.selection
+                .selected_session
+                .as_mut()
+                .unwrap()
+                .board_pulse
+                .as_mut()
+                .unwrap()
+                .open = 0;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find("header-board-pulse").value(), Some("normal"));
+
+        // Dropping the pulse removes the pill entirely.
+        view.update(cx, |v, cx| {
+            v.selection.selected_session.as_mut().unwrap().board_pulse = None;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("header-board-pulse").is_none());
+    })
+    .unwrap();
 }

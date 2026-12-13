@@ -182,6 +182,7 @@ pub fn summarize_session(
         updated_at_ms,
         working,
         subworkers: Vec::new(),
+        board_pulse: None,
         shell_attached: None,
         last_assistant_id,
         last_assistant_preview,
