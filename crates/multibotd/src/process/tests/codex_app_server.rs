@@ -528,13 +528,14 @@ async fn app_server_approvals_answer_in_the_codex_schema() {
     .unwrap();
     wait_for_log_line(&fake.log, "DECISION {\"decision\": \"decline\"}").await;
     wait_until_idle(&mgr, sid).await;
-    let state = mgr.state.lock().unwrap();
-    assert!(
-        state.permissions.is_empty(),
-        "a resolved approval leaked: {:?}",
-        state.permissions.keys().collect::<Vec<_>>()
-    );
-    drop(state);
+    {
+        let state = mgr.state.lock().unwrap();
+        assert!(
+            state.permissions.is_empty(),
+            "a resolved approval leaked: {:?}",
+            state.permissions.keys().collect::<Vec<_>>()
+        );
+    }
     mgr.stop_session(sid).await;
     let _ = fs::remove_dir_all(&home);
 }
