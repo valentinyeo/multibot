@@ -128,8 +128,6 @@ fn archived_multibot_hosted_antigravity_chat_leaves_the_default_list() {
                 last_human_input_ms: None,
                 model: None,
                 effort: None,
-                model: None,
-                effort: None,
                 updated_at_ms: 1,
             },
         );
