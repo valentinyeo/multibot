@@ -120,6 +120,8 @@ impl ProcessManager {
                     workspace: session.workspace.clone(),
                     archived: None,
                     last_human_input_ms: None,
+                    model: None,
+                    effort: None,
                     updated_at_ms: now_ms(),
                 },
             );
@@ -298,6 +300,8 @@ impl ProcessManager {
                     workspace: None,
                     archived: None,
                     last_human_input_ms: None,
+                    model: None,
+                    effort: None,
                     updated_at_ms: ts,
                 },
             );

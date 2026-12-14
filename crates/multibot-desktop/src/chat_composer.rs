@@ -30,30 +30,50 @@ fn composer_models(agent: AgentKind) -> &'static [(&'static str, &'static str)] 
     }
 }
 
+/// One chip in the composer's model list, with the host's own default carried through so it
+/// can be highlighted instead of guessed from list order.
+struct ResolvedComposerModel {
+    label: String,
+    id: String,
+    is_default: bool,
+}
+
 /// The chips to offer for one harness: the host's live catalog when it reported one, else the
 /// built-in aliases plus whatever Pi providers the host listed.
 fn resolved_composer_models(
     agent: AgentKind,
     server_models: &[ModelChoice],
     provider_choices: &[HarnessChoice],
-) -> Vec<(String, String)> {
+) -> Vec<ResolvedComposerModel> {
     if !server_models.is_empty() {
         return server_models
             .iter()
-            .map(|model| (model.label.clone(), model.id.clone()))
+            .map(|model| ResolvedComposerModel {
+                label: model.label.clone(),
+                id: model.id.clone(),
+                is_default: model.is_default,
+            })
             .collect();
     }
-    let mut models: Vec<(String, String)> = composer_models(agent)
+    let mut models: Vec<ResolvedComposerModel> = composer_models(agent)
         .iter()
-        .map(|(label, id)| ((*label).to_string(), (*id).to_string()))
+        .map(|(label, id)| ResolvedComposerModel {
+            label: (*label).to_string(),
+            id: (*id).to_string(),
+            is_default: false,
+        })
         .collect();
     if agent == AgentKind::Pi {
         for choice in provider_choices {
             if choice.agent == AgentKind::Pi
                 && let Some(model) = choice.model.as_ref()
-                && !models.iter().any(|(_, id)| id == model)
+                && !models.iter().any(|entry| entry.id == *model)
             {
-                models.push((choice.label.clone(), model.clone()));
+                models.push(ResolvedComposerModel {
+                    label: choice.label.clone(),
+                    id: model.clone(),
+                    is_default: false,
+                });
             }
         }
     }
@@ -64,18 +84,18 @@ fn effective_composer_model<'a>(
     agent: AgentKind,
     session: Option<&'a SessionSummary>,
     options: &'a SessionOptions,
-    available: &'a [(String, String)],
+    available: &'a [ResolvedComposerModel],
 ) -> &'a str {
     if let Some(model) = options.model.as_deref() {
         return model;
     }
     if let Some(raw) = session.and_then(|s| s.model.as_deref()) {
         // An exact id the host offers wins, so `gpt-6.2-sol` never resolves to `gpt-6.1-sol`.
-        if let Some((_, id)) = available
+        if let Some(entry) = available
             .iter()
-            .find(|(_, id)| id.eq_ignore_ascii_case(raw))
+            .find(|entry| entry.id.eq_ignore_ascii_case(raw))
         {
-            return id.as_str();
+            return entry.id.as_str();
         }
         let lower = raw.to_ascii_lowercase();
         return composer_models(agent)
@@ -89,9 +109,13 @@ fn effective_composer_model<'a>(
             })
             .map_or(raw, |(_, id)| *id);
     }
+    // The model the host itself is configured to run beats list order.
+    if let Some(entry) = available.iter().find(|entry| entry.is_default) {
+        return entry.id.as_str();
+    }
     available
         .first()
-        .map(|(_, id)| id.as_str())
+        .map(|entry| entry.id.as_str())
         .or_else(|| composer_models(agent).first().map(|(_, id)| *id))
         .unwrap_or("System default")
 }
@@ -100,7 +124,7 @@ fn effective_composer_effort(
     agent: AgentKind,
     session: Option<&SessionSummary>,
     options: &SessionOptions,
-    available: &[(String, String)],
+    available: &[ResolvedComposerModel],
 ) -> EffortLevel {
     if let Some(effort) = options.effort.or_else(|| session.and_then(|s| s.effort)) {
         return effort;
@@ -405,26 +429,42 @@ impl MultibotView {
         let active_effort = effective_composer_effort(agent, session, &options, &models);
         if !models
             .iter()
-            .any(|(_, id)| id.eq_ignore_ascii_case(&active_model))
+            .any(|entry| entry.id.eq_ignore_ascii_case(&active_model))
         {
-            models.push((composer_model_label(agent, &active_model), active_model.clone()));
+            models.push(ResolvedComposerModel {
+                label: composer_model_label(agent, &active_model),
+                id: active_model.clone(),
+                is_default: false,
+            });
         }
+        // A chip that only mirrors what the host already ran must not invent an override. When
+        // the host reported nothing, the click is the only thing that can send `--model`, so
+        // even the highlighted chip has to record one.
+        let has_reported_model = session.and_then(|s| s.model.as_deref()).is_some();
+        let has_reported_effort = session.and_then(|s| s.effort).is_some();
         let mut row = h_flex().flex_wrap().gap_1();
-        for (index, (label, model)) in models.into_iter().enumerate() {
-            let selected = active_model == model;
+        for (index, model) in models.into_iter().enumerate() {
+            let selected = active_model == model.id;
+            let explicit_model = options.model.clone();
             row = row.child(
                 Button::new(format!("composer-model-{index}"))
                     .small()
-                    .label(label)
+                    .label(model.label.clone())
                     .when(selected, |b| b.icon(lucide_icon(icons::CHECK, 14.0)))
                     .selected(selected)
                     .toggled(selected)
                     .when(selected, |b| b.primary())
                     .disabled(!caps.model)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !selected {
+                        let already_explicit = explicit_model.as_deref() == Some(model.id.as_str());
+                        let skip_noop = already_explicit
+                            || (selected && explicit_model.is_none() && has_reported_model);
+                        if !skip_noop {
                             this.update_composer_options(
-                                |o| o.model = (model != "System default").then(|| model.clone()),
+                                |o| {
+                                    o.model =
+                                        (model.id != "System default").then(|| model.id.clone());
+                                },
                                 cx,
                             );
                         }
@@ -469,6 +509,7 @@ impl MultibotView {
                 continue;
             }
             let selected = active_effort == effort;
+            let explicit_effort = options.effort;
             row = row.child(
                 Button::new(format!("composer-effort-{index}"))
                     .small()
@@ -479,7 +520,10 @@ impl MultibotView {
                     .when(selected, |b| b.primary())
                     .disabled(!caps.effort)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !selected {
+                        let already_explicit = explicit_effort == Some(effort);
+                        let skip_noop = already_explicit
+                            || (selected && explicit_effort.is_none() && has_reported_effort);
+                        if !skip_noop {
                             this.update_composer_options(|o| o.effort = Some(effort), cx);
                         }
                     })),
@@ -1209,6 +1253,55 @@ mod active_options_tests {
     }
 
     #[test]
+    fn composer_model_prefers_the_host_default_over_list_order() {
+        let available = resolved_composer_models(
+            AgentKind::Codex,
+            &[
+                ModelChoice {
+                    agent: AgentKind::Codex,
+                    id: "gpt-6.3-astra".into(),
+                    label: "GPT-6.3-Astra".into(),
+                    is_default: false,
+                },
+                ModelChoice {
+                    agent: AgentKind::Codex,
+                    id: "gpt-6.1-sol".into(),
+                    label: "GPT-6.1-Sol".into(),
+                    is_default: true,
+                },
+            ],
+            &[],
+        );
+        let unreported = SessionSummary {
+            agent: AgentKind::Codex,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_composer_model(
+                AgentKind::Codex,
+                Some(&unreported),
+                &SessionOptions::default(),
+                &available
+            ),
+            "gpt-6.1-sol"
+        );
+        // What the transcript actually reported still beats the host default.
+        let reported = SessionSummary {
+            model: Some("gpt-6.3-astra".into()),
+            ..unreported
+        };
+        assert_eq!(
+            effective_composer_model(
+                AgentKind::Codex,
+                Some(&reported),
+                &SessionOptions::default(),
+                &available
+            ),
+            "gpt-6.3-astra"
+        );
+    }
+
+    #[test]
     fn composer_effort_precedence_and_agent_defaults() {
         for (model, expected) in [
             ("gemini-4-neon", EffortLevel::High),
@@ -1230,7 +1323,7 @@ mod active_options_tests {
                 ..Default::default()
             };
             let mut options = SessionOptions::default();
-            let available: Vec<(String, String)> = Vec::new();
+            let available: Vec<ResolvedComposerModel> = Vec::new();
             assert_eq!(
                 effective_composer_effort(AgentKind::Antigravity, Some(&session), &options, &available),
                 expected,

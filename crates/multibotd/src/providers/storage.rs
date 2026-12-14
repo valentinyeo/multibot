@@ -21,6 +21,12 @@ pub struct SessionMetaEntry {
     /// device. Automated cross-session and cron prompts never set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_human_input_ms: Option<i64>,
+    /// The model and effort the user last picked for this chat, so a fresh daemon, a reply
+    /// from another device, or an app restart keeps running the chosen model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<EffortLevel>,
     #[serde(default)]
     pub updated_at_ms: i64,
 }

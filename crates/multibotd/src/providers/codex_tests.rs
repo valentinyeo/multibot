@@ -116,6 +116,40 @@ fn codex_discovers_nested_rollout_and_session_meta() {
 }
 
 #[test]
+fn codex_header_meta_reports_the_latest_turn_context_model_not_the_first() {
+    let dir =
+        std::env::temp_dir().join(format!("multibotd-codex-turn-model-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let nested = dir.join(".multibot/codex");
+    fs::create_dir_all(&nested).unwrap();
+    let path = nested.join("chat.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"turn-model","cwd":"/repo"}}"#,
+            "\n",
+            r#"{"type":"turn_context","payload":{"model":"gpt-6.1-sol","effort":"medium"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first turn"}]}}"#,
+            "\n",
+            r#"{"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"high"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let header = super::parser::codex_header_meta(&path);
+    assert_eq!(header.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(header.effort, Some(multibot_proto::EffortLevel::High));
+
+    let sessions = discover_all_sessions(&dir, 10);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].model.as_deref(), Some("gpt-6.3-astra"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn codex_scrubs_inline_60kb_base64_in_user_and_assistant_text() {
     let blob = "B".repeat(60_000);
     let lines = vec![
