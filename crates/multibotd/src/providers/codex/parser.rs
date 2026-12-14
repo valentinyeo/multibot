@@ -75,7 +75,7 @@ impl AgentProvider for CodexProvider {
 }
 
 /// The plain transcript header scan, without any native thread-index fallback.
-fn codex_header_meta(path: &Path) -> HeaderMeta {
+pub(super) fn codex_header_meta(path: &Path) -> HeaderMeta {
     {
         let mut meta = HeaderMeta::default();
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -126,12 +126,13 @@ fn codex_header_meta(path: &Path) -> HeaderMeta {
                             .filter(|s| !s.trim().is_empty())
                             .map(String::from);
                     }
-                    if meta.model.is_none() {
-                        meta.model = payload
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                            .map(|s| cap_chars(s.trim(), 128));
+                    // The newest turn wins: a resumed thread can switch models mid-chat.
+                    if let Some(model) = payload
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        meta.model = Some(cap_chars(model.trim(), 128));
                     }
                 }
                 "event_msg" => {

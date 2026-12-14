@@ -220,6 +220,123 @@ async fn antigravity_and_cursor_only_bypass_permissions_when_requested_or_defaul
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_model_override_persists_records_turn_context_and_replays_on_resume() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("codex-model-override");
+    let sink = home.join(".multibot/codex/chat.jsonl");
+    let mut meta = MetadataStore::default();
+    meta.sessions.insert(
+        "chat".into(),
+        SessionMetaEntry {
+            agent: Some(AgentKind::Codex),
+            source_path: Some(sink.to_string_lossy().into()),
+            ..Default::default()
+        },
+    );
+    meta.save(&home).unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    let mut captured = Vec::new();
+    for turn in 1..=2 {
+        let log = home.join(format!("argv-{turn}"));
+        let script = home.join(format!("fake-codex-{turn}"));
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"native\"}}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        mgr.set_test_bin_override(Some(script));
+        // Only the first turn carries options, like a reply sent after an app restart.
+        let options = (turn == 1).then_some(SessionOptions {
+            model: Some("gpt-6.3-astra".into()),
+            effort: Some(EffortLevel::High),
+            permission: None,
+        });
+        mgr.submit_prompt(
+            "chat",
+            AgentKind::Codex,
+            Some(home.to_str().unwrap()),
+            "Hello",
+            turn == 1,
+            options.as_ref(),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                if matches!(
+                    event,
+                    ServerEvent::HistoryAppend {
+                        working: Some(false),
+                        ..
+                    }
+                ) {
+                    return;
+                }
+            }
+            panic!("missing exit event");
+        })
+        .await
+        .unwrap();
+        captured.push(fs::read_to_string(&log).unwrap());
+    }
+
+    let picked = captured[0].lines().collect::<Vec<_>>();
+    assert!(
+        picked
+            .windows(2)
+            .any(|pair| pair == ["--model", "gpt-6.3-astra"]),
+        "the picked model reaches codex exec: {}",
+        captured[0]
+    );
+    assert!(picked.contains(&"model_reasoning_effort=\"high\""));
+    assert!(!picked.contains(&"resume"));
+    let stored = MetadataStore::load(&home).get("chat").cloned().unwrap();
+    assert_eq!(stored.model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(stored.effort, Some(EffortLevel::High));
+
+    let resumed = captured[1].lines().collect::<Vec<_>>();
+    assert!(resumed.contains(&"resume"));
+    assert!(resumed.contains(&"native"));
+    assert!(
+        resumed
+            .windows(2)
+            .any(|pair| pair == ["--model", "gpt-6.3-astra"]),
+        "a turn with no options replays the persisted model: {}",
+        captured[1]
+    );
+    assert!(resumed.contains(&"model_reasoning_effort=\"high\""));
+
+    let rows: Vec<serde_json::Value> = fs::read_to_string(&sink)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let contexts = rows
+        .iter()
+        .filter(|row| row["type"] == "turn_context")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        contexts.len(),
+        2,
+        "one turn_context per owned turn: {rows:?}"
+    );
+    assert_eq!(contexts[0]["payload"]["model"], "gpt-6.3-astra");
+    assert_eq!(contexts[0]["payload"]["effort"], "high");
+    let first_context = rows.iter().position(|row| row["type"] == "turn_context");
+    let first_user = rows.iter().position(|row| row["type"] == "response_item");
+    assert!(
+        first_context < first_user,
+        "turn_context precedes the user message"
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn composer_options_map_to_provider_flags_before_prompt_separator() {
     let options = SessionOptions {

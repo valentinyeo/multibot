@@ -221,6 +221,10 @@ pub struct ModelChoice {
     pub agent: AgentKind,
     pub id: String,
     pub label: String,
+    /// The model the host itself is configured to run, so a composer can highlight it
+    /// instead of guessing from list order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1338,11 +1342,13 @@ mod tests {
                     agent: AgentKind::Codex,
                     id: "gpt-6.2-sol".into(),
                     label: "GPT-6.2-Sol".into(),
+                    is_default: true,
                 },
                 ModelChoice {
                     agent: AgentKind::Claude,
                     id: "claude-opus-5-5".into(),
                     label: "Opus 5.5".into(),
+                    is_default: false,
                 },
             ],
         };

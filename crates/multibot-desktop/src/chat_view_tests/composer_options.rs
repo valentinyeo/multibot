@@ -5,7 +5,13 @@ fn composer_options_highlight_reported_values_without_creating_overrides(cx: &mu
     let (handle, view) = open_test_chat_window(cx);
     cx.update_window(handle, |_, window, cx| {
         for (agent, model, effort, model_id, effort_id) in [
-            (AgentKind::Claude, Some("claude-sonnet-4-6"), None, 1, 1),
+            (
+                AgentKind::Claude,
+                Some("claude-sonnet-4-6"),
+                Some(EffortLevel::Medium),
+                1,
+                1,
+            ),
             (
                 AgentKind::Codex,
                 Some("gpt-5.4"),
@@ -16,14 +22,17 @@ fn composer_options_highlight_reported_values_without_creating_overrides(cx: &mu
             (
                 AgentKind::Antigravity,
                 Some("gemini-4-neon-xhigh"),
-                None,
+                Some(EffortLevel::Max),
                 0,
                 3,
             ),
-            (AgentKind::Claude, Some("claude-haiku-4-5"), None, 3, 1),
-            (AgentKind::Claude, None, None, 0, 1),
-            (AgentKind::Codex, None, None, 0, 1),
-            (AgentKind::Antigravity, None, None, 0, 2),
+            (
+                AgentKind::Claude,
+                Some("claude-haiku-4-5"),
+                Some(EffortLevel::Medium),
+                3,
+                1,
+            ),
         ] {
             let session = SessionSummary {
                 id: "reported-model".into(),
@@ -73,6 +82,75 @@ fn composer_options_highlight_reported_values_without_creating_overrides(cx: &mu
 }
 
 #[gpui_kit::test]
+fn composer_options_clicking_a_highlighted_chip_records_the_override_when_nothing_was_reported(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        for (agent, model_id, model, effort_id, effort) in [
+            (AgentKind::Claude, 0, "opus", 1, EffortLevel::Medium),
+            (AgentKind::Codex, 0, "gpt-6.1-sol", 1, EffortLevel::Medium),
+            (
+                AgentKind::Antigravity,
+                0,
+                "gemini-4-neon",
+                2,
+                EffortLevel::High,
+            ),
+        ] {
+            let session = SessionSummary {
+                id: "unreported-model".into(),
+                agent,
+                ..Default::default()
+            };
+            view.update(cx, |v, cx| {
+                v.selection.selected_session = Some(session.clone());
+                v.chat_state.composer_options.clear();
+                v.chat_state.composer_menu_open = false;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("attach-file-btn", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(format!("composer-model-{model_id}")).checked(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .find(format!("composer-effort-{effort_id}"))
+                    .checked(),
+                Some(true)
+            );
+            // The host reported nothing, so the chips must not claim a `Default` either.
+            for text in gpui_kit::base::test_support::texts(window) {
+                if text
+                    .path()
+                    .contains(&gpui_kit::ElementId::from("composer-options"))
+                {
+                    assert_ne!(text.text(), "Default");
+                }
+            }
+            window.click(format!("composer-model-{model_id}"), cx);
+            window.render_frame(cx);
+            window.click(format!("composer-effort-{effort_id}"), cx);
+            window.render_frame(cx);
+            // Without a reported model the click is the only way to reach `--model`, so it
+            // must record an explicit override even for the chip that looks selected.
+            assert_eq!(
+                view.read(cx).composer_options_for(&session),
+                Some(SessionOptions {
+                    model: Some(model.into()),
+                    effort: Some(effort),
+                    permission: None,
+                })
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn composer_options_unsupported_agents_show_disabled_reported_model(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);
     cx.update_window(handle, |_, window, cx| {
@@ -102,6 +180,128 @@ fn composer_options_unsupported_agents_show_disabled_reported_model(cx: &mut Tes
                 assert!(view.read(cx).active_composer_options().is_default());
             }
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_options_codex_uses_host_default_and_clicking_first_model_sends_override(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let session = SessionSummary {
+        id: "codex-host-default".into(),
+        agent: AgentKind::Codex,
+        ..Default::default()
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.daemon_tx = Some(tx.clone());
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session.clone());
+            v.chat_state.harness_models.insert(
+                "local".into(),
+                vec![
+                    multibot_proto::ModelChoice {
+                        agent: AgentKind::Codex,
+                        id: "gpt-6.3-astra".into(),
+                        label: "GPT-6.3-Astra".into(),
+                        is_default: false,
+                    },
+                    multibot_proto::ModelChoice {
+                        agent: AgentKind::Codex,
+                        id: "gpt-6.1-sol".into(),
+                        label: "GPT-6.1-Sol".into(),
+                        is_default: true,
+                    },
+                ],
+            );
+            v.chat_state.composer_menu_open = true;
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.set_value("next turn", window, cx));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("composer-model-0").label(),
+            Some("GPT-6.3-Astra")
+        );
+        assert_eq!(
+            window.find("composer-model-1").checked(),
+            Some(true),
+            "the model Codex is configured to run is highlighted, not list order"
+        );
+        assert_eq!(window.find("composer-model-0").checked(), Some(false));
+        assert_eq!(view.read(cx).composer_options_for(&session), None);
+        window.click("composer-model-0", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("composer-model-0").checked(), Some(true));
+        assert_eq!(window.find("composer-model-1").checked(), Some(false));
+        view.update(cx, |v, _| {
+            assert_eq!(
+                v.composer_options_for(&session).and_then(|o| o.model),
+                Some("gpt-6.3-astra".into())
+            );
+        });
+        window.click("attach-file-btn", cx);
+        window.click("send-prompt", cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SendPrompt { options: Some(ref o), .. })
+                if o.model.as_deref() == Some("gpt-6.3-astra")
+        ));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_options_clicking_the_first_model_records_an_override_without_a_host_default(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    let session = SessionSummary {
+        id: "codex-no-default".into(),
+        agent: AgentKind::Codex,
+        ..Default::default()
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session.clone());
+            v.chat_state.harness_models.insert(
+                "local".into(),
+                vec![
+                    multibot_proto::ModelChoice {
+                        agent: AgentKind::Codex,
+                        id: "gpt-6.3-astra".into(),
+                        label: "GPT-6.3-Astra".into(),
+                        is_default: false,
+                    },
+                    multibot_proto::ModelChoice {
+                        agent: AgentKind::Codex,
+                        id: "gpt-6.1-sol".into(),
+                        label: "GPT-6.1-Sol".into(),
+                        is_default: false,
+                    },
+                ],
+            );
+            v.chat_state.composer_menu_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        // With no reported model and no host default, the first chip looks selected. Before
+        // MBRU-460 clicking it was dropped, so `--model` never reached `codex exec`.
+        assert_eq!(window.find("composer-model-0").checked(), Some(true));
+        window.click("composer-model-0", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, _| {
+            assert_eq!(
+                v.composer_options_for(&session).and_then(|o| o.model),
+                Some("gpt-6.3-astra".into())
+            );
+        });
     })
     .unwrap();
 }
@@ -727,26 +927,31 @@ fn composer_shows_all_server_discovered_codex_and_claude_models_and_matches_exac
                             agent: AgentKind::Codex,
                             id: "gpt-6.3-astra".into(),
                             label: "GPT-6.3-Astra".into(),
+                            is_default: false,
                         },
                         multibot_proto::ModelChoice {
                             agent: AgentKind::Codex,
                             id: "gpt-6.2-sol".into(),
                             label: "GPT-6.2-Sol".into(),
+                            is_default: false,
                         },
                         multibot_proto::ModelChoice {
                             agent: AgentKind::Codex,
                             id: "gpt-6.1-sol".into(),
                             label: "GPT-6.1 Sol".into(),
+                            is_default: false,
                         },
                         multibot_proto::ModelChoice {
                             agent: AgentKind::Claude,
                             id: "claude-opus-5-5".into(),
                             label: "Opus 5.5".into(),
+                            is_default: false,
                         },
                         multibot_proto::ModelChoice {
                             agent: AgentKind::Claude,
                             id: "claude-haiku-5-5".into(),
                             label: "Haiku 5.5".into(),
+                            is_default: false,
                         },
                     ],
                 },
