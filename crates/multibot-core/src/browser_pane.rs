@@ -783,9 +783,6 @@ pub fn launch_args_with_bounds(
         profile_arg,
         "--remote-debugging-address=127.0.0.1".into(),
         "--remote-debugging-port=0".into(),
-        "--disable-gpu".into(),
-        "--disable-gpu-compositing".into(),
-        "--disable-accelerated-video-decode".into(),
         "--disable-background-mode".into(),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
@@ -1414,7 +1411,7 @@ mod tests {
                     .to_string_lossy()
                     .ends_with(&*profile.to_string_lossy())
             );
-            assert!(args.contains(&"--disable-gpu".into()));
+            assert!(!args.contains(&"--disable-gpu".into()));
         }
         assert_ne!(session_profile(&root, "a"), session_profile(&root, "b"));
     }
@@ -1441,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_uses_a_full_browser_window_with_software_rendering() {
+    fn launch_uses_a_full_browser_window_with_hardware_acceleration() {
         for url in [DEFAULT_URL, "https://example.com/path?q=hello%20world"] {
             let args = launch_args_with_bounds(Path::new("profile"), url, None);
             assert_eq!(&args[args.len() - 2..], ["--new-window", url]);
@@ -1454,15 +1451,22 @@ mod tests {
                 "--user-data-dir=profile",
                 "--remote-debugging-address=127.0.0.1",
                 "--remote-debugging-port=0",
-                "--disable-gpu",
-                "--disable-gpu-compositing",
-                "--disable-accelerated-video-decode",
                 "--disable-background-mode",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--hide-crash-restore-bubble",
             ] {
                 assert!(args.contains(&flag.into()), "missing {flag}");
+            }
+            for forbidden in [
+                "--disable-gpu",
+                "--disable-gpu-compositing",
+                "--disable-accelerated-video-decode",
+            ] {
+                assert!(
+                    !args.contains(&forbidden.into()),
+                    "unexpected GPU-disabling flag {forbidden}"
+                );
             }
         }
     }
