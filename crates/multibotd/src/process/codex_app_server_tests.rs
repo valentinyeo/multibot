@@ -269,6 +269,39 @@ fn mirrored_items_parse_back_into_the_cards_the_desktop_draws() {
 }
 
 #[test]
+fn messages_without_an_id_still_reach_the_transcript() {
+    let home = temp_home("codex-mirror-without-id");
+    let sink = home.join(".multibot/codex/session.jsonl");
+    assert_eq!(
+        mirror_item(
+            &sink,
+            &json!({"item": {"type": "agentMessage", "text": "Shared live reply"}}),
+            false
+        ),
+        Some("Shared live reply".to_string())
+    );
+    let _ = mirror_item(
+        &sink,
+        &json!({"item": {"type": "reasoning", "summary": ["thought"]}}),
+        false,
+    );
+    let written = fs::read_to_string(&sink).unwrap();
+    assert_eq!(written.lines().count(), 2, "{written}");
+    assert!(!written.contains("\"id\""), "{written}");
+    // A tool call pairs its start row with its completion row by id, so an id-less one has no
+    // row to write.
+    assert!(
+        mirror_item(
+            &sink,
+            &json!({"item": {"type": "commandExecution", "command": "echo hi"}}),
+            true
+        )
+        .is_none()
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn approval_requests_become_the_same_card_claude_posts() {
     let command = json!({"command": "cargo test", "cwd": "/repo", "reason": "Runs the suite",
         "commandActions": [], "itemId": "cmd", "threadId": "t", "turnId": "u", "startedAtMs": 1});

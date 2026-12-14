@@ -503,10 +503,12 @@ fn mcp_output(item: &Value) -> String {
 pub(super) fn mirror_item(history_path: &Path, params: &Value, started: bool) -> Option<String> {
     let item = params.get("item")?;
     let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
-    if id.is_empty() {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+    // A tool call pairs its start row with its completion row by id, so one without an id never
+    // pairs. Messages, reasoning and searches stand alone, and Codex often sends them id-less.
+    if id.is_empty() && matches!(kind, "commandExecution" | "fileChange" | "mcpToolCall") {
         return None;
     }
-    let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
     match (kind, started) {
         ("agentMessage", false) => {
             let text = item.get("text").and_then(Value::as_str).unwrap_or_default();
@@ -515,9 +517,10 @@ pub(super) fn mirror_item(history_path: &Path, params: &Value, started: bool) ->
             }
             append_history_record(
                 history_path,
-                &json!({"type":"response_item", "payload":{
-                    "type":"message", "role":"assistant", "id":id,
-                    "content":[{"type":"output_text", "text":text}]}}),
+                &json!({"type":"response_item", "payload": without_nulls(json!({
+                    "type":"message", "role":"assistant",
+                    "id": (!id.is_empty()).then_some(id),
+                    "content":[{"type":"output_text", "text":text}]}))}),
             )
             .ok()?;
             Some(text.to_string())
@@ -529,9 +532,10 @@ pub(super) fn mirror_item(history_path: &Path, params: &Value, started: bool) ->
             }
             append_history_record(
                 history_path,
-                &json!({"type":"response_item", "payload":{
-                    "type":"reasoning", "id":id,
-                    "summary":[{"type":"summary_text", "text":summary}]}}),
+                &json!({"type":"response_item", "payload": without_nulls(json!({
+                    "type":"reasoning",
+                    "id": (!id.is_empty()).then_some(id),
+                    "summary":[{"type":"summary_text", "text":summary}]}))}),
             )
             .ok()?;
             None
