@@ -849,6 +849,7 @@ impl Daemon {
             ClientRequest::ListHarnesses => {
                 let _ = out_tx.send(ServerEvent::Harnesses {
                     choices: continuity::harnesses(home),
+                    models: continuity::models(home),
                 });
             }
             ClientRequest::SwitchHarness {

@@ -244,15 +244,19 @@ impl MultibotView {
                     }
                 }
             }
-            ServerEvent::Harnesses { choices } => {
+            ServerEvent::Harnesses { choices, models } => {
                 self.chat_state
                     .harness_choices
                     .insert(host_label.into(), choices);
-                changed = self.active_modal == ActiveModal::Palette
-                    && matches!(
-                        self.palette_state.mode,
-                        crate::palette::PaletteMode::ProviderPicker
-                    );
+                self.chat_state
+                    .harness_models
+                    .insert(host_label.into(), models);
+                changed = self.chat_state.composer_menu_open
+                    || (self.active_modal == ActiveModal::Palette
+                        && matches!(
+                            self.palette_state.mode,
+                            crate::palette::PaletteMode::ProviderPicker
+                        ));
             }
             ServerEvent::HarnessSwitched { previous, session } => {
                 self.apply_harness_switch(host_label, previous, session, cx);

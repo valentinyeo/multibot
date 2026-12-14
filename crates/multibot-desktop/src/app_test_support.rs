@@ -335,10 +335,13 @@ impl MultibotView {
                     self.sync_sessions_to_shared(cx);
                     self.sync_workspace_to_shared(cx);
                 }
-                ServerEvent::Harnesses { choices } => {
+                ServerEvent::Harnesses { choices, models } => {
                     self.chat_state
                         .harness_choices
                         .insert(self.active_session_host().into(), choices);
+                    self.chat_state
+                        .harness_models
+                        .insert(self.active_session_host().into(), models);
                 }
                 ServerEvent::HarnessSwitched { previous, session } => {
                     let host = self.active_session_host().to_string();

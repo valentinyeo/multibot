@@ -1,7 +1,8 @@
 use crate::providers::{HistoryPage, read_history_page, write_json_atomic};
 use anyhow::{Result, bail};
 use multibot_proto::{
-    AgentKind, ChatMessage, HandoverContext, HarnessChoice, MessageBlock, SessionSummary,
+    AgentKind, ChatMessage, HandoverContext, HarnessChoice, MessageBlock, ModelChoice,
+    SessionSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -269,6 +270,289 @@ pub(crate) fn harnesses(home: &Path) -> Vec<HarnessChoice> {
     choices
 }
 
+/// Cap on Pi entries so the composer popover stays instant.
+const PI_MODEL_CAP: usize = 120;
+
+/// Antigravity ships a fixed model set with the CLI; the settings file can name one more.
+const ANTIGRAVITY_MODELS: &[(&str, &str)] = &[
+    ("gemini-4-neon", "Gemini 4 Neon"),
+    ("gemini-4-carbon", "Gemini 4 Carbon"),
+    ("gemini-4-argon", "Gemini 4 Argon"),
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+    ("claude-opus-5-5", "Opus 5.5"),
+    ("claude-sonnet-5-5", "Sonnet 5.5"),
+    ("gemini-pro-orchestrator-neon", "Orchestrator"),
+    ("gpt-oss-120b-medium", "GPT-OSS 120B"),
+];
+
+/// Live models of every harness whose binary is installed, read from local caches only.
+#[inline(never)]
+pub(crate) fn models(home: &Path) -> Vec<ModelChoice> {
+    let mut models = discover_models_in_home(home);
+    models.retain(|model| {
+        crate::process::agent_binary_name(model.agent)
+            .is_some_and(|bin| crate::process::is_binary_installed(home, bin))
+    });
+    models
+}
+
+/// Every model named by a local provider cache, installed binary or not.
+#[inline(never)]
+fn discover_models_in_home(home: &Path) -> Vec<ModelChoice> {
+    let mut models = Vec::new();
+    push_codex_models(home, &mut models);
+    push_claude_models(home, &mut models);
+    push_antigravity_models(home, &mut models);
+    push_pi_models(home, &mut models);
+    models
+}
+
+/// Reads one cache file, giving up on anything oversized so the daemon stays lean.
+#[inline(never)]
+fn read_limited(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let metadata = path.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+#[inline(never)]
+fn read_json_limited(path: &Path, max_bytes: u64) -> Option<serde_json::Value> {
+    serde_json::from_slice(&read_limited(path, max_bytes)?).ok()
+}
+
+#[inline(never)]
+fn push_unique(out: &mut Vec<ModelChoice>, agent: AgentKind, id: &str, label: &str) {
+    fn clean(text: &str) -> Option<&str> {
+        let text = text.trim();
+        (!text.is_empty() && text.len() <= 128 && !text.chars().any(char::is_control))
+            .then_some(text)
+    }
+    let Some(id) = clean(id).filter(|id| !id.starts_with('-')) else {
+        return;
+    };
+    let label = clean(label).unwrap_or(id);
+    let key = id.to_ascii_lowercase();
+    if out
+        .iter()
+        .any(|model| model.agent == agent && model.id.to_ascii_lowercase() == key)
+    {
+        return;
+    }
+    out.push(ModelChoice {
+        agent,
+        id: id.to_string(),
+        label: label.to_string(),
+    });
+}
+
+#[inline(never)]
+fn push_codex_models(home: &Path, out: &mut Vec<ModelChoice>) {
+    let cache = read_json_limited(&home.join(".codex/models_cache.json"), 2 * 1024 * 1024);
+    if let Some(cache) = cache
+        && let Some(models) = cache.get("models").and_then(|v| v.as_array())
+    {
+        for model in models {
+            if model.get("visibility").and_then(|v| v.as_str()) == Some("hide") {
+                continue;
+            }
+            let Some(slug) = model
+                .get("slug")
+                .and_then(|v| v.as_str())
+                .or_else(|| model.get("id").and_then(|v| v.as_str()))
+            else {
+                continue;
+            };
+            let label = model
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .or_else(|| model.get("name").and_then(|v| v.as_str()))
+                .unwrap_or(slug);
+            push_unique(out, AgentKind::Codex, slug, label);
+        }
+    }
+    let Some(config) = read_limited(&home.join(".codex/config.toml"), 256 * 1024) else {
+        return;
+    };
+    for line in String::from_utf8_lossy(&config).lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            break;
+        }
+        let Some(rest) = line.strip_prefix("model") else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = rest.trim().trim_matches(['"', '\'']).trim();
+        push_unique(out, AgentKind::Codex, value, value);
+        break;
+    }
+}
+
+#[inline(never)]
+fn push_claude_models(home: &Path, out: &mut Vec<ModelChoice>) {
+    let Ok(entries) = std::fs::read_dir(home.join(".claude/cache/model-catalog")) else {
+        return;
+    };
+    // Newest wins: any catalog with a `fetchedAt` beats one without, then the later stamp, then
+    // the newer file. A file that is not a catalog at all cannot win on its timestamp alone.
+    let mut newest: Option<(u8, i64, i64, Vec<u8>)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.ends_with("-cc.json") || name.ends_with(".badges.json") {
+            continue;
+        }
+        let Some(bytes) = read_limited(&path, 512 * 1024) else {
+            continue;
+        };
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |age| age.as_millis() as i64);
+        let fetched = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| value.get("fetchedAt").and_then(|v| v.as_i64()));
+        let rank = (u8::from(fetched.is_some()), fetched.unwrap_or_default(), modified);
+        if newest
+            .as_ref()
+            .is_none_or(|(has, stamp, file_time, _)| rank > (*has, *stamp, *file_time))
+        {
+            newest = Some((rank.0, rank.1, rank.2, bytes));
+        }
+    }
+    let Some((_, _, _, bytes)) = newest else {
+        return;
+    };
+    let Ok(catalog) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return;
+    };
+    let Some(models) = catalog
+        .get("catalog")
+        .and_then(|catalog| catalog.get("config"))
+        .and_then(|config| config.get("models"))
+        .and_then(|models| models.as_array())
+    else {
+        return;
+    };
+    for wants_main in [true, false] {
+        for model in models {
+            let is_main = model.get("section").and_then(|v| v.as_str()) == Some("main");
+            if is_main != wants_main {
+                continue;
+            }
+            let Some(id) = model.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let label = model
+                .get("name")
+                .and_then(|v| v.as_str())
+                .or_else(|| model.get("short_name").and_then(|v| v.as_str()))
+                .unwrap_or(id);
+            push_unique(out, AgentKind::Claude, id, label);
+        }
+    }
+}
+
+#[inline(never)]
+fn push_antigravity_models(home: &Path, out: &mut Vec<ModelChoice>) {
+    for (id, label) in ANTIGRAVITY_MODELS {
+        push_unique(out, AgentKind::Antigravity, id, label);
+    }
+    if let Some(settings) = read_json_limited(
+        &home.join(".gemini/antigravity-cli/settings.json"),
+        256 * 1024,
+    ) && let Some(model) = settings.get("model").and_then(|v| v.as_str())
+        && !model.contains(' ')
+    {
+        push_unique(out, AgentKind::Antigravity, model, model);
+    }
+}
+
+#[inline(never)]
+fn push_pi_models(home: &Path, out: &mut Vec<ModelChoice>) {
+    let agent_dir = home.join(".pi/agent");
+    let mut models = Vec::new();
+    let mut configured: Vec<String> = Vec::new();
+    if let Some(config) = read_json_limited(&agent_dir.join("models.json"), 256 * 1024)
+        && let Some(providers) = config.get("providers").and_then(|v| v.as_object())
+    {
+        for (provider, settings) in providers {
+            configured.push(provider.clone());
+            let Some(entries) = settings.get("models").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for model in entries {
+                let Some(id) = model.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let model_id = format!("{provider}/{id}");
+                let label = model
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map_or_else(|| format!("{provider} · {id}"), |name| name.to_owned());
+                push_unique(&mut models, AgentKind::Pi, &model_id, &label);
+            }
+        }
+    }
+    if let Some(settings) = read_json_limited(&agent_dir.join("settings.json"), 256 * 1024)
+        && let (Some(provider), Some(model)) = (
+            settings.get("defaultProvider").and_then(|v| v.as_str()),
+            settings.get("defaultModel").and_then(|v| v.as_str()),
+        )
+    {
+        let model_id = format!("{provider}/{model}");
+        let label = format!("{provider} · {model}");
+        push_unique(&mut models, AgentKind::Pi, &model_id, &label);
+    }
+    // Keys only: the values are credentials and are never read or forwarded.
+    let authenticated: Vec<String> = read_json_limited(&agent_dir.join("auth.json"), 256 * 1024)
+        .and_then(|auth| auth.as_object().map(|auth| auth.keys().cloned().collect()))
+        .unwrap_or_default();
+    if !authenticated.is_empty()
+        && let Some(store) = read_json_limited(&agent_dir.join("models-store.json"), 4 * 1024 * 1024)
+    {
+        for provider in authenticated {
+            if !configured.contains(&provider)
+                && matches!(provider.as_str(), "openrouter" | "vercel-ai-gateway")
+            {
+                continue;
+            }
+            let Some(entries) = store
+                .get(&provider)
+                .and_then(|provider| provider.get("models"))
+                .and_then(|models| models.as_array())
+            else {
+                continue;
+            };
+            for model in entries {
+                let Some(id) = model.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if id.starts_with('~') {
+                    continue;
+                }
+                let model_id = format!("{provider}/{id}");
+                let label = model
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map_or_else(|| format!("{provider} · {id}"), |name| name.to_owned());
+                push_unique(&mut models, AgentKind::Pi, &model_id, &label);
+            }
+        }
+    }
+    models.truncate(PI_MODEL_CAP);
+    out.extend(models);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +794,135 @@ mod tests {
         );
         assert!(
             !serde_json::to_string(&choices)
+                .unwrap()
+                .contains("never-show-this")
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    fn models_home(name: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("multibot-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn discovered(home: &Path, agent: AgentKind) -> Vec<ModelChoice> {
+        discover_models_in_home(home)
+            .into_iter()
+            .filter(|model| model.agent == agent)
+            .collect()
+    }
+
+    #[test]
+    fn discover_models_reads_codex_cache_excluding_hidden_and_includes_config_default() {
+        let home = models_home("codex-models");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(
+            home.join(".codex/models_cache.json"),
+            serde_json::json!({
+                "models": [
+                    {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3-Astra", "visibility": "list"},
+                    {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list"},
+                    {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1 Sol", "visibility": "list"},
+                    {"slug": "gpt-reserve", "display_name": "GPT Reserve", "visibility": "hide"},
+                    {"slug": "codex-auto-review", "display_name": "Codex Auto Review", "visibility": "hide"},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            "model = \"gpt-5.6-luna\"\n\n[profiles.fast]\nmodel = \"nested-is-ignored\"\n",
+        )
+        .unwrap();
+        let models = discovered(&home, AgentKind::Codex);
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.6-luna"]
+        );
+        assert_eq!(models[2].label, "GPT-6.1 Sol");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn discover_models_reads_newest_claude_catalog_main_then_overflow() {
+        let home = models_home("claude-models");
+        let dir = home.join(".claude/cache/model-catalog");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("stale-cc.json"),
+            serde_json::json!({
+                "fetchedAt": 1,
+                "catalog": {"config": {"models": [
+                    {"id": "claude-opus-4-6", "name": "Opus 4.6", "section": "main"}
+                ]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("fresh-cc.json"),
+            serde_json::json!({
+                "fetchedAt": 2,
+                "catalog": {"config": {"models": [
+                    {"id": "claude-haiku-4-5", "name": "Haiku 4.5", "section": "overflow"},
+                    {"id": "claude-opus-5-5", "name": "Opus 5.5", "section": "main"},
+                    {"id": "claude-sonnet-5-5", "short_name": "Sonnet 5.5", "section": "main"}
+                ]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Decoration files never contribute a catalog entry.
+        std::fs::write(dir.join("fresh-cc.badges.json"), "{\"fetchedAt\": 9}").unwrap();
+        std::fs::write(dir.join("broken-cc.json"), "[not a catalog]").unwrap();
+        let models = discovered(&home, AgentKind::Claude);
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"]
+        );
+        assert_eq!(models[1].label, "Sonnet 5.5");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn discover_models_reads_pi_custom_and_authenticated_direct_providers() {
+        let home = models_home("pi-models");
+        std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        std::fs::write(
+            home.join(".pi/agent/models.json"),
+            r#"{"providers":{"custom":{"apiKey":"never-show-this","models":[{"id":"fast","name":"Custom Fast"}]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".pi/agent/auth.json"),
+            r#"{"openai-codex":{"access":"never-show-this"},"openrouter":{"apiKey":"never-show-this"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".pi/agent/models-store.json"),
+            serde_json::json!({
+                "openai-codex": {"models": [
+                    {"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra"},
+                    {"id": "~alias", "name": "Alias"}
+                ]},
+                "openrouter": {"models": [{"id": "meta/llama", "name": "Llama"}]},
+                "unauthenticated": {"models": [{"id": "m1", "name": "M1"}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let models = discovered(&home, AgentKind::Pi);
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["custom/fast", "openai-codex/gpt-6.3-astra"]
+        );
+        assert_eq!(models[0].label, "Custom Fast");
+        assert_eq!(models[1].label, "GPT-6.3 Astra");
+        assert!(
+            !serde_json::to_string(&models)
                 .unwrap()
                 .contains("never-show-this")
         );

@@ -1,10 +1,15 @@
 use super::*;
 use gpui_kit::base::TestTextExt;
-use multibot_proto::HarnessChoice;
+use multibot_proto::{HarnessChoice, ModelChoice};
 
 fn composer_models(agent: AgentKind) -> &'static [(&'static str, &'static str)] {
     match agent {
-        AgentKind::Claude => &[("Opus", "opus"), ("Sonnet", "sonnet"), ("Fable", "fable")],
+        AgentKind::Claude => &[
+            ("Opus", "opus"),
+            ("Sonnet", "sonnet"),
+            ("Fable", "fable"),
+            ("Haiku", "haiku"),
+        ],
         AgentKind::Codex => &[
             ("GPT-6.1 Sol", "gpt-6.1-sol"),
             ("GPT-5.4", "gpt-5.4"),
@@ -25,15 +30,53 @@ fn composer_models(agent: AgentKind) -> &'static [(&'static str, &'static str)] 
     }
 }
 
+/// The chips to offer for one harness: the host's live catalog when it reported one, else the
+/// built-in aliases plus whatever Pi providers the host listed.
+fn resolved_composer_models(
+    agent: AgentKind,
+    server_models: &[ModelChoice],
+    provider_choices: &[HarnessChoice],
+) -> Vec<(String, String)> {
+    if !server_models.is_empty() {
+        return server_models
+            .iter()
+            .map(|model| (model.label.clone(), model.id.clone()))
+            .collect();
+    }
+    let mut models: Vec<(String, String)> = composer_models(agent)
+        .iter()
+        .map(|(label, id)| ((*label).to_string(), (*id).to_string()))
+        .collect();
+    if agent == AgentKind::Pi {
+        for choice in provider_choices {
+            if choice.agent == AgentKind::Pi
+                && let Some(model) = choice.model.as_ref()
+                && !models.iter().any(|(_, id)| id == model)
+            {
+                models.push((choice.label.clone(), model.clone()));
+            }
+        }
+    }
+    models
+}
+
 fn effective_composer_model<'a>(
     agent: AgentKind,
     session: Option<&'a SessionSummary>,
     options: &'a SessionOptions,
+    available: &'a [(String, String)],
 ) -> &'a str {
     if let Some(model) = options.model.as_deref() {
         return model;
     }
     if let Some(raw) = session.and_then(|s| s.model.as_deref()) {
+        // An exact id the host offers wins, so `gpt-6.2-sol` never resolves to `gpt-6.1-sol`.
+        if let Some((_, id)) = available
+            .iter()
+            .find(|(_, id)| id.eq_ignore_ascii_case(raw))
+        {
+            return id.as_str();
+        }
         let lower = raw.to_ascii_lowercase();
         return composer_models(agent)
             .iter()
@@ -46,15 +89,18 @@ fn effective_composer_model<'a>(
             })
             .map_or(raw, |(_, id)| *id);
     }
-    composer_models(agent)
+    available
         .first()
-        .map_or("System default", |(_, id)| *id)
+        .map(|(_, id)| id.as_str())
+        .or_else(|| composer_models(agent).first().map(|(_, id)| *id))
+        .unwrap_or("System default")
 }
 
 fn effective_composer_effort(
     agent: AgentKind,
     session: Option<&SessionSummary>,
     options: &SessionOptions,
+    available: &[(String, String)],
 ) -> EffortLevel {
     if let Some(effort) = options.effort.or_else(|| session.and_then(|s| s.effort)) {
         return effort;
@@ -75,7 +121,7 @@ fn effective_composer_effort(
         }
         // Keep these defaults aligned with multibotd's resolve_antigravity_model.
         if matches!(
-            effective_composer_model(agent, session, options),
+            effective_composer_model(agent, session, options, available),
             "gemini-4-neon" | "gemini-4-hydrogen" | "claude-opus-5-5"
         ) {
             return EffortLevel::High;
@@ -352,31 +398,16 @@ impl MultibotView {
                     .child("AI model"),
             );
         let session = self.selection.selected_session.as_ref();
-        let active_model = effective_composer_model(agent, session, &options);
-        let active_effort = effective_composer_effort(agent, session, &options);
-        let mut models: Vec<_> = composer_models(agent)
+        let provider_choices = self.provider_choices();
+        let mut models =
+            resolved_composer_models(agent, &self.provider_models(agent), &provider_choices);
+        let active_model = effective_composer_model(agent, session, &options, &models).to_string();
+        let active_effort = effective_composer_effort(agent, session, &options, &models);
+        if !models
             .iter()
-            .map(|(label, id)| (label.to_string(), id.to_string()))
-            .collect();
-        if agent == AgentKind::Pi {
-            for choice in self
-                .provider_choices()
-                .into_iter()
-                .chain(HarnessChoice::defaults())
-            {
-                if choice.agent == AgentKind::Pi
-                    && let Some(model) = choice.model
-                    && !models.iter().any(|(_, id)| id == &model)
-                {
-                    models.push((choice.label, model));
-                }
-            }
-        }
-        if !models.iter().any(|(_, id)| id == active_model) {
-            models.push((
-                composer_model_label(agent, active_model),
-                active_model.to_string(),
-            ));
+            .any(|(_, id)| id.eq_ignore_ascii_case(&active_model))
+        {
+            models.push((composer_model_label(agent, &active_model), active_model.clone()));
         }
         let mut row = h_flex().flex_wrap().gap_1();
         for (index, (label, model)) in models.into_iter().enumerate() {
@@ -400,12 +431,23 @@ impl MultibotView {
                     })),
             );
         }
-        menu = menu.child(row).child(
-            div()
-                .text_xs()
-                .text_color(theme::text_secondary())
-                .child("Effort level"),
-        );
+        menu = menu
+            .child(
+                div()
+                    .id("composer-model-list")
+                    .test_support()
+                    .max_h(px(200.0))
+                    .overflow_y_scroll()
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .child(row),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_secondary())
+                    .child("Effort level"),
+            );
         let mut row = h_flex().flex_wrap().gap_1();
         for (index, (label, effort)) in [
             ("Low", EffortLevel::Low),
@@ -1102,7 +1144,7 @@ mod active_options_tests {
             (
                 AgentKind::Claude,
                 Some("claude-haiku-4-5"),
-                "claude-haiku-4-5",
+                "haiku",
             ),
             (
                 AgentKind::Codex,
@@ -1129,8 +1171,14 @@ mod active_options_tests {
                 model: raw.map(str::to_string),
                 ..Default::default()
             };
+            let available = resolved_composer_models(agent, &[], &[]);
             assert_eq!(
-                effective_composer_model(agent, Some(&session), &SessionOptions::default()),
+                effective_composer_model(
+                    agent,
+                    Some(&session),
+                    &SessionOptions::default(),
+                    &available
+                ),
                 expected
             );
             let options = SessionOptions {
@@ -1138,7 +1186,7 @@ mod active_options_tests {
                 ..Default::default()
             };
             assert_eq!(
-                effective_composer_model(agent, Some(&session), &options),
+                effective_composer_model(agent, Some(&session), &options, &available),
                 "explicit-custom"
             );
         }
@@ -1147,11 +1195,13 @@ mod active_options_tests {
                 model: Some(format!("{id}-xhigh")),
                 ..Default::default()
             };
+            let available = resolved_composer_models(AgentKind::Antigravity, &[], &[]);
             assert_eq!(
                 effective_composer_model(
                     AgentKind::Antigravity,
                     Some(&session),
-                    &SessionOptions::default()
+                    &SessionOptions::default(),
+                    &available
                 ),
                 *id
             );
@@ -1180,25 +1230,27 @@ mod active_options_tests {
                 ..Default::default()
             };
             let mut options = SessionOptions::default();
+            let available: Vec<(String, String)> = Vec::new();
             assert_eq!(
-                effective_composer_effort(AgentKind::Antigravity, Some(&session), &options),
+                effective_composer_effort(AgentKind::Antigravity, Some(&session), &options, &available),
                 expected,
                 "{model}"
             );
             session.effort = Some(EffortLevel::Low);
             assert_eq!(
-                effective_composer_effort(AgentKind::Antigravity, Some(&session), &options),
+                effective_composer_effort(AgentKind::Antigravity, Some(&session), &options, &available),
                 EffortLevel::Low
             );
             options.effort = Some(EffortLevel::High);
             assert_eq!(
-                effective_composer_effort(AgentKind::Antigravity, Some(&session), &options),
+                effective_composer_effort(AgentKind::Antigravity, Some(&session), &options, &available),
                 EffortLevel::High
             );
         }
         for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity] {
+            let available = resolved_composer_models(agent, &[], &[]);
             assert_eq!(
-                effective_composer_effort(agent, None, &SessionOptions::default()),
+                effective_composer_effort(agent, None, &SessionOptions::default(), &available),
                 if agent == AgentKind::Antigravity {
                     EffortLevel::High
                 } else {
@@ -1210,8 +1262,9 @@ mod active_options_tests {
             model: Some("claude-opus-5-5".into()),
             ..Default::default()
         };
+        let available = resolved_composer_models(AgentKind::Antigravity, &[], &[]);
         assert_eq!(
-            effective_composer_effort(AgentKind::Antigravity, None, &options),
+            effective_composer_effort(AgentKind::Antigravity, None, &options, &available),
             EffortLevel::High
         );
         assert_eq!(

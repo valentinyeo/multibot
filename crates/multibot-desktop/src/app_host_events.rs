@@ -218,6 +218,8 @@ impl MultibotView {
                             .and_then(|entry| entry.daemon_tx.clone());
                         if let Some(tx) = &daemon_tx {
                             crate::crash_capture::upload_pending(host_label, tx);
+                            // Pre-load this host's live model catalog before the composer opens.
+                            let _ = tx.send(ClientRequest::ListHarnesses);
                             // A daemon from another build cannot decode this operation and is about
                             // to be replaced anyway, so the next connection shares the hosts.
                             if daemon_version.as_str() == multibot_proto::build_version()
