@@ -335,7 +335,7 @@ impl CodexProvider {
                                 };
                             }
                         }
-                        "turn_aborted" | "interrupted" => {
+                        "turn_aborted" | "turn_completed" | "interrupted" => {
                             parsed.tail_activity = TailActivity::Idle;
                         }
                         _ => {}
@@ -418,6 +418,52 @@ impl CodexProvider {
                                 }
                                 _ => TailActivity::Idle,
                             };
+                        }
+                        "reasoning" => {
+                            // What Codex reasoned is a card of its own, the way Antigravity's
+                            // thinking block is, never assistant prose.
+                            let text = reasoning_text(payload);
+                            if text.trim().is_empty() {
+                                continue;
+                            }
+                            let block = MessageBlock::ToolUse {
+                                call_id: payload
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(|id| format!("reasoning-{id}"))
+                                    .unwrap_or_else(|| format!("reasoning-{}", line.start_offset)),
+                                name: "Thinking".to_string(),
+                                summary: "Thinking".to_string(),
+                                detail: cap_chars(&text, MAX_TOOL_DETAIL_CHARS),
+                                status: ToolStatus::Completed,
+                                diff: None,
+                                output: None,
+                            };
+                            push_codex_tool_block(&mut parsed, block, timestamp_ms, line);
+                        }
+                        "web_search_call" => {
+                            let query = payload
+                                .get("query")
+                                .and_then(Value::as_str)
+                                .or_else(|| payload.pointer("/action/query").and_then(Value::as_str))
+                                .unwrap_or("");
+                            let block = MessageBlock::ToolUse {
+                                call_id: payload
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(|id| format!("web-search-{id}"))
+                                    .unwrap_or_else(|| format!("web-search-{}", line.start_offset)),
+                                name: "WebSearch".to_string(),
+                                summary: format_tool_summary(
+                                    "websearch",
+                                    &serde_json::json!({"query": query}),
+                                ),
+                                detail: cap_chars(query, MAX_TOOL_DETAIL_CHARS),
+                                status: ToolStatus::Completed,
+                                diff: None,
+                                output: None,
+                            };
+                            push_codex_tool_block(&mut parsed, block, timestamp_ms, line);
                         }
                         "function_call" | "custom_tool_call" | "local_shell_call" => {
                             let Some(call_id) = payload
@@ -652,6 +698,62 @@ impl CodexProvider {
         populate_last_assistant_fields(&mut parsed);
         parsed
     }
+}
+
+/// The `reasoning` payload's own words: its summary parts, else its content parts.
+fn reasoning_text(payload: &Value) -> String {
+    let joined = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|part| {
+                        part.get("text")
+                            .and_then(Value::as_str)
+                            .or_else(|| part.as_str())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    };
+    let summary = joined("summary");
+    if summary.trim().is_empty() {
+        joined("content")
+    } else {
+        summary
+    }
+}
+
+/// Adds a card with no request/response pair to the assistant message that owns this stretch of
+/// work, starting one when the previous message already carried a verdict.
+fn push_codex_tool_block(
+    parsed: &mut ParsedSlice,
+    block: MessageBlock,
+    timestamp_ms: Option<i64>,
+    line: &LineSlice<'_>,
+) {
+    let continues = parsed.messages.last().is_some_and(|message| {
+        message.role == MessageRole::Assistant
+            && (message.text.is_empty() || parsed.non_final_assistant_ids.contains(&message.id))
+    });
+    if continues {
+        if let Some(message) = parsed.messages.last_mut() {
+            message.blocks.push(block);
+        }
+        return;
+    }
+    parsed.messages.push(ChatMessage {
+        id: format!("codex-{}", line.start_offset),
+        role: MessageRole::Assistant,
+        text: String::new(),
+        timestamp_ms,
+        blocks: vec![block],
+        source_byte_range: Some((line.start_offset, line.end_offset)),
+        ..Default::default()
+    });
 }
 
 /// The `session_index.jsonl` files a Codex transcript could be renamed through, nearest first.

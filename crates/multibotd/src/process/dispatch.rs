@@ -130,12 +130,17 @@ impl ProcessManager {
                 let owned = source_path.starts_with(self.home.join(".multibot"));
                 let metadata = MetadataStore::load(&self.home);
                 let stored = metadata.get(session_id);
-                let native_id = stored.and_then(|m| m.native_session_id.as_deref());
+                let native_id = stored.and_then(|m| m.native_session_id.clone());
                 let has_transcript =
                     source_path.is_file() && source_path.metadata().is_ok_and(|m| m.len() > 0);
                 let effective_is_new = is_new_session
                     || (owned && native_id.is_none())
                     || (!owned && native_id.is_none() && !has_transcript);
+                // A daemon-owned chat names its thread in metadata; a native rollout is named
+                // by the Codex thread id the session was discovered under.
+                let thread = native_id.clone().or_else(|| {
+                    (!owned && !effective_is_new).then(|| session_id.to_string())
+                });
                 // A model or effort picked earlier has to survive an app restart and a turn
                 // sent from another device, so fall back to what this chat last persisted.
                 let mut effective_options = options.cloned().unwrap_or_default();
@@ -163,8 +168,20 @@ impl ProcessManager {
                     });
                 }
                 let explicit = (!effective_options.is_default()).then_some(&effective_options);
+                if self.codex_app_server_enabled(&bin_path, session_id) {
+                    return self.launch_codex_app_server(
+                        session_id,
+                        &bin_path,
+                        cwd,
+                        text,
+                        explicit,
+                        thread,
+                        source_path,
+                        token,
+                    );
+                }
                 let mut args = build_codex_args(
-                    native_id.unwrap_or(session_id),
+                    native_id.as_deref().unwrap_or(session_id),
                     text,
                     effective_is_new,
                     explicit,

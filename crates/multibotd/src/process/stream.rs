@@ -70,15 +70,27 @@ pub(super) async fn read_harness_output(
                         summary.last_error = Some(message.chars().take(2048).collect());
                         turn_failed |= kind == Some("turn.failed");
                     }
-                    if kind == Some("item.completed")
-                        && let Some(item) = value.get("item").filter(|i| {
-                            i.get("type").and_then(|v| v.as_str()) == Some("agent_message")
-                        })
-                    {
-                        summary.wrote_reply |= append_history_record(
-                            sink,
-                            &json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "id":item.get("id"), "content":[{"type":"output_text", "text":item.get("text")} ]}}),
-                        ).is_ok();
+                    // `codex exec --json` reports the same work `codex app-server` does, in a
+                    // flatter shape. Mirroring it keeps the fallback chat as legible as the host.
+                    if owned {
+                        match kind {
+                            Some("item.completed") => {
+                                if let Some(item) = value.get("item") {
+                                    summary.wrote_reply |=
+                                        mirror_codex_exec_item(sink, item).is_some();
+                                }
+                            }
+                            Some("turn.completed") => {
+                                if let Some(usage) = value.get("usage") {
+                                    mirror_codex_exec_usage(sink, usage);
+                                }
+                                codex_app_server::mirror_turn_end(sink, "completed");
+                            }
+                            Some("turn.failed") => {
+                                codex_app_server::mirror_turn_end(sink, "failed");
+                            }
+                            _ => {}
+                        }
                     }
                 }
 
@@ -220,6 +232,111 @@ pub(super) fn append_agy_user_row(
         }
     });
     append_history_record(history_path, &rec)
+}
+
+/// Writes the user's turn in the shape a native Codex rollout uses for it.
+pub(super) fn append_codex_user_row(history_path: &Path, text: &str) -> Result<()> {
+    append_history_record(
+        history_path,
+        &json!({"type":"response_item", "payload":{
+            "type":"message", "role":"user",
+            "content":[{"type":"input_text", "text":text}]}}),
+    )
+}
+
+/// Mirrors one completed `codex exec --json` item through the same writer `codex app-server`
+/// uses, so both paths render identical cards. Returns an assistant message's text.
+fn mirror_codex_exec_item(sink: &Path, item: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let text = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default();
+    if kind == "todo_list" {
+        let plan: Vec<Value> = item
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|step| {
+                        let text = step.get("text").and_then(Value::as_str)?.trim();
+                        if text.is_empty() {
+                            return None;
+                        }
+                        let status = if step.get("completed").and_then(Value::as_bool) == Some(true)
+                        {
+                            "completed"
+                        } else {
+                            "pending"
+                        };
+                        Some(json!({"step": text, "status": status}))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        codex_app_server::mirror_plan(sink, &json!({"plan": plan}));
+        return None;
+    }
+    let thread_item = match kind {
+        "agent_message" => json!({"id": id, "type": "agentMessage", "text": text("text")}),
+        "reasoning" => json!({"id": id, "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": text("text")}]}),
+        "command_execution" => json!({"id": id, "type": "commandExecution",
+            "command": text("command"), "cwd": item.get("cwd"),
+            "aggregatedOutput": text("aggregated_output"),
+            "exitCode": item.get("exit_code")}),
+        "file_change" => json!({"id": id, "type": "fileChange",
+            "status": text("status"), "changes": item.get("changes")}),
+        "mcp_tool_call" => json!({"id": id, "type": "mcpToolCall",
+            "server": text("server"), "tool": text("tool"),
+            "arguments": item.get("arguments"), "result": item.get("result"),
+            "error": item.get("error")}),
+        "web_search" => json!({"id": id, "type": "webSearch", "query": text("query")}),
+        _ => return None,
+    };
+    let params = json!({"item": thread_item});
+    // `codex exec` only reports a completed item, while the app-server host opens a tool
+    // call before it closes it. Emit the opening row here so the card is not left blank.
+    if matches!(kind, "command_execution" | "mcp_tool_call") {
+        let _ = codex_app_server::mirror_item(sink, &params, true);
+    }
+    codex_app_server::mirror_item(sink, &params, false)
+}
+
+/// Mirrors `turn.completed` usage as the live context-window bar reads it.
+fn mirror_codex_exec_usage(sink: &Path, usage: &serde_json::Value) {
+    let count = |key: &str| {
+        usage
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    let input = count("input_tokens");
+    let output = count("output_tokens");
+    let total = Some(count("total_tokens"))
+        .filter(|total| *total > 0)
+        .unwrap_or(input + output);
+    // `codex exec` reports snake_case usage, while the live context-window bar reads the
+    // app-server's camelCase shape, so rename here instead of teaching it two spellings.
+    let breakdown = json!({
+        "inputTokens": input,
+        "cachedInputTokens": count("cached_input_tokens"),
+        "outputTokens": output,
+        "reasoningOutputTokens": count("reasoning_output_tokens"),
+        "totalTokens": total,
+    });
+    let mut token_usage = json!({"total": breakdown, "last": breakdown});
+    if let Some(window) = usage
+        .get("model_context_window")
+        .or_else(|| usage.get("modelContextWindow"))
+    {
+        token_usage["modelContextWindow"] = window.clone();
+    }
+    codex_app_server::mirror_token_usage(sink, &json!({"tokenUsage": token_usage}));
 }
 
 /// What one decoded `AgyStreamOutput` event says about the turn.

@@ -208,3 +208,80 @@ fn native_stream_events_never_duplicate_cli_transcript_rows() {
     );
     fs::remove_dir_all(home).unwrap();
 }
+
+/// The `codex exec --json` fallback reports the same work the app-server host does; without
+/// mirroring it, a fallback chat would show only the final reply.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_exec_output_mirrors_tools_reasoning_and_usage() {
+    use multibot_proto::{MessageBlock, TodoStatus};
+    let home = temp_home("codex-exec-mirror");
+    let sink = home.join(".multibot/codex/session.jsonl");
+    let mut metadata = MetadataStore::default();
+    metadata.sessions.insert(
+        "session".into(),
+        SessionMetaEntry {
+            agent: Some(AgentKind::Codex),
+            source_path: Some(sink.to_string_lossy().into()),
+            ..Default::default()
+        },
+    );
+    metadata.save(&home).unwrap();
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(concat!(
+            "printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"native-thread\"}'; ",
+            "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"c1\",\"type\":\"command_execution\",\"command\":\"cargo test\",\"aggregated_output\":\"ok\",\"exit_code\":0,\"status\":\"completed\"}}'; ",
+            "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"p1\",\"type\":\"file_change\",\"status\":\"completed\",\"changes\":[{\"path\":\"a.rs\",\"kind\":\"update\"}]}}'; ",
+            "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"r1\",\"type\":\"reasoning\",\"text\":\"Thought about it\"}}'; ",
+            "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"t1\",\"type\":\"todo_list\",\"items\":[{\"text\":\"ship it\",\"completed\":true}]}}'; ",
+            "printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"all done\"}}'; ",
+            "printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}'"
+        ))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let summary = read_harness_output(
+        child.stdout.take().unwrap(),
+        &home,
+        "session",
+        &sink,
+        true,
+        AgentKind::Codex,
+    )
+    .await;
+    assert!(child.wait().await.unwrap().success());
+    assert!(summary.wrote_reply);
+    assert_eq!(
+        MetadataStore::load(&home)
+            .get("session")
+            .unwrap()
+            .native_session_id
+            .as_deref(),
+        Some("native-thread")
+    );
+
+    let page = read_history_page(AgentKind::Codex, &sink, None, None, None, None).unwrap();
+    assert!(page.messages.iter().any(|m| m.text == "all done"));
+    let names: Vec<&str> = page
+        .messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|block| match block {
+            MessageBlock::ToolUse { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        names,
+        ["exec_command", "apply_patch", "Thinking", "update_plan"],
+        "{:?}",
+        page.messages
+    );
+    assert_eq!(page.todos.len(), 1);
+    assert_eq!(page.todos[0].content, "ship it");
+    assert_eq!(page.todos[0].status, TodoStatus::Completed);
+    let raw = fs::read_to_string(&sink).unwrap();
+    assert!(raw.contains("\"total_tokens\":10"), "{raw}");
+    fs::remove_dir_all(home).unwrap();
+}

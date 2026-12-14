@@ -74,15 +74,25 @@ fn permission_requests_get_the_full_access_answer() {
 
 #[test]
 fn daemon_frames_become_prompts_or_cancels() {
+    use super::super::rpc::reply_frame;
     let user = serde_json::to_string(
         &json!({"event":"user", "message":{"role":"user", "content":"next step"}}),
     )
     .unwrap();
-    assert_eq!(parse_frame(&user), Frame::Prompt("next step".into()));
-    assert_eq!(parse_frame(CANCEL_TURN_FRAME), Frame::CancelTurn);
-    assert_eq!(parse_frame(INTERRUPT_FRAME), Frame::Interrupt);
-    assert_eq!(parse_frame("not json"), Frame::Ignored);
-    assert_eq!(parse_frame(r#"{"event":"user","message":{}}"#), Frame::Ignored);
+    assert_eq!(parse_host_frame(&user), HostFrame::Prompt("next step".into()));
+    assert_eq!(parse_host_frame(CANCEL_TURN_FRAME), HostFrame::CancelTurn);
+    assert_eq!(parse_host_frame(INTERRUPT_FRAME), HostFrame::Interrupt);
+    assert_eq!(parse_host_frame("not json"), HostFrame::Ignored);
+    assert_eq!(
+        parse_host_frame(r#"{"event":"user","message":{}}"#),
+        HostFrame::Ignored
+    );
+    // An approval answer the daemon composed goes to the host as a bare JSON-RPC line.
+    let answer = json!({"jsonrpc":"2.0","id":7,"result":{"decision":"accept"}});
+    assert_eq!(
+        parse_host_frame(&reply_frame(answer.clone())),
+        HostFrame::Reply(answer)
+    );
 }
 
 /// Test stubs and wrapper scripts must never be started to probe them: they would take the
@@ -201,9 +211,9 @@ fn fallback_stays_forcing_in_persisted_queue_and_reconnect_snapshots() {
 #[test]
 fn a_failed_chat_keeps_stream_json_without_disabling_the_binary() {
     let bin = std::env::temp_dir().join(format!("multibotd-acp-known-{}", std::process::id()));
-    support().failed_sessions.insert("broken-chat".into());
+    acp_support().failed_sessions.insert("broken-chat".into());
     assert!(known_unsupported(&bin, "broken-chat"));
     assert!(!known_unsupported(&bin, "healthy-chat"));
-    support().binaries.insert(binary_key(&bin), false);
+    acp_support().binaries.insert(binary_key(&bin), false);
     assert!(known_unsupported(&bin, "healthy-chat"));
 }

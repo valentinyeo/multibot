@@ -33,6 +33,7 @@ const AGY_BACKGROUND_WAIT: &str =
 mod agy_acp;
 mod antigravity;
 mod args;
+mod codex_app_server;
 mod dispatch;
 mod external_claude;
 mod harness_rename;
@@ -41,6 +42,7 @@ mod permissions;
 mod queue_store;
 mod remote_control;
 mod rooms;
+mod rpc;
 use permissions::PendingPermission;
 mod sessions;
 mod shell;
@@ -54,7 +56,7 @@ use shell::{switch_shell_client_at, validate_client_tty};
 #[cfg(test)]
 pub use stream::AgyTurnSignal;
 pub use stream::apply_agy_stream_output;
-use stream::{append_agy_user_row, read_harness_output};
+use stream::{append_agy_user_row, append_codex_user_row, read_harness_output};
 
 struct ActiveProcess {
     options: SessionOptions,
@@ -70,8 +72,9 @@ struct ActiveProcess {
     /// emits `result`; writing earlier lands in an unread pipe buffer and is lost.
     awaiting_result: bool,
     interrupted: bool,
-    /// An `agy acp` host. Its `stdin_tx` takes the same user frames, which the ACP driver sends
-    /// as `session/prompt`; Stop also sends `session/cancel` before terminating the host.
+    /// An `agy acp` or `codex app-server` host. Its `stdin_tx` takes the same user frames, which
+    /// the driver sends as its own prompt; Stop also sends its cancel first, and Force Send cancels
+    /// just the open turn so the host stays warm.
     acp: bool,
     /// Force Send asked this ACP host to cancel its turn in process. The token tells one steer's
     /// fallback timer from a later one on the same warm host.
@@ -144,6 +147,7 @@ enum PreparedDispatch {
         path: PathBuf,
         pid: u32,
         cwd: Option<String>,
+        agent: AgentKind,
     },
 }
 
@@ -190,6 +194,9 @@ pub struct ProcessManager {
     /// `Some` forces the `agy acp` capability answer; `None` probes the binary as in production.
     #[cfg(test)]
     test_agy_acp: Mutex<Option<bool>>,
+    /// `Some` forces the `codex app-server` capability answer; `None` probes the binary.
+    #[cfg(test)]
+    test_codex_app_server: Mutex<Option<bool>>,
     /// `Some` shortens how long a Force Send waits for `agy acp` to cancel its turn.
     #[cfg(test)]
     test_steer_cancel_grace: Mutex<Option<Duration>>,
@@ -233,6 +240,8 @@ impl ProcessManager {
             #[cfg(test)]
             test_agy_acp: Mutex::new(None),
             #[cfg(test)]
+            test_codex_app_server: Mutex::new(None),
+            #[cfg(test)]
             test_steer_cancel_grace: Mutex::new(None),
         })
     }
@@ -240,6 +249,14 @@ impl ProcessManager {
     #[cfg(test)]
     fn set_test_agy_acp(&self, force: Option<bool>) {
         *self.test_agy_acp.lock().unwrap_or_else(|e| e.into_inner()) = force;
+    }
+
+    #[cfg(test)]
+    fn set_test_codex_app_server(&self, force: Option<bool>) {
+        *self
+            .test_codex_app_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = force;
     }
 
     #[cfg(test)]
@@ -599,7 +616,11 @@ impl ProcessManager {
     ) -> Option<PreparedDispatch> {
         if let Some(slot) = state.active.get_mut(session_id) {
             if let Some(p) = slot.running_mut() {
-                let live = agent == AgentKind::Antigravity && !p.interrupted;
+                // Only a host that keeps reading stdin can take the next turn live: an `agy acp`
+                // or a `codex app-server` one. A one-shot `codex exec` cannot.
+                let live = !p.interrupted
+                    && (agent == AgentKind::Antigravity
+                        || (agent == AgentKind::Codex && p.acp));
                 let same_options = options.is_none_or(|o| o == &p.options);
                 // `agy` only reads stdin once the active turn emitted `result`. Writing
                 // earlier fills an unread pipe buffer and loses the message.
@@ -619,13 +640,15 @@ impl ProcessManager {
                         .entry(session_id.into())
                         .or_default()
                         .completed_turn = None;
-                    // An ACP turn ends with its `session/prompt` answer; nothing holds stdin.
+                    // An `agy` turn ends with its `result` frame, and only then does it read
+                    // stdin again. A persistent host answers as its own request instead.
                     p.awaiting_result = !p.acp;
                     return Some(PreparedDispatch::Live {
                         tx,
                         path: p.source_path.clone(),
                         pid: p.pid,
                         cwd: p.cwd.clone(),
+                        agent,
                     });
                 }
                 // An option change replaces a live host even mid-turn so the next turn uses
@@ -811,11 +834,18 @@ impl ProcessManager {
                 path,
                 pid,
                 cwd: proc_cwd,
+                agent: live_agent,
             } => {
                 let wire = serde_json::to_string(
                     &json!({"event":"user", "message":{"role":"user", "content":text}}),
                 )? + "\n";
                 if tx.send(wire).is_ok() {
+                    if live_agent == AgentKind::Codex {
+                        if path.starts_with(self.home.join(".multibot")) {
+                            append_codex_user_row(&path, text)?;
+                        }
+                        return Ok(format!("dispatched codex app-server (pid {pid})"));
+                    }
                     if path.starts_with(self.home.join(".multibot"))
                         && crate::providers::antigravity::resolve_transcript(
                             &self.home, session_id, &path,
