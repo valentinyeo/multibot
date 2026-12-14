@@ -493,11 +493,14 @@ impl SharedAppStore {
                 request_id,
             } => {
                 // The answer names a session and a request, never an agent: a Codex or
-                // Antigravity card must be removed by its own key, not by a guess.
+                // Antigravity card must be removed by its own key, not by a guess. The same
+                // session can be open on two hosts, so the host has to match too.
                 let mut emptied = Vec::new();
                 for (key, prompts) in self.pending_permissions.iter_mut() {
                     prompts.retain(|p| {
-                        !(p.session_id == *session_id && p.request_id == *request_id)
+                        !(*key == canonical_session_key(host, p.agent, &p.session_id)
+                            && p.session_id == *session_id
+                            && p.request_id == *request_id)
                     });
                     if prompts.is_empty() {
                         emptied.push(key.clone());

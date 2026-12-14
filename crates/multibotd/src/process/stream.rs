@@ -298,7 +298,13 @@ fn mirror_codex_exec_item(sink: &Path, item: &serde_json::Value) -> Option<Strin
         "web_search" => json!({"id": id, "type": "webSearch", "query": text("query")}),
         _ => return None,
     };
-    codex_app_server::mirror_item(sink, &json!({"item": thread_item}), false)
+    let params = json!({"item": thread_item});
+    // `codex exec` only reports a completed item, while the app-server host opens a tool
+    // call before it closes it. Emit the opening row here so the card is not left blank.
+    if matches!(kind, "command_execution" | "mcp_tool_call") {
+        let _ = codex_app_server::mirror_item(sink, &params, true);
+    }
+    codex_app_server::mirror_item(sink, &params, false)
 }
 
 /// Mirrors `turn.completed` usage as the live context-window bar reads it.
@@ -314,17 +320,23 @@ fn mirror_codex_exec_usage(sink: &Path, usage: &serde_json::Value) {
     let total = Some(count("total_tokens"))
         .filter(|total| *total > 0)
         .unwrap_or(input + output);
+    // `codex exec` reports snake_case usage, while the live context-window bar reads the
+    // app-server's camelCase shape, so rename here instead of teaching it two spellings.
     let breakdown = json!({
-        "input_tokens": input,
-        "cached_input_tokens": count("cached_input_tokens"),
-        "output_tokens": output,
-        "reasoning_output_tokens": count("reasoning_output_tokens"),
-        "total_tokens": total,
+        "inputTokens": input,
+        "cachedInputTokens": count("cached_input_tokens"),
+        "outputTokens": output,
+        "reasoningOutputTokens": count("reasoning_output_tokens"),
+        "totalTokens": total,
     });
-    codex_app_server::mirror_token_usage(
-        sink,
-        &json!({"tokenUsage": {"total": breakdown, "last": breakdown}}),
-    );
+    let mut token_usage = json!({"total": breakdown, "last": breakdown});
+    if let Some(window) = usage
+        .get("model_context_window")
+        .or_else(|| usage.get("modelContextWindow"))
+    {
+        token_usage["modelContextWindow"] = window.clone();
+    }
+    codex_app_server::mirror_token_usage(sink, &json!({"tokenUsage": token_usage}));
 }
 
 /// What one decoded `AgyStreamOutput` event says about the turn.
