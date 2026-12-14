@@ -30,7 +30,7 @@ fn preview(text: &str, limit: usize) -> String {
     result
 }
 
-fn text_field(value: &serde_json::Value, key: &str) -> &str {
+fn text_field<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
     value.get(key).and_then(serde_json::Value::as_str).unwrap_or("")
 }
 

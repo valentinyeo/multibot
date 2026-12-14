@@ -977,12 +977,17 @@ impl ProcessManager {
         if !launch.owned {
             return;
         }
+        // Same parity as `dispatch.rs`: a chat left on "host default" records the model and
+        // effort `~/.codex/config.toml` will actually run, not a blank.
+        let (cfg_model, cfg_effort) = crate::continuity::codex_config_defaults(&self.home);
+        let turn_model = launch.model.as_deref().or(cfg_model.as_deref());
+        let turn_effort = launch.effort.as_deref().or(cfg_effort.as_deref());
         let _ = append_history_record(
             &launch.history_path,
             &json!({"type":"turn_context", "payload": without_nulls(json!({
                 "cwd": launch.cwd,
-                "model": launch.model,
-                "effort": launch.effort,
+                "model": turn_model,
+                "effort": turn_effort,
             }))}),
         );
         if let Err(err) = append_codex_user_row(&launch.history_path, &launch.text) {

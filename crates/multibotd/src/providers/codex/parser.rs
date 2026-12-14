@@ -456,7 +456,7 @@ impl CodexProvider {
                                 name: "WebSearch".to_string(),
                                 summary: format_tool_summary(
                                     "websearch",
-                                    &json!({"query": query}),
+                                    &serde_json::json!({"query": query}),
                                 ),
                                 detail: cap_chars(query, MAX_TOOL_DETAIL_CHARS),
                                 status: ToolStatus::Completed,

@@ -8,7 +8,6 @@ use super::*;
 use serde_json::Value;
 use std::sync::{MutexGuard, OnceLock};
 use tokio::process::ChildStdout;
-use tokio::time::timeout;
 
 pub(super) const METHOD_NOT_FOUND: i64 = -32601;
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
