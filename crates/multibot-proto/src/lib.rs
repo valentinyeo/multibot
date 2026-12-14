@@ -215,6 +215,14 @@ impl HarnessChoice {
     }
 }
 
+/// One selectable model offered by a provider harness on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelChoice {
+    pub agent: AgentKind,
+    pub id: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverTurn {
     pub role: MessageRole,
@@ -1034,6 +1042,8 @@ pub enum ServerEvent {
     },
     Harnesses {
         choices: Vec<HarnessChoice>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<ModelChoice>,
     },
     HarnessSwitched {
         previous: SessionSummary,
@@ -1304,6 +1314,49 @@ mod tests {
                 session
             );
         }
+    }
+
+    #[test]
+    fn harnesses_event_models_field_is_backward_compatible_and_roundtrips() {
+        let legacy: ServerEvent = serde_json::from_value(serde_json::json!({
+            "event": "harnesses",
+            "choices": [{"agent": "claude", "label": "Claude"}],
+        }))
+        .unwrap();
+        match legacy {
+            ServerEvent::Harnesses { choices, models } => {
+                assert_eq!(choices.len(), 1);
+                assert!(models.is_empty());
+            }
+            other => panic!("expected harnesses, got {other:?}"),
+        }
+
+        let event = ServerEvent::Harnesses {
+            choices: HarnessChoice::defaults(),
+            models: vec![
+                ModelChoice {
+                    agent: AgentKind::Codex,
+                    id: "gpt-6.2-sol".into(),
+                    label: "GPT-6.2-Sol".into(),
+                },
+                ModelChoice {
+                    agent: AgentKind::Claude,
+                    id: "claude-opus-5-5".into(),
+                    label: "Opus 5.5".into(),
+                },
+            ],
+        };
+        let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(wire["models"].as_array().unwrap().len(), 2);
+        assert_eq!(serde_json::from_value::<ServerEvent>(wire).unwrap(), event);
+
+        let empty = ServerEvent::Harnesses {
+            choices: HarnessChoice::defaults(),
+            models: Vec::new(),
+        };
+        let wire = serde_json::to_value(&empty).unwrap();
+        assert!(wire.get("models").is_none());
+        assert_eq!(serde_json::from_value::<ServerEvent>(wire).unwrap(), empty);
     }
 
     #[test]

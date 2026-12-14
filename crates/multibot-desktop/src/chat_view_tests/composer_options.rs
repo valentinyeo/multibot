@@ -59,10 +59,7 @@ fn composer_options_highlight_reported_values_without_creating_overrides(cx: &mu
                 }
             }
             if model == Some("claude-haiku-4-5") {
-                assert_eq!(
-                    window.find("composer-model-3").label(),
-                    Some("claude haiku 4 5")
-                );
+                assert_eq!(window.find("composer-model-3").label(), Some("Haiku"));
             }
             window.click(format!("composer-model-{model_id}"), cx);
             window.render_frame(cx);
@@ -711,6 +708,114 @@ fn draft_claude_permission_policy_is_scoped_to_its_host_and_provider(cx: &mut Te
             window.render_frame(cx);
             assert_eq!(window.find("composer-permission-0").checked(), Some(true));
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_shows_all_server_discovered_codex_and_claude_models_and_matches_exact_id(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::Harnesses {
+                    choices: multibot_proto::HarnessChoice::defaults(),
+                    models: vec![
+                        multibot_proto::ModelChoice {
+                            agent: AgentKind::Codex,
+                            id: "gpt-6.3-astra".into(),
+                            label: "GPT-6.3-Astra".into(),
+                        },
+                        multibot_proto::ModelChoice {
+                            agent: AgentKind::Codex,
+                            id: "gpt-6.2-sol".into(),
+                            label: "GPT-6.2-Sol".into(),
+                        },
+                        multibot_proto::ModelChoice {
+                            agent: AgentKind::Codex,
+                            id: "gpt-6.1-sol".into(),
+                            label: "GPT-6.1 Sol".into(),
+                        },
+                        multibot_proto::ModelChoice {
+                            agent: AgentKind::Claude,
+                            id: "claude-opus-5-5".into(),
+                            label: "Opus 5.5".into(),
+                        },
+                        multibot_proto::ModelChoice {
+                            agent: AgentKind::Claude,
+                            id: "claude-haiku-5-5".into(),
+                            label: "Haiku 5.5".into(),
+                        },
+                    ],
+                },
+                cx,
+            );
+            v.connection.sessions = vec![SessionSummary {
+                id: "live-codex-models".into(),
+                agent: AgentKind::Codex,
+                model: Some("gpt-6.2-sol".into()),
+                ..Default::default()
+            }];
+            v.selection.selected_session = Some(v.connection.sessions[0].clone());
+            v.chat_state.composer_menu_open = false;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("attach-file-btn", cx);
+        window.render_frame(cx);
+        for (index, label) in [
+            (0, "GPT-6.3-Astra"),
+            (1, "GPT-6.2-Sol"),
+            (2, "GPT-6.1 Sol"),
+        ] {
+            assert_eq!(
+                window.find(format!("composer-model-{index}")).label(),
+                Some(label),
+                "the daemon's live catalog replaces the hardcoded list"
+            );
+        }
+        assert!(
+            window.try_find("composer-model-3").is_none(),
+            "only the active harness's models are listed"
+        );
+        assert_eq!(window.find("composer-model-1").checked(), Some(true));
+        assert_eq!(window.find("composer-model-0").checked(), Some(false));
+        assert_eq!(window.find("composer-model-2").checked(), Some(false));
+        window.click("composer-model-2", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, _| {
+            assert_eq!(
+                v.active_composer_options().model.as_deref(),
+                Some("gpt-6.1-sol")
+            );
+        });
+        window.click("composer-model-1", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, _| {
+            assert_eq!(
+                v.active_composer_options().model.as_deref(),
+                Some("gpt-6.2-sol")
+            );
+            // The same live catalog feeds a Claude chat through its own entries.
+            let mut session = v.connection.sessions[0].clone();
+            session.id = "live-claude-models".into();
+            session.agent = AgentKind::Claude;
+            session.model = Some("claude-opus-5-5".into());
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session);
+            v.chat_state.composer_menu_open = false;
+            v.chat_state.composer_options.clear();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("attach-file-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("composer-model-0").label(), Some("Opus 5.5"));
+        assert_eq!(window.find("composer-model-1").label(), Some("Haiku 5.5"));
+        assert_eq!(window.find("composer-model-0").checked(), Some(true));
+        assert!(window.try_find("composer-model-2").is_none());
     })
     .unwrap();
 }

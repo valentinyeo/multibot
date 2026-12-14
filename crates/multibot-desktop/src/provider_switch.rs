@@ -15,6 +15,21 @@ impl MultibotView {
             .unwrap_or_else(HarnessChoice::defaults)
     }
 
+    /// Live models the host reported for one harness, in the daemon's order.
+    pub(crate) fn provider_models(&self, agent: AgentKind) -> Vec<multibot_proto::ModelChoice> {
+        self.chat_state
+            .harness_models
+            .get(self.active_session_host())
+            .map(|models| {
+                models
+                    .iter()
+                    .filter(|model| model.agent == agent)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) fn open_provider_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .selection
