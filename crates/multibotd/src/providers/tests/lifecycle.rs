@@ -126,6 +126,8 @@ fn archived_multibot_hosted_antigravity_chat_leaves_the_default_list() {
                 workspace: None,
                 archived: None,
                 last_human_input_ms: None,
+                model: None,
+                effort: None,
                 updated_at_ms: 1,
             },
         );
@@ -347,6 +349,8 @@ fn archiving_and_new_sessions_update_the_default_list_immediately() {
             workspace: None,
             archived: None,
             last_human_input_ms: None,
+            model: None,
+            effort: None,
             updated_at_ms: now_ms(),
         },
     );
@@ -434,6 +438,8 @@ fn metadata_and_archive_stores_persist_atomically() {
             workspace: None,
             archived: None,
             last_human_input_ms: None,
+            model: None,
+            effort: None,
             updated_at_ms: 1234,
         },
     );

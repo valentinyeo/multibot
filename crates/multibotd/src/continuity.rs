@@ -345,7 +345,74 @@ fn push_unique(out: &mut Vec<ModelChoice>, agent: AgentKind, id: &str, label: &s
         agent,
         id: id.to_string(),
         label: label.to_string(),
+        is_default: false,
     });
+}
+
+/// Marks the model the host itself is configured to run, clearing any earlier default for
+/// that harness. Returns whether the model was already in the catalog.
+#[inline(never)]
+fn mark_default(out: &mut [ModelChoice], agent: AgentKind, id: &str) -> bool {
+    let key = id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    for model in out.iter_mut().filter(|model| model.agent == agent) {
+        model.is_default = model.id.to_ascii_lowercase() == key;
+        found |= model.is_default;
+    }
+    found
+}
+
+/// The top-level `model` and `model_reasoning_effort` a Codex install is configured with,
+/// before any `[profile]` or `[section]` table overrides them.
+#[inline(never)]
+pub(crate) fn codex_config_defaults(home: &Path) -> (Option<String>, Option<String>) {
+    let Some(config) = read_limited(&home.join(".codex/config.toml"), 256 * 1024) else {
+        return (None, None);
+    };
+    let (mut model, mut effort) = (None, None);
+    for line in String::from_utf8_lossy(&config).lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches(['"', '\'']).trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "model" => model = Some(value.to_string()),
+            "model_reasoning_effort" => effort = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    (model, effort)
+}
+
+/// The catalog entry a Claude `model` setting names by family alias, such as `opus`.
+#[inline(never)]
+fn claude_alias_catalog_id(out: &[ModelChoice], model: &str) -> Option<String> {
+    let lowered = model.to_ascii_lowercase();
+    let word = lowered.split_whitespace().next().unwrap_or_default();
+    let alias = word.strip_prefix("claude-").unwrap_or(word);
+    if !matches!(alias, "opus" | "sonnet" | "haiku" | "fable") {
+        return None;
+    }
+    out.iter()
+        .find(|entry| {
+            entry.agent == AgentKind::Claude
+                && entry
+                    .id
+                    .to_ascii_lowercase()
+                    .strip_prefix("claude-")
+                    .is_some_and(|rest| rest == alias || rest.starts_with(&format!("{alias}-")))
+        })
+        .map(|entry| entry.id.clone())
 }
 
 #[inline(never)]
@@ -373,23 +440,9 @@ fn push_codex_models(home: &Path, out: &mut Vec<ModelChoice>) {
             push_unique(out, AgentKind::Codex, slug, label);
         }
     }
-    let Some(config) = read_limited(&home.join(".codex/config.toml"), 256 * 1024) else {
-        return;
-    };
-    for line in String::from_utf8_lossy(&config).lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            break;
-        }
-        let Some(rest) = line.strip_prefix("model") else {
-            continue;
-        };
-        let Some(rest) = rest.trim_start().strip_prefix('=') else {
-            continue;
-        };
-        let value = rest.trim().trim_matches(['"', '\'']).trim();
-        push_unique(out, AgentKind::Codex, value, value);
-        break;
+    if let Some(model) = codex_config_defaults(home).0 {
+        push_unique(out, AgentKind::Codex, &model, &model);
+        mark_default(out, AgentKind::Codex, &model);
     }
 }
 
@@ -460,6 +513,22 @@ fn push_claude_models(home: &Path, out: &mut Vec<ModelChoice>) {
             push_unique(out, AgentKind::Claude, id, label);
         }
     }
+    if let Some(settings) = read_json_limited(&home.join(".claude/settings.json"), 256 * 1024)
+        && let Some(model) = settings
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+    {
+        let alias_id = if mark_default(out, AgentKind::Claude, model) {
+            None
+        } else {
+            claude_alias_catalog_id(out, model)
+        };
+        if let Some(id) = alias_id {
+            mark_default(out, AgentKind::Claude, &id);
+        }
+    }
 }
 
 #[inline(never)]
@@ -503,15 +572,26 @@ fn push_pi_models(home: &Path, out: &mut Vec<ModelChoice>) {
             }
         }
     }
+    let mut configured_default: Option<String> = None;
     if let Some(settings) = read_json_limited(&agent_dir.join("settings.json"), 256 * 1024)
-        && let (Some(provider), Some(model)) = (
-            settings.get("defaultProvider").and_then(|v| v.as_str()),
-            settings.get("defaultModel").and_then(|v| v.as_str()),
-        )
+        && let Some(model) = settings.get("defaultModel").and_then(|v| v.as_str())
     {
-        let model_id = format!("{provider}/{model}");
-        let label = format!("{provider} · {model}");
-        push_unique(&mut models, AgentKind::Pi, &model_id, &label);
+        let provider = settings.get("defaultProvider").and_then(|v| v.as_str());
+        // Pi stores a bare `provider/model` when the provider is implied.
+        if let Some(provider) = provider {
+            let model_id = format!("{provider}/{model}");
+            let label = format!("{provider} · {model}");
+            push_unique(&mut models, AgentKind::Pi, &model_id, &label);
+            configured_default = Some(model_id);
+        } else if model.contains('/') {
+            push_unique(
+                &mut models,
+                AgentKind::Pi,
+                model,
+                &model.replace('/', " · "),
+            );
+            configured_default = Some(model.to_string());
+        }
     }
     // Keys only: the values are credentials and are never read or forwarded.
     let authenticated: Vec<String> = read_json_limited(&agent_dir.join("auth.json"), 256 * 1024)
@@ -551,6 +631,9 @@ fn push_pi_models(home: &Path, out: &mut Vec<ModelChoice>) {
     }
     models.truncate(PI_MODEL_CAP);
     out.extend(models);
+    if let Some(model_id) = configured_default {
+        mark_default(out, AgentKind::Pi, &model_id);
+    }
 }
 
 #[cfg(test)]
@@ -843,6 +926,111 @@ mod tests {
             ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.6-luna"]
         );
         assert_eq!(models[2].label, "GPT-6.1 Sol");
+        assert_eq!(
+            models.iter().position(|m| m.is_default),
+            Some(3),
+            "the model configured in config.toml is the host default, not the first cache entry"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn discover_models_marks_the_codex_config_default_even_when_the_cache_lists_it_fourth() {
+        let home = models_home("codex-default-model");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(
+            home.join(".codex/models_cache.json"),
+            serde_json::json!({
+                "models": [
+                    {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3-Astra", "visibility": "list"},
+                    {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list"},
+                    {"slug": "gpt-6.1-sol", "display_name": "GPT-6.1-Sol", "visibility": "list"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            "model = \"GPT-6.1-SOL\"\nmodel_reasoning_effort = \"high\"\n\n[profiles.fast]\nmodel = \"nested-is-ignored\"\n",
+        )
+        .unwrap();
+        let models = discovered(&home, AgentKind::Codex);
+        assert_eq!(models[0].id, "gpt-6.3-astra");
+        assert!(!models[0].is_default);
+        assert!(models[2].is_default, "{models:?}");
+        assert_eq!(
+            models.iter().filter(|m| m.is_default).count(),
+            1,
+            "only one default per harness"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_config_defaults_reads_model_and_effort_before_the_first_table() {
+        let home = models_home("codex-config-defaults");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            "# keep this model\nmodel = \"gpt-6.1-sol\"\napproval_policy = \"never\"\nmodel_reasoning_effort = 'xhigh'\n\n[profiles.fast]\nmodel = \"nested\"\nmodel_reasoning_effort = \"low\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            codex_config_defaults(&home),
+            (Some("gpt-6.1-sol".to_string()), Some("xhigh".to_string()))
+        );
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            "approval_policy = \"never\"\n",
+        )
+        .unwrap();
+        assert_eq!(codex_config_defaults(&home), (None, None));
+        assert_eq!(codex_config_defaults(&home.join("missing")), (None, None));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn discover_models_marks_the_pi_and_claude_host_defaults() {
+        let home = models_home("host-default-models");
+        std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        std::fs::write(
+            home.join(".pi/agent/models.json"),
+            r#"{"providers":{"custom":{"models":[{"id":"fast","name":"Custom Fast"},{"id":"deep","name":"Custom Deep"}]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".pi/agent/settings.json"),
+            r#"{"defaultProvider":"custom","defaultModel":"deep"}"#,
+        )
+        .unwrap();
+        let pi = discovered(&home, AgentKind::Pi);
+        assert_eq!(
+            pi.iter().find(|m| m.is_default).map(|m| m.id.as_str()),
+            Some("custom/deep")
+        );
+        assert_eq!(pi.iter().filter(|m| m.is_default).count(), 1);
+
+        std::fs::create_dir_all(home.join(".claude/cache/model-catalog")).unwrap();
+        std::fs::write(
+            home.join(".claude/cache/model-catalog/fresh-cc.json"),
+            serde_json::json!({
+                "fetchedAt": 2,
+                "catalog": {"config": {"models": [
+                    {"id": "claude-opus-5-5", "name": "Opus 5.5", "section": "main"},
+                    {"id": "claude-sonnet-5-5", "name": "Sonnet 5.5", "section": "main"}
+                ]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(home.join(".claude/settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        let claude = discovered(&home, AgentKind::Claude);
+        assert_eq!(
+            claude.iter().find(|m| m.is_default).map(|m| m.id.as_str()),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(claude.iter().filter(|m| m.is_default).count(), 1);
         std::fs::remove_dir_all(home).unwrap();
     }
 

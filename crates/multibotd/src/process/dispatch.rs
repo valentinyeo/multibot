@@ -129,9 +129,8 @@ impl ProcessManager {
                 let source_path = self.resolve_session_source_path(session_id, agent, cwd);
                 let owned = source_path.starts_with(self.home.join(".multibot"));
                 let metadata = MetadataStore::load(&self.home);
-                let native_id = metadata
-                    .get(session_id)
-                    .and_then(|m| m.native_session_id.clone());
+                let stored = metadata.get(session_id);
+                let native_id = stored.and_then(|m| m.native_session_id.clone());
                 let has_transcript =
                     source_path.is_file() && source_path.metadata().is_ok_and(|m| m.len() > 0);
                 let effective_is_new = is_new_session
@@ -142,13 +141,40 @@ impl ProcessManager {
                 let thread = native_id.clone().or_else(|| {
                     (!owned && !effective_is_new).then(|| session_id.to_string())
                 });
+                // A model or effort picked earlier has to survive an app restart and a turn
+                // sent from another device, so fall back to what this chat last persisted.
+                let mut effective_options = options.cloned().unwrap_or_default();
+                if effective_options.model.is_none() {
+                    effective_options.model = stored.and_then(|m| m.model.clone());
+                }
+                if effective_options.effort.is_none() {
+                    effective_options.effort = stored.and_then(|m| m.effort);
+                }
+                let picked_model = options.and_then(|o| o.model.clone()).filter(|model| {
+                    stored.and_then(|m| m.model.as_deref()) != Some(model.as_str())
+                });
+                let picked_effort = options
+                    .and_then(|o| o.effort)
+                    .filter(|effort| stored.and_then(|m| m.effort) != Some(*effort));
+                if picked_model.is_some() || picked_effort.is_some() {
+                    let _ = MetadataStore::update(&self.home, |meta| {
+                        let entry = meta.sessions.entry(session_id.to_string()).or_default();
+                        if picked_model.is_some() {
+                            entry.model = picked_model;
+                        }
+                        if picked_effort.is_some() {
+                            entry.effort = picked_effort;
+                        }
+                    });
+                }
+                let explicit = (!effective_options.is_default()).then_some(&effective_options);
                 if self.codex_app_server_enabled(&bin_path, session_id) {
                     return self.launch_codex_app_server(
                         session_id,
                         &bin_path,
                         cwd,
                         text,
-                        options,
+                        explicit,
                         thread,
                         source_path,
                         token,
@@ -158,7 +184,7 @@ impl ProcessManager {
                     native_id.as_deref().unwrap_or(session_id),
                     text,
                     effective_is_new,
-                    options,
+                    explicit,
                 )?;
                 if owned {
                     args.insert(1, "--json".into());
@@ -187,6 +213,28 @@ impl ProcessManager {
                             &json!({"type":"session_meta", "payload":{"id":session_id, "cwd":cwd}}),
                         )?;
                     }
+                    // Without this row the transcript never says which model ran, so the
+                    // daemon and every device fall back to `~/.codex/config.toml`.
+                    let (cfg_model, cfg_effort) =
+                        crate::continuity::codex_config_defaults(&self.home);
+                    let turn_model = effective_options.model.clone().or(cfg_model);
+                    let turn_effort = effective_options
+                        .effort
+                        .map(|effort| effort_value(effort, true).to_string())
+                        .or(cfg_effort);
+                    if turn_model.is_some() || turn_effort.is_some() {
+                        let mut payload = serde_json::Map::new();
+                        if let Some(model) = &turn_model {
+                            payload.insert("model".into(), json!(model));
+                        }
+                        if let Some(effort) = &turn_effort {
+                            payload.insert("effort".into(), json!(effort));
+                        }
+                        append_history_record(
+                            &source_path,
+                            &json!({"type":"turn_context", "payload":payload}),
+                        )?;
+                    }
                     append_history_record(
                         &source_path,
                         &json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":text}]}}),
@@ -200,7 +248,7 @@ impl ProcessManager {
                         session_id,
                         token,
                         ActiveProcess {
-                            options: options.cloned().unwrap_or_default(),
+                            options: effective_options,
                             pid,
                             cwd: cwd.map(String::from),
                             source_path,
