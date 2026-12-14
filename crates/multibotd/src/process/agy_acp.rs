@@ -9,6 +9,10 @@
 //! A prompt sent while the model is still writing gets merged into that turn and may never get
 //! its own answer, so until the reply lands new prompts wait in the daemon's FIFO queue.
 
+use super::rpc::{
+    HostFrame, METHOD_NOT_FOUND, binary_help_prints, binary_key, parse_host_frame, read_rpc_lines,
+    rpc_error, rpc_notification, rpc_request, rpc_result, support, switch, terminate,
+};
 use super::*;
 use crate::providers::antigravity::AgyAcpAccumulator;
 use serde_json::Value;
@@ -16,131 +20,48 @@ use std::sync::OnceLock;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::time::{Instant, timeout};
 
-/// Written into an ACP host's `stdin_tx` to cancel its turn; the driver sends `session/cancel`.
+/// Written into a persistent host's `stdin_tx` to stop it.
 pub(super) const INTERRUPT_FRAME: &str = "{\"event\":\"interrupt\"}\n";
-/// Force Send's cancel: `session/cancel` for the open turn only, and the host stays up.
+/// Force Send's cancel: the open turn only, and the host stays up for the forced prompt.
 pub(super) const CANCEL_TURN_FRAME: &str = "{\"event\":\"cancel_turn\"}\n";
 /// `0` keeps every Antigravity chat on stream-json. `1` skips the capability probe.
 const ACP_ENV: &str = "MULTIBOT_AGY_ACP";
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a cancelled turn may take to answer before its process is stopped.
 const CANCEL_GRACE: Duration = Duration::from_secs(15);
-const METHOD_NOT_FOUND: i64 = -32601;
 
-type BinaryKey = (PathBuf, u64, Option<SystemTime>);
-
-#[derive(Default)]
-struct AcpSupport {
-    /// Probe results per binary version, so `agy update` is probed again.
-    binaries: HashMap<BinaryKey, bool>,
-    /// Chats whose conversation `agy acp` could not open. They keep using stream-json.
-    failed_sessions: HashSet<String>,
-}
-
-fn support() -> std::sync::MutexGuard<'static, AcpSupport> {
-    static SUPPORT: OnceLock<Mutex<AcpSupport>> = OnceLock::new();
-    SUPPORT
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
-fn binary_key(bin: &Path) -> BinaryKey {
-    let meta = std::fs::metadata(bin).ok();
-    (
-        bin.to_path_buf(),
-        meta.as_ref().map_or(0, |m| m.len()),
-        meta.and_then(|m| m.modified().ok()),
-    )
+fn acp_support() -> std::sync::MutexGuard<'static, super::rpc::Support> {
+    static SUPPORT: OnceLock<Mutex<super::rpc::Support>> = OnceLock::new();
+    support(&SUPPORT)
 }
 
 /// An earlier launch proved ACP does not work for this binary or this chat.
 fn known_unsupported(bin: &Path, session_id: &str) -> bool {
-    let support = support();
+    let support = acp_support();
     support.failed_sessions.contains(session_id)
         || support.binaries.get(&binary_key(bin)) == Some(&false)
 }
 
 /// Whether `bin` serves `agy acp`, probed once per binary version.
 fn binary_supports_acp(bin: &Path) -> bool {
-    match std::env::var(ACP_ENV).ok().as_deref().map(str::trim) {
-        Some("0" | "false" | "off") => return false,
-        Some("1" | "true" | "on") => return true,
-        _ => {}
+    match switch(ACP_ENV) {
+        Some(false) => return false,
+        Some(true) => return true,
+        None => {}
     }
     let key = binary_key(bin);
-    if let Some(&known) = support().binaries.get(&key) {
+    if let Some(&known) = acp_support().binaries.get(&key) {
         return known;
     }
     let supported = probe_acp_help(bin);
-    support().binaries.insert(key, supported);
+    acp_support().binaries.insert(key, supported);
     supported
 }
 
-/// Runs `<bin> acp --help`. A `#!` script is a wrapper or a test stub and is never run: an
-/// unexpected invocation would read like a real prompt to it.
+/// Runs `<bin> acp --help` for the protocol banner.
 fn probe_acp_help(bin: &Path) -> bool {
-    use std::io::Read;
-    let mut magic = [0u8; 2];
-    let readable = std::fs::File::open(bin)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok();
-    if !readable || &magic == b"#!" {
-        return false;
-    }
-    let Ok(child) = std::process::Command::new(bin)
-        .args(["acp", "--help"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
-        return false;
-    };
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    match rx.recv_timeout(PROBE_TIMEOUT) {
-        Ok(Ok(out)) => [out.stdout, out.stderr]
-            .iter()
-            .any(|text| String::from_utf8_lossy(text).contains("Agent Client Protocol")),
-        _ => {
-            terminate(pid);
-            false
-        }
-    }
-}
-
-fn terminate(pid: u32) {
-    if pid != 0 {
-        let _ = std::process::Command::new("kill")
-            .args(["-s", "TERM", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-fn rpc_request(id: u64, method: &str, params: Value) -> String {
-    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string() + "\n"
-}
-
-fn rpc_notification(method: &str, params: Value) -> String {
-    json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string() + "\n"
-}
-
-fn rpc_result(id: &Value, result: Value) -> String {
-    json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string() + "\n"
-}
-
-fn rpc_error(id: &Value, code: i64, message: &str) -> String {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
-        + "\n"
+    binary_help_prints(bin, &["acp", "--help"], "Agent Client Protocol")
 }
 
 fn prompt_params(session: &str, text: &str) -> Value {
@@ -213,31 +134,6 @@ fn permission_outcome(params: &Value) -> Value {
     match option_id {
         Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
         None => json!({"outcome": {"outcome": "cancelled"}}),
-    }
-}
-
-/// A frame the daemon put on an ACP host's `stdin_tx`.
-#[derive(Debug, PartialEq)]
-enum Frame {
-    /// The stream-json user frame every live dispatch writes, sent on as `session/prompt`.
-    Prompt(String),
-    Interrupt,
-    CancelTurn,
-    Ignored,
-}
-
-fn parse_frame(line: &str) -> Frame {
-    let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
-        return Frame::Ignored;
-    };
-    match value.get("event").and_then(Value::as_str) {
-        Some("user") => value
-            .pointer("/message/content")
-            .and_then(Value::as_str)
-            .map_or(Frame::Ignored, |text| Frame::Prompt(text.to_string())),
-        Some("interrupt") => Frame::Interrupt,
-        Some("cancel_turn") => Frame::CancelTurn,
-        _ => Frame::Ignored,
     }
 }
 
@@ -395,30 +291,6 @@ impl AcpLink {
     }
 }
 
-async fn read_acp_lines(stdout: ChildStdout, tx: mpsc::UnboundedSender<Value>) -> Option<String> {
-    let mut last_error = None;
-    let mut reader = BufReader::new(stdout);
-    let mut line = Vec::new();
-    while stream::read_bounded_line(&mut reader, &mut line).await {
-        let raw = String::from_utf8_lossy(&line);
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<Value>(trimmed) {
-            Ok(value) => {
-                if let Some(error) = stream::output_error(&value) {
-                    last_error = Some(error);
-                }
-                // Keep draining after the driver stops, so `agy` never blocks on a full pipe.
-                let _ = tx.send(value);
-            }
-            Err(_) => last_error = Some(trimmed.chars().take(2048).collect()),
-        }
-    }
-    last_error
-}
-
 struct AcpLaunch {
     session_id: String,
     pid: u32,
@@ -557,13 +429,13 @@ impl ProcessManager {
         mut frames: mpsc::UnboundedReceiver<String>,
     ) -> Option<String> {
         let (line_tx, mut lines) = mpsc::unbounded_channel();
-        let reader = tokio::spawn(read_acp_lines(stdout, line_tx));
+        let reader = tokio::spawn(read_rpc_lines(stdout, line_tx));
         let mut link = AcpLink { stdin, next_id: 0 };
         let session = match link.open(&mut lines, &launch).await {
             Ok(session) => session,
             Err(failure) => {
                 let reason = {
-                    let mut support = support();
+                    let mut support = acp_support();
                     match failure {
                         OpenFailure::Initialize(err) => {
                             support.binaries.insert(binary_key(&launch.bin), false);
@@ -667,8 +539,8 @@ impl ProcessManager {
                 frame = frames.recv() => {
                     // The daemon dropped this host: an option change, shutdown or failed send.
                     let Some(frame) = frame else { break };
-                    match parse_frame(&frame) {
-                        Frame::Prompt(text) => {
+                    match parse_host_frame(&frame) {
+                        HostFrame::Prompt(text) => {
                             if let Some(out) = acc.flush(Some(now_ms())) {
                                 self.apply_acp_output(&launch, out);
                             }
@@ -688,7 +560,7 @@ impl ProcessManager {
                                 }
                             }
                         }
-                        Frame::Interrupt => {
+                        HostFrame::Interrupt => {
                             let cancel = rpc_notification(
                                 "session/cancel",
                                 json!({"sessionId": session}),
@@ -704,7 +576,7 @@ impl ProcessManager {
                         }
                         // With no turn open, the one Force Send meant already ended and the
                         // forced prompt may be the next frame. That turn must not be cancelled.
-                        Frame::CancelTurn if in_flight.is_some() => {
+                        HostFrame::CancelTurn if in_flight.is_some() => {
                             let cancel = rpc_notification(
                                 "session/cancel",
                                 json!({"sessionId": session}),
@@ -713,7 +585,7 @@ impl ProcessManager {
                                 break;
                             }
                         }
-                        Frame::CancelTurn | Frame::Ignored => {}
+                        HostFrame::CancelTurn | HostFrame::Reply(_) | HostFrame::Ignored => {}
                     }
                 }
                 _ = tokio::time::sleep_until(cancel_by.unwrap_or_else(Instant::now)),

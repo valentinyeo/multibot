@@ -660,6 +660,74 @@ fn permission_host_events_stay_resolved_when_windows_lag(cx: &mut TestAppContext
     .unwrap();
 }
 
+/// A Codex approval is the same card as Claude's and must close when it is answered; a card
+/// keyed by a guessed agent would leak the banner on every Codex chat.
+#[gpui_kit::test]
+fn codex_approvals_open_and_close_the_same_card(cx: &mut TestAppContext) {
+    use multibot_proto::PermissionPrompt;
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    let (_rx, _shutdown) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let session = make_session("approval", AgentKind::Codex, "Codex approval", false);
+    let key = canonical_session_key("host-a", AgentKind::Codex, &session.id);
+    cx.update(|cx| {
+        MultibotView::apply_host_bridge_event_to_app(
+            "host-a",
+            1,
+            UiBridgeEvent::Server(ServerEvent::Sessions {
+                sessions: vec![session.clone()],
+            }),
+            &rt,
+            cx,
+        );
+        MultibotView::apply_host_bridge_event_to_app(
+            "host-a",
+            1,
+            UiBridgeEvent::Server(ServerEvent::PermissionRequest {
+                prompt: PermissionPrompt {
+                    session_id: session.id.clone(),
+                    request_id: "approval-cmd".into(),
+                    agent: AgentKind::Codex,
+                    tool_name: "Bash".into(),
+                    summary: "cargo test".into(),
+                    detail: None,
+                    reason: None,
+                    can_allow_for_session: true,
+                    created_at_ms: 0,
+                },
+            }),
+            &rt,
+            cx,
+        );
+        {
+            let store = cx.global::<SharedAppStore>();
+            assert_eq!(store.pending_permissions[&key].len(), 1);
+            assert!(
+                store.host_connections["host-a"].sessions[0].waiting_for_permission,
+                "the Codex card must mark the chat as waiting"
+            );
+        }
+        MultibotView::apply_host_bridge_event_to_app(
+            "host-a",
+            1,
+            UiBridgeEvent::Server(ServerEvent::PermissionResolved {
+                session_id: session.id.clone(),
+                request_id: "approval-cmd".into(),
+            }),
+            &rt,
+            cx,
+        );
+        let store = cx.global::<SharedAppStore>();
+        assert!(
+            store.pending_permissions.is_empty(),
+            "an answered Codex approval must not leak its card"
+        );
+        assert!(!store.host_connections["host-a"].sessions[0].waiting_for_permission);
+    });
+}
+
 #[gpui_kit::test]
 fn background_session_updates_skip_noops_and_wait_for_composer_quiet(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);

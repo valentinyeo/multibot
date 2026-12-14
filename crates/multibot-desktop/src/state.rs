@@ -4,13 +4,23 @@ use multibot_core::outbox::ChatOutbox;
 use multibot_core::workspaces::{PaletteStats, WorkspaceStore, canonical_session_key, now_unix_ms};
 use multibot_core::{DaemonTarget, FootprintSnapshot, MultibotSettings};
 use multibot_proto::{
-    AgentKind, ClientRequest, PermissionPrompt, RoomSummary, ServerEvent, SessionSummary,
+    ClientRequest, PermissionPrompt, RoomSummary, ServerEvent, SessionSummary,
 };
 use multibot_updater::{CheckOutcome, ReleaseInfo, StagedUpdate, UpdateState};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc, oneshot};
+
+/// Recomputes one session's approval state from the cards that remain, for every agent.
+fn apply_waiting(host: &str, session: &mut SessionSummary, session_id: &str, waiting_keys: &[String]) {
+    let key = canonical_session_key(host, session.agent, &session.id);
+    if session.id != session_id && !waiting_keys.contains(&key) {
+        return;
+    }
+    session.waiting_for_permission = waiting_keys.contains(&key);
+    session.needs_attention |= session.waiting_for_permission;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MainSurface {
@@ -464,10 +474,10 @@ impl SharedAppStore {
     }
 
     pub(crate) fn apply_permission_event(&mut self, host: &str, event: &ServerEvent) -> bool {
-        let (session_id, key) = match event {
+        let session_id = match event {
             ServerEvent::PermissionRequest { prompt } => {
                 let key = canonical_session_key(host, prompt.agent, &prompt.session_id);
-                let pending = self.pending_permissions.entry(key.clone()).or_default();
+                let pending = self.pending_permissions.entry(key).or_default();
                 if let Some(existing) = pending
                     .iter_mut()
                     .find(|p| p.request_id == prompt.request_id)
@@ -476,54 +486,45 @@ impl SharedAppStore {
                 } else {
                     pending.push(prompt.clone());
                 }
-                (prompt.session_id.as_str(), key)
+                prompt.session_id.clone()
             }
             ServerEvent::PermissionResolved {
                 session_id,
                 request_id,
             } => {
-                let key = canonical_session_key(host, AgentKind::Claude, session_id);
-                if let Some(pending) = self.pending_permissions.get_mut(&key) {
-                    pending.retain(|p| p.request_id != *request_id);
-                    if pending.is_empty() {
-                        self.pending_permissions.remove(&key);
+                // The answer names a session and a request, never an agent: a Codex or
+                // Antigravity card must be removed by its own key, not by a guess.
+                let mut emptied = Vec::new();
+                for (key, prompts) in self.pending_permissions.iter_mut() {
+                    prompts.retain(|p| {
+                        !(p.session_id == *session_id && p.request_id == *request_id)
+                    });
+                    if prompts.is_empty() {
+                        emptied.push(key.clone());
                     }
                 }
-                (session_id.as_str(), key)
+                for key in emptied {
+                    self.pending_permissions.remove(&key);
+                }
+                session_id.clone()
             }
             _ => return false,
         };
-        let waiting = self
-            .pending_permissions
-            .get(&key)
-            .is_some_and(|p| !p.is_empty());
+        // Recompute attention from the cards that actually remain, for every agent.
+        let waiting_keys: Vec<String> = self.pending_permissions.keys().cloned().collect();
         if let Some(connection) = self.host_connections.get_mut(host) {
-            for session in connection
-                .sessions
-                .iter_mut()
-                .filter(|s| s.id == session_id && s.agent == AgentKind::Claude)
-            {
-                session.waiting_for_permission = waiting;
-                session.needs_attention |= waiting;
+            for session in connection.sessions.iter_mut() {
+                apply_waiting(host, session, &session_id, &waiting_keys);
             }
         }
         for (session_host, session) in &mut self.host_sessions {
-            if session_host == host
-                && session.id == session_id
-                && session.agent == AgentKind::Claude
-            {
-                session.waiting_for_permission = waiting;
-                session.needs_attention |= waiting;
+            if session_host == host {
+                apply_waiting(host, session, &session_id, &waiting_keys);
             }
         }
         if self.host_connections.is_empty() {
-            for session in self
-                .sessions
-                .iter_mut()
-                .filter(|s| s.id == session_id && s.agent == AgentKind::Claude)
-            {
-                session.waiting_for_permission = waiting;
-                session.needs_attention |= waiting;
+            for session in self.sessions.iter_mut() {
+                apply_waiting(host, session, &session_id, &waiting_keys);
             }
         }
         self.bump_revision();

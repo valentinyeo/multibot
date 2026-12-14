@@ -1,9 +1,24 @@
+use super::rpc::reply_frame;
 use super::*;
+
+/// How an approval answer leaves the daemon.
+enum PermissionReply {
+    /// Claude's `control_response` on the stream-json stdin it reads from boot.
+    Claude {
+        raw_input: serde_json::Value,
+        permission_suggestions: Vec<serde_json::Value>,
+    },
+    /// A JSON-RPC answer to a `codex app-server` request.
+    Codex {
+        rpc_id: serde_json::Value,
+        method: String,
+        params: serde_json::Value,
+    },
+}
 
 pub(super) struct PendingPermission {
     pub prompt: PermissionPrompt,
-    raw_input: serde_json::Value,
-    permission_suggestions: Vec<serde_json::Value>,
+    reply: PermissionReply,
 }
 
 fn preview(text: &str, limit: usize) -> String {
@@ -13,6 +28,155 @@ fn preview(text: &str, limit: usize) -> String {
         result.push('…');
     }
     result
+}
+
+fn text_field(value: &serde_json::Value, key: &str) -> &str {
+    value.get(key).and_then(serde_json::Value::as_str).unwrap_or("")
+}
+
+/// The card id for one JSON-RPC request: a codex request may carry a string or a numeric id.
+fn request_key(rpc_id: &serde_json::Value) -> String {
+    match rpc_id {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Builds the card for one `codex app-server` request. Requests this daemon does not surface as
+/// a prompt get no card, and are answered by the driver instead.
+pub(super) fn parse_codex_permission_request(
+    session_id: &str,
+    rpc_id: &serde_json::Value,
+    method: &str,
+    params: &serde_json::Value,
+    created_at_ms: i64,
+) -> Option<PendingPermission> {
+    let command_detail = || {
+        serde_json::to_string(&json!({
+            "cwd": text_field(params, "cwd"),
+            "command_actions": params.get("commandActions"),
+            "proposed_execpolicy_amendment": params.get("proposedExecpolicyAmendment"),
+        }))
+        .ok()
+    };
+    let (tool_name, summary, detail, can_allow_for_session) = match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let command = text_field(params, "command").trim();
+            let summary = if command.is_empty() {
+                "Run a command".to_string()
+            } else {
+                command.to_string()
+            };
+            ("Bash", summary, command_detail(), true)
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            let summary = match params
+                .get("grantRoot")
+                .and_then(serde_json::Value::as_str)
+                .filter(|root| !root.trim().is_empty())
+            {
+                Some(root) => format!("Apply file changes under {root}"),
+                None => "Apply file changes".to_string(),
+            };
+            ("FileChange", summary, command_detail(), true)
+        }
+        "item/permissions/requestApproval" => {
+            let summary = match params
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .filter(|reason| !reason.trim().is_empty())
+            {
+                Some(reason) => reason.to_string(),
+                None => "Grant extra permissions".to_string(),
+            };
+            let detail = params
+                .get("permissions")
+                .and_then(|permissions| serde_json::to_string(permissions).ok());
+            ("Permissions", summary, detail, true)
+        }
+        "item/tool/requestUserInput" => {
+            let questions = params.get("questions").cloned().unwrap_or_default();
+            let summary = questions
+                .as_array()
+                .and_then(|questions| {
+                    questions.iter().find_map(|question| {
+                        ["question", "header"]
+                            .iter()
+                            .find_map(|key| {
+                                question
+                                    .get(*key)
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|text| !text.is_empty())
+                            })
+                    })
+                })
+                .unwrap_or("Codex asked a question")
+                .to_string();
+            let detail = serde_json::to_string(&questions).ok();
+            ("AskUserQuestion", summary, detail, false)
+        }
+        _ => return None,
+    };
+    Some(PendingPermission {
+        prompt: PermissionPrompt {
+            session_id: session_id.into(),
+            request_id: request_key(rpc_id),
+            agent: AgentKind::Codex,
+            tool_name: tool_name.into(),
+            summary: preview(&summary, 1024),
+            detail: detail
+                .filter(|detail| detail.trim() != summary.trim())
+                .map(|detail| preview(&detail, 4096)),
+            reason: params
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .map(|reason| preview(reason, 512)),
+            can_allow_for_session,
+            created_at_ms,
+        },
+        reply: PermissionReply::Codex {
+            rpc_id: rpc_id.clone(),
+            method: method.to_string(),
+            params: params.clone(),
+        },
+    })
+}
+
+/// The result body Codex expects for each approval method.
+pub(super) fn codex_approval_result(
+    method: &str,
+    decision: &PermissionDecision,
+    params: &serde_json::Value,
+) -> serde_json::Value {
+    let word = |once: &'static str, session: &'static str, deny: &'static str| match decision {
+        PermissionDecision::AllowOnce => once,
+        PermissionDecision::AllowForSession => session,
+        PermissionDecision::Deny { .. } => deny,
+    };
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({ "decision": word("accept", "acceptForSession", "decline") })
+        }
+        // The first generation of the protocol answers with a different vocabulary.
+        "execCommandApproval" | "applyPatchApproval" => {
+            json!({ "decision": word("approved", "approved_for_session", "denied") })
+        }
+        "item/permissions/requestApproval" => {
+            let granted = match decision {
+                PermissionDecision::Deny { .. } => json!({}),
+                _ => params
+                    .get("permissions")
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+            };
+            json!({ "permissions": granted })
+        }
+        // A question, not an approval. Multibot's card carries Allow or Deny, so the answer is
+        // always a valid empty map: the tool gets an answer and never waits forever.
+        "item/tool/requestUserInput" => json!({ "answers": {} }),
+        _ => json!({}),
+    }
 }
 
 pub(super) fn parse_claude_permission_request(
@@ -54,8 +218,10 @@ pub(super) fn parse_claude_permission_request(
             can_allow_for_session: !suggestions.is_empty(),
             created_at_ms,
         },
-        raw_input,
-        permission_suggestions: suggestions,
+        reply: PermissionReply::Claude {
+            raw_input,
+            permission_suggestions: suggestions,
+        },
     })
 }
 
@@ -132,35 +298,85 @@ impl ProcessManager {
             .and_then(ActiveSlot::running)
             .filter(|p| !p.interrupted)
             .and_then(|p| p.stdin_tx.as_ref())
-            .ok_or_else(|| anyhow!("Claude is no longer accepting approval responses"))?;
-        let response = match decision {
-            PermissionDecision::AllowOnce => {
-                json!({"behavior":"allow", "updatedInput":pending.raw_input})
+            .ok_or_else(|| anyhow!("The agent is no longer accepting approval responses"))?;
+        if matches!(decision, PermissionDecision::AllowForSession)
+            && !pending.prompt.can_allow_for_session
+        {
+            return Err(anyhow!(
+                "{} did not offer session approval for this action",
+                pending.prompt.agent.label()
+            ));
+        }
+        let wire = match &pending.reply {
+            PermissionReply::Claude {
+                raw_input,
+                permission_suggestions,
+            } => {
+                let response = match decision {
+                    PermissionDecision::AllowOnce => {
+                        json!({"behavior":"allow", "updatedInput":raw_input})
+                    }
+                    PermissionDecision::AllowForSession => json!({"behavior":"allow",
+                        "updatedInput":raw_input, "updatedPermissions":permission_suggestions}),
+                    PermissionDecision::Deny { message } => json!({"behavior":"deny",
+                        "message":message.unwrap_or_else(|| "Denied by user in Multibot".into())}),
+                };
+                serde_json::to_string(&json!({"type":"control_response", "response":{
+                    "subtype":"success", "request_id":request_id, "response":response
+                }}))?
+                    + "\n"
             }
-            PermissionDecision::AllowForSession => {
-                if pending.permission_suggestions.is_empty() {
-                    return Err(anyhow!(
-                        "Claude did not offer session approval for this action"
-                    ));
-                }
-                json!({"behavior":"allow", "updatedInput":pending.raw_input, "updatedPermissions":pending.permission_suggestions})
-            }
-            PermissionDecision::Deny { message } => {
-                json!({"behavior":"deny", "message":message.unwrap_or_else(|| "Denied by user in Multibot".into())})
+            PermissionReply::Codex {
+                rpc_id,
+                method,
+                params,
+            } => {
+                let result = codex_approval_result(method, &decision, params);
+                reply_frame(json!({"jsonrpc":"2.0", "id":rpc_id, "result":result}))
             }
         };
-        let wire = serde_json::to_string(&json!({"type":"control_response", "response":{
-            "subtype":"success", "request_id":request_id, "response":response
-        }}))?
-            + "\n";
         tx.send(wire)
-            .map_err(|_| anyhow!("Claude stdin closed before approval delivery"))?;
+            .map_err(|_| anyhow!("Agent stdin closed before approval delivery"))?;
         state.permissions.remove(&key);
         let _ = self.out_tx.send(ServerEvent::PermissionResolved {
             session_id: session_id.into(),
             request_id: request_id.into(),
         });
         Ok(())
+    }
+
+    /// Surfaces a `codex app-server` request as the same card Claude's approvals arrive as.
+    /// Returns whether the request became a pending approval.
+    pub(super) fn publish_codex_permission(
+        &self,
+        session_id: &str,
+        pid: u32,
+        rpc_id: &serde_json::Value,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> bool {
+        let Some(pending) =
+            parse_codex_permission_request(session_id, rpc_id, method, params, now_ms())
+        else {
+            return false;
+        };
+        let prompt = pending.prompt.clone();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state
+                .active
+                .get(session_id)
+                .and_then(ActiveSlot::running)
+                .is_some_and(|p| p.pid == pid && !p.interrupted)
+            {
+                return false;
+            }
+            state
+                .permissions
+                .insert((session_id.into(), prompt.request_id.clone()), pending);
+        }
+        let _ = self.out_tx.send(ServerEvent::PermissionRequest { prompt });
+        true
     }
 
     pub(super) fn clear_permissions(&self, state: &mut ProcessState, session_id: &str) {
