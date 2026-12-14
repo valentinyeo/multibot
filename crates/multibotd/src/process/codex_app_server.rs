@@ -9,6 +9,10 @@
 //! rollout shapes, so `providers/codex/parser.rs` renders the same cards it renders for a real
 //! Codex rollout. Nothing is ever mirrored into `~/.codex/sessions`: that rollout belongs to
 //! Codex, which writes it itself.
+//!
+//! None of this runs while the daemon discovers sessions, reads history or watches a transcript.
+//! Every path below is `#[cold] #[inline(never)]`, so the linker keeps this module in the cold
+//! text pages instead of faulting it into the 4 KiB hot pages a Pi or Cursor chat touches.
 
 use super::rpc::{
     HostFrame, METHOD_NOT_FOUND, Support, binary_help_prints, binary_key, parse_host_frame,
@@ -41,6 +45,8 @@ fn known_unsupported(bin: &Path, session_id: &str) -> bool {
 }
 
 /// Whether `bin` serves `codex app-server`, probed once per binary version.
+#[cold]
+#[inline(never)]
 fn binary_supports_app_server(bin: &Path) -> bool {
     match switch(APP_SERVER_ENV) {
         Some(false) => return false,
@@ -93,6 +99,8 @@ enum Incoming {
     Ignored,
 }
 
+#[cold]
+#[inline(never)]
 fn parse_incoming(value: &Value) -> Incoming {
     let method = value.get("method").and_then(Value::as_str);
     let id = value.get("id").filter(|id| !id.is_null());
@@ -144,11 +152,15 @@ struct CodexLink {
 }
 
 impl CodexLink {
+    #[cold]
+    #[inline(never)]
     async fn write(&mut self, line: &str) -> std::io::Result<()> {
         self.stdin.write_all(line.as_bytes()).await?;
         self.stdin.flush().await
     }
 
+    #[cold]
+    #[inline(never)]
     async fn send_request(&mut self, method: &str, params: Value) -> Result<u64> {
         self.next_id += 1;
         let id = self.next_id;
@@ -160,6 +172,8 @@ impl CodexLink {
 
     /// Sends a request and waits for its answer. What the host reports meanwhile is not lost:
     /// it lands in `deferred` and the driver applies it right after this answer.
+    #[cold]
+    #[inline(never)]
     async fn call(
         &mut self,
         lines: &mut mpsc::UnboundedReceiver<Value>,
@@ -186,6 +200,8 @@ impl CodexLink {
 
     /// Nothing asks for approval before the first turn, so a request during the handshake is a
     /// feature this daemon does not speak. Answering keeps the host from waiting on it forever.
+    #[cold]
+    #[inline(never)]
     async fn answer(&mut self, id: &Value, method: &str, _params: &Value) -> Result<()> {
         let line = rpc_error(
             id,
@@ -196,6 +212,8 @@ impl CodexLink {
     }
 
     /// `initialize`, then `initialized`, then the thread this chat continues.
+    #[cold]
+    #[inline(never)]
     async fn open(
         &mut self,
         lines: &mut mpsc::UnboundedReceiver<Value>,
@@ -266,6 +284,8 @@ impl CodexLink {
     }
 
     /// `turn/start` answers at once with the turn it began; the work arrives as notifications.
+    #[cold]
+    #[inline(never)]
     async fn start_turn(
         &mut self,
         lines: &mut mpsc::UnboundedReceiver<Value>,
@@ -288,6 +308,8 @@ impl CodexLink {
     }
 
     /// `turn/interrupt` cancels the open turn and keeps the host warm for the forced prompt.
+    #[cold]
+    #[inline(never)]
     async fn interrupt_turn(&mut self, thread: &str, turn: Option<&str>) -> Result<()> {
         let Some(turn) = turn else {
             return Ok(());
@@ -298,6 +320,8 @@ impl CodexLink {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn turn_params(launch: &CodexLaunch, thread: &str, text: &str) -> Value {
     without_nulls(json!({
         "threadId": thread,
@@ -341,6 +365,8 @@ enum CodexEffect {
     None,
 }
 
+#[cold]
+#[inline(never)]
 fn apply_codex_notification(launch: &CodexLaunch, method: &str, params: &Value) -> CodexEffect {
     match method {
         "turn/started" => params
@@ -404,6 +430,8 @@ fn apply_codex_notification(launch: &CodexLaunch, method: &str, params: &Value) 
     }
 }
 
+#[cold]
+#[inline(never)]
 fn function_call_row(name: &str, call_id: &str, arguments: &Value) -> Value {
     let arguments = match arguments {
         Value::String(text) => text.clone(),
@@ -413,11 +441,15 @@ fn function_call_row(name: &str, call_id: &str, arguments: &Value) -> Value {
         "type":"function_call", "name":name, "call_id":call_id, "arguments":arguments}})
 }
 
+#[cold]
+#[inline(never)]
 fn function_call_output_row(call_id: &str, output: &str) -> Value {
     json!({"type":"response_item", "payload":{
         "type":"function_call_output", "call_id":call_id, "output":output}})
 }
 
+#[cold]
+#[inline(never)]
 fn reasoning_summary(item: &Value) -> String {
     let parts = |key: &str| {
         item.get(key)
@@ -442,6 +474,8 @@ fn reasoning_summary(item: &Value) -> String {
 }
 
 /// The command's output with Codex's own exit line, so the parser reads a failure as one.
+#[cold]
+#[inline(never)]
 fn command_output(item: &Value) -> String {
     let aggregated = item
         .get("aggregatedOutput")
@@ -455,6 +489,8 @@ fn command_output(item: &Value) -> String {
 
 /// The file changes as one `apply_patch` input, the shape the transcript parser turns into a
 /// diff card.
+#[cold]
+#[inline(never)]
 fn apply_patch_input(item: &Value) -> String {
     let mut patch = String::new();
     for change in item
@@ -487,6 +523,8 @@ fn apply_patch_input(item: &Value) -> String {
     crate::providers::cap_chars(&patch, crate::providers::MAX_TOOL_DETAIL_CHARS)
 }
 
+#[cold]
+#[inline(never)]
 fn mcp_output(item: &Value) -> String {
     let body = match item.get("error").filter(|error| !error.is_null()) {
         Some(error) => json!({"error": error}),
@@ -500,6 +538,8 @@ fn mcp_output(item: &Value) -> String {
 
 /// Mirrors one `item/started` or `item/completed` thread item as the native rollout records the
 /// transcript parser already understands. Returns an assistant message's text.
+#[cold]
+#[inline(never)]
 pub(super) fn mirror_item(history_path: &Path, params: &Value, started: bool) -> Option<String> {
     let item = params.get("item")?;
     let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -611,6 +651,8 @@ pub(super) fn mirror_item(history_path: &Path, params: &Value, started: bool) ->
     }
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn mirror_plan(history_path: &Path, params: &Value) {
     let steps: Vec<Value> = params
         .get("plan")
@@ -642,6 +684,8 @@ pub(super) fn mirror_plan(history_path: &Path, params: &Value) {
     let _ = append_history_record(history_path, &function_call_output_row(&call_id, "Plan updated"));
 }
 
+#[cold]
+#[inline(never)]
 fn token_breakdown(usage: Option<&Value>) -> Value {
     let count = |key: &str| {
         usage
@@ -658,6 +702,8 @@ fn token_breakdown(usage: Option<&Value>) -> Value {
     })
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn mirror_token_usage(history_path: &Path, params: &Value) {
     let usage = params.get("tokenUsage").unwrap_or(&Value::Null);
     let _ = append_history_record(
@@ -671,6 +717,8 @@ pub(super) fn mirror_token_usage(history_path: &Path, params: &Value) {
 }
 
 /// Closes the turn in the transcript, so an archived chat is not left reading as "working".
+#[cold]
+#[inline(never)]
 pub(super) fn mirror_turn_end(history_path: &Path, status: &str) {
     let kind = match status {
         "interrupted" | "failed" => "turn_aborted",
@@ -699,6 +747,8 @@ impl ProcessManager {
         binary_supports_app_server(bin)
     }
 
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_codex_app_server(
         self: &Arc<Self>,
@@ -786,6 +836,8 @@ impl ProcessManager {
 
     /// Runs one `codex app-server` host: the handshake, then prompts from `frames` and progress
     /// from the host until either side closes. Returns the last error Codex reported.
+    #[cold]
+    #[inline(never)]
     async fn drive_codex_app_server(
         self: Arc<Self>,
         launch: CodexLaunch,
@@ -931,6 +983,8 @@ impl ProcessManager {
     }
 
     /// Applies one message from the host. Returns an error when the turn failed.
+    #[cold]
+    #[inline(never)]
     fn handle_codex_incoming(
         self: &Arc<Self>,
         launch: &CodexLaunch,
@@ -972,6 +1026,8 @@ impl ProcessManager {
     }
 
     /// Records the thread this chat now continues and opens its transcript.
+    #[cold]
+    #[inline(never)]
     fn apply_codex_thread(&self, launch: &CodexLaunch, thread: &str) {
         let _ = MetadataStore::update(&self.home, |meta| {
             let entry = meta.sessions.entry(launch.session_id.clone()).or_default();
@@ -1004,6 +1060,8 @@ impl ProcessManager {
 
     /// A `turn/completed` notification answered: the chat is idle and its next queued prompt
     /// goes out over the same warm host as another `turn/start`.
+    #[cold]
+    #[inline(never)]
     fn finish_codex_turn(self: &Arc<Self>, launch: &CodexLaunch, ok: bool, detail: Option<String>) {
         let (sid, pid) = (launch.session_id.as_str(), launch.pid);
         let matched = {
@@ -1037,6 +1095,8 @@ impl ProcessManager {
 
     /// The handshake failed, so this prompt goes back to the front of the queue and the drain
     /// relaunches it over `codex exec`. A launch that was stopped or force-sent over drops it.
+    #[cold]
+    #[inline(never)]
     fn fall_back_to_codex_exec(self: &Arc<Self>, launch: &CodexLaunch, reason: &str) {
         let sid = &launch.session_id;
         eprintln!("codex app-server unavailable for {sid}, using codex exec: {reason}");

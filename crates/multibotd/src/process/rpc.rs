@@ -3,6 +3,10 @@
 //! Both speak newline-delimited JSON-RPC 2.0 over a child's stdin/stdout, both take the same
 //! daemon control frames, both are probed once per binary version, and both are stopped the same
 //! way when a driver hangs.
+//!
+//! Nothing here runs while the daemon discovers sessions, reads history or watches a transcript,
+//! so every entry point is `#[cold] #[inline(never)]`. The linker then places this module in the
+//! cold text pages, and the 4 KiB hot pages a Pi or Cursor chat faults in stay free of it.
 
 use super::*;
 use serde_json::Value;
@@ -15,6 +19,8 @@ pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A binary paired with the version stamp of its file, so an agent upgrade is probed again.
 pub(super) type BinaryKey = (PathBuf, u64, Option<SystemTime>);
 
+#[cold]
+#[inline(never)]
 pub(super) fn binary_key(bin: &Path) -> BinaryKey {
     let meta = std::fs::metadata(bin).ok();
     (
@@ -24,24 +30,34 @@ pub(super) fn binary_key(bin: &Path) -> BinaryKey {
     )
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn rpc_request(id: u64, method: &str, params: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string() + "\n"
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn rpc_notification(method: &str, params: Value) -> String {
     json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string() + "\n"
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn rpc_result(id: &Value, result: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string() + "\n"
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn rpc_error(id: &Value, code: i64, message: &str) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
         + "\n"
 }
 
 /// Drops `null` members, so a request only carries the options the caller really chose.
+#[cold]
+#[inline(never)]
 pub(super) fn without_nulls(value: Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
@@ -56,6 +72,8 @@ pub(super) fn without_nulls(value: Value) -> Value {
 /// Runs `<bin> <args>` and reports whether its output prints `needle`. A `#!` script is a
 /// wrapper or a test stub and is never run: an unexpected invocation would read like a real
 /// prompt to it.
+#[cold]
+#[inline(never)]
 pub(super) fn binary_help_prints(bin: &Path, args: &[&str], needle: &str) -> bool {
     use std::io::Read;
     let mut magic = [0u8; 2];
@@ -90,6 +108,8 @@ pub(super) fn binary_help_prints(bin: &Path, args: &[&str], needle: &str) -> boo
     }
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn terminate(pid: u32) {
     if pid != 0 {
         let _ = std::process::Command::new("kill")
@@ -105,6 +125,8 @@ pub(super) fn terminate(pid: u32) {
 ///
 /// Draining never stops early: a host whose driver gave up must still be able to write, or it
 /// blocks on a full pipe forever. Returns the last line that was not JSON or carried an error.
+#[cold]
+#[inline(never)]
 pub(super) async fn read_rpc_lines(
     stdout: ChildStdout,
     tx: mpsc::UnboundedSender<Value>,
@@ -139,6 +161,8 @@ pub(super) struct Support {
 }
 
 /// The process-wide support registry a driver keeps in its own `OnceLock`.
+#[cold]
+#[inline(never)]
 pub(super) fn support(lock: &'static OnceLock<Mutex<Support>>) -> MutexGuard<'static, Support> {
     lock.get_or_init(Default::default)
         .lock()
@@ -146,6 +170,8 @@ pub(super) fn support(lock: &'static OnceLock<Mutex<Support>>) -> MutexGuard<'st
 }
 
 /// Reads a `MULTIBOT_*` switch: `Some(false)` turns the host off, `Some(true)` skips the probe.
+#[cold]
+#[inline(never)]
 pub(super) fn switch(name: &str) -> Option<bool> {
     match std::env::var(name).ok().as_deref().map(str::trim) {
         Some("0" | "false" | "off") => Some(false),
@@ -168,6 +194,8 @@ pub(super) enum HostFrame {
     Ignored,
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn parse_host_frame(line: &str) -> HostFrame {
     let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
         return HostFrame::Ignored;
@@ -188,6 +216,8 @@ pub(super) fn parse_host_frame(line: &str) -> HostFrame {
 }
 
 /// Composes the daemon frame that hands `message` to a host's driver as a bare JSON-RPC line.
+#[cold]
+#[inline(never)]
 pub(super) fn reply_frame(message: Value) -> String {
     json!({"event": "rpc", "message": message}).to_string() + "\n"
 }
