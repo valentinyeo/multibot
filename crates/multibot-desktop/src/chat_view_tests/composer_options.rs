@@ -720,7 +720,7 @@ fn composer_shows_all_server_discovered_codex_and_claude_models_and_matches_exac
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
             v.handle_daemon_server_event(
-                ServerEvent::Harnesses {
+                multibot_proto::ServerEvent::Harnesses {
                     choices: multibot_proto::HarnessChoice::defaults(),
                     models: vec![
                         multibot_proto::ModelChoice {
@@ -793,7 +793,7 @@ fn composer_shows_all_server_discovered_codex_and_claude_models_and_matches_exac
         });
         window.click("composer-model-1", cx);
         window.render_frame(cx);
-        view.update(cx, |v, _| {
+        view.update(cx, |v, cx| {
             assert_eq!(
                 v.active_composer_options().model.as_deref(),
                 Some("gpt-6.2-sol")
