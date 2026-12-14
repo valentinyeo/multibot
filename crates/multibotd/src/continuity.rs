@@ -398,7 +398,9 @@ fn push_claude_models(home: &Path, out: &mut Vec<ModelChoice>) {
     let Ok(entries) = std::fs::read_dir(home.join(".claude/cache/model-catalog")) else {
         return;
     };
-    let mut newest: Option<(i64, Vec<u8>)> = None;
+    // Newest wins: any catalog with a `fetchedAt` beats one without, then the later stamp, then
+    // the newer file. A file that is not a catalog at all cannot win on its timestamp alone.
+    let mut newest: Option<(u8, i64, i64, Vec<u8>)> = None;
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -410,25 +412,24 @@ fn push_claude_models(home: &Path, out: &mut Vec<ModelChoice>) {
         let Some(bytes) = read_limited(&path, 512 * 1024) else {
             continue;
         };
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |age| age.as_millis() as i64);
         let fetched = serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
-            .and_then(|value| value.get("fetchedAt").and_then(|v| v.as_i64()))
-            .or_else(|| {
-                entry
-                    .metadata()
-                    .ok()
-                    .and_then(|meta| meta.modified().ok())
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|age| age.as_millis() as i64)
-            });
-        let Some(fetched) = fetched else {
-            continue;
-        };
-        if newest.as_ref().is_none_or(|(seen, _)| fetched > *seen) {
-            newest = Some((fetched, bytes));
+            .and_then(|value| value.get("fetchedAt").and_then(|v| v.as_i64()));
+        let rank = (u8::from(fetched.is_some()), fetched.unwrap_or_default(), modified);
+        if newest
+            .as_ref()
+            .is_none_or(|(has, stamp, file_time, _)| rank > (*has, *stamp, *file_time))
+        {
+            newest = Some((rank.0, rank.1, rank.2, bytes));
         }
     }
-    let Some((_, bytes)) = newest else {
+    let Some((_, _, _, bytes)) = newest else {
         return;
     };
     let Ok(catalog) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
