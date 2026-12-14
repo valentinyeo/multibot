@@ -46,56 +46,63 @@ multibot-core = { path = "crates/multibot-core" }
 gpui-pre-windows = { path = "patches/gpui-pre-windows" }
 
 # Keep resident code, not just history buffers, within the daemon's debug RSS budget.
+# `opt-level = "z"` is size-first, so every code page the daemon faults in is as small as it
+# gets. Cargo's per-package profile override accepts only `opt-level`, `debug`,
+# `debug-assertions`, `overflow-checks`, `incremental` and `split-debuginfo`; `codegen-units`
+# and `lto` belong on the whole profile, never on a `package` override.
 [profile.dev.package.multibotd]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.multibot-proto]
-opt-level = "s"
+opt-level = "z"
+
+[profile.dev.package.anyhow]
+opt-level = "z"
 
 [profile.dev.package.tokio]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.notify]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.chrono]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.walkdir]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.regex-automata]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.regex-syntax]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.serde_json]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.regex]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.serde]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.aho-corasick]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.memchr]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.mio]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.base64]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.bytes]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.inotify]
-opt-level = "s"
+opt-level = "z"
 
 [profile.dev.package.sha2]
 opt-level = 3
@@ -106,3 +113,10 @@ lto = false
 codegen-units = 16
 strip = "symbols"
 panic = "abort"
+
+# The shipped daemon pays the same size-first codegen, so production RSS keeps the headroom.
+[profile.release.package.multibotd]
+opt-level = "z"
+
+[profile.release.package.multibot-proto]
+opt-level = "z"

@@ -8,6 +8,10 @@
 //!
 //! A prompt sent while the model is still writing gets merged into that turn and may never get
 //! its own answer, so until the reply lands new prompts wait in the daemon's FIFO queue.
+//!
+//! None of this runs while the daemon discovers sessions, reads history or watches a transcript.
+//! Every path below is `#[cold] #[inline(never)]`, so the linker keeps this module in the cold
+//! text pages instead of faulting it into the 4 KiB hot pages a Pi or Cursor chat touches.
 
 use super::rpc::{
     HostFrame, METHOD_NOT_FOUND, binary_help_prints, binary_key, parse_host_frame, read_rpc_lines,
@@ -31,12 +35,16 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a cancelled turn may take to answer before its process is stopped.
 const CANCEL_GRACE: Duration = Duration::from_secs(15);
 
+#[cold]
+#[inline(never)]
 fn acp_support() -> std::sync::MutexGuard<'static, super::rpc::Support> {
     static SUPPORT: OnceLock<Mutex<super::rpc::Support>> = OnceLock::new();
     support(&SUPPORT)
 }
 
 /// An earlier launch proved ACP does not work for this binary or this chat.
+#[cold]
+#[inline(never)]
 fn known_unsupported(bin: &Path, session_id: &str) -> bool {
     let support = acp_support();
     support.failed_sessions.contains(session_id)
@@ -44,6 +52,8 @@ fn known_unsupported(bin: &Path, session_id: &str) -> bool {
 }
 
 /// Whether `bin` serves `agy acp`, probed once per binary version.
+#[cold]
+#[inline(never)]
 fn binary_supports_acp(bin: &Path) -> bool {
     match switch(ACP_ENV) {
         Some(false) => return false,
@@ -60,10 +70,14 @@ fn binary_supports_acp(bin: &Path) -> bool {
 }
 
 /// Runs `<bin> acp --help` for the protocol banner.
+#[cold]
+#[inline(never)]
 fn probe_acp_help(bin: &Path) -> bool {
     binary_help_prints(bin, &["acp", "--help"], "Agent Client Protocol")
 }
 
+#[cold]
+#[inline(never)]
 fn prompt_params(session: &str, text: &str) -> Value {
     json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]})
 }
@@ -87,6 +101,8 @@ enum Incoming {
     Ignored,
 }
 
+#[cold]
+#[inline(never)]
 fn parse_incoming(value: &Value) -> Incoming {
     let method = value.get("method").and_then(Value::as_str);
     let id = value.get("id").filter(|id| !id.is_null());
@@ -118,6 +134,8 @@ fn parse_incoming(value: &Value) -> Incoming {
 
 /// Chats on ACP run with `--dangerously-skip-permissions`, so a permission request should not
 /// arrive. If one does, it gets the same answer full access gives.
+#[cold]
+#[inline(never)]
 fn permission_outcome(params: &Value) -> Value {
     let option_id = params
         .get("options")
@@ -150,11 +168,15 @@ struct AcpLink {
 }
 
 impl AcpLink {
+    #[cold]
+    #[inline(never)]
     async fn write(&mut self, line: &str) -> std::io::Result<()> {
         self.stdin.write_all(line.as_bytes()).await?;
         self.stdin.flush().await
     }
 
+    #[cold]
+    #[inline(never)]
     async fn send_request(&mut self, method: &str, params: Value) -> Result<u64> {
         self.next_id += 1;
         let id = self.next_id;
@@ -166,6 +188,8 @@ impl AcpLink {
 
     /// Sends a request and waits for its answer. Updates that arrive meanwhile belong to no
     /// turn of ours (command lists, a `session/load` replay) and are dropped.
+    #[cold]
+    #[inline(never)]
     async fn call(
         &mut self,
         lines: &mut mpsc::UnboundedReceiver<Value>,
@@ -189,6 +213,8 @@ impl AcpLink {
         Err(anyhow!("agy acp exited before answering {method}"))
     }
 
+    #[cold]
+    #[inline(never)]
     async fn answer(&mut self, id: &Value, method: &str, params: &Value) -> Result<()> {
         let line = if method == "session/request_permission" {
             rpc_result(id, permission_outcome(params))
@@ -203,6 +229,8 @@ impl AcpLink {
     }
 
     /// `initialize`, then `session/new` or a resume of the chat's conversation, then its model.
+    #[cold]
+    #[inline(never)]
     async fn open(
         &mut self,
         lines: &mut mpsc::UnboundedReceiver<Value>,
@@ -252,6 +280,8 @@ impl AcpLink {
         Ok(session)
     }
 
+    #[cold]
+    #[inline(never)]
     async fn open_session(
         &mut self,
         lines: &mut mpsc::UnboundedReceiver<Value>,
@@ -329,6 +359,8 @@ impl ProcessManager {
         binary_supports_acp(bin)
     }
 
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_agy_acp(
         self: &Arc<Self>,
@@ -421,6 +453,8 @@ impl ProcessManager {
 
     /// Runs one `agy acp` host: the handshake, then prompts from `frames` and updates from the
     /// agent until either side closes. Returns the last error `agy` reported.
+    #[cold]
+    #[inline(never)]
     async fn drive_agy_acp(
         self: Arc<Self>,
         launch: AcpLaunch,
@@ -612,6 +646,8 @@ impl ProcessManager {
         last_error.or(reader_error)
     }
 
+    #[cold]
+    #[inline(never)]
     fn apply_acp_output(&self, launch: &AcpLaunch, out: AgyStreamOutput) {
         self.room_agy_output(&launch.session_id, launch.pid, &out);
         apply_agy_stream_output(
@@ -625,6 +661,8 @@ impl ProcessManager {
 
     /// The open turn's reply landed and only background work keeps it open. The chat takes the
     /// next prompt live now, the way stream-json only can after `result`.
+    #[cold]
+    #[inline(never)]
     fn acp_reply_landed(self: &Arc<Self>, session_id: &str, pid: u32) {
         // A room turn must retain its scope until the prompt response, not an early text chunk.
         if self.has_room_turn(session_id) {
@@ -653,6 +691,8 @@ impl ProcessManager {
 
     /// A `session/prompt` answered: the chat is idle and its next queued prompt goes out live
     /// over the same process, even while background work keeps running.
+    #[cold]
+    #[inline(never)]
     fn finish_acp_turn(self: &Arc<Self>, session_id: &str, pid: u32, failure: Option<String>) {
         self.finish_room_turn(session_id, pid, failure.is_none());
         let matched = {
@@ -694,6 +734,8 @@ impl ProcessManager {
 
     /// The handshake failed, so this prompt goes back to the front of the queue and the drain
     /// relaunches it over stream-json. A launch that was stopped or force-sent over drops it.
+    #[cold]
+    #[inline(never)]
     fn fall_back_to_stream_json(self: &Arc<Self>, launch: &AcpLaunch, reason: &str) {
         let sid = &launch.session_id;
         eprintln!("agy acp unavailable for {sid}, using stream-json: {reason}");
