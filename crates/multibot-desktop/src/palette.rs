@@ -68,6 +68,41 @@ const PERMISSION_CHOICES: [(&str, &str, Option<PermissionLevel>, &str); 3] = [
 /// List rows reach it through the list's 8px padding plus each row's 12px padding.
 const PALETTE_LEAD_INSET: f32 = 20.0;
 
+/// Default width of the centered Command Palette modal.
+const PALETTE_WIDTH: f32 = 560.0;
+
+/// Left-dock layout keeps this margin from the window edge and the right-hand pane.
+const PALETTE_LEFT_DOCK_MIN_MARGIN: f32 = 16.0;
+
+/// The palette never shrinks below this width when docked left of a pane.
+const PALETTE_LEFT_DOCK_MIN_WIDTH: f32 = 280.0;
+
+/// Matches the drag handle width in `render_chat_browser_split`.
+#[cfg(any(windows, test))]
+const PALETTE_BROWSER_SPLIT_HANDLE_WIDTH_PX: f32 = 6.0;
+
+/// Horizontal placement for a Command Palette docked left of a right-hand native pane.
+///
+/// `available_right_edge` is the left edge of the Computer View or docked Browser pane.
+/// Returns `(left_padding_px, modal_width_px)`, guaranteeing `left + width <= right_edge`
+/// whenever the edge can fit the minimum palette width plus margins.
+fn palette_left_dock_layout(available_right_edge: Option<f32>) -> (f32, f32) {
+    match available_right_edge {
+        Some(right_edge) if right_edge > 0.0 => {
+            let max_w = (right_edge - PALETTE_LEFT_DOCK_MIN_MARGIN * 2.0)
+                .max(PALETTE_LEFT_DOCK_MIN_WIDTH);
+            let width = PALETTE_WIDTH
+                .min(max_w)
+                .min((right_edge - 8.0).max(PALETTE_LEFT_DOCK_MIN_WIDTH));
+            let left = ((right_edge - width) * 0.5)
+                .max(PALETTE_LEFT_DOCK_MIN_MARGIN)
+                .min((right_edge - width - 8.0).max(8.0));
+            (left, width)
+        }
+        _ => (24.0, PALETTE_WIDTH),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionDirectoryPicker {
     agent: AgentKind,
@@ -1429,6 +1464,51 @@ impl MultibotView {
         }
     }
 
+    /// Left docking placement for the palette when a right-hand native pane (Computer
+    /// View or docked Browser) is mounted on the Chat surface. `None` keeps the palette
+    /// centered across the window.
+    fn palette_dock_placement(&self) -> Option<(f32, f32)> {
+        if self.main_surface != MainSurface::Chat {
+            return None;
+        }
+        let computer_open = self.computer.is_open();
+        #[cfg(any(windows, test))]
+        let browser_open = self.browser.is_open();
+        #[cfg(not(any(windows, test)))]
+        let browser_open = false;
+        if !computer_open && !browser_open {
+            return None;
+        }
+
+        let mut left_edge: Option<f32> = None;
+        if computer_open && let Some(bounds) = self.computer_split.container_bounds {
+            let handle = crate::computer_view::COMPUTER_SPLIT_HANDLE_WIDTH_PX;
+            let width = (bounds.size.width.as_f32() - handle).max(0.0);
+            let pane_width = width * multibot_core::browser_pane::clamp_split_ratio(
+                self.computer_split.ratio,
+                width,
+            );
+            left_edge = Some((bounds.right().as_f32() - pane_width - handle).max(0.0));
+        }
+        #[cfg(any(windows, test))]
+        if browser_open && let Some(bounds) = self.browser.split_container_bounds {
+            let handle = PALETTE_BROWSER_SPLIT_HANDLE_WIDTH_PX;
+            let width = (bounds.size.width.as_f32() - handle).max(0.0);
+            let pane_width = width * multibot_core::browser_pane::clamp_split_ratio(
+                self.browser.model.split_ratio,
+                width,
+            );
+            let edge = (bounds.right().as_f32() - pane_width - handle).max(0.0);
+            left_edge = Some(left_edge.map_or(edge, |current| current.min(edge)));
+        }
+
+        let right_edge = left_edge.or_else(|| {
+            let panel_right = self.chat_state.panel_bounds.right().as_f32();
+            (panel_right > 0.0).then_some(panel_right)
+        });
+        Some(palette_left_dock_layout(right_edge))
+    }
+
     pub(crate) fn render_palette_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.inputs.palette_input.read(cx).value().to_string();
         let now = now_unix_ms();
@@ -1965,6 +2045,8 @@ impl MultibotView {
             PaletteMode::Global => ("Command palette".into(), "Up/Down · Enter · Esc"),
         };
 
+        let dock = self.palette_dock_placement();
+        let modal_width = dock.map_or(PALETTE_WIDTH, |(_, width)| width);
         div()
             .id("palette-backdrop")
             .absolute()
@@ -1972,7 +2054,8 @@ impl MultibotView {
             .bg(hsla(0.0, 0.0, 0.0, 0.58))
             .flex()
             .items_start()
-            .justify_center()
+            .when_some(dock, |el, (left, _)| el.justify_start().pl(px(left)))
+            .when(dock.is_none(), |el| el.justify_center())
             .pt(px(88.0))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1985,7 +2068,8 @@ impl MultibotView {
             .child(
                 v_flex()
                     .id("palette-modal")
-                    .w(px(560.0))
+                    .test_support()
+                    .w(px(modal_width))
                     .max_h(px(520.0))
                     .rounded(RADIUS_MODAL)
                     .bg(theme::bg_surface())

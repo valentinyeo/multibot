@@ -240,7 +240,7 @@ pub(crate) mod windows {
     #[derive(Default)]
     pub(crate) struct DesktopBrowserPane {
         pub(crate) model: BrowserPaneState,
-        pub(super) split_container_bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
+        pub(crate) split_container_bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
         pub(crate) browser_split_dragging: bool,
         pub(super) tabs: HashMap<String, Tab>,
         shortcuts: Option<native::Shortcuts>,
@@ -255,6 +255,11 @@ pub(crate) mod windows {
     }
 
     impl DesktopBrowserPane {
+        /// True while the docked Browser pane is mounted on the Chat surface.
+        pub(crate) fn is_open(&self) -> bool {
+            self.shown.is_some()
+        }
+
         fn start_google_signin(&mut self) -> anyhow::Result<native::SigninProcess> {
             let session = native::SigninProcess::reserve()?;
             self.cancel_split_drag();
@@ -1011,8 +1016,16 @@ impl MultibotView {
 #[derive(Default)]
 pub(crate) struct DesktopBrowserPane {
     pub(crate) model: multibot_core::browser_pane::BrowserPaneState,
-    split_container_bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
+    pub(crate) split_container_bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
     pub(crate) browser_split_dragging: bool,
+}
+
+#[cfg(all(test, not(windows)))]
+impl DesktopBrowserPane {
+    /// True while the docked Browser pane is mounted on the Chat surface.
+    pub(crate) fn is_open(&self) -> bool {
+        self.model.open_sessions().next().is_some()
+    }
 }
 
 #[cfg(any(windows, test))]
