@@ -1989,6 +1989,7 @@ impl MultibotView {
             .child(
                 v_flex()
                     .id("palette-modal")
+                    .test_support()
                     .w(px(560.0))
                     .max_h(px(520.0))
                     .rounded(RADIUS_MODAL)

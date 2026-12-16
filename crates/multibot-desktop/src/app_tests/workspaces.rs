@@ -622,7 +622,8 @@ fn workspace_dropdown_row_switches_on_mouse_up_without_click_through(cx: &mut Te
             v.sidebar_state
                 .workspace_store
                 .assign_session_workspace(&key, &alpha.id);
-            v.open_session_with_tracking(session, false, cx);
+            v.selection.selected_session = Some(session);
+            v.history.loading = false;
             // A tall all-link paragraph so the palette row's press point sits
             // over link text in the chat behind the modal.
             let link_label = "should-not-open ".repeat(400);
