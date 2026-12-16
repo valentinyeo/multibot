@@ -69,6 +69,7 @@ impl MultibotView {
                 }
                 ServerEvent::CrashRecorded { .. }
                 | ServerEvent::RepoFavicon { .. }
+                | ServerEvent::VoiceTurnReply { .. }
                 | ServerEvent::Unknown => {}
                 ServerEvent::ProjectDirReady {
                     path,
