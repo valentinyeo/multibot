@@ -68,7 +68,7 @@ impl DuplexProcessor {
             muted: false,
             speaking: false,
             ms_into_reply: 0,
-            ms_since_key: 0,
+            ms_since_key: u32::MAX,
             aec: AecState::default(),
             active_pcm: Vec::new(),
             last_level: 0.0,
