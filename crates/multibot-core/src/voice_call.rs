@@ -321,8 +321,7 @@ pub fn prepare_for_speech(raw: &str) -> String {
         cleaned = cleaned
             .replace("**", "")
             .replace("__", "")
-            .replace('*', "")
-            .replace('`', "");
+            .replace(['*', '`'], "");
         if !cleaned.trim().is_empty() {
             lines.push(cleaned);
         }
@@ -502,14 +501,12 @@ fn cap_spoken_length(text: String, max_chars: usize) -> String {
         return text;
     }
     let mut byte_end = 0usize;
-    let mut char_count = 0usize;
     let mut last_sentence_end = None;
     let mut last_space_end = None;
-    for (byte_index, ch) in text.char_indices() {
+    for (char_count, (byte_index, ch)) in text.char_indices().enumerate() {
         if char_count >= max_chars {
             break;
         }
-        char_count += 1;
         byte_end = byte_index + ch.len_utf8();
         if matches!(ch, '.' | '!' | '?') {
             last_sentence_end = Some(byte_end);
