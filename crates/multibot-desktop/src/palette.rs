@@ -1594,17 +1594,18 @@ impl MultibotView {
                                 })
                                 .hover(|s| s.bg(theme::bg_hover()))
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.execute_palette_row(
-                                            row_clone.clone(),
-                                            now_unix_ms(),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.execute_palette_row(
+                                        row_clone.clone(),
+                                        now_unix_ms(),
+                                        Some(window),
+                                        cx,
+                                    );
+                                }))
                                 .child(
                                     h_flex()
                                         .justify_between()
@@ -1724,17 +1725,18 @@ impl MultibotView {
                                 })
                                 .hover(|s| s.bg(theme::bg_hover()))
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.execute_palette_row(
-                                            row_clone.clone(),
-                                            now_unix_ms(),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.execute_palette_row(
+                                        row_clone.clone(),
+                                        now_unix_ms(),
+                                        Some(window),
+                                        cx,
+                                    );
+                                }))
                                 .child(
                                     h_flex()
                                         .justify_between()
@@ -1817,17 +1819,18 @@ impl MultibotView {
                                 })
                                 .hover(|s| s.bg(theme::bg_hover()))
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.execute_palette_row(
-                                            row_clone.clone(),
-                                            now_unix_ms(),
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.execute_palette_row(
+                                        row_clone.clone(),
+                                        now_unix_ms(),
+                                        Some(window),
+                                        cx,
+                                    );
+                                }))
                                 .child(
                                     h_flex()
                                         .justify_between()
@@ -2051,20 +2054,21 @@ impl MultibotView {
             .id("palette-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(hsla(0.0, 0.0, 0.0, 0.58))
             .flex()
             .items_start()
             .when_some(dock, |el, (left, _)| el.justify_start().pl(px(left)))
             .when(dock.is_none(), |el| el.justify_center())
             .pt(px(88.0))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.close_palette();
-                    this.focus_active_surface_default(window, cx);
-                    cx.notify();
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.close_palette();
+                this.focus_active_surface_default(window, cx);
+                cx.notify();
+            }))
             .child(
                 v_flex()
                     .id("palette-modal")
@@ -2075,6 +2079,7 @@ impl MultibotView {
                     .bg(theme::bg_surface())
                     .border_1()
                     .border_color(theme::border_subtle())
+                    .occlude()
                     .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
                         if this.table_modal_state.is_open() {
                             this.table_modal_state.close();
@@ -2153,6 +2158,10 @@ impl MultibotView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
                             .id("palette-context-banner")

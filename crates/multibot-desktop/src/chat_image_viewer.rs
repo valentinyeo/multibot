@@ -226,6 +226,7 @@ impl MultibotView {
                 .absolute()
                 .inset_0()
                 .size_full()
+                .occlude()
                 .bg(rgba(0x000000d9))
                 .flex()
                 .items_center()
@@ -239,6 +240,7 @@ impl MultibotView {
                         }
                     }),
                 )
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                     let viewport = window.viewport_size();
                     let Some(viewer) = this.chat_state.image_viewer.as_mut() else {

@@ -31,19 +31,20 @@ impl MultibotView {
             .id("changelog-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(hsla(0.0, 0.0, 0.0, 0.58))
             .flex()
             .items_center()
             .justify_center()
             .p_6()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.active_modal = ActiveModal::None;
-                    this.focus_active_surface_default(window, cx);
-                    cx.notify();
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.active_modal = ActiveModal::None;
+                this.focus_active_surface_default(window, cx);
+                cx.notify();
+            }))
             .child(
                 v_flex()
                     .id("changelog-modal")
@@ -57,7 +58,10 @@ impl MultibotView {
                     .bg(theme::bg_surface())
                     .border_1()
                     .border_color(theme::border_subtle())
+                    .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
                             .flex_shrink_0()
@@ -200,19 +204,20 @@ impl MultibotView {
             .id("shortcuts-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(hsla(0.0, 0.0, 0.0, 0.58))
             .flex()
             .items_start()
             .justify_center()
             .pt(px(64.0))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.active_modal = ActiveModal::None;
-                    this.focus_active_surface_default(window, cx);
-                    cx.notify();
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.active_modal = ActiveModal::None;
+                this.focus_active_surface_default(window, cx);
+                cx.notify();
+            }))
             .child(
                 v_flex()
                     .id("shortcuts-modal")
@@ -223,9 +228,14 @@ impl MultibotView {
                     .bg(theme::bg_surface())
                     .border_1()
                     .border_color(theme::border_subtle())
+                    .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
                             .px_4()

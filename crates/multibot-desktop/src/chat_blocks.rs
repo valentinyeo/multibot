@@ -345,6 +345,10 @@ impl MultibotView {
                         return;
                     }
                     let _ = weak_mention.update(cx, |this, cx| {
+                        // A link behind an open modal never opens the external browser.
+                        if this.active_modal != ActiveModal::None {
+                            return;
+                        }
                         this.open_web_url(url, cx);
                     });
                 }

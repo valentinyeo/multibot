@@ -355,18 +355,19 @@ impl MultibotView {
                 })
                 .absolute()
                 .inset_0()
+                .occlude()
                 .bg(hsla(0.0, 0.0, 0.0, 0.65))
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.table_modal_state.close();
-                        this.focus_active_surface_default(window, cx);
-                        cx.notify();
-                    }),
-                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.table_modal_state.close();
+                    this.focus_active_surface_default(window, cx);
+                    cx.notify();
+                }))
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                     let cmd = this
                         .table_modal_state
@@ -390,9 +391,14 @@ impl MultibotView {
                         .border_1()
                         .border_color(theme::border_subtle())
                         .overflow_hidden()
+                        .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, _, cx| cx.stop_propagation())
                         .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                             let (dx, dy, step) = match ev.delta {
                                 ScrollDelta::Lines(pt) => (pt.x, pt.y, DEFAULT_MODAL_LINE_STEP),
