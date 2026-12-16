@@ -5,8 +5,20 @@ impl ProcessManager {
         self: &Arc<Self>,
         reply: &mpsc::UnboundedSender<ServerEvent>,
         previous: SessionSummary,
+        target: multibot_proto::HarnessChoice,
+        context: multibot_proto::HandoverContext,
+    ) -> Result<()> {
+        self.switch_harness_with_note(reply, previous, target, context, None)
+            .await
+    }
+
+    pub(crate) async fn switch_harness_with_note(
+        self: &Arc<Self>,
+        reply: &mpsc::UnboundedSender<ServerEvent>,
+        previous: SessionSummary,
         mut target: multibot_proto::HarnessChoice,
         context: multibot_proto::HandoverContext,
+        handover_note: Option<String>,
     ) -> Result<()> {
         if previous.agent == AgentKind::Shell || target.agent == AgentKind::Shell {
             return Err(anyhow!("Shell sessions cannot switch harness"));
@@ -68,6 +80,11 @@ impl ProcessManager {
             Some(1),
             None,
         )?;
+        if target.agent == previous.agent {
+            return self
+                .switch_harness_in_place(reply, previous, target, context, handover_note, previous_page)
+                .await;
+        }
         let id = mint_uuid_v4(self.next_seq(), cwd);
         let source_path = if target.agent == AgentKind::Codex {
             self.home
@@ -100,6 +117,8 @@ impl ProcessManager {
             target,
             context,
             started: false,
+            previous_segments: Vec::new(),
+            handover_note: None,
         };
         crate::continuity::save(&self.home, &id, &handover)?;
         let previous_meta = match MetadataStore::update(&self.home, |metadata| {
@@ -170,6 +189,207 @@ impl ProcessManager {
             session_id: previous_id,
             archived: true,
         });
+        Ok(())
+    }
+
+    async fn switch_harness_in_place(
+        self: &Arc<Self>,
+        reply: &mpsc::UnboundedSender<ServerEvent>,
+        previous: SessionSummary,
+        target: multibot_proto::HarnessChoice,
+        context: multibot_proto::HandoverContext,
+        handover_note: Option<String>,
+        previous_page: crate::providers::HistoryPage,
+    ) -> Result<()> {
+        let cwd = previous
+            .cwd
+            .as_deref()
+            .ok_or_else(|| anyhow!("Chat has no working directory"))?;
+        let id = previous.id.clone();
+        let existing_handover = crate::continuity::load(&self.home, &id)?;
+        let rollback_handover = existing_handover.clone();
+        let existing_meta = MetadataStore::load(&self.home).get(&id).cloned();
+        let old_native = existing_meta
+            .as_ref()
+            .and_then(|entry| entry.native_session_id.clone());
+        let epoch = existing_handover
+            .as_ref()
+            .map_or(1, |handover| handover.previous_segments.len() + 1);
+        let fresh_native = (target.agent == AgentKind::Claude)
+            .then(|| mint_uuid_v4(self.next_seq(), cwd));
+        let new_source_path = match target.agent {
+            AgentKind::Claude => {
+                let sanitized = sanitize_claude_project_dir(cwd);
+                self.home
+                    .join(".claude")
+                    .join("projects")
+                    .join(sanitized)
+                    .join(format!(
+                        "{}.jsonl",
+                        fresh_native.as_deref().unwrap_or(id.as_str())
+                    ))
+            }
+            AgentKind::Codex => self
+                .home
+                .join(".multibot/codex")
+                .join(format!("{id}-r{epoch}.jsonl")),
+            AgentKind::Antigravity => self
+                .home
+                .join(".multibot/history")
+                .join(format!("{id}-r{epoch}.jsonl")),
+            AgentKind::Pi => self
+                .home
+                .join(".multibot/pi")
+                .join(format!("{id}-r{epoch}.jsonl")),
+            AgentKind::Cursor => self
+                .home
+                .join(".multibot/cursor")
+                .join(format!("{id}-r{epoch}.jsonl")),
+            AgentKind::Shell => return Err(anyhow!("Shell sessions cannot switch harness")),
+        };
+        if let Some(parent) = new_source_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut created_history_file = false;
+        match target.agent {
+            AgentKind::Claude => {}
+            AgentKind::Codex => {
+                let existed = new_source_path.exists();
+                append_history_record(
+                    &new_source_path,
+                    &json!({"type":"session_meta", "payload":{"id":id, "cwd":cwd}}),
+                )?;
+                created_history_file = !existed;
+            }
+            AgentKind::Pi => {
+                let existed = new_source_path.exists();
+                append_history_record(
+                    &new_source_path,
+                    &json!({"type":"session", "version":3, "id":id, "cwd":cwd,
+                        "timestamp":chrono::Utc::now().to_rfc3339()}),
+                )?;
+                created_history_file = !existed;
+            }
+            AgentKind::Antigravity | AgentKind::Cursor => {
+                let existed = new_source_path.exists();
+                append_history_record(
+                    &new_source_path,
+                    &json!({
+                        "type": "multibot_meta",
+                        "session_id": id,
+                        "agent": target.agent,
+                        "cwd": cwd,
+                        "title": previous.title,
+                        "created_at_ms": now_ms(),
+                    }),
+                )?;
+                created_history_file = !existed;
+            }
+            AgentKind::Shell => {}
+        }
+        let previous_transcript = if previous.agent == AgentKind::Antigravity {
+            crate::providers::antigravity::resolve_transcript(
+                &self.home,
+                &id,
+                Path::new(&previous.source_path),
+            )
+        } else {
+            PathBuf::from(&previous.source_path)
+        };
+        let current_file_len = previous_transcript
+            .metadata()
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let frozen = crate::continuity::FrozenSegment {
+            agent: previous.agent,
+            source_path: previous.source_path.clone(),
+            end_offset: previous_page.file_size,
+            file_end: current_file_len,
+        };
+        let (previous_segments, previous_field) = match existing_handover {
+            Some(existing) => {
+                let mut segments = existing.previous_segments;
+                segments.push(frozen);
+                (segments, existing.previous)
+            }
+            None => (vec![frozen], previous.clone()),
+        };
+        let note = handover_note.or_else(|| crate::continuity::read_long_chat_note(&self.home, &id));
+        let handover = crate::continuity::Handover {
+            previous: previous_field,
+            previous_end: previous_page.file_size,
+            target,
+            context,
+            started: false,
+            previous_segments,
+            handover_note: note,
+        };
+        if let Err(err) = crate::continuity::save(&self.home, &id, &handover) {
+            if created_history_file {
+                let _ = std::fs::remove_file(&new_source_path);
+            }
+            return Err(err);
+        }
+        let target_agent = handover.target.agent;
+        let target_model = handover.target.model.clone();
+        let source_string = new_source_path.to_string_lossy().into_owned();
+        let update = MetadataStore::update(&self.home, |metadata| {
+            let mut entry = metadata.get(&id).cloned().unwrap_or_default();
+            entry.title = entry.title.or_else(|| Some(previous.title.clone()));
+            entry.cwd = entry.cwd.or_else(|| previous.cwd.clone());
+            entry.agent = Some(target_agent);
+            entry.source_path = Some(source_string.clone());
+            entry.native_session_id = fresh_native.clone();
+            entry.workspace = entry.workspace.or_else(|| previous.workspace.clone());
+            entry.last_human_input_ms = entry.last_human_input_ms.or(previous.last_human_input_ms);
+            entry.archived = None;
+            entry.model = target_model
+                .clone()
+                .or(entry.model)
+                .or_else(|| previous.model.clone());
+            entry.effort = entry.effort.or(previous.effort);
+            entry.updated_at_ms = now_ms();
+            metadata.sessions.insert(id.clone(), entry);
+        });
+        if let Err(err) = update {
+            let _ = match rollback_handover {
+                Some(restore) => crate::continuity::save(&self.home, &id, &restore),
+                None => crate::continuity::remove(&self.home, &id),
+            };
+            if created_history_file {
+                let _ = std::fs::remove_file(&new_source_path);
+            }
+            return Err(err);
+        }
+        crate::continuity::remove_long_chat_note(&self.home, &id);
+        self.stop_session(&id).await;
+        if previous.agent == AgentKind::Claude {
+            self.stop_external_claude_processes(&id).await;
+            if let Some(native) = old_native
+                .as_deref()
+                .filter(|native| *native != id.as_str())
+            {
+                self.stop_external_claude_processes(native).await;
+            }
+        }
+        let mut session = SessionSummary {
+            id: id.clone(),
+            agent: target_agent,
+            source_path: source_string,
+            working: false,
+            archived: false,
+            archive_kill_process: false,
+            model: target_model.or_else(|| previous.model.clone()),
+            effort: previous.effort,
+            context_tokens: Some(0),
+            context_limit: previous.context_limit,
+            ..previous.clone()
+        };
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.apply_claude_permission_policy(&state, &mut session);
+        }
+        let _ = reply.send(ServerEvent::HarnessSwitched { previous, session });
         Ok(())
     }
 

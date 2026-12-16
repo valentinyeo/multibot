@@ -72,31 +72,28 @@ pub fn summarize_session(
 
     let mut alias_active = ctx.active_session_ids.contains(&id);
     let mut updated_at_ms = file_mtime_ms;
-    let id = if provider.kind() == AgentKind::Antigravity {
-        let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        ctx.metadata
-            .sessions
-            .iter()
-            .filter(|(sid, m)| {
-                m.agent == Some(AgentKind::Antigravity)
-                    && (sid.as_str() == id
-                        || m.native_session_id.as_deref() == Some(id.as_str())
-                        || m.source_path.as_deref().is_some_and(|source| {
-                            let source = Path::new(source);
-                            fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf())
-                                == canonical_path
-                        }))
-            })
-            .inspect(|(sid, m)| {
-                alias_active |= ctx.active_session_ids.contains(sid.as_str());
-                updated_at_ms = updated_at_ms.max(m.updated_at_ms);
-            })
-            .max_by_key(|(sid, m)| (session_metadata_priority(sid, m), *sid))
-            .map(|(sid, _)| sid.clone())
-            .unwrap_or(id)
-    } else {
-        id
-    };
+    let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let id = ctx
+        .metadata
+        .sessions
+        .iter()
+        .filter(|(sid, m)| {
+            m.agent.is_none_or(|agent| agent == provider.kind())
+                && ((provider.kind() == AgentKind::Antigravity && sid.as_str() == id)
+                    || m.native_session_id.as_deref() == Some(id.as_str())
+                    || m.source_path.as_deref().is_some_and(|source| {
+                        let source = Path::new(source);
+                        fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf())
+                            == canonical_path
+                    }))
+        })
+        .inspect(|(sid, m)| {
+            alias_active |= ctx.active_session_ids.contains(sid.as_str());
+            updated_at_ms = updated_at_ms.max(m.updated_at_ms);
+        })
+        .max_by_key(|(sid, m)| (session_metadata_priority(sid, m), *sid))
+        .map(|(sid, _)| sid.clone())
+        .unwrap_or(id);
     let meta_entry = ctx.metadata.get(&id);
 
     // The newest message the person actually typed. Automated `[Message from ...]`, cron and

@@ -499,3 +499,110 @@ fn providers_switch_does_not_store_display_model_from_older_daemon(cx: &mut Test
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn in_place_restart_keeps_identity_scrollback_workspace_and_draft(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        let previous = SessionSummary {
+            id: "chat-1".into(),
+            agent: AgentKind::Claude,
+            title: "Release planning".into(),
+            cwd: Some("/repo/multibot".into()),
+            source_path: "/old/thread.jsonl".into(),
+            workspace: Some("Build".into()),
+            context_tokens: Some(1234),
+            ..Default::default()
+        };
+        let next = SessionSummary {
+            source_path: "/new/thread.jsonl".into(),
+            context_tokens: Some(0),
+            ..previous.clone()
+        };
+        let history = vec![ChatMessage {
+            id: "old-message".into(),
+            text: "Keep the scrollback.".into(),
+            ..Default::default()
+        }];
+        let workspace_id = view.update(cx, |v, cx| {
+            v.connection.daemon_tx = Some(tx.clone());
+            v.connection.sessions = vec![previous.clone()];
+            v.selection.selected_session = Some(previous.clone());
+            v.history.messages = history.clone();
+            let ws = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Build", None)
+                .unwrap();
+            let key = v.session_key_for(&previous);
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace(&key, &ws.id);
+            v.sync_sessions_to_shared(cx);
+            v.sync_workspace_to_shared(cx);
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("keep my draft", window, cx);
+                input.focus(window, cx);
+            });
+            cx.notify();
+            ws.id
+        });
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                multibot_proto::ServerEvent::HarnessSwitched {
+                    previous: previous.clone(),
+                    session: next.clone(),
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.selection.selected_session.as_ref(), Some(&next));
+        assert_eq!(v.history.messages, history);
+        assert_eq!(
+            v.inputs.prompt_input.read(cx).value().as_ref(),
+            "keep my draft"
+        );
+        let key = v.session_key_for(&next);
+        assert_eq!(
+            v.sidebar_state.workspace_store.effective_workspace_id(&key),
+            workspace_id
+        );
+        assert_eq!(v.connection.sessions.len(), 1);
+        assert_eq!(v.connection.sessions[0].id, next.id);
+        assert_eq!(v.connection.sessions[0].source_path, next.source_path);
+        assert_eq!(v.connection.sessions[0].context_tokens, Some(0));
+        if let Some(cached) = v
+            .history
+            .chat_cache
+            .get(&multibot_core::cache::CacheKey::new(
+                "local",
+                next.agent,
+                &next.id,
+            ))
+            .cloned()
+        {
+            assert_eq!(cached.source_path, next.source_path);
+            assert!(cached.probe_sha256.is_none());
+        }
+        let mut requests = Vec::new();
+        while let Ok(request) = rx.try_recv() {
+            requests.push(request);
+        }
+        assert!(
+            requests.iter().any(|request| matches!(
+                request,
+                ClientRequest::WatchSession {
+                    session_id,
+                    source_path,
+                    ..
+                } if session_id == "chat-1" && source_path == "/new/thread.jsonl"
+            )),
+            "in-place restart must re-watch the new transcript: {requests:?}"
+        );
+    })
+    .unwrap();
+}

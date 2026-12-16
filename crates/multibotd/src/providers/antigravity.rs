@@ -226,6 +226,57 @@ pub fn resolve_transcript(home: &Path, session_id: &str, source: &Path) -> PathB
     }
 }
 
+/// Resolves a frozen handover segment from its own path, never from the live chat metadata.
+pub fn resolve_source_transcript(home: &Path, source: &Path) -> PathBuf {
+    if let Some(full) = full_transcript_sibling(source) {
+        return full;
+    }
+    if !source.starts_with(home.join(".multibot/history")) {
+        return source.to_path_buf();
+    }
+    let conversation = (|| -> Option<String> {
+        use std::io::{BufRead, BufReader, Read};
+        let mut reader = BufReader::new(fs::File::open(source).ok()?);
+        let mut line = Vec::new();
+        let mut conversation = None;
+        loop {
+            line.clear();
+            let n = reader
+                .by_ref()
+                .take(64 * 1024 + 1)
+                .read_until(b'\n', &mut line)
+                .ok()?;
+            if n == 0 {
+                break;
+            }
+            if line.len() > 64 * 1024 {
+                if line.last() != Some(&b'\n') {
+                    reader.skip_until(b'\n').ok()?;
+                }
+                continue;
+            }
+            if let Ok(value) = serde_json::from_slice::<Value>(&line)
+                && value.get("type").and_then(Value::as_str) == Some("multibot_meta")
+                && let Some(id) = value
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| is_conversation_id(id))
+            {
+                conversation = Some(id.to_string());
+            }
+        }
+        conversation
+    })();
+    let Some(conversation) = conversation else {
+        return source.to_path_buf();
+    };
+    native_brain_transcript(home, &conversation).unwrap_or_else(|| {
+        home.join(".gemini/antigravity-cli/brain")
+            .join(conversation)
+            .join(".system_generated/logs/transcript.jsonl")
+    })
+}
+
 pub fn antigravity_discovery_roots(home: &Path) -> Vec<PathBuf> {
     let candidates = [
         home.join(".multibot").join("history"),

@@ -81,9 +81,14 @@ impl ProcessManager {
     }
 
     pub(super) fn agy_history_sink(&self, session_id: &str, conversation: Option<&str>) -> PathBuf {
-        let hosted = hosted_history_path(&self.home, session_id);
-        conversation
-            .and_then(|id| native_brain_transcript(&self.home, id))
-            .unwrap_or(hosted)
+        if let Some(native) = conversation.and_then(|id| native_brain_transcript(&self.home, id)) {
+            return native;
+        }
+        let recorded = MetadataStore::load(&self.home)
+            .get(session_id)
+            .and_then(|entry| entry.source_path.clone())
+            .map(PathBuf::from)
+            .filter(|path| path.starts_with(self.home.join(".multibot")));
+        recorded.unwrap_or_else(|| hosted_history_path(&self.home, session_id))
     }
 }

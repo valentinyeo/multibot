@@ -358,7 +358,18 @@ async fn switch_harness_preserves_metadata_history_and_rejects_busy_sessions() {
         assert_eq!(session.cwd, previous.cwd);
         assert_eq!(session.workspace, previous.workspace);
         assert_eq!(session.agent, target.agent);
-        assert_ne!(session.id, previous.id);
+        if target.agent == previous.agent {
+            assert_eq!(session.id, previous.id);
+            assert_ne!(session.source_path, previous.source_path);
+            assert!(!ArchiveStore::load(&home).is_archived(&previous.id));
+            assert_eq!(
+                MetadataStore::load(&home).get(&session.id).unwrap().archived,
+                None
+            );
+        } else {
+            assert_ne!(session.id, previous.id);
+            assert!(ArchiveStore::load(&home).is_archived(&previous.id));
+        }
         let saved = crate::continuity::load(&home, &session.id)
             .unwrap()
             .unwrap();
@@ -390,7 +401,6 @@ async fn switch_harness_preserves_metadata_history_and_rejects_busy_sessions() {
             ["Keep the GPU rule", "Understood"]
         );
         assert_eq!(page.file_size, original.len() as u64);
-        assert!(ArchiveStore::load(&home).is_archived(&previous.id));
         assert_eq!(fs::read(&source).unwrap(), original);
         mgr.set_test_bin_override(Some(home.join("missing-agent")));
         assert!(
@@ -797,7 +807,10 @@ async fn switch_harness_rolls_back_handover_on_storage_failure() {
             mgr.switch_harness(
                 &mgr.out_tx,
                 previous,
-                HarnessChoice::defaults()[0].clone(),
+                HarnessChoice::defaults()
+                    .into_iter()
+                    .find(|h| h.agent == AgentKind::Codex)
+                    .unwrap(),
                 HandoverContext { turns: Vec::new() }
             )
             .await
@@ -1249,7 +1262,7 @@ async fn switch_claude_harness_normalizes_legacy_display_models_before_storing()
 
 #[cfg(unix)]
 #[tokio::test]
-async fn switch_harness_to_the_same_agent_restarts_with_a_fresh_id_and_handover() {
+async fn switch_harness_to_the_same_agent_restarts_in_place_with_a_fresh_thread() {
     use multibot_proto::{HandoverContext, HandoverTurn, HarnessChoice, MessageRole};
     use std::os::unix::fs::PermissionsExt;
     let home = temp_home("restart-same-harness");
@@ -1262,6 +1275,8 @@ async fn switch_harness_to_the_same_agent_restarts_with_a_fresh_id_and_handover(
         cwd: Some(home.to_string_lossy().into()),
         source_path: source.to_string_lossy().into(),
         model: Some("sonnet".into()),
+        context_limit: Some(200_000),
+        workspace: Some("Build".into()),
         ..Default::default()
     };
     let context = HandoverContext {
@@ -1293,22 +1308,44 @@ async fn switch_harness_to_the_same_agent_restarts_with_a_fresh_id_and_handover(
     else {
         panic!("missing switch acknowledgement")
     };
+    assert!(rx.try_recv().is_err(), "in-place restart must not emit SessionArchived");
     assert_eq!(old, previous);
+    assert_eq!(session.id, previous.id);
     assert_eq!(session.agent, AgentKind::Claude);
     assert_eq!(session.model, target.model);
     assert_eq!(session.title, previous.title);
-    assert_ne!(session.id, previous.id);
-    assert!(ArchiveStore::load(&home).is_archived(&previous.id));
+    assert_eq!(session.workspace, previous.workspace);
+    assert_eq!(session.context_tokens, Some(0));
+    assert_eq!(session.context_limit, Some(200_000));
+    assert!(!session.archived);
+    assert_ne!(session.source_path, previous.source_path);
+    assert!(!ArchiveStore::load(&home).is_archived(&previous.id));
+    let metadata = MetadataStore::load(&home);
+    let entry = metadata.get(&session.id).unwrap();
+    assert_ne!(entry.archived, Some(true));
+    assert_eq!(entry.source_path.as_deref(), Some(session.source_path.as_str()));
+    assert_eq!(entry.workspace.as_deref(), Some("Build"));
+    let native = entry
+        .native_session_id
+        .clone()
+        .expect("restart must mint a fresh Claude native id");
+    assert_ne!(native, session.id);
+    assert_ne!(native, previous.id);
+    assert!(session.source_path.ends_with(&format!("{native}.jsonl")));
+    assert_eq!(
+        mgr.resolve_session_source_path(&session.id, AgentKind::Claude, session.cwd.as_deref()),
+        PathBuf::from(&session.source_path)
+    );
     assert!(!mgr.active_session_pids().contains_key(&previous.id));
 
-    // The first turn on the fresh session must start it new and carry the handover.
+    // The first turn on the fresh thread must start it new and carry the handover once.
     let captured = home.join("restart-arguments");
     let script = home.join("fake-claude");
     fs::write(
         &script,
         format!(
             r#"#!/bin/sh
-{{ printf '%s\n' "$@"; IFS= read -r input; printf '%s\n' "$input"; }} > '{}.tmp'
+{{ printf '%s\n' "$MULTIBOT_SESSION_ID"; printf '%s\n' "$@"; IFS= read -r input; printf '%s\n' "$input"; }} > '{}.tmp'
 mv '{}.tmp' '{}'
 "#,
             captured.display(),
@@ -1336,8 +1373,9 @@ mv '{}.tmp' '{}'
     .await
     .unwrap();
     let args = fs::read_to_string(&captured).unwrap();
+    assert_eq!(args.lines().next(), Some(session.id.as_str()), "{args}");
     assert!(args.contains("--session-id"), "{args}");
-    assert!(args.contains(session.id.as_str()), "{args}");
+    assert!(args.contains(native.as_str()), "{args}");
     assert!(!args.contains("--resume"), "{args}");
     assert!(args.contains("Continue now"), "{args}");
     assert!(args.contains("Keep the GPU rule"), "{args}");
@@ -1346,6 +1384,191 @@ mv '{}.tmp' '{}'
             .unwrap()
             .unwrap()
             .started
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn chained_in_place_resets_preserve_full_scrollback_without_ghost_chats() {
+    use multibot_proto::{HandoverContext, HarnessChoice};
+    let home = temp_home("restart-chained");
+    let source = home.join("original.jsonl");
+    fs::write(
+        &source,
+        "{\"type\":\"user\",\"uuid\":\"u0\",\"message\":{\"content\":\"Turn 0\"}}\n",
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(std::env::current_exe().unwrap()));
+    let mut previous = SessionSummary {
+        id: "chain".into(),
+        agent: AgentKind::Claude,
+        title: "Chain".into(),
+        cwd: Some(home.to_string_lossy().into()),
+        source_path: source.to_string_lossy().into(),
+        ..Default::default()
+    };
+    let target = HarnessChoice {
+        agent: AgentKind::Claude,
+        model: None,
+        label: AgentKind::Claude.label().into(),
+    };
+    let mut session = previous.clone();
+    for turn in 1..=3 {
+        mgr.switch_harness(
+            &mgr.out_tx,
+            previous.clone(),
+            target.clone(),
+            HandoverContext { turns: Vec::new() },
+        )
+        .await
+        .unwrap();
+        let ServerEvent::HarnessSwitched { session: next, .. } = rx.try_recv().unwrap() else {
+            panic!("missing switch acknowledgement");
+        };
+        let row = serde_json::json!({
+            "type": "assistant",
+            "uuid": format!("a{turn}"),
+            "message": {"content": format!("Turn {turn}")},
+        });
+        fs::write(&next.source_path, format!("{row}\n")).unwrap();
+        session = next;
+        previous = session.clone();
+    }
+    let handover = crate::continuity::load(&home, &session.id).unwrap().unwrap();
+    assert_eq!(session.id, "chain");
+    assert_eq!(handover.previous_segments.len(), 3);
+    let mut page = crate::continuity::read_page(
+        &home,
+        &session.id,
+        session.agent,
+        Path::new(&session.source_path),
+        None,
+        Some(256),
+        None,
+        None,
+    )
+    .unwrap();
+    let total_size = page.file_size;
+    let mut messages = page.messages.clone();
+    let mut last_offset = page.oldest_offset;
+    while page.has_more {
+        let before = page.oldest_offset;
+        assert!(before <= last_offset);
+        page = crate::continuity::read_page(
+            &home,
+            &session.id,
+            session.agent,
+            Path::new(&session.source_path),
+            Some(before),
+            Some(256),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(page.latest_offset, before);
+        assert_eq!(page.file_size, total_size);
+        assert!(page.oldest_offset < before);
+        let mut earlier = page.messages.clone();
+        earlier.append(&mut messages);
+        messages = earlier;
+        last_offset = before;
+    }
+    let texts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(texts, ["Turn 0", "Turn 1", "Turn 2", "Turn 3"]);
+    let discovered = crate::providers::discover_all_sessions_owned(&home, 50, false);
+    assert_eq!(
+        discovered.iter().filter(|s| s.id == "chain").count(),
+        1,
+        "old epoch files must not become ghost chats: {discovered:?}"
+    );
+    assert_eq!(discovered.len(), 1, "unexpected ghost chats: {discovered:?}");
+    assert_eq!(discovered[0].source_path, session.source_path);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_in_place_restart_rotates_native_id_twice_and_keeps_permanent_env() {
+    use multibot_proto::{HandoverContext, HarnessChoice};
+    let home = temp_home("restart-claude-native");
+    let source = home.join("original.jsonl");
+    fs::write(&source, "").unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(std::env::current_exe().unwrap()));
+    let previous = SessionSummary {
+        id: "permanent-id".into(),
+        agent: AgentKind::Claude,
+        title: "Claude restart".into(),
+        cwd: Some(home.to_string_lossy().into()),
+        source_path: source.to_string_lossy().into(),
+        ..Default::default()
+    };
+    let target = HarnessChoice {
+        agent: AgentKind::Claude,
+        model: Some("sonnet".into()),
+        label: AgentKind::Claude.label().into(),
+    };
+    mgr.switch_harness(
+        &mgr.out_tx,
+        previous.clone(),
+        target.clone(),
+        HandoverContext { turns: Vec::new() },
+    )
+    .await
+    .unwrap();
+    let first = MetadataStore::load(&home)
+        .get("permanent-id")
+        .unwrap()
+        .native_session_id
+        .clone()
+        .unwrap();
+    let first_source = MetadataStore::load(&home)
+        .get("permanent-id")
+        .unwrap()
+        .source_path
+        .clone()
+        .unwrap();
+    mgr.switch_harness(
+        &mgr.out_tx,
+        SessionSummary {
+            id: "permanent-id".into(),
+            agent: AgentKind::Claude,
+            title: previous.title.clone(),
+            cwd: previous.cwd.clone(),
+            source_path: first_source.clone(),
+            ..Default::default()
+        },
+        target,
+        HandoverContext { turns: Vec::new() },
+    )
+    .await
+    .unwrap();
+    let metadata = MetadataStore::load(&home);
+    let entry = metadata.get("permanent-id").unwrap();
+    let second = entry.native_session_id.clone().unwrap();
+    assert_ne!(first, second);
+    assert_ne!(second, "permanent-id");
+    assert_ne!(entry.source_path.as_deref(), Some(first_source.as_str()));
+    assert_eq!(
+        mgr.resolve_session_source_path(
+            "permanent-id",
+            AgentKind::Claude,
+            previous.cwd.as_deref()
+        )
+        .to_string_lossy(),
+        entry.source_path.as_deref().unwrap()
+    );
+    assert_eq!(
+        crate::continuity::load(&home, "permanent-id")
+            .unwrap()
+            .unwrap()
+            .previous_segments
+            .len(),
+        2
     );
     fs::remove_dir_all(home).unwrap();
 }

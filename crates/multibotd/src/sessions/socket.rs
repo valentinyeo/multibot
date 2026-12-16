@@ -41,7 +41,7 @@ const HUB_DISCOVERY_POLL: Duration = Duration::from_millis(50);
 /// the daemon is still finishing.
 fn rpc_timeout(request: &Request) -> Duration {
     match request {
-        Request::List | Request::Send { .. } => Duration::from_secs(50),
+        Request::List | Request::Send { .. } | Request::Restart { .. } => Duration::from_secs(50),
         Request::RoomTurn { .. } | Request::RoomReply { .. } => Duration::from_secs(50),
         _ => Duration::from_secs(5),
     }
@@ -93,6 +93,11 @@ pub(crate) enum Request {
     },
     ArchiveStop {
         session_id: String,
+    },
+    Restart {
+        target: String,
+        #[serde(default)]
+        handover_note: Option<String>,
     },
     /// The depth one send would inherit. A peer send asks this first so the 4-hop limit followed
     /// the conversation across hosts instead of resetting at the SSH boundary.
@@ -152,6 +157,11 @@ pub(crate) enum Reply {
         cancelled: bool,
     },
     Stopped,
+    Restarted {
+        session_id: String,
+        agent: AgentKind,
+        detail: String,
+    },
     Sent {
         detail: String,
     },
@@ -405,6 +415,18 @@ impl Sessions {
                                 Request::ArchiveStop { session_id } => {
                                     router.manager.stop_session(&session_id).await;
                                     Ok(Reply::Stopped)
+                                }
+                                Request::Restart {
+                                    target,
+                                    handover_note,
+                                } => {
+                                    let (session_id, agent, detail) =
+                                        router.restart(&target, handover_note).await?;
+                                    Ok(Reply::Restarted {
+                                        session_id,
+                                        agent,
+                                        detail,
+                                    })
                                 }
                                 Request::NextDepth { from } => Ok(Reply::Depth {
                                     depth: router.start_depth(&from, false)?,
@@ -726,10 +748,11 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "multibotd sessions list [--local] [--json]\n\
-             multibotd sessions send <target-name-or-id> <message> [--from <sender>]\n\n\
+             multibotd sessions send <target-name-or-id> <message> [--from <sender>]\n\
+             multibotd sessions restart [<target-name-or-id>] [--handover <file>]\n\n\
              A target may name the host it lives on: sessions send \"VPS Hetzner:<id>\" \"<message>\"\n\
              `sessions list` prints peer chats with that host-qualified id, ready to paste back.\n\
-             --local skips peer hosts."
+             --local skips peer hosts. restart defaults to the current MULTIBOT_SESSION_ID or self."
         );
         return Ok(());
     }
@@ -741,6 +764,7 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
             match args[0].as_str() {
                 "list" => list(&home, args).await,
                 "send" => send(&home, args).await,
+                "restart" => restart(&home, args).await,
                 // Serves one request from a peer daemon; it never reaches another host.
                 "peer-rpc" => {
                     ensure!(args.len() == 1, "Usage: sessions peer-rpc");
@@ -749,6 +773,97 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                 _ => bail!("Unknown sessions command; use --help"),
             }
         })
+}
+
+const MAX_HANDOVER_NOTE_BYTES: usize = 6 * 1024;
+
+fn parse_restart_args(args: &[String]) -> Result<(Option<String>, Option<PathBuf>)> {
+    let mut target = None;
+    let mut handover = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--handover" => {
+                let file = iter.next().context("--handover requires a file path")?;
+                handover = Some(PathBuf::from(file));
+            }
+            other if other.starts_with("--handover=") => {
+                let file = other.trim_start_matches("--handover=");
+                ensure!(!file.is_empty(), "--handover requires a file path");
+                handover = Some(PathBuf::from(file));
+            }
+            other if other.starts_with("--") => {
+                bail!("Unknown sessions restart option {other}; use --help");
+            }
+            other => {
+                ensure!(
+                    target.is_none(),
+                    "Usage: sessions restart [<target-name-or-id>] [--handover <file>]"
+                );
+                target = Some(other.to_string());
+            }
+        }
+    }
+    Ok((target, handover))
+}
+
+fn read_handover_file(path: &Path) -> Result<String> {
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("Handover file not found: {}", path.display()))?;
+    ensure!(metadata.is_file(), "Handover path is not a file: {}", path.display());
+    ensure!(
+        metadata.len() as usize <= MAX_HANDOVER_NOTE_BYTES,
+        "Handover file is larger than 6 KiB: {}",
+        path.display()
+    );
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("Could not read handover file: {}", path.display()))?;
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("Handover file is not valid UTF-8: {}", path.display()))?;
+    Ok(text)
+}
+
+async fn restart(home: &Path, args: &[String]) -> Result<()> {
+    let (target, handover_file) = parse_restart_args(&args[1..])?;
+    let target = match target.as_deref() {
+        None | Some("self") => std::env::var("MULTIBOT_SESSION_ID")
+            .ok()
+            .filter(|id| !id.trim().is_empty())
+            .context("No target session: pass a name/id or run inside a Multibot chat")?,
+        Some(target) => target.to_string(),
+    };
+    let handover_note = match handover_file {
+        Some(path) => Some(read_handover_file(&path)?),
+        None => None,
+    };
+    let local = discover_local_servers(home).await?;
+    let metadata = providers::MetadataStore::load(home);
+    let resolved = resolve(&local.sessions, &target, &metadata)?;
+    let session_id = resolved.id.clone();
+    let server = local
+        .server_for(&session_id, &session_id)
+        .context("No running multibotd session socket; connect Multibot first")?
+        .clone();
+    match rpc(
+        &server,
+        &Request::Restart {
+            target: session_id,
+            handover_note,
+        },
+    )
+    .await?
+    {
+        Reply::Restarted {
+            session_id: _,
+            agent: _,
+            detail,
+        } => {
+            println!("{detail}");
+            Ok(())
+        }
+        Reply::Error { message } => bail!(message),
+        _ => bail!("Unexpected session response"),
+    }
 }
 
 async fn list(home: &Path, args: &[String]) -> Result<()> {
@@ -1562,4 +1677,54 @@ mod tests {
         assert!(!stale.exists());
         std::fs::remove_dir_all(home).unwrap();
     }
+    #[test]
+    fn restart_request_round_trips_and_parses_cli_args() {
+        let request = Request::Restart {
+            target: "self".into(),
+            handover_note: Some("/compact".into()),
+        };
+        let wire = serde_json::to_string(&request).unwrap();
+        assert!(wire.contains("\"op\":\"restart\""), "{wire}");
+        let decoded: Request = serde_json::from_str(&wire).unwrap();
+        assert!(matches!(
+            decoded,
+            Request::Restart { target, handover_note }
+                if target == "self" && handover_note.as_deref() == Some("/compact")
+        ));
+        assert_eq!(
+            rpc_timeout(&Request::Restart {
+                target: "self".into(),
+                handover_note: None,
+            }),
+            Duration::from_secs(50)
+        );
+        let reply = Reply::Restarted {
+            session_id: "abc".into(),
+            agent: AgentKind::Claude,
+            detail: "ok".into(),
+        };
+        let wire = serde_json::to_string(&reply).unwrap();
+        assert!(wire.contains("\"result\":\"restarted\""), "{wire}");
+        let args = vec![
+            "chat-1".to_string(),
+            "--handover".to_string(),
+            "/tmp/notes.md".to_string(),
+        ];
+        let (target, handover) = parse_restart_args(&args).unwrap();
+        assert_eq!(target.as_deref(), Some("chat-1"));
+        assert_eq!(handover, Some(PathBuf::from("/tmp/notes.md")));
+        let (target, handover) = parse_restart_args(&[]).unwrap();
+        assert_eq!(target, None);
+        assert_eq!(handover, None);
+        let err =
+            parse_restart_args(&["/tmp/notes.md".to_string(), "--handover".to_string()])
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("--handover requires a file path"),
+            "{err}"
+        );
+        assert!(parse_restart_args(&["a".into(), "b".into()]).is_err());
+        assert!(parse_restart_args(&["--bogus".into()]).is_err());
+    }
+
 }
