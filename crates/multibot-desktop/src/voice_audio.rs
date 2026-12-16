@@ -129,8 +129,10 @@ impl DuplexProcessor {
         }
 
         let samples: Vec<i16> = frame
-            .chunks_exact(2)
-            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair))
             .collect();
         self.preroll.append(&samples);
 
@@ -201,8 +203,8 @@ impl DuplexProcessor {
 fn pcm_rms(pcm: &[u8]) -> f32 {
     let mut sum = 0.0f64;
     let mut count = 0usize;
-    for pair in pcm.chunks_exact(2) {
-        let sample = f64::from(i16::from_le_bytes([pair[0], pair[1]]));
+    for pair in pcm.as_chunks::<2>().0 {
+        let sample = f64::from(i16::from_le_bytes(*pair));
         sum += sample * sample;
         count += 1;
     }
@@ -214,9 +216,11 @@ fn pcm_rms(pcm: &[u8]) -> f32 {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(unused_imports)]
 pub(crate) use windows_audio::VoiceCallAudio;
 
 #[cfg(not(target_os = "windows"))]
+#[allow(unused_imports)]
 pub(crate) use stub_audio::VoiceCallAudio;
 
 #[cfg(not(target_os = "windows"))]
@@ -876,7 +880,7 @@ mod windows_audio {
                 match result {
                     0 => {}
                     1 => {
-                        while let Ok(command) = rx.try_recv() {
+                        if let Ok(command) = rx.try_recv() {
                             match command {
                                 TtsCommand::StopSpeaking => break 'play,
                                 TtsCommand::Stop => {
@@ -969,8 +973,10 @@ mod tests {
         let pcm = uttered.expect("barge-in speech must be transcribed");
         assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 500);
         assert!(pcm
-            .chunks_exact(2)
-            .any(|pair| i16::from_le_bytes([pair[0], pair[1]]) == 6000));
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| i16::from_le_bytes(*pair) == 6000));
     }
 
     #[test]
