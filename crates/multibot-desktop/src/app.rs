@@ -112,10 +112,6 @@ static NEXT_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 /// still holds open, so this is headroom for a lot of live work, not the payload size.
 const SESSION_LIST_LIMIT: usize = 500;
 
-/// Room for three 32 px header buttons on the right, mirrored on the left so the title
-/// pill stays centered.
-const HEADER_SIDE_WIDTH: f32 = 108.0;
-
 pub struct MultibotView {
     pub(crate) runtime: Arc<tokio::runtime::Runtime>,
     pub(crate) focus: ViewFocusState,
@@ -773,7 +769,7 @@ impl MultibotView {
             .pb_2()
             .items_start()
             .justify_between()
-            .child(div().w(px(HEADER_SIDE_WIDTH)).flex_shrink_0())
+            .child(div().w(px(80.0)).flex_shrink_0())
             .child(
                 gpui_kit::component::v_flex()
                     .flex_1()
@@ -934,42 +930,11 @@ impl MultibotView {
             )
             .child(
                 h_flex()
-                    .w(px(HEADER_SIDE_WIDTH))
+                    .w(px(80.0))
                     .flex_shrink_0()
                     .justify_end()
                     .items_center()
                     .gap_1p5()
-                    .when(self.selection.selected_session.is_some(), |el| {
-                        el.child(
-                            Button::new("header-voice-call")
-                                .small()
-                                .size(px(32.0))
-                                .rounded(RADIUS_CHIP)
-                                .custom(
-                                    ButtonCustomVariant::new(cx)
-                                        .color(theme::border_subtle())
-                                        .foreground(theme::text_primary())
-                                        .hover(theme::bg_hover())
-                                        .active(theme::bg_active_row()),
-                                )
-                                .bg(if self.voice_call.phase.is_active() {
-                                    theme::bg_active_row()
-                                } else {
-                                    theme::bg_surface()
-                                })
-                                .border_1()
-                                .border_color(theme::border_subtle())
-                                .icon(lucide_icon(icons::PHONE, 16.0))
-                                .accessibility_label("Voice call")
-                                .tooltip(crate::icons::shortcut_tooltip(
-                                    "Start / end voice call",
-                                    "voice.call_toggle",
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_voice_call(cx);
-                                })),
-                        )
-                    })
                     .child({
                         Button::new("toggle-inbox")
                             .small()

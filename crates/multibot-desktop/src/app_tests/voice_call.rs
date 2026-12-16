@@ -69,7 +69,7 @@ fn starting_a_call_mounts_the_pill_and_hanging_up_clears_everything(cx: &mut Tes
         let fixture = start_call_with_sessions(&view, cx);
         window.render_frame(cx);
         assert!(window.find("voice-call-pill").visible());
-        assert!(window.find("header-voice-call").visible());
+        assert!(window.try_find("header-voice-call").is_none());
         for i in 0..8 {
             assert!(window.try_find(format!("voice-call-dot-{i}")).is_some());
         }
@@ -98,7 +98,7 @@ fn starting_a_call_mounts_the_pill_and_hanging_up_clears_everything(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn shortcut_header_button_and_palette_report_a_missing_key_without_a_pill(cx: &mut TestAppContext) {
+fn shortcut_and_palette_report_a_missing_key_without_a_pill(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     cx.update_window(handle, |_, window, cx| {
         let session = make_session("call-key", AgentKind::Claude, "Key check", false);
@@ -117,12 +117,7 @@ fn shortcut_header_button_and_palette_report_a_missing_key_without_a_pill(cx: &m
         window.render_frame(cx);
         assert!(view.read(cx).notice.as_deref().unwrap().contains("API key"));
         assert!(window.try_find("voice-call-pill").is_none());
-
-        view.update(cx, |v, _| v.notice = None);
-        window.click("header-voice-call", cx);
-        window.render_frame(cx);
-        assert!(view.read(cx).notice.as_deref().unwrap().contains("API key"));
-        assert!(!view.read(cx).voice_call.phase.is_active());
+        assert!(window.try_find("header-voice-call").is_none());
 
         let catalog = view.read(cx).build_palette_command_catalog(now_unix_ms());
         let command = catalog
