@@ -24,6 +24,45 @@ impl VoiceProvider {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceSpeed {
+    #[default]
+    S100,
+    S125,
+    S140,
+    S150,
+}
+
+impl VoiceSpeed {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::S100 => "1x",
+            Self::S125 => "1.25x",
+            Self::S140 => "1.4x",
+            Self::S150 => "1.5x",
+        }
+    }
+
+    pub fn query_value(self) -> &'static str {
+        match self {
+            Self::S100 => "1.0",
+            Self::S125 => "1.25",
+            Self::S140 => "1.4",
+            Self::S150 => "1.5",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::S100 => Self::S125,
+            Self::S125 => Self::S140,
+            Self::S140 => Self::S150,
+            Self::S150 => Self::S100,
+        }
+    }
+}
+
 const COHERE_LANGUAGE_CODES: [&str; 14] = [
     "en", "fr", "de", "es", "pt", "it", "nl", "pl", "el", "ar", "ko", "ja", "vi", "zh",
 ];
@@ -35,6 +74,8 @@ pub struct VoiceSettings {
     pub api_key: String,
     pub cohere_api_key: String,
     pub language: String,
+    #[serde(default)]
+    pub speed: VoiceSpeed,
 }
 
 impl std::fmt::Debug for VoiceSettings {
@@ -44,6 +85,7 @@ impl std::fmt::Debug for VoiceSettings {
             .field("api_key", &"[redacted]")
             .field("cohere_api_key", &"[redacted]")
             .field("language", &self.language)
+            .field("speed", &self.speed)
             .finish()
     }
 }
@@ -55,6 +97,7 @@ impl Default for VoiceSettings {
             api_key: String::new(),
             cohere_api_key: String::new(),
             language: "multi".into(),
+            speed: VoiceSpeed::S100,
         }
     }
 }
@@ -67,7 +110,7 @@ impl VoiceSettings {
         }
     }
 
-    fn validate_deepgram(&self) -> Result<()> {
+    pub(crate) fn validate_deepgram_key(&self) -> Result<()> {
         let key = self.api_key.trim();
         if key.is_empty() {
             bail!("Set your Deepgram API key in Settings → Voice.");
@@ -78,6 +121,11 @@ impl VoiceSettings {
         {
             bail!("Deepgram API key must contain only the key, without a Token prefix.");
         }
+        Ok(())
+    }
+
+    fn validate_deepgram(&self) -> Result<()> {
+        self.validate_deepgram_key()?;
         if self.language.is_empty()
             || self.language.len() > 32
             || !self
@@ -1079,6 +1127,35 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn voice_speed_cycles_labels_and_defaults_legacy_settings() {
+        assert_eq!(VoiceSpeed::default(), VoiceSpeed::S100);
+        assert_eq!(VoiceSpeed::S100.label(), "1x");
+        assert_eq!(VoiceSpeed::S125.label(), "1.25x");
+        assert_eq!(VoiceSpeed::S140.label(), "1.4x");
+        assert_eq!(VoiceSpeed::S150.label(), "1.5x");
+        assert_eq!(VoiceSpeed::S100.query_value(), "1.0");
+        assert_eq!(VoiceSpeed::S125.query_value(), "1.25");
+        assert_eq!(VoiceSpeed::S140.query_value(), "1.4");
+        assert_eq!(VoiceSpeed::S150.query_value(), "1.5");
+        assert_eq!(VoiceSpeed::S100.next(), VoiceSpeed::S125);
+        assert_eq!(VoiceSpeed::S125.next(), VoiceSpeed::S140);
+        assert_eq!(VoiceSpeed::S140.next(), VoiceSpeed::S150);
+        assert_eq!(VoiceSpeed::S150.next(), VoiceSpeed::S100);
+
+        let legacy: VoiceSettings =
+            serde_json::from_str(r#"{"api_key":"legacy-key","language":"de"}"#).unwrap();
+        assert_eq!(legacy.speed, VoiceSpeed::S100);
+        let fast: VoiceSettings = serde_json::from_str(
+            r#"{"api_key":"legacy-key","language":"de","speed":"s140"}"#,
+        )
+        .unwrap();
+        assert_eq!(fast.speed, VoiceSpeed::S140);
+        let round_trip: VoiceSettings =
+            serde_json::from_str(&serde_json::to_string(&fast).unwrap()).unwrap();
+        assert_eq!(round_trip, fast);
     }
 
     #[test]
