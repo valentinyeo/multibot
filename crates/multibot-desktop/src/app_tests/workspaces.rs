@@ -623,17 +623,21 @@ fn workspace_dropdown_row_switches_on_mouse_up_without_click_through(cx: &mut Te
                 .workspace_store
                 .assign_session_workspace(&key, &alpha.id);
             v.selection.selected_session = Some(session);
-            // One tall all-link paragraph so link rows cover the palette row's
-            // press point. Keep the markdown under 4096 bytes so TextView
-            // parses it synchronously; larger text parses asynchronously and
-            // paints nothing on the first frame.
-            let link_label = "should-not-open ".repeat(264);
-            v.history.messages = vec![multibot_proto::ChatMessage {
-                id: "workspace-link-message".into(),
-                role: multibot_proto::MessageRole::Assistant,
-                text: format!("[{link_label}](https://example.com/should-not-open)"),
-                ..Default::default()
-            }];
+            // 20 messages of 4 link lines each so every palette row has painted
+            // chat links underneath. Keep each markdown message under 4096 bytes
+            // so TextView parses it synchronously; larger text parses
+            // asynchronously and paints nothing on the first frame.
+            let link_label = "should-not-open ".repeat(4);
+            let link_line = format!("[{link_label}](https://example.com/should-not-open)");
+            let message_text = vec![link_line.as_str(); 4].join("\n\n");
+            v.history.messages = (0..20)
+                .map(|i| multibot_proto::ChatMessage {
+                    id: format!("workspace-link-message-{i}"),
+                    role: multibot_proto::MessageRole::Assistant,
+                    text: message_text.clone(),
+                    ..Default::default()
+                })
+                .collect();
             v.sidebar_state.active_workspace_id = alpha.id.clone();
             v.sidebar_state.active_workspace_view = WorkspaceView::All;
             cx.notify();
@@ -660,10 +664,18 @@ fn workspace_dropdown_row_switches_on_mouse_up_without_click_through(cx: &mut Te
             })
             .expect("Beta row exists");
 
-        let press_point = window
-            .find(format!("pal-ws-{beta_row_idx}"))
-            .bounds()
-            .center();
+        let row_bounds = window.find(format!("pal-ws-{beta_row_idx}")).bounds();
+        let press_point = link_bounds
+            .iter()
+            .find_map(|link_bounds| {
+                let intersection = row_bounds.intersect(link_bounds);
+                (!intersection.is_empty()).then(|| intersection.center())
+            })
+            .expect("the workspace row must overlap a painted chat link");
+        assert!(
+            row_bounds.contains(&press_point),
+            "the press point {press_point:?} must sit inside the workspace row {row_bounds:?}"
+        );
         assert!(
             link_bounds.iter().any(|bounds| bounds.contains(&press_point)),
             "the workspace row press point {press_point:?} must sit over the chat link behind the palette {link_bounds:?}"
