@@ -1,0 +1,1059 @@
+use multibot_core::voice::audio_level;
+use multibot_core::voice_call::{
+    AecState, CallUtteranceTracker, NoiseFloor, OnsetDetector, PreRoll, TtsEchoPeak,
+    barge_in_threshold,
+};
+
+const FRAME_BYTES: usize = 640; // 20 ms of 16 kHz mono PCM16.
+const FRAME_MS: u32 = 20;
+const PRE_ROLL_MS: u32 = 400;
+const ONSET_SPEECH_MS: u32 = 200;
+
+#[derive(Debug, Clone)]
+pub(crate) enum CallAudioEvent {
+    Level(f32),
+    BargeIn,
+    Utterance(String),
+    SpeakingStarted,
+    SpeakingFinished,
+    Error(String),
+    Closed,
+}
+
+pub(crate) enum CallAudioCommand {
+    SetMuted(bool),
+    SpeakPcm(Vec<u8>),
+    StopSpeaking,
+    NoteKeyPress,
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DuplexSignal {
+    Level(f32),
+    BargeIn,
+    UtteranceReady(Vec<u8>),
+}
+
+pub(crate) struct DuplexProcessor {
+    noise_floor: NoiseFloor,
+    tts_echo: TtsEchoPeak,
+    onset: OnsetDetector,
+    preroll: PreRoll,
+    tracker: CallUtteranceTracker,
+    muted: bool,
+    speaking: bool,
+    ms_into_reply: u32,
+    ms_since_key: u32,
+    aec: AecState,
+    active_pcm: Vec<u8>,
+    last_level: f32,
+    pending: Vec<u8>,
+}
+
+impl Default for DuplexProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DuplexProcessor {
+    pub(crate) fn new() -> Self {
+        Self {
+            noise_floor: NoiseFloor::new(),
+            tts_echo: TtsEchoPeak::new(),
+            onset: OnsetDetector::default(),
+            preroll: PreRoll::default(),
+            tracker: CallUtteranceTracker::default(),
+            muted: false,
+            speaking: false,
+            ms_into_reply: 0,
+            ms_since_key: 0,
+            aec: AecState::default(),
+            active_pcm: Vec::new(),
+            last_level: 0.0,
+            pending: Vec::new(),
+        }
+    }
+
+    pub(crate) fn set_speaking(&mut self, speaking: bool) {
+        self.speaking = speaking;
+        self.ms_into_reply = 0;
+    }
+
+    pub(crate) fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if muted {
+            self.reset_capture();
+        }
+    }
+
+    pub(crate) fn note_key_press(&mut self) {
+        self.ms_since_key = 0;
+        self.onset = OnsetDetector::default();
+    }
+
+    fn reset_capture(&mut self) {
+        self.onset = OnsetDetector::default();
+        self.tracker = CallUtteranceTracker::default();
+        self.active_pcm.clear();
+    }
+
+    pub(crate) fn step_frame(&mut self, frame_pcm: &[u8]) -> Vec<DuplexSignal> {
+        self.pending.extend_from_slice(frame_pcm);
+        let mut signals = Vec::new();
+        let mut offset = 0;
+        while self.pending.len() - offset >= FRAME_BYTES {
+            let frame = self.pending[offset..offset + FRAME_BYTES].to_vec();
+            offset += FRAME_BYTES;
+            self.step_one(&frame, &mut signals);
+        }
+        if offset > 0 {
+            let _ = self.pending.drain(..offset);
+        }
+        signals
+    }
+
+    fn step_one(&mut self, frame: &[u8], signals: &mut Vec<DuplexSignal>) {
+        if self.muted {
+            self.reset_capture();
+            self.ms_since_key = self.ms_since_key.saturating_add(FRAME_MS);
+            if self.speaking {
+                self.ms_into_reply = self.ms_into_reply.saturating_add(FRAME_MS);
+            }
+            if self.last_level > 0.0 {
+                self.last_level = 0.0;
+                signals.push(DuplexSignal::Level(0.0));
+            }
+            return;
+        }
+
+        let samples: Vec<i16> = frame
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        self.preroll.append(&samples);
+
+        let rms = pcm_rms(frame);
+        let level = audio_level(frame);
+        self.last_level = level;
+        signals.push(DuplexSignal::Level(level));
+
+        self.ms_since_key = self.ms_since_key.saturating_add(FRAME_MS);
+        if self.speaking {
+            self.ms_into_reply = self.ms_into_reply.saturating_add(FRAME_MS);
+        }
+
+        let threshold_before = barge_in_threshold(
+            self.noise_floor.value,
+            self.tts_echo.value,
+            self.speaking,
+            self.aec,
+            self.ms_into_reply,
+        );
+        if self.speaking {
+            self.tts_echo.step(rms, threshold_before);
+        } else {
+            self.noise_floor.step(rms);
+        }
+        let threshold = barge_in_threshold(
+            self.noise_floor.value,
+            self.tts_echo.value,
+            self.speaking,
+            self.aec,
+            self.ms_into_reply,
+        );
+
+        if !self.tracker.is_open()
+            && self
+                .onset
+                .step(rms, FRAME_MS, threshold, self.ms_since_key, self.speaking)
+        {
+            self.tracker.open();
+            self.active_pcm.clear();
+            self.active_pcm
+                .extend_from_slice(&self.preroll.copy_last_pcm_bytes(PRE_ROLL_MS));
+            // OnsetDetector only fires after confirming 200 ms of speech; seed the
+            // utterance tracker with that confirmed speech so short utterances are
+            // not rejected after opening the utterance.
+            let _ = self.tracker.step(rms, threshold, ONSET_SPEECH_MS);
+            if self.speaking {
+                self.speaking = false;
+                self.ms_into_reply = 0;
+                signals.push(DuplexSignal::BargeIn);
+            }
+        } else if self.tracker.is_open() {
+            self.active_pcm.extend_from_slice(frame);
+            match self.tracker.step(rms, threshold, FRAME_MS) {
+                Some(true) => {
+                    signals
+                        .push(DuplexSignal::UtteranceReady(std::mem::take(&mut self.active_pcm)));
+                }
+                Some(false) => {
+                    self.active_pcm.clear();
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+fn pcm_rms(pcm: &[u8]) -> f32 {
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for pair in pcm.chunks_exact(2) {
+        let sample = f64::from(i16::from_le_bytes([pair[0], pair[1]]));
+        sum += sample * sample;
+        count += 1;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum / count as f64).sqrt() as f32
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) use windows_audio::VoiceCallAudio;
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) use stub_audio::VoiceCallAudio;
+
+#[cfg(not(target_os = "windows"))]
+mod stub_audio {
+    use super::{CallAudioCommand, CallAudioEvent};
+    use anyhow::{Result, bail};
+    use multibot_core::voice::VoiceSettings;
+    use tokio::sync::mpsc::UnboundedSender;
+
+    pub(crate) struct VoiceCallAudio;
+
+    impl VoiceCallAudio {
+        pub(crate) fn start(
+            _config: VoiceSettings,
+            _events: UnboundedSender<CallAudioEvent>,
+        ) -> Result<Self> {
+            bail!("Live voice call audio is available on Windows only.")
+        }
+
+        pub(crate) fn send(&self, _command: CallAudioCommand) {}
+    }
+
+    impl Drop for VoiceCallAudio {
+        fn drop(&mut self) {}
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_audio {
+    use super::{CallAudioCommand, CallAudioEvent, DuplexProcessor, DuplexSignal};
+    use anyhow::{Result, bail};
+    use multibot_core::voice::{VoiceSettings, transcribe_pcm};
+    use multibot_core::voice_call::DEEPGRAM_TTS_SAMPLE_RATE;
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, SyncSender},
+    };
+    use std::thread::JoinHandle;
+    use tokio::sync::mpsc::UnboundedSender;
+
+    type Handle = *mut c_void;
+
+    const INPUT_RATE: u32 = 16_000;
+    const INPUT_FRAME_BYTES: usize = 640; // 20 ms of 16 kHz mono PCM16.
+    const INPUT_BUFFERS: usize = 8;
+    const PLAY_SLICE_BYTES: usize = 4096;
+    const MAX_PENDING_BUFFERS: usize = 4;
+    const HEADER_BYTES: u32 = std::mem::size_of::<WaveHeader>() as u32;
+    const CALLBACK_EVENT: u32 = 0x0005_0000;
+    const WHDR_DONE: u32 = 0x0001;
+    const WAVE_MAPPER: u32 = u32::MAX;
+
+    #[repr(C, packed(1))]
+    struct WaveFormat {
+        tag: u16,
+        channels: u16,
+        samples_per_sec: u32,
+        bytes_per_sec: u32,
+        block_align: u16,
+        bits_per_sample: u16,
+        extra_size: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct WaveHeader {
+        data: *mut u8,
+        buffer_length: u32,
+        bytes_recorded: u32,
+        user: usize,
+        flags: u32,
+        loops: u32,
+        next: *mut WaveHeader,
+        reserved: usize,
+    }
+
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn waveInOpen(
+            input: *mut Handle,
+            device: u32,
+            format: *const WaveFormat,
+            callback: usize,
+            instance: usize,
+            flags: u32,
+        ) -> u32;
+        fn waveInPrepareHeader(input: Handle, header: *mut WaveHeader, size: u32) -> u32;
+        fn waveInUnprepareHeader(input: Handle, header: *mut WaveHeader, size: u32) -> u32;
+        fn waveInAddBuffer(input: Handle, header: *mut WaveHeader, size: u32) -> u32;
+        fn waveInStart(input: Handle) -> u32;
+        fn waveInStop(input: Handle) -> u32;
+        fn waveInReset(input: Handle) -> u32;
+        fn waveInClose(input: Handle) -> u32;
+        fn waveOutOpen(
+            output: *mut Handle,
+            device: u32,
+            format: *const WaveFormat,
+            callback: usize,
+            instance: usize,
+            flags: u32,
+        ) -> u32;
+        fn waveOutPrepareHeader(output: Handle, header: *mut WaveHeader, size: u32) -> u32;
+        fn waveOutUnprepareHeader(output: Handle, header: *mut WaveHeader, size: u32) -> u32;
+        fn waveOutWrite(output: Handle, header: *mut WaveHeader, size: u32) -> u32;
+        fn waveOutReset(output: Handle) -> u32;
+        fn waveOutClose(output: Handle) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateEventW(
+            attributes: *const c_void,
+            manual_reset: i32,
+            initial: i32,
+            name: *const u16,
+        ) -> Handle;
+        fn SetEvent(event: Handle) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn WaitForMultipleObjects(
+            count: u32,
+            handles: *const Handle,
+            all: i32,
+            timeout: u32,
+        ) -> u32;
+    }
+
+    enum MicCommand {
+        SetMuted(bool),
+        NoteKeyPress,
+        SetSpeaking(bool),
+        Stop,
+    }
+
+    enum TtsCommand {
+        SpeakPcm(Vec<u8>),
+        StopSpeaking,
+        Stop,
+    }
+
+    pub(crate) struct VoiceCallAudio {
+        mic_tx: Sender<MicCommand>,
+        tts_tx: Sender<TtsCommand>,
+        stop: usize,
+        wake: usize,
+        stopped: Arc<AtomicBool>,
+        mic_thread: Option<JoinHandle<()>>,
+        tts_thread: Option<JoinHandle<()>>,
+    }
+
+    impl VoiceCallAudio {
+        pub(crate) fn start(
+            config: VoiceSettings,
+            events: UnboundedSender<CallAudioEvent>,
+        ) -> Result<Self> {
+            let stop = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if stop.is_null() {
+                bail!("Could not create the voice call stop event.");
+            }
+            let wake = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+            if wake.is_null() {
+                unsafe {
+                    CloseHandle(stop);
+                }
+                bail!("Could not create the voice call speaker event.");
+            }
+            let stopped = Arc::new(AtomicBool::new(false));
+            let (mic_tx, mic_rx) = mpsc::channel::<MicCommand>();
+            let (tts_tx, tts_rx) = mpsc::channel::<TtsCommand>();
+            let (stt_tx, stt_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+
+            let stt_events = events.clone();
+            let stt_stopped = stopped.clone();
+            // The transcription worker is detached: it can be inside a network request,
+            // so shutdown never blocks waiting for it to finish.
+            let stt_spawn = std::thread::Builder::new()
+                .name("voice-call-stt".into())
+                .spawn(move || stt_loop(config, stt_rx, &stt_events, &stt_stopped));
+            if stt_spawn.is_err() {
+                unsafe {
+                    CloseHandle(stop);
+                    CloseHandle(wake);
+                }
+                bail!("Could not start the voice call transcription worker.");
+            }
+
+            let tts_stop = stop as usize;
+            let tts_wake = wake as usize;
+            let tts_events = events.clone();
+            let tts_mic = mic_tx.clone();
+            let tts_stopped = stopped.clone();
+            let tts_spawn = std::thread::Builder::new()
+                .name("voice-call-tts".into())
+                .spawn(move || {
+                    tts_loop(
+                        tts_stop as Handle,
+                        tts_wake as Handle,
+                        tts_rx,
+                        &tts_events,
+                        &tts_mic,
+                        &tts_stopped,
+                    );
+                });
+            let tts_thread = match tts_spawn {
+                Ok(thread) => thread,
+                Err(_) => {
+                    drop(stt_tx);
+                    unsafe {
+                        CloseHandle(stop);
+                        CloseHandle(wake);
+                    }
+                    bail!("Could not start the voice call speaker worker.");
+                }
+            };
+
+            let mic_stop = stop as usize;
+            let mic_wake = wake as usize;
+            let mic_events = events.clone();
+            let mic_tts = tts_tx.clone();
+            let mic_spawn = std::thread::Builder::new()
+                .name("voice-call-mic".into())
+                .spawn(move || {
+                    mic_loop(
+                        mic_stop as Handle,
+                        mic_wake as Handle,
+                        mic_rx,
+                        stt_tx,
+                        mic_tts,
+                        &mic_events,
+                    );
+                });
+            match mic_spawn {
+                Ok(mic_thread) => Ok(Self {
+                    mic_tx,
+                    tts_tx,
+                    stop: stop as usize,
+                    wake: wake as usize,
+                    stopped,
+                    mic_thread: Some(mic_thread),
+                    tts_thread: Some(tts_thread),
+                }),
+                Err(_) => {
+                    stopped.store(true, Ordering::Release);
+                    let _ = tts_tx.send(TtsCommand::Stop);
+                    unsafe {
+                        SetEvent(stop);
+                        SetEvent(wake);
+                    }
+                    let _ = tts_thread.join();
+                    unsafe {
+                        CloseHandle(stop);
+                        CloseHandle(wake);
+                    }
+                    bail!("Could not start the voice call microphone worker.");
+                }
+            }
+        }
+
+        pub(crate) fn send(&self, command: CallAudioCommand) {
+            match command {
+                CallAudioCommand::SetMuted(muted) => {
+                    let _ = self.mic_tx.send(MicCommand::SetMuted(muted));
+                }
+                CallAudioCommand::SpeakPcm(pcm) => {
+                    if self.tts_tx.send(TtsCommand::SpeakPcm(pcm)).is_ok() {
+                        unsafe {
+                            SetEvent(self.wake as Handle);
+                        }
+                    }
+                }
+                CallAudioCommand::StopSpeaking => {
+                    if self.tts_tx.send(TtsCommand::StopSpeaking).is_ok() {
+                        unsafe {
+                            SetEvent(self.wake as Handle);
+                        }
+                    }
+                }
+                CallAudioCommand::NoteKeyPress => {
+                    let _ = self.mic_tx.send(MicCommand::NoteKeyPress);
+                }
+                CallAudioCommand::Stop => {
+                    self.stopped.store(true, Ordering::Release);
+                    let _ = self.mic_tx.send(MicCommand::Stop);
+                    let _ = self.tts_tx.send(TtsCommand::Stop);
+                    unsafe {
+                        SetEvent(self.stop as Handle);
+                        SetEvent(self.wake as Handle);
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for VoiceCallAudio {
+        fn drop(&mut self) {
+            self.stopped.store(true, Ordering::Release);
+            let _ = self.mic_tx.send(MicCommand::Stop);
+            let _ = self.tts_tx.send(TtsCommand::Stop);
+            unsafe {
+                SetEvent(self.stop as Handle);
+                SetEvent(self.wake as Handle);
+            }
+            if let Some(thread) = self.mic_thread.take() {
+                let _ = thread.join();
+            }
+            if let Some(thread) = self.tts_thread.take() {
+                let _ = thread.join();
+            }
+            unsafe {
+                CloseHandle(self.stop as Handle);
+                CloseHandle(self.wake as Handle);
+            }
+        }
+    }
+
+    fn stt_loop(
+        config: VoiceSettings,
+        rx: Receiver<Vec<u8>>,
+        events: &UnboundedSender<CallAudioEvent>,
+        stopped: &AtomicBool,
+    ) {
+        while let Ok(pcm) = rx.recv() {
+            if stopped.load(Ordering::Acquire) || events.is_closed() {
+                break;
+            }
+            match transcribe_pcm(&config, &pcm) {
+                Ok(text) => {
+                    if events.send(CallAudioEvent::Utterance(text)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = events.send(CallAudioEvent::Error(err.to_string()));
+                }
+            }
+        }
+    }
+
+    fn mic_loop(
+        stop: Handle,
+        tts_wake: Handle,
+        mic_rx: Receiver<MicCommand>,
+        stt_tx: SyncSender<Vec<u8>>,
+        tts_tx: Sender<TtsCommand>,
+        events: &UnboundedSender<CallAudioEvent>,
+    ) {
+        if let Err(err) = record(stop, tts_wake, &mic_rx, &stt_tx, &tts_tx, events) {
+            let _ = events.send(CallAudioEvent::Error(err.to_string()));
+        }
+        let _ = events.send(CallAudioEvent::Closed);
+    }
+
+    struct InputDevice {
+        input: Handle,
+        event: Handle,
+        headers: Box<[WaveHeader; INPUT_BUFFERS]>,
+        buffers: Box<[[u8; INPUT_FRAME_BYTES]; INPUT_BUFFERS]>,
+        prepared: usize,
+    }
+
+    impl Drop for InputDevice {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.input.is_null() {
+                    waveInStop(self.input);
+                    waveInReset(self.input);
+                    for header in &mut self.headers[..self.prepared] {
+                        waveInUnprepareHeader(self.input, header, HEADER_BYTES);
+                    }
+                    waveInClose(self.input);
+                }
+                CloseHandle(self.event);
+            }
+        }
+    }
+
+    fn record(
+        stop: Handle,
+        tts_wake: Handle,
+        mic_rx: &Receiver<MicCommand>,
+        stt_tx: &SyncSender<Vec<u8>>,
+        tts_tx: &Sender<TtsCommand>,
+        events: &UnboundedSender<CallAudioEvent>,
+    ) -> Result<()> {
+        let audio_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if audio_event.is_null() {
+            bail!("Could not create the voice call microphone event.");
+        }
+        let mut device = InputDevice {
+            input: null_mut(),
+            event: audio_event,
+            headers: Box::new(std::array::from_fn(|_| WaveHeader::default())),
+            buffers: Box::new([[0u8; INPUT_FRAME_BYTES]; INPUT_BUFFERS]),
+            prepared: 0,
+        };
+        let format = WaveFormat {
+            tag: 1,
+            channels: 1,
+            samples_per_sec: INPUT_RATE,
+            bytes_per_sec: INPUT_RATE * 2,
+            block_align: 2,
+            bits_per_sample: 16,
+            extra_size: 0,
+        };
+        let mut processor = DuplexProcessor::new();
+        let mut next = 0usize;
+        let handles = [stop, audio_event];
+        unsafe {
+            if waveInOpen(
+                &mut device.input,
+                WAVE_MAPPER,
+                &format,
+                audio_event as usize,
+                0,
+                CALLBACK_EVENT,
+            ) != 0
+            {
+                bail!(
+                    "Cannot open the microphone at 16 kHz. Check your Windows microphone and privacy settings."
+                );
+            }
+            for i in 0..INPUT_BUFFERS {
+                device.headers[i].data = device.buffers[i].as_mut_ptr();
+                device.headers[i].buffer_length = INPUT_FRAME_BYTES as u32;
+                if waveInPrepareHeader(device.input, &mut device.headers[i], HEADER_BYTES) != 0 {
+                    bail!("Could not prepare the voice call microphone buffer.");
+                }
+                device.prepared += 1;
+                if waveInAddBuffer(device.input, &mut device.headers[i], HEADER_BYTES) != 0 {
+                    bail!("Could not queue the voice call microphone buffer.");
+                }
+            }
+            if waveInStart(device.input) != 0 {
+                bail!("Could not start the voice call microphone.");
+            }
+            loop {
+                while let Ok(command) = mic_rx.try_recv() {
+                    match command {
+                        MicCommand::SetMuted(muted) => processor.set_muted(muted),
+                        MicCommand::NoteKeyPress => processor.note_key_press(),
+                        MicCommand::SetSpeaking(speaking) => processor.set_speaking(speaking),
+                        MicCommand::Stop => return Ok(()),
+                    }
+                }
+                let result = WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX);
+                if result == 0 {
+                    waveInStop(device.input);
+                    waveInReset(device.input);
+                    return Ok(());
+                }
+                if result != 1 {
+                    bail!("The voice call microphone stopped responding.");
+                }
+                for _ in 0..INPUT_BUFFERS {
+                    let header = &mut device.headers[next];
+                    if std::ptr::read_volatile(&header.flags) & WHDR_DONE == 0 {
+                        break;
+                    }
+                    let count = header.bytes_recorded as usize;
+                    let chunk = &device.buffers[next][..count.min(INPUT_FRAME_BYTES)];
+                    if count > 0 {
+                        for signal in processor.step_frame(chunk) {
+                            match signal {
+                                DuplexSignal::Level(level) => {
+                                    let _ = events.send(CallAudioEvent::Level(level));
+                                }
+                                DuplexSignal::BargeIn => {
+                                    let _ = events.send(CallAudioEvent::BargeIn);
+                                    let _ = tts_tx.send(TtsCommand::StopSpeaking);
+                                    SetEvent(tts_wake);
+                                }
+                                DuplexSignal::UtteranceReady(pcm) => {
+                                    let _ = stt_tx.try_send(pcm);
+                                }
+                            }
+                        }
+                    }
+                    if waveInAddBuffer(device.input, header, HEADER_BYTES) != 0 {
+                        bail!("Could not requeue the voice call microphone buffer.");
+                    }
+                    next = (next + 1) % INPUT_BUFFERS;
+                }
+            }
+        }
+    }
+
+    struct PlayBuffer {
+        header: Box<WaveHeader>,
+        _pcm: Vec<u8>,
+    }
+
+    struct WaveOut {
+        output: Handle,
+        pending: VecDeque<PlayBuffer>,
+    }
+
+    impl WaveOut {
+        fn open(event: Handle) -> Result<Self> {
+            let format = WaveFormat {
+                tag: 1,
+                channels: 1,
+                samples_per_sec: DEEPGRAM_TTS_SAMPLE_RATE,
+                bytes_per_sec: DEEPGRAM_TTS_SAMPLE_RATE * 2,
+                block_align: 2,
+                bits_per_sample: 16,
+                extra_size: 0,
+            };
+            let mut output: Handle = null_mut();
+            let rc = unsafe {
+                waveOutOpen(
+                    &mut output,
+                    WAVE_MAPPER,
+                    &format,
+                    event as usize,
+                    0,
+                    CALLBACK_EVENT,
+                )
+            };
+            if rc != 0 || output.is_null() {
+                bail!(
+                    "Cannot open the speaker for voice call audio. Check your Windows audio output."
+                );
+            }
+            Ok(Self {
+                output,
+                pending: VecDeque::new(),
+            })
+        }
+
+        fn submit(&mut self, pcm: &[u8]) -> Result<()> {
+            let mut data = pcm.to_vec();
+            let mut header: Box<WaveHeader> = Box::default();
+            header.data = data.as_mut_ptr();
+            header.buffer_length = data.len() as u32;
+            let rc = unsafe { waveOutPrepareHeader(self.output, &mut *header, HEADER_BYTES) };
+            if rc != 0 {
+                bail!("Could not prepare the voice call speaker buffer.");
+            }
+            let rc = unsafe { waveOutWrite(self.output, &mut *header, HEADER_BYTES) };
+            if rc != 0 {
+                unsafe {
+                    waveOutUnprepareHeader(self.output, &mut *header, HEADER_BYTES);
+                }
+                bail!("Could not queue the voice call speaker buffer.");
+            }
+            self.pending.push_back(PlayBuffer {
+                header,
+                _pcm: data,
+            });
+            Ok(())
+        }
+
+        fn reap(&mut self) {
+            while let Some(front) = self.pending.front() {
+                let flags = unsafe { std::ptr::read_volatile(&front.header.flags) };
+                if flags & WHDR_DONE == 0 {
+                    break;
+                }
+                if let Some(mut done) = self.pending.pop_front() {
+                    unsafe {
+                        waveOutUnprepareHeader(self.output, &mut *done.header, HEADER_BYTES);
+                    }
+                }
+            }
+        }
+
+        fn stop(&mut self) {
+            unsafe {
+                waveOutReset(self.output);
+            }
+            while let Some(mut buffer) = self.pending.pop_front() {
+                unsafe {
+                    waveOutUnprepareHeader(self.output, &mut *buffer.header, HEADER_BYTES);
+                }
+            }
+        }
+    }
+
+    impl Drop for WaveOut {
+        fn drop(&mut self) {
+            self.stop();
+            unsafe {
+                waveOutClose(self.output);
+            }
+        }
+    }
+
+    fn tts_loop(
+        stop: Handle,
+        wake: Handle,
+        rx: Receiver<TtsCommand>,
+        events: &UnboundedSender<CallAudioEvent>,
+        mic_tx: &Sender<MicCommand>,
+        stopped: &AtomicBool,
+    ) {
+        let play_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if play_event.is_null() {
+            let _ = events.send(CallAudioEvent::Error(
+                "Could not create the voice call speaker event.".into(),
+            ));
+            return;
+        }
+        let mut out = match WaveOut::open(play_event) {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = events.send(CallAudioEvent::Error(err.to_string()));
+                unsafe {
+                    CloseHandle(play_event);
+                }
+                return;
+            }
+        };
+        let mut queued: Option<Vec<u8>> = None;
+        'utterances: loop {
+            let mut pcm = match queued.take() {
+                Some(pcm) => pcm,
+                None => loop {
+                    match rx.recv() {
+                        Ok(TtsCommand::SpeakPcm(pcm)) => break pcm,
+                        Ok(TtsCommand::StopSpeaking) => continue,
+                        Ok(TtsCommand::Stop) | Err(_) => break 'utterances,
+                    }
+                },
+            };
+            if stopped.load(Ordering::Acquire) {
+                break;
+            }
+            if !pcm.len().is_multiple_of(2) {
+                pcm.pop();
+            }
+            if pcm.is_empty() {
+                continue;
+            }
+            let _ = events.send(CallAudioEvent::SpeakingStarted);
+            let _ = mic_tx.send(MicCommand::SetSpeaking(true));
+            let mut offset = 0usize;
+            let mut next_pcm: Option<Vec<u8>> = None;
+            let mut exit = false;
+            'play: loop {
+                while out.pending.len() < MAX_PENDING_BUFFERS && offset < pcm.len() {
+                    let end = (offset + PLAY_SLICE_BYTES).min(pcm.len());
+                    if let Err(err) = out.submit(&pcm[offset..end]) {
+                        let _ = events.send(CallAudioEvent::Error(err.to_string()));
+                        break 'play;
+                    }
+                    offset = end;
+                }
+                out.reap();
+                if out.pending.is_empty() && offset >= pcm.len() {
+                    break 'play;
+                }
+                let handles = [play_event, wake, stop];
+                let result = unsafe { WaitForMultipleObjects(3, handles.as_ptr(), 0, u32::MAX) };
+                match result {
+                    0 => {}
+                    1 => {
+                        while let Ok(command) = rx.try_recv() {
+                            match command {
+                                TtsCommand::StopSpeaking => break 'play,
+                                TtsCommand::Stop => {
+                                    exit = true;
+                                    break 'play;
+                                }
+                                TtsCommand::SpeakPcm(next) => {
+                                    next_pcm = Some(next);
+                                    break 'play;
+                                }
+                            }
+                        }
+                    }
+                    2 => {
+                        exit = true;
+                        break 'play;
+                    }
+                    _ => {
+                        let _ = events.send(CallAudioEvent::Error(
+                            "The voice call speaker stopped responding.".into(),
+                        ));
+                        break 'play;
+                    }
+                }
+            }
+            out.stop();
+            let _ = events.send(CallAudioEvent::SpeakingFinished);
+            let _ = mic_tx.send(MicCommand::SetSpeaking(false));
+            if exit {
+                break;
+            }
+            queued = next_pcm;
+        }
+        drop(out);
+        unsafe {
+            CloseHandle(play_event);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(amplitude: i16) -> Vec<u8> {
+        amplitude.to_le_bytes().repeat(FRAME_BYTES / 2)
+    }
+
+    fn feed(processor: &mut DuplexProcessor, amplitude: i16, frames: usize) -> Vec<DuplexSignal> {
+        let pcm = frame(amplitude);
+        let mut signals = Vec::new();
+        for _ in 0..frames {
+            signals.extend(processor.step_frame(&pcm));
+        }
+        signals
+    }
+
+    #[test]
+    fn barge_in_fires_during_playback_and_keeps_preroll() {
+        let mut processor = DuplexProcessor::new();
+        processor.set_speaking(true);
+        let echo_signals = feed(&mut processor, 500, 30);
+        assert!(!echo_signals
+            .iter()
+            .any(|s| matches!(s, DuplexSignal::BargeIn)));
+
+        let mut barge_in = false;
+        let loud = frame(6000);
+        for _ in 0..12 {
+            let signals = processor.step_frame(&loud);
+            if signals
+                .iter()
+                .any(|s| matches!(s, DuplexSignal::BargeIn))
+            {
+                barge_in = true;
+            }
+        }
+        assert!(barge_in, "loud speech during TTS playback must barge in");
+
+        let mut uttered = None;
+        for _ in 0..45 {
+            let signals = processor.step_frame(&frame(0));
+            if let Some(pcm) = signals.into_iter().find_map(|signal| match signal {
+                DuplexSignal::UtteranceReady(pcm) => Some(pcm),
+                _ => None,
+            }) {
+                uttered = Some(pcm);
+            }
+        }
+        let pcm = uttered.expect("barge-in speech must be transcribed");
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 500);
+        assert!(pcm
+            .chunks_exact(2)
+            .any(|pair| i16::from_le_bytes([pair[0], pair[1]]) == 6000));
+    }
+
+    #[test]
+    fn quiet_room_noise_and_tts_echo_do_not_trigger() {
+        let mut processor = DuplexProcessor::new();
+        processor.set_speaking(true);
+        let mut signals = feed(&mut processor, 300, 30);
+        signals.extend(feed(&mut processor, 120, 30));
+        signals.extend(feed(&mut processor, 0, 60));
+        assert!(!signals
+            .iter()
+            .any(|s| matches!(s, DuplexSignal::BargeIn | DuplexSignal::UtteranceReady(_))));
+    }
+
+    #[test]
+    fn key_press_suppresses_onset_for_400ms() {
+        let mut processor = DuplexProcessor::new();
+        processor.note_key_press();
+        let _ = feed(&mut processor, 4000, 19);
+        let signals = feed(&mut processor, 0, 60);
+        assert!(!signals
+            .iter()
+            .any(|s| matches!(s, DuplexSignal::UtteranceReady(_))));
+
+        let _ = feed(&mut processor, 4000, 24);
+        let signals = feed(&mut processor, 0, 45);
+        assert!(signals
+            .iter()
+            .any(|s| matches!(s, DuplexSignal::UtteranceReady(_))));
+    }
+
+    #[test]
+    fn utterance_needs_900ms_silence_and_discards_short_clicks() {
+        let mut processor = DuplexProcessor::new();
+        let _ = feed(&mut processor, 4000, 12);
+        let mut signals = Vec::new();
+        for _ in 0..44 {
+            signals.extend(processor.step_frame(&frame(0)));
+            assert!(!signals
+                .iter()
+                .any(|s| matches!(s, DuplexSignal::UtteranceReady(_))));
+        }
+        let last = processor.step_frame(&frame(0));
+        assert!(last
+            .iter()
+            .any(|s| matches!(s, DuplexSignal::UtteranceReady(_))));
+
+        let mut short = DuplexProcessor::new();
+        let _ = feed(&mut short, 4000, 11);
+        let short_signals = feed(&mut short, 0, 50);
+        assert!(!short_signals
+            .iter()
+            .any(|s| matches!(s, DuplexSignal::UtteranceReady(_))));
+
+        let mut click = DuplexProcessor::new();
+        let _ = feed(&mut click, 4000, 5);
+        let click_signals = feed(&mut click, 0, 50);
+        assert!(!click_signals
+            .iter()
+            .any(|s| matches!(s, DuplexSignal::UtteranceReady(_))));
+    }
+
+    #[test]
+    fn muting_stops_capture_until_unmuted() {
+        let mut processor = DuplexProcessor::new();
+        let _ = feed(&mut processor, 4000, 10);
+        let active = processor.step_frame(&frame(4000));
+        assert!(active
+            .iter()
+            .any(|s| matches!(s, DuplexSignal::Level(level) if *level > 0.0)));
+        processor.set_muted(true);
+        let muted = processor.step_frame(&frame(4000));
+        assert_eq!(muted, vec![DuplexSignal::Level(0.0)]);
+        assert!(processor.step_frame(&frame(4000)).is_empty());
+        assert!(feed(&mut processor, 4000, 60).is_empty());
+        let silence = feed(&mut processor, 0, 60);
+        assert!(!silence
+            .iter()
+            .any(|s| matches!(s, DuplexSignal::UtteranceReady(_) | DuplexSignal::BargeIn)));
+
+        let mut speaking = DuplexProcessor::new();
+        speaking.set_speaking(true);
+        speaking.set_muted(true);
+        assert!(feed(&mut speaking, 6000, 30).is_empty());
+    }
+}
