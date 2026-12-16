@@ -29,17 +29,17 @@ Preconditions:
   ```sh
   VERIFY_HOME=$(mktemp -d /tmp/multibot-verify-XXXXXX)
   printf '%s\n' '{"op":"voice_turn","request_id":"v1","target_session_id":"s1","prompt":"status"}' | \
-    HOME="$VERIFY_HOME" MULTIBOT_VOICE_TURN_CMD="/bin/sh -c 'printf ok'" \
+    HOME="$VERIFY_HOME" MULTIBOT_VOICE_TURN_CMD="/bin/echo" \
     timeout 5 ~/.multibot/multibotd --stdio
   ```
 
-  Expected: exit code `0` and one line of stdout matching `{"event":"voice_turn_reply","request_id":"v1","reply":"ok"}`. Nothing is queued into any live session.
+  Expected: exit code `0` and one line of stdout matching `{"event":"voice_turn_reply","request_id":"v1","reply":"status"}`. Nothing is queued into any live session.
 
 - **Empty prompt is rejected cleanly.** Send a whitespace-only prompt into the same disposable profile. Run:
 
   ```sh
   printf '%s\n' '{"op":"voice_turn","request_id":"v2","target_session_id":"s1","prompt":"   "}' | \
-    HOME="$VERIFY_HOME" MULTIBOT_VOICE_TURN_CMD="/bin/sh -c 'printf ok'" \
+    HOME="$VERIFY_HOME" MULTIBOT_VOICE_TURN_CMD="/bin/echo" \
     timeout 5 ~/.multibot/multibotd --stdio
   ```
 
@@ -76,7 +76,7 @@ Preconditions:
   RUN_ID=$(date +%Y%m%d-%H%M%S)
   mkdir -p "/tmp/multibot-proof-$RUN_ID"
   printf '%s\n' '{"op":"voice_turn","request_id":"v1","target_session_id":"s1","prompt":"status"}' | \
-    HOME="$VERIFY_HOME" MULTIBOT_VOICE_TURN_CMD="/bin/sh -c 'printf ok'" \
+    HOME="$VERIFY_HOME" MULTIBOT_VOICE_TURN_CMD="/bin/echo" \
     timeout 5 ~/.multibot/multibotd --stdio > "/tmp/multibot-proof-$RUN_ID/voice-agent.jsonl" 2>&1
   echo "exit=$?" >> "/tmp/multibot-proof-$RUN_ID/voice-agent.jsonl"
   ```
@@ -85,7 +85,7 @@ Preconditions:
 
 ## Gotchas
 
-- Using `MULTIBOT_VOICE_TURN_CMD` avoids paid or live LLM calls during automated verification while exercising the full daemon `VoiceTurn` path.
+- Using `MULTIBOT_VOICE_TURN_CMD="/bin/echo"` avoids paid or live LLM calls during automated verification while exercising the full daemon `VoiceTurn` path; `MULTIBOT_VOICE_TURN_CMD` splits on whitespace without shell quoting, so do not pass quoted shell snippets.
 - Older installed `multibotd` versions predating `MBRU-467` reject `"op":"voice_turn"` with `bad_request`; download the matching release artifact from GitHub Releases or confirm `~/.multibot/multibotd --version` includes `MBRU-467` before running the check.
 - Live audio capture and playback require a Windows microphone and Deepgram/Cohere key; on Linux CI only the deterministic `DuplexProcessor` and UI journey tests run.
 - Never write to `%APPDATA%\ZigShell`. It belongs to the legacy `multiprompt` app and stays read-only forever.
