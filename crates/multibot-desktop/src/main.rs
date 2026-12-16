@@ -33,6 +33,8 @@ mod terminal_pane;
 mod theme;
 mod update_ui;
 mod voice;
+#[allow(dead_code)]
+mod voice_audio;
 mod workspace_persistence;
 
 use app::{
