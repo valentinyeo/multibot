@@ -81,6 +81,7 @@ The feature map is the maintained source. Read [features/README.md](features/REA
 - [Sessions and mentions](features/sessions-and-mentions.md): `sessions list`, `sessions send`, unread and mention state.
 - [Desktop updates and workspaces](features/desktop-updates-and-workspaces.md): release assets, manifest checksums, `laptop1` profile persistence, legacy isolation.
 - [Desktop Computer View](features/computer-view.md): the pane's own SSH forward to the host's noVNC desktop, its scaled load, and its full teardown.
+- [Live voice agent](features/voice-agent.md): `Alt+Shift+V` or header voice call, the floating pill, deterministic `voice_turn` round-trip, and the memory budget.
 
 The commands each recipe uses, in the order you will reach for them:
 
