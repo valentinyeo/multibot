@@ -90,10 +90,11 @@ start_head=$(git rev-parse HEAD)
 
 if command -v systemd-run >/dev/null; then
     systemd-run --user --no-block --unit="mb-worker-${label}-$(date +%H%M%S)" \
-        --setenv="MULTIBOT_SESSION_ID=$target" --working-directory="$(pwd)" \
+        --setenv="MULTIBOT_SESSION_ID=$target" --setenv="PLAN_PICK_WORKER=1" \
+        --working-directory="$(pwd)" \
         "$self" --supervise "$label" "$target" "$branch" "$start_head" "$log" "$@"
 else
-    MULTIBOT_SESSION_ID=$target setsid "$self" --supervise "$label" "$target" "$branch" "$start_head" "$log" "$@" \
+    MULTIBOT_SESSION_ID=$target PLAN_PICK_WORKER=1 setsid "$self" --supervise "$label" "$target" "$branch" "$start_head" "$log" "$@" \
         </dev/null >/dev/null 2>&1 &
 fi
 echo "launched worker '$label' branch=$branch log=$log (reports to chat $target)"
