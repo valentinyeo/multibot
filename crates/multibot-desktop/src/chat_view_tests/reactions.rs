@@ -1094,17 +1094,10 @@ fn message_context_menu_shows_posted_timestamp_and_reaction_picker_hides_it(
         window.right_click("msg-bubble-0", cx);
         assert!(window.find("message-context-menu").visible());
         assert!(window.try_find("message-context-timestamp").is_none());
-        window.click("chat-top-overlay", cx);
+        window.press("escape", cx);
         assert!(!view.read(cx).chat_state.message_action_menu_open);
-        view.update(cx, |v, cx| {
-            v.chat_state.focused_message_idx = None;
-            v.inputs
-                .prompt_input
-                .update(cx, |input, cx| input.focus(window, cx));
-            cx.notify();
-        });
-        window.render_frame(cx);
-        window.press("up", cx);
+        assert_eq!(view.read(cx).chat_state.focused_message_idx, Some(0));
+        window.press("down", cx);
         assert_eq!(view.read(cx).chat_state.focused_message_idx, Some(1));
         window.press("r", cx);
         assert!(view.read(cx).chat_state.reaction_picker_open);
