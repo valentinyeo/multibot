@@ -413,6 +413,7 @@ impl MultibotView {
                 let user_bubble = is_user && incoming.is_none();
 
                 let mut body_col = v_flex().w_full().min_w_0().gap_2();
+                let mut has_rendered_text = false;
 
                 // Compact 1-line clickable quote header when message quotes an earlier turn.
                 let parsed_quote = parse_quoted_message(&msg_visible_text)
@@ -489,6 +490,8 @@ impl MultibotView {
                                     text.clone()
                                 };
                                 if !display_text.is_empty() {
+                                    has_rendered_text =
+                                        has_rendered_text || !display_text.trim().is_empty();
                                     if is_user {
                                         body_col = body_col.child(
                                             div()
@@ -607,6 +610,7 @@ impl MultibotView {
                         .as_ref()
                         .map(|pq| pq.body.clone())
                         .unwrap_or_else(|| msg.text.clone());
+                    has_rendered_text = has_rendered_text || !display_text.trim().is_empty();
                     if is_user {
                         body_col = body_col.child(
                             div()
@@ -629,14 +633,22 @@ impl MultibotView {
                     }
                 }
 
-                for (image_idx, url) in message_image_urls(msg).iter().enumerate() {
-                    body_col = body_col.child(self.render_image_block(
-                        Some(url),
-                        None,
-                        "",
-                        &format!("{orig_idx}-url-{image_idx}"),
-                        cx,
-                    ));
+                if incoming.is_none() {
+                    for (image_idx, url) in message_image_urls(msg).iter().enumerate() {
+                        let failed_without_cache = self.chat_state.image_fetch_state.get(url)
+                            == Some(&ImageFetchState::Failed)
+                            && !image_cache_path(url, image_ext_from_url(url)).is_file();
+                        if failed_without_cache && has_rendered_text {
+                            continue;
+                        }
+                        body_col = body_col.child(self.render_image_block(
+                            Some(url),
+                            None,
+                            "",
+                            &format!("{orig_idx}-url-{image_idx}"),
+                            cx,
+                        ));
+                    }
                 }
 
                 // Strictly gated trailing prose option fallback on latest assistant message ONLY.
