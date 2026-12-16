@@ -232,7 +232,7 @@ const COMPUTER_HEADER_HEIGHT_PX: f32 = 34.0;
 
 /// Width of the drag handle between the chat column and the Computer View pane. The
 /// handle draws the hairline the pane used to own, so the pane still shows one edge.
-const COMPUTER_SPLIT_HANDLE_WIDTH_PX: f32 = 6.0;
+pub(crate) const COMPUTER_SPLIT_HANDLE_WIDTH_PX: f32 = 6.0;
 
 /// Where the surface body sits, in window-client logical pixels. The origin matters:
 /// the WebView2 child window is placed in the parent window's client coordinates, so

@@ -4496,3 +4496,56 @@ fn draft_project_picker_create_failure_from_another_server_clears_pending(
     })
     .unwrap();
 }
+
+#[test]
+fn palette_left_dock_layout_centers_in_available_space_without_overlap() {
+    let (wide_left, wide_width) = palette_left_dock_layout(Some(770.0));
+    assert_eq!(wide_width, 560.0);
+    assert_eq!(wide_left, 105.0);
+    assert!(wide_left + wide_width <= 770.0);
+
+    let (narrow_left, narrow_width) = palette_left_dock_layout(Some(520.0));
+    assert!(narrow_width < 520.0);
+    assert!(narrow_left + narrow_width <= 520.0);
+    assert!(narrow_left >= 16.0);
+
+    assert_eq!(palette_left_dock_layout(None), (24.0, 560.0));
+}
+
+#[gpui_kit::test]
+fn palette_centers_without_computer_view_and_shifts_left_of_it(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+
+        let centered = window.find("palette-modal").bounds();
+        let window_bounds = window.bounds();
+        let window_center =
+            (window_bounds.left().as_f32() + window_bounds.right().as_f32()) / 2.0;
+        let modal_center = (centered.left().as_f32() + centered.right().as_f32()) / 2.0;
+        assert!(
+            (modal_center - window_center).abs() <= 2.0,
+            "closed Computer View must keep the palette centered: modal={centered:?} window={window_bounds:?}"
+        );
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_computer_view(window, cx));
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).computer.is_open());
+        let divider = window.find("computer-split-divider").bounds();
+
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        let modal = window.find("palette-modal").bounds();
+        assert!(
+            modal.right() <= divider.left(),
+            "palette must not overlap Computer View: modal={modal:?} divider={divider:?}"
+        );
+        assert!(modal.left() >= px(8.0));
+    })
+    .unwrap();
+}
