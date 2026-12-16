@@ -6,6 +6,7 @@ use gpui_kit::{
 
 pub(crate) struct ChatMessagesView {
     parent: WeakEntity<MultibotView>,
+    render_serial: u64,
     _parent_subscription: Subscription,
 }
 
@@ -15,6 +16,7 @@ impl ChatMessagesView {
         let subscription = cx.observe(&parent, |_, _, cx| cx.notify());
         Self {
             parent: parent.downgrade(),
+            render_serial: 0,
             _parent_subscription: subscription,
         }
     }
@@ -22,6 +24,7 @@ impl ChatMessagesView {
 
 impl Render for ChatMessagesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_serial = self.render_serial.wrapping_add(1);
         self.parent
             .update(cx, |parent, cx| {
                 #[cfg(test)]
@@ -38,6 +41,7 @@ impl Render for ChatMessagesView {
 // cache so its busy-dot entity is not a descendant that invalidates the messages.
 pub(super) struct ChatMessagesPane {
     messages: AnyElement,
+    messages_entity: Entity<ChatMessagesView>,
     footer: Option<AnyElement>,
     parent: WeakEntity<MultibotView>,
 }
@@ -48,6 +52,7 @@ impl ChatMessagesPane {
         footer: Option<AnyElement>,
         parent: WeakEntity<MultibotView>,
     ) -> Self {
+        let messages_entity = messages.clone();
         let mut style = StyleRefinement {
             flex_grow: Some(1.0),
             flex_shrink: Some(1.0),
@@ -58,10 +63,13 @@ impl ChatMessagesPane {
         style.min_size.height = Some(px(0.0).into());
         Self {
             messages: v_flex()
-                .id(("chat-messages-footer", usize::from(footer.is_some())))
+                // Permanent id: keying it on footer presence gave chat-scroll a new
+                // ancestor ElementId on every turn start/end, dropping its scroll state.
+                .id("chat-messages-pane")
                 .size_full()
                 .child(messages.cached(style))
                 .into_any_element(),
+            messages_entity,
             footer,
             parent,
         }
@@ -114,11 +122,27 @@ impl Element for ChatMessagesPane {
                 )
                 .height
         });
-        let _ = self.parent.update(cx, |parent, _| {
-            parent.chat_state.messages_footer_height = height;
-        });
+        let (previous_height, height_changed) = self
+            .parent
+            .update(cx, |parent, _| {
+                let previous = parent.chat_state.messages_footer_height;
+                parent.chat_state.messages_footer_height = height;
+                (previous, previous != height)
+            })
+            .unwrap_or((None, false));
+        let render_serial = self.messages_entity.read(cx).render_serial;
         self.messages.prepaint(window, cx);
+        let rendered = self.messages_entity.read(cx).render_serial != render_serial;
+        if height_changed && !rendered {
+            // The cached subtree still has the old spacer; invalidate it only on a
+            // real footer height transition (never on typing or busy-dot ticks).
+            self.messages_entity.update(cx, |_, cx| cx.notify());
+        }
         footer.and_then(|mut footer| {
+            if height.is_some() && previous_height.is_none() && !rendered {
+                // No spacer was laid out yet, so the last scroll item is a message.
+                return None;
+            }
             let parent = self.parent.upgrade()?;
             let scroll = parent.read(cx).chat_state.scroll_handle.clone();
             let slot = scroll.bounds_for_item(scroll.children_count().checked_sub(1)?)?;
