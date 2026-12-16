@@ -677,7 +677,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         gpui_key: "alt-shift-v",
         category: ShortcutCategory::Chat,
         description: "Start / end live voice call",
-        wired: false,
+        wired: true,
     },
     ShortcutSpec {
         id: "voice.read_newest",
@@ -1139,7 +1139,7 @@ mod tests {
         assert_eq!(spec.display, "Alt+Shift+V");
         assert_eq!(spec.gpui_key, "alt-shift-v");
         assert_eq!(spec.category, ShortcutCategory::Chat);
-        assert!(!spec.wired);
+        assert!(spec.wired);
         assert_eq!(
             by_gpui_key("alt-shift-v").map(|s| s.id),
             Some("voice.call_toggle")
@@ -1529,7 +1529,7 @@ mod tests {
         let fullscreen = by_id("view.fullscreen").unwrap();
         assert_eq!(fullscreen.gpui_key, "ctrl-shift-f");
         assert!(fullscreen.wired);
-        assert_eq!(SHORTCUTS.iter().filter(|s| s.wired).count(), 76);
+        assert_eq!(SHORTCUTS.iter().filter(|s| s.wired).count(), 77);
         assert_eq!(by_id("chat.send").unwrap().gpui_key, "enter");
         assert_eq!(by_id("chat.newline").unwrap().gpui_key, "shift-enter");
         assert!(!by_id("browser.close_tab").unwrap().wired);

@@ -61,6 +61,10 @@ lucide_icons! {
     MAXIMIZE_2 => r#"<polyline points="15 3 21 3 21 9" /><polyline points="9 21 3 21 3 15" /><line x1="21" x2="14" y1="3" y2="10" /><line x1="3" x2="10" y1="21" y2="14" />"#,
     USERS => r#"<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><path d="M16 3.128a4 4 0 0 1 0 7.744" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><circle cx="9" cy="7" r="4" />"#,
     DOT => r#"<circle cx="12" cy="12" r="6" fill="currentColor" />"#,
+    PHONE => r#"<path d="M13.832 16.568a1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 6.392 6.384" />"#,
+    PHONE_OFF => r#"<path d="M10.1 13.9a14 14 0 0 0 3.732 2.668 1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2 18 18 0 0 1-12.728-5.272" /><path d="M22 2 2 22" /><path d="M4.76 13.582A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 .244.473" />"#,
+    MIC_OFF => r#"<path d="M12 19v3" /><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33" /><path d="M16.95 16.95A7 7 0 0 1 5 12v-2" /><path d="M18.89 13.23A7 7 0 0 0 19 12v-2" /><path d="m2 2 20 20" /><path d="M9 9v3a3 3 0 0 0 5.12 2.12" />"#,
+    MESSAGE_SQUARE => r#"<path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" />"#,
 }
 
 pub fn lucide_icon(svg: &'static [u8], size_px: f32) -> Icon {
@@ -98,6 +102,8 @@ mod tests {
             ("terminal_pane", include_str!("terminal_pane.rs")),
             ("computer_view", include_str!("computer_view.rs")),
             ("browser_pane", include_str!("browser_pane.rs")),
+            ("voice_call", include_str!("voice_call.rs")),
+            ("voice_call_view", include_str!("voice_call_view.rs")),
         ] {
             let chrome = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
             for (line_index, line) in chrome.lines().enumerate() {
@@ -273,6 +279,8 @@ mod tooltip_tests {
             include_str!("palette.rs"),
             include_str!("chat_view.rs"),
             include_str!("update_ui.rs"),
+            include_str!("voice_call.rs"),
+            include_str!("voice_call_view.rs"),
         ] {
             for button in source.split("Button::new(").skip(1) {
                 let before_click = button.split(".on_click").next().unwrap();

@@ -131,6 +131,11 @@ theme_tokens! {
     remove_chip_border: 0x3A3A3A / 0xD4D0C6,
     remove_chip_hover_bg: 0x2D2D2D / 0xEAE8E1,
     remove_chip_hover_fg: 0xFFFFFF / 0x18181B,
+    // Live voice call pill
+    call_hangup_bg: 0xEF4444 / 0xB91C1C,
+    call_hangup_fg: 0xFFFFFF / 0xFFFFFF,
+    call_dot_active: 0xF2F2F2 / 0x18181B,
+    call_dot_idle: 0x4A4A4A / 0xC9C6BD,
 }
 
 /// Dark rounded tile behind light favicons so they never vanish on Alabaster Paper.

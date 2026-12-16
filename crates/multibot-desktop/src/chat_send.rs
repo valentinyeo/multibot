@@ -117,7 +117,7 @@ impl MultibotView {
         self.dispatch_text_prompt_for_session(&host, session, text, quoted_message_id, false, cx);
     }
 
-    pub(super) fn dispatch_text_prompt_for_session(
+    pub(crate) fn dispatch_text_prompt_for_session(
         &mut self,
         host: &str,
         session: SessionSummary,

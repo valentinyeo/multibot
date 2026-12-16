@@ -1210,6 +1210,10 @@ impl MultibotView {
                         }
                         return;
                     }
+                    "pal-cmd-voice-call" => {
+                        self.toggle_voice_call(cx);
+                        return;
+                    }
                     "pal-cmd-fullwidth" => {
                         self.toggle_shell_fullscreen(cx);
                     }

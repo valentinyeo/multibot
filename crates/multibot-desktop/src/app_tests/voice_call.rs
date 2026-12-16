@@ -1,0 +1,434 @@
+use super::*;
+use multibot_core::voice_call::{VoiceCallPhase, VoiceTurnRole};
+
+fn drain_requests(rx: &mut mpsc::UnboundedReceiver<ClientRequest>) -> Vec<ClientRequest> {
+    let mut requests = Vec::new();
+    while let Ok(request) = rx.try_recv() {
+        requests.push(request);
+    }
+    requests
+}
+
+fn voice_turn_request(requests: &[ClientRequest]) -> Option<(String, String, String)> {
+    requests.iter().find_map(|request| match request {
+        ClientRequest::VoiceTurn {
+            request_id,
+            target_session_id,
+            prompt,
+        } => Some((
+            request_id.clone(),
+            target_session_id.clone(),
+            prompt.clone(),
+        )),
+        _ => None,
+    })
+}
+
+fn reply(request_id: &str, text: &str) -> UiBridgeEvent {
+    UiBridgeEvent::Server(ServerEvent::VoiceTurnReply {
+        request_id: request_id.into(),
+        reply: text.into(),
+        error: None,
+    })
+}
+
+struct CallFixture {
+    alpha: SessionSummary,
+    beta: SessionSummary,
+    gamma: SessionSummary,
+    rx: mpsc::UnboundedReceiver<ClientRequest>,
+}
+
+fn start_call_with_sessions(view: &Entity<MultibotView>, cx: &mut App) -> CallFixture {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let alpha = make_session("call-alpha", AgentKind::Claude, "Alpha", false);
+    let beta = make_session("call-beta", AgentKind::Codex, "Beta", false);
+    let gamma = make_session("call-gamma", AgentKind::Claude, "Gamma", false);
+    view.update(cx, |v, cx| {
+        v.connection.daemon_tx = Some(tx);
+        v.connection.sessions = vec![alpha.clone(), beta.clone(), gamma.clone()];
+        v.select_session(alpha.clone(), cx);
+        v.open_voice_call("local".into(), &alpha, cx);
+    });
+    CallFixture {
+        alpha,
+        beta,
+        gamma,
+        rx,
+    }
+}
+
+#[gpui_kit::test]
+fn starting_a_call_mounts_the_pill_and_hanging_up_clears_everything(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("voice-call-pill").is_none());
+        assert!(window.try_find("header-voice-call").is_none());
+
+        let fixture = start_call_with_sessions(&view, cx);
+        window.render_frame(cx);
+        assert!(window.find("voice-call-pill").visible());
+        assert!(window.find("header-voice-call").visible());
+        for i in 0..8 {
+            assert!(window.try_find(format!("voice-call-dot-{i}")).is_some());
+        }
+        view.update(cx, |v, cx| {
+            assert_eq!(v.voice_call.phase, VoiceCallPhase::Listening);
+            assert_eq!(
+                v.voice_call.target_session_id.as_deref(),
+                Some("call-alpha")
+            );
+            assert_eq!(v.voice_call.target_session_title, fixture.alpha.title);
+            assert!(v.voice_call.push_level(0.8));
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        window.click("voice-call-hangup-btn", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("voice-call-pill").is_none());
+        let call = &view.read(cx).voice_call;
+        assert_eq!(call.phase, VoiceCallPhase::Off);
+        assert!(call.levels.iter().all(|&level| level == 0.0));
+        assert!(call.pending_request_id.is_none());
+        assert!(!call.drawer_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn shortcut_header_button_and_palette_report_a_missing_key_without_a_pill(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let session = make_session("call-key", AgentKind::Claude, "Key check", false);
+        view.update(cx, |v, cx| {
+            // An invalid manual key keeps this independent of host credentials and audio.
+            v.settings.voice.api_key = "invalid key".into();
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            v.apply_pending_draft(window, cx);
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
+        window.render_frame(cx);
+        window.press("alt-shift-v", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).notice.as_deref().unwrap().contains("API key"));
+        assert!(window.try_find("voice-call-pill").is_none());
+
+        view.update(cx, |v, _| v.notice = None);
+        window.click("header-voice-call", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).notice.as_deref().unwrap().contains("API key"));
+        assert!(!view.read(cx).voice_call.phase.is_active());
+
+        let catalog = view.read(cx).build_palette_command_catalog(now_unix_ms());
+        let command = catalog
+            .iter()
+            .find(|c| c.label == "Start / End Voice Call")
+            .expect("palette lists the voice call");
+        assert_eq!(command.chord, "Alt+Shift+V");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn drawer_mute_and_settings_controls_work_from_the_pill(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let mut fixture = start_call_with_sessions(&view, cx);
+        view.update(cx, |v, _| {
+            v.update_ui.settings_path_override = Some(path.clone());
+        });
+        window.render_frame(cx);
+
+        window.click("voice-call-drawer-btn", cx);
+        window.render_frame(cx);
+        assert!(window.find("voice-call-drawer").visible());
+        assert!(window.find("voice-call-empty").visible());
+
+        view.update(cx, |v, cx| {
+            v.handle_voice_call_utterance("Tell Beta to run the tests", cx)
+        });
+        let (request_id, _, _) =
+            voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
+        view.update(cx, |v, cx| {
+            v.handle_bridge_event(
+                reply(
+                    &request_id,
+                    "Sending that to Beta now.\nACTION: SEND_TO_SESSION call-beta | run the tests",
+                ),
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("voice-call-empty").is_none());
+        for i in 0..3 {
+            assert!(window.find(format!("voice-call-turn-{i}")).visible());
+        }
+        let roles: Vec<_> = view
+            .read(cx)
+            .voice_call
+            .turns
+            .iter()
+            .map(|turn| turn.role)
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                VoiceTurnRole::User,
+                VoiceTurnRole::Agent,
+                VoiceTurnRole::System
+            ]
+        );
+        assert!(window.find("voice-call-summary-btn").visible());
+
+        window.click("voice-call-drawer-btn", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("voice-call-drawer").is_none());
+
+        window.click("voice-call-mute-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).voice_call.muted);
+        window.click("voice-call-mute-btn", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).voice_call.muted);
+
+        window.click("voice-call-settings-btn", cx);
+        window.render_frame(cx);
+        assert!(window.find("voice-call-settings").visible());
+        assert_eq!(
+            view.read(cx).settings.voice.speed,
+            multibot_core::voice::VoiceSpeed::S100
+        );
+        window.click("voice-call-speed-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).settings.voice.speed,
+            multibot_core::voice::VoiceSpeed::S125
+        );
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["voice"]["speed"], "s125");
+
+        view.update(cx, |v, cx| v.select_session(fixture.gamma.clone(), cx));
+        window.render_frame(cx);
+        window.click("voice-call-follow-btn", cx);
+        window.render_frame(cx);
+        let call = &view.read(cx).voice_call;
+        assert_eq!(call.target_session_id.as_deref(), Some("call-gamma"));
+        assert!(!call.settings_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn switching_sessions_keeps_the_live_call_unlike_dictation(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let fixture = start_call_with_sessions(&view, cx);
+        view.update(cx, |v, cx| {
+            v.voice_call.drawer_open = true;
+            v.voice.phase.start();
+            v.select_session(fixture.beta.clone(), cx);
+        });
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.voice.phase, multibot_core::voice::DictationPhase::Off);
+        assert_eq!(v.voice_call.phase, VoiceCallPhase::Listening);
+        assert_eq!(
+            v.voice_call.target_session_id.as_deref(),
+            Some("call-alpha")
+        );
+        assert_eq!(v.voice_call.target_session_title, "Alpha");
+        assert!(window.find("voice-call-pill").visible());
+        assert!(window.find("voice-call-drawer").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn voice_turn_replies_send_to_sessions_and_switch_the_call_target(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let mut fixture = start_call_with_sessions(&view, cx);
+        drain_requests(&mut fixture.rx);
+
+        view.update(cx, |v, cx| {
+            v.handle_voice_call_utterance("Tell Beta to run the tests", cx)
+        });
+        let (request_id, target, prompt) =
+            voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
+        assert_eq!(target, "call-alpha");
+        assert!(prompt.contains("call-beta"));
+        assert!(prompt.contains("Tell Beta to run the tests"));
+        assert_eq!(view.read(cx).voice_call.phase, VoiceCallPhase::Thinking);
+
+        view.update(cx, |v, cx| {
+            v.handle_bridge_event(
+                reply(
+                    &request_id,
+                    "Sending that to Beta now.\nACTION: SEND_TO_SESSION call-beta | run the tests",
+                ),
+                cx,
+            )
+        });
+        let sent = drain_requests(&mut fixture.rx);
+        assert!(sent.iter().any(|request| matches!(
+            request,
+            ClientRequest::SendPrompt { session_id, text, .. }
+                if session_id == "call-beta" && text == "run the tests"
+        )));
+        {
+            let call = &view.read(cx).voice_call;
+            assert_eq!(call.phase, VoiceCallPhase::Listening);
+            assert_eq!(call.turns[1].text, "Sending that to Beta now.");
+            assert_eq!(call.turns[2].text, "Sent to Beta");
+            assert_eq!(call.last_spoken, "Sending that to Beta now.");
+        }
+
+        view.update(cx, |v, cx| {
+            v.handle_voice_call_utterance("Switch the call over to Gamma", cx)
+        });
+        let (request_id, _, _) =
+            voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
+        view.update(cx, |v, cx| {
+            v.handle_bridge_event(
+                reply(
+                    &request_id,
+                    "Switching to Gamma.\nACTION: SWITCH_SESSION call-gamma",
+                ),
+                cx,
+            )
+        });
+        {
+            let call = &view.read(cx).voice_call;
+            assert_eq!(call.target_session_id.as_deref(), Some("call-gamma"));
+            assert_eq!(call.target_session_title, "Gamma");
+            assert_eq!(call.turns.last().unwrap().text, "Switched call to Gamma");
+        }
+
+        view.update(cx, |v, cx| {
+            v.voice_call.drawer_open = true;
+            v.handle_voice_call_utterance("What is Gamma working on", cx);
+        });
+        let (_, target, _) =
+            voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
+        assert_eq!(target, "call-gamma");
+        window.render_frame(cx);
+        assert!(window.find("voice-call-drawer").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn stale_errors_and_echoes_never_change_the_call(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _window, cx| {
+        let mut fixture = start_call_with_sessions(&view, cx);
+        drain_requests(&mut fixture.rx);
+
+        view.update(cx, |v, cx| {
+            v.handle_voice_call_utterance("What is Alpha doing right now", cx)
+        });
+        let (stale_id, _, _) =
+            voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
+        view.update(cx, |v, cx| v.handle_voice_call_barge_in(cx));
+        assert_eq!(view.read(cx).voice_call.phase, VoiceCallPhase::Listening);
+        assert!(view.read(cx).voice_call.pending_request_id.is_none());
+        view.update(cx, |v, cx| {
+            v.handle_bridge_event(
+                reply(
+                    &stale_id,
+                    "Too late.\nACTION: SEND_TO_SESSION call-beta | do not send",
+                ),
+                cx,
+            )
+        });
+        assert_eq!(view.read(cx).voice_call.turns.len(), 1);
+        assert!(
+            !drain_requests(&mut fixture.rx)
+                .iter()
+                .any(|request| matches!(request, ClientRequest::SendPrompt { .. }))
+        );
+
+        view.update(cx, |v, cx| {
+            v.handle_voice_call_utterance("Is Beta still busy with that", cx)
+        });
+        let (failing_id, _, _) =
+            voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
+        view.update(cx, |v, cx| {
+            v.handle_bridge_event(
+                UiBridgeEvent::Server(ServerEvent::VoiceTurnReply {
+                    request_id: failing_id,
+                    reply: String::new(),
+                    error: Some("harness unavailable".into()),
+                }),
+                cx,
+            )
+        });
+        {
+            let call = &view.read(cx).voice_call;
+            assert_eq!(call.phase, VoiceCallPhase::Listening);
+            let last = call.turns.last().unwrap();
+            assert_eq!(last.role, VoiceTurnRole::System);
+            assert!(last.text.contains("harness unavailable"));
+        }
+
+        let turns_before = view.read(cx).voice_call.turns.len();
+        view.update(cx, |v, cx| {
+            v.voice_call.last_spoken = "Beta is still running the full test suite".into();
+            v.handle_voice_call_utterance("beta is still running the full test suite", cx);
+        });
+        assert_eq!(view.read(cx).voice_call.turns.len(), turns_before);
+        assert!(voice_turn_request(&drain_requests(&mut fixture.rx)).is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn call_pill_and_drawer_render_in_day_and_night(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let mut fixture = start_call_with_sessions(&view, cx);
+        view.update(cx, |v, cx| {
+            v.voice_call.drawer_open = true;
+            v.voice_call.settings_open = true;
+            v.handle_voice_call_utterance("Tell Beta to run the tests", cx);
+        });
+        let (request_id, _, _) =
+            voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
+        view.update(cx, |v, cx| {
+            v.handle_bridge_event(
+                reply(
+                    &request_id,
+                    "On it.\nACTION: SEND_TO_SESSION call-beta | run the tests",
+                ),
+                cx,
+            )
+        });
+        for preference in [
+            multibot_core::ThemePreference::Day,
+            multibot_core::ThemePreference::Night,
+        ] {
+            crate::theme::apply_theme_preference(preference, window.appearance(), cx);
+            view.update(cx, |_, cx| cx.notify());
+            window.render_frame(cx);
+            for id in [
+                "voice-call-pill",
+                "voice-call-settings",
+                "voice-call-drawer",
+                "voice-call-turn-0",
+                "voice-call-turn-1",
+                "voice-call-turn-2",
+            ] {
+                assert!(window.find(id).visible(), "{preference:?}: {id}");
+            }
+        }
+    })
+    .unwrap();
+}

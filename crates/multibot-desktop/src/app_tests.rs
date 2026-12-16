@@ -211,6 +211,8 @@ mod startup_snapshot;
 mod terminal;
 #[path = "app_tests/updates.rs"]
 mod updates;
+#[path = "app_tests/voice_call.rs"]
+mod voice_call;
 #[path = "app_tests/workspaces.rs"]
 mod workspaces;
 

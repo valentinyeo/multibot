@@ -485,8 +485,14 @@ impl MultibotView {
             // Session list / archive / interrupt metadata events are already applied via SharedAppStore.
             ServerEvent::Pong { .. }
             | ServerEvent::SessionArchived { .. }
-            | ServerEvent::SessionInterrupted { .. }
-            | ServerEvent::VoiceTurnReply { .. } => {}
+            | ServerEvent::SessionInterrupted { .. } => {}
+            ServerEvent::VoiceTurnReply {
+                request_id,
+                reply,
+                error,
+            } => {
+                self.handle_voice_turn_reply(&request_id, &reply, error.as_deref(), cx);
+            }
         }
         // Reconcile the completed turn before starting the next queued prompt.
         if should_flush {
