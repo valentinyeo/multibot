@@ -623,20 +623,17 @@ fn workspace_dropdown_row_switches_on_mouse_up_without_click_through(cx: &mut Te
                 .workspace_store
                 .assign_session_workspace(&key, &alpha.id);
             v.selection.selected_session = Some(session);
-            // Twenty compact link bubbles so chat link text spans the
-            // viewport behind the palette row's press point.
-            v.history.messages = (0..20)
-                .map(|i| multibot_proto::ChatMessage {
-                    id: format!("workspace-link-message-{i}"),
-                    role: multibot_proto::MessageRole::Assistant,
-                    text: [
-                        "[should-not-open should-not-open should-not-open should-not-open](https://example.com/should-not-open)",
-                        "[should-not-open should-not-open should-not-open should-not-open](https://example.com/should-not-open)",
-                    ]
-                    .join("\n"),
-                    ..Default::default()
-                })
-                .collect();
+            // One tall all-link paragraph so link rows cover the palette row's
+            // press point. Keep the markdown under 4096 bytes so TextView
+            // parses it synchronously; larger text parses asynchronously and
+            // paints nothing on the first frame.
+            let link_label = "should-not-open ".repeat(264);
+            v.history.messages = vec![multibot_proto::ChatMessage {
+                id: "workspace-link-message".into(),
+                role: multibot_proto::MessageRole::Assistant,
+                text: format!("[{link_label}](https://example.com/should-not-open)"),
+                ..Default::default()
+            }];
             v.sidebar_state.active_workspace_id = alpha.id.clone();
             v.sidebar_state.active_workspace_view = WorkspaceView::All;
             cx.notify();
