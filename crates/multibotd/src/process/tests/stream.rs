@@ -285,3 +285,29 @@ async fn codex_exec_output_mirrors_tools_reasoning_and_usage() {
     assert!(raw.contains("\"total_tokens\":10"), "{raw}");
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn codex_owned_rows_carry_posted_timestamps() {
+    let home = temp_home("codex-timestamps");
+    let sink = home.join(".multibot/codex/session.jsonl");
+    append_codex_user_row(&sink, "hello there").unwrap();
+    let _ = codex_app_server::mirror_item(
+        &sink,
+        &json!({"item": {"id": "m1", "type": "agentMessage", "text": "hi back"}}),
+        false,
+    );
+    let page = read_history_page(AgentKind::Codex, &sink, None, None, None, None).unwrap();
+    let user = page
+        .messages
+        .iter()
+        .find(|message| message.text == "hello there")
+        .unwrap();
+    let assistant = page
+        .messages
+        .iter()
+        .find(|message| message.text == "hi back")
+        .unwrap();
+    assert!(user.timestamp_ms.is_some(), "{user:?}");
+    assert!(assistant.timestamp_ms.is_some(), "{assistant:?}");
+    fs::remove_dir_all(home).unwrap();
+}

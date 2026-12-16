@@ -406,6 +406,7 @@ impl MultibotView {
                 let msg_id_up = msg.id.clone();
                 let msg_visible_text = message_visible_text(msg);
                 let msg_text_up = msg_visible_text.clone();
+                let has_timestamp = msg.timestamp_ms.is_some();
                 let incoming = is_user
                     .then(|| classify_incoming(&msg_visible_text))
                     .flatten();
@@ -801,12 +802,13 @@ impl MultibotView {
                         this.chat_state.message_action_menu_open = true;
                         this.chat_state.reaction_picker_open = false;
                         this.chat_state.message_action_index = 1;
+                        let menu_height = if has_timestamp { 264.0 } else { 232.0 };
                         this.chat_state.message_context_position =
                             Some(interaction::clamp_chat_popover(
                                 ev.position,
                                 this.chat_state.panel_bounds,
                                 224.0,
-                                232.0,
+                                menu_height,
                             ));
                         this.focus_chat_panel(window, cx);
                         cx.notify();

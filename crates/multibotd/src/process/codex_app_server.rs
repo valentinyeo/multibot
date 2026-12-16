@@ -432,20 +432,31 @@ fn apply_codex_notification(launch: &CodexLaunch, method: &str, params: &Value) 
 
 #[cold]
 #[inline(never)]
+pub(super) fn codex_rfc3339_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn timestamped_row(mut row: Value) -> Value {
+    if let Some(object) = row.as_object_mut() {
+        object.insert("timestamp".to_string(), Value::String(codex_rfc3339_now()));
+    }
+    row
+}
+
 fn function_call_row(name: &str, call_id: &str, arguments: &Value) -> Value {
     let arguments = match arguments {
         Value::String(text) => text.clone(),
         other => other.to_string(),
     };
-    json!({"type":"response_item", "payload":{
-        "type":"function_call", "name":name, "call_id":call_id, "arguments":arguments}})
+    timestamped_row(json!({"type":"response_item", "payload":{
+        "type":"function_call", "name":name, "call_id":call_id, "arguments":arguments}}))
 }
 
 #[cold]
 #[inline(never)]
 fn function_call_output_row(call_id: &str, output: &str) -> Value {
-    json!({"type":"response_item", "payload":{
-        "type":"function_call_output", "call_id":call_id, "output":output}})
+    timestamped_row(json!({"type":"response_item", "payload":{
+        "type":"function_call_output", "call_id":call_id, "output":output}}))
 }
 
 #[cold]
@@ -557,10 +568,10 @@ pub(super) fn mirror_item(history_path: &Path, params: &Value, started: bool) ->
             }
             append_history_record(
                 history_path,
-                &json!({"type":"response_item", "payload": without_nulls(json!({
+                &timestamped_row(json!({"type":"response_item", "payload": without_nulls(json!({
                     "type":"message", "role":"assistant",
                     "id": (!id.is_empty()).then_some(id),
-                    "content":[{"type":"output_text", "text":text}]}))}),
+                    "content":[{"type":"output_text", "text":text}]}))})),
             )
             .ok()?;
             Some(text.to_string())
@@ -572,10 +583,10 @@ pub(super) fn mirror_item(history_path: &Path, params: &Value, started: bool) ->
             }
             append_history_record(
                 history_path,
-                &json!({"type":"response_item", "payload": without_nulls(json!({
+                &timestamped_row(json!({"type":"response_item", "payload": without_nulls(json!({
                     "type":"reasoning",
                     "id": (!id.is_empty()).then_some(id),
-                    "summary":[{"type":"summary_text", "text":summary}]}))}),
+                    "summary":[{"type":"summary_text", "text":summary}]}))})),
             )
             .ok()?;
             None
@@ -601,9 +612,9 @@ pub(super) fn mirror_item(history_path: &Path, params: &Value, started: bool) ->
         ("fileChange", false) => {
             append_history_record(
                 history_path,
-                &json!({"type":"response_item", "payload":{
+                &timestamped_row(json!({"type":"response_item", "payload":{
                     "type":"custom_tool_call", "name":"apply_patch", "call_id":id,
-                    "input":apply_patch_input(item)}}),
+                    "input":apply_patch_input(item)}})),
             )
             .ok()?;
             let status = item
@@ -640,9 +651,9 @@ pub(super) fn mirror_item(history_path: &Path, params: &Value, started: bool) ->
             }
             append_history_record(
                 history_path,
-                &json!({"type":"response_item", "payload":{
+                &timestamped_row(json!({"type":"response_item", "payload":{
                     "type":"web_search_call", "status":"completed",
-                    "action":{"type":"search", "query":query}}}),
+                    "action":{"type":"search", "query":query}}})),
             )
             .ok()?;
             None

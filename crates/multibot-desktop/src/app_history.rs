@@ -130,6 +130,7 @@ impl MultibotView {
                 id: id.clone(),
                 role: MessageRole::User,
                 text: text.clone(),
+                timestamp_ms: Some(now_unix_ms()),
                 ..Default::default()
             },
             baseline_user_ids,
@@ -354,6 +355,7 @@ impl MultibotView {
                     id,
                     role: MessageRole::User,
                     text,
+                    timestamp_ms: Some(now_unix_ms()),
                     ..Default::default()
                 },
             );
