@@ -732,6 +732,25 @@ impl MultibotView {
                 global: true,
             },
             PaletteCommandSpec {
+                id: "pal-cmd-voice-call".into(),
+                label: "Start / End Voice Call".into(),
+                chord: multibot_keys::by_id("voice.call_toggle")
+                    .unwrap()
+                    .display
+                    .into(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: vec![
+                    "voice".into(),
+                    "call".into(),
+                    "phone".into(),
+                    "talk".into(),
+                    "hang up".into(),
+                ],
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
                 id: "pal-cmd-fullwidth".into(),
                 label: "Toggle Full-Width".into(),
                 chord: "Ctrl+Shift+F".into(),

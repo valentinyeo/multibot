@@ -168,6 +168,8 @@ pub struct MultibotView {
     pub(crate) updater: UpdaterRuntimeState,
     pub(crate) outbox: ViewOutboxState,
     pub(crate) voice: crate::voice::VoiceState,
+    /// Live voice call (`Alt+Shift+V`). It outlives session switches, unlike dictation.
+    pub(crate) voice_call: crate::voice_call::VoiceCallState,
     pub(crate) inputs: ViewInputs,
     /// Open room, its thread and the room editor modal (MBRU-10).
     pub(crate) rooms: crate::rooms::RoomsViewState,
@@ -694,6 +696,7 @@ impl MultibotView {
                 outbox_msg_map: HashMap::new(),
             },
             voice: crate::voice::VoiceState::default(),
+            voice_call: Default::default(),
             inputs: ViewInputs {
                 deepgram_key_input,
                 cohere_key_input,
@@ -1158,6 +1161,9 @@ impl Render for MultibotView {
             )
             .when(self.main_surface == MainSurface::Settings, |el| {
                 el.child(self.render_settings_panel(cx))
+            })
+            .when_some(self.render_voice_call_overlay(cx), |el, overlay| {
+                el.child(overlay)
             })
             .when(self.active_modal == ActiveModal::Palette, |el| {
                 el.child(self.render_palette_modal(cx))

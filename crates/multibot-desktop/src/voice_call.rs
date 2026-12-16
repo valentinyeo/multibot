@@ -1,0 +1,641 @@
+use crate::app::MultibotView;
+use crate::voice_audio::{CallAudioCommand, CallAudioEvent, VoiceCallAudio};
+use gpui_kit::{Context, Task};
+use multibot_core::cache::CacheKey;
+use multibot_core::voice_call::{
+    VoiceCallAction, VoiceCallPhase, VoiceCallTurn, VoiceSessionContext, VoiceTurnRole,
+    build_voice_agent_prompt, format_call_handoff, parse_voice_agent_reply, speak_url,
+    strip_echo_prefix, synthesize_speech, transcript_echoes_spoken_text,
+};
+use multibot_core::workspaces::canonical_session_key;
+use multibot_proto::{AgentKind, ClientRequest, MessageRole, SessionSummary};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(crate) const CALL_LEVEL_DOTS: usize = 8;
+const RECENT_MESSAGES: usize = 6;
+const RECENT_MESSAGE_CHARS: usize = 400;
+const OTHER_SESSIONS: usize = 12;
+const PROMPT_HISTORY_TURNS: usize = 20;
+
+// Every window sees every daemon reply, so request ids are unique across windows.
+static NEXT_VOICE_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+/// One live voice call per window. It follows no session switch on its own: the call keeps
+/// talking to its pinned target until the user or the voice agent moves it.
+#[derive(Default)]
+pub(crate) struct VoiceCallState {
+    pub phase: VoiceCallPhase,
+    pub muted: bool,
+    pub drawer_open: bool,
+    pub settings_open: bool,
+    pub target_session_id: Option<String>,
+    pub target_session_title: String,
+    pub target_host: Option<String>,
+    pub turns: Vec<VoiceCallTurn>,
+    pub last_spoken: String,
+    pub pending_request_id: Option<String>,
+    pub request_seq: u64,
+    pub levels: [f32; CALL_LEVEL_DOTS],
+    pub error: Option<String>,
+    pub summary_posted: bool,
+    audio: Option<VoiceCallAudio>,
+    audio_task: Option<Task<()>>,
+    tts_task: Option<Task<()>>,
+}
+
+impl VoiceCallState {
+    fn send_audio(&self, command: CallAudioCommand) {
+        if let Some(audio) = &self.audio {
+            audio.send(command);
+        }
+    }
+
+    pub fn push_level(&mut self, level: f32) -> bool {
+        let level = if level.is_finite() && level > 0.01 {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if level == 0.0 && self.levels.iter().all(|&v| v == 0.0) {
+            return false;
+        }
+        self.levels.rotate_left(1);
+        self.levels[CALL_LEVEL_DOTS - 1] = level;
+        true
+    }
+
+    /// Typing near the mic must not read as speech; the duplex gate widens briefly.
+    pub fn note_key_press(&self) {
+        if self.phase.is_active() {
+            self.send_audio(CallAudioCommand::NoteKeyPress);
+        }
+    }
+
+    /// Drops any reply still on its way and silences playback.
+    fn cancel_reply(&mut self) {
+        self.pending_request_id = None;
+        if self.tts_task.take().is_some() || self.phase == VoiceCallPhase::Speaking {
+            self.send_audio(CallAudioCommand::StopSpeaking);
+        }
+        if self.phase.is_active() {
+            self.phase = VoiceCallPhase::Listening;
+        }
+    }
+
+    fn push_turn(&mut self, role: VoiceTurnRole, text: String) {
+        let session_title = Some(self.target_session_title.clone());
+        self.turns.push(VoiceCallTurn {
+            role,
+            text,
+            session_title,
+        });
+    }
+
+    pub fn has_user_turns(&self) -> bool {
+        self.turns
+            .iter()
+            .any(|turn| turn.role == VoiceTurnRole::User)
+    }
+
+    pub fn hang_up(&mut self) {
+        self.send_audio(CallAudioCommand::Stop);
+        self.audio = None;
+        self.audio_task = None;
+        self.tts_task = None;
+        self.pending_request_id = None;
+        self.levels = [0.0; CALL_LEVEL_DOTS];
+        self.muted = false;
+        self.drawer_open = false;
+        self.settings_open = false;
+        self.phase.end();
+    }
+
+    pub fn phase_text(&self) -> &'static str {
+        if self.muted {
+            return "Muted";
+        }
+        match self.phase {
+            VoiceCallPhase::Off => "",
+            VoiceCallPhase::Listening => "Listening",
+            VoiceCallPhase::Thinking => "Thinking…",
+            VoiceCallPhase::Speaking => "Speaking",
+        }
+    }
+}
+
+impl Drop for VoiceCallState {
+    fn drop(&mut self) {
+        self.hang_up();
+    }
+}
+
+impl MultibotView {
+    pub(crate) fn toggle_voice_call(&mut self, cx: &mut Context<Self>) {
+        if self.voice_call.phase.is_active() {
+            self.end_voice_call(cx);
+        } else {
+            self.start_voice_call(cx);
+        }
+    }
+
+    pub(crate) fn start_voice_call(&mut self, cx: &mut Context<Self>) {
+        let account = &cx.global::<crate::state::SharedAppStore>().account;
+        let (config, _) = self.settings.voice.resolved_with_accounts(
+            account.deepgram_key.as_deref(),
+            account.cohere_key.as_deref(),
+        );
+        if let Err(err) = config.validate() {
+            self.fail_voice_call_start(err.to_string(), cx);
+            return;
+        }
+        let Some((host, target)) = self.default_voice_call_target() else {
+            self.fail_voice_call_start("Open a session to start a voice call.".into(), cx);
+            return;
+        };
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let audio = match VoiceCallAudio::start(config, events_tx) {
+            Ok(audio) => audio,
+            Err(err) => {
+                self.fail_voice_call_start(err.to_string(), cx);
+                return;
+            }
+        };
+        self.open_voice_call(host, &target, cx);
+        self.voice_call.audio = Some(audio);
+        self.voice_call.audio_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(event) = events_rx.recv().await {
+                let closed = matches!(event, CallAudioEvent::Closed);
+                let alive = this
+                    .update(cx, |view, cx| view.handle_voice_call_audio_event(event, cx))
+                    .is_ok();
+                if closed || !alive {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn fail_voice_call_start(&mut self, message: String, cx: &mut Context<Self>) {
+        self.voice_call.error = Some(message.clone());
+        self.notice = Some(message);
+        cx.notify();
+    }
+
+    /// Puts the call on screen without touching audio, so the state machine is the same
+    /// whether a microphone is attached or not.
+    pub(crate) fn open_voice_call(
+        &mut self,
+        host: String,
+        target: &SessionSummary,
+        cx: &mut Context<Self>,
+    ) {
+        self.voice.cancel();
+        let call = &mut self.voice_call;
+        call.hang_up();
+        call.turns.clear();
+        call.last_spoken.clear();
+        call.error = None;
+        call.summary_posted = false;
+        self.pin_voice_call_target(host, target);
+        self.voice_call.phase.start();
+        self.notice = None;
+        cx.notify();
+    }
+
+    pub(crate) fn end_voice_call(&mut self, cx: &mut Context<Self>) {
+        self.voice_call.hang_up();
+        cx.notify();
+    }
+
+    fn default_voice_call_target(&self) -> Option<(String, SessionSummary)> {
+        if let Some(session) = self
+            .selection
+            .selected_session
+            .as_ref()
+            .filter(|session| session.agent != AgentKind::Shell)
+        {
+            return Some((self.active_session_host().to_string(), session.clone()));
+        }
+        self.session_inputs()
+            .into_iter()
+            .find(|input| input.summary.agent != AgentKind::Shell && !input.summary.archived)
+            .map(|input| (input.host.to_string(), input.summary.clone()))
+    }
+
+    fn pin_voice_call_target(&mut self, host: String, session: &SessionSummary) {
+        self.voice_call.target_session_id = Some(session.id.clone());
+        self.voice_call.target_session_title = session.title.clone();
+        self.voice_call.target_host = Some(host);
+    }
+
+    /// Finds a session the voice agent named, preferring the call's own host.
+    fn find_voice_call_session(
+        &self,
+        preferred_host: &str,
+        id: &str,
+    ) -> Option<(String, SessionSummary)> {
+        let inputs = self.session_inputs();
+        inputs
+            .iter()
+            .find(|input| input.host == preferred_host && input.summary.id == id)
+            .or_else(|| {
+                inputs
+                    .iter()
+                    .find(|input| input.summary.id == id || input.key == id)
+            })
+            .map(|input| (input.host.to_string(), input.summary.clone()))
+            .or_else(|| {
+                self.selection
+                    .selected_session
+                    .as_ref()
+                    .filter(|session| session.id == id)
+                    .map(|session| (self.active_session_host().to_string(), session.clone()))
+            })
+    }
+
+    pub(crate) fn voice_call_target(&self) -> Option<(String, SessionSummary)> {
+        let id = self.voice_call.target_session_id.as_deref()?;
+        let host = self
+            .voice_call
+            .target_host
+            .as_deref()
+            .unwrap_or_else(|| self.current_host_label());
+        self.find_voice_call_session(host, id)
+    }
+
+    pub(crate) fn handle_voice_call_audio_event(
+        &mut self,
+        event: CallAudioEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.voice_call.phase.is_active() {
+            return;
+        }
+        match event {
+            CallAudioEvent::Level(level) => {
+                if !self.voice_call.muted && self.voice_call.push_level(level) {
+                    cx.notify();
+                }
+            }
+            CallAudioEvent::BargeIn => self.handle_voice_call_barge_in(cx),
+            CallAudioEvent::Utterance(text) => self.handle_voice_call_utterance(&text, cx),
+            CallAudioEvent::SpeakingStarted => {}
+            CallAudioEvent::SpeakingFinished => {
+                self.voice_call.phase.finish_speaking();
+                cx.notify();
+            }
+            CallAudioEvent::Error(error) => {
+                self.voice_call.error = Some(error.clone());
+                self.notice = Some(error);
+                cx.notify();
+            }
+            CallAudioEvent::Closed => self.end_voice_call(cx),
+        }
+    }
+
+    pub(crate) fn handle_voice_call_barge_in(&mut self, cx: &mut Context<Self>) {
+        if !self.voice_call.phase.is_active() {
+            return;
+        }
+        self.voice_call.phase.barge_in();
+        self.voice_call.cancel_reply();
+        cx.notify();
+    }
+
+    pub(crate) fn handle_voice_call_utterance(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !self.voice_call.phase.is_active() {
+            return;
+        }
+        let spoken = self.voice_call.last_spoken.as_str();
+        if transcript_echoes_spoken_text(text, spoken) {
+            return;
+        }
+        let text = strip_echo_prefix(text, spoken).trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        // A new utterance replaces any reply still on its way.
+        self.voice_call.cancel_reply();
+        let Some(target_id) = self.voice_call.target_session_id.clone() else {
+            return;
+        };
+        let target = self.voice_call_target();
+        let host = target.as_ref().map_or_else(
+            || {
+                self.voice_call
+                    .target_host
+                    .clone()
+                    .unwrap_or_else(|| self.current_host_label().to_string())
+            },
+            |(host, _)| host.clone(),
+        );
+        let context = match &target {
+            Some((host, session)) => self.voice_session_context(host, session),
+            None => VoiceSessionContext {
+                id: target_id.clone(),
+                title: self.voice_call.target_session_title.clone(),
+                working: false,
+                unread: false,
+                recent_messages: Vec::new(),
+            },
+        };
+        let others = self.voice_other_sessions(&host, &target_id);
+        let turns = &self.voice_call.turns;
+        let history = &turns[turns.len().saturating_sub(PROMPT_HISTORY_TURNS)..];
+        let prompt = build_voice_agent_prompt(&context, &others, history, &text);
+        self.voice_call.push_turn(VoiceTurnRole::User, text);
+        self.voice_call.request_seq += 1;
+        let request_id = format!(
+            "voice-{}",
+            NEXT_VOICE_REQUEST.fetch_add(1, Ordering::Relaxed)
+        );
+        let sent = self.tx_for_host(&host).is_some_and(|tx| {
+            tx.send(ClientRequest::VoiceTurn {
+                request_id: request_id.clone(),
+                target_session_id: target_id,
+                prompt,
+            })
+            .is_ok()
+        });
+        if sent {
+            self.voice_call.pending_request_id = Some(request_id);
+            self.voice_call.phase.start_thinking();
+        } else {
+            self.voice_call
+                .push_turn(VoiceTurnRole::System, format!("Not connected to {host}."));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_voice_turn_reply(
+        &mut self,
+        request_id: &str,
+        reply: &str,
+        error: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.voice_call.pending_request_id.as_deref() != Some(request_id) {
+            return;
+        }
+        self.voice_call.pending_request_id = None;
+        if let Some(error) = error.map(str::trim).filter(|error| !error.is_empty()) {
+            self.voice_call.push_turn(
+                VoiceTurnRole::System,
+                format!("Voice reply failed: {error}"),
+            );
+            self.voice_call.phase = VoiceCallPhase::Listening;
+            cx.notify();
+            return;
+        }
+        let parsed = parse_voice_agent_reply(reply);
+        if !parsed.spoken.is_empty() {
+            self.voice_call
+                .push_turn(VoiceTurnRole::Agent, parsed.spoken.clone());
+        }
+        for action in parsed.actions {
+            self.run_voice_call_action(action, cx);
+        }
+        self.speak_voice_call_reply(parsed.spoken, cx);
+        cx.notify();
+    }
+
+    fn run_voice_call_action(&mut self, action: VoiceCallAction, cx: &mut Context<Self>) {
+        let preferred_host = self
+            .voice_call
+            .target_host
+            .clone()
+            .unwrap_or_else(|| self.current_host_label().to_string());
+        let note = match action {
+            VoiceCallAction::SendToSession { session_id, text } => {
+                match self.find_voice_call_session(&preferred_host, &session_id) {
+                    Some((host, session)) => {
+                        let title = session.title.clone();
+                        self.dispatch_text_prompt_for_session(
+                            &host, session, text, None, false, cx,
+                        );
+                        format!("Sent to {title}")
+                    }
+                    None => format!("Could not find session {session_id}"),
+                }
+            }
+            VoiceCallAction::SwitchSession { session_id } => {
+                match self.find_voice_call_session(&preferred_host, &session_id) {
+                    Some((host, session)) => {
+                        self.pin_voice_call_target(host, &session);
+                        format!("Switched call to {}", session.title)
+                    }
+                    None => format!("Could not find session {session_id}"),
+                }
+            }
+            VoiceCallAction::HandoffToMain { summary } => match self.voice_call_target() {
+                Some((host, session)) => {
+                    let title = session.title.clone();
+                    self.dispatch_text_prompt_for_session(
+                        &host,
+                        session,
+                        format!("From our call: {summary}"),
+                        None,
+                        false,
+                        cx,
+                    );
+                    self.voice_call.summary_posted = true;
+                    format!("Sent summary to {title}")
+                }
+                None => "Could not find the call's session".to_string(),
+            },
+        };
+        self.voice_call.push_turn(VoiceTurnRole::System, note);
+    }
+
+    /// Speaks the reply through Deepgram. Without a Deepgram key or a live speaker the
+    /// reply stays readable in the drawer and the call goes straight back to listening.
+    fn speak_voice_call_reply(&mut self, spoken: String, cx: &mut Context<Self>) {
+        self.voice_call.last_spoken = spoken.clone();
+        let account = &cx.global::<crate::state::SharedAppStore>().account;
+        let (config, _) = self
+            .settings
+            .voice
+            .resolved_deepgram(account.deepgram_key.as_deref());
+        if spoken.is_empty() || self.voice_call.audio.is_none() || speak_url(&config).is_err() {
+            self.voice_call.phase = VoiceCallPhase::Listening;
+            return;
+        }
+        let seq = self.voice_call.request_seq;
+        let synthesis = cx
+            .background_executor()
+            .spawn(async move { synthesize_speech(&config, &spoken) });
+        self.voice_call.tts_task = Some(cx.spawn(async move |this, cx| {
+            let result = synthesis.await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_voice_call_speech(seq, result, cx);
+            });
+        }));
+    }
+
+    fn finish_voice_call_speech(
+        &mut self,
+        seq: u64,
+        result: anyhow::Result<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        let call = &mut self.voice_call;
+        if call.request_seq != seq || call.phase != VoiceCallPhase::Thinking {
+            return;
+        }
+        match result {
+            Ok(pcm) => {
+                call.phase.start_speaking();
+                call.send_audio(CallAudioCommand::SpeakPcm(pcm));
+            }
+            Err(err) => {
+                call.error = Some(err.to_string());
+                call.phase = VoiceCallPhase::Listening;
+            }
+        }
+        cx.notify();
+    }
+
+    fn voice_session_context(&self, host: &str, session: &SessionSummary) -> VoiceSessionContext {
+        let key = canonical_session_key(host, session.agent, &session.id);
+        let selected = self
+            .selection
+            .selected_session
+            .as_ref()
+            .is_some_and(|s| s.id == session.id && self.active_session_host() == host);
+        let messages = if selected {
+            self.history.messages.as_slice()
+        } else {
+            self.history
+                .chat_cache
+                .get(&CacheKey::new(host, session.agent, session.id.clone()))
+                .map_or(&[][..], |cached| cached.messages.as_slice())
+        };
+        let mut recent_messages: Vec<(String, String)> = messages
+            .iter()
+            .rev()
+            .filter(|message| !message.text.trim().is_empty())
+            .filter_map(|message| {
+                let role = match message.role {
+                    MessageRole::User => "user",
+                    MessageRole::Assistant => "assistant",
+                    MessageRole::System | MessageRole::Tool => return None,
+                };
+                let text: String = message.text.chars().take(RECENT_MESSAGE_CHARS).collect();
+                Some((role.to_string(), text))
+            })
+            .take(RECENT_MESSAGES)
+            .collect();
+        recent_messages.reverse();
+        if recent_messages.is_empty()
+            && let Some(preview) = session
+                .last_assistant_preview
+                .as_ref()
+                .filter(|p| !p.trim().is_empty())
+        {
+            recent_messages.push(("assistant".into(), preview.clone()));
+        }
+        VoiceSessionContext {
+            id: session.id.clone(),
+            title: session.title.clone(),
+            working: self.is_session_turn_busy(&key, session, host),
+            unread: self
+                .sidebar_state
+                .workspace_store
+                .is_session_unread(&key, session),
+            recent_messages,
+        }
+    }
+
+    /// Live and unread sessions first, then the most recent, so the agent can resolve a
+    /// spoken session name without the prompt growing with every open chat.
+    fn voice_other_sessions(&self, host: &str, target_id: &str) -> Vec<VoiceSessionContext> {
+        let store = &self.sidebar_state.workspace_store;
+        let mut others: Vec<_> = self
+            .session_inputs()
+            .into_iter()
+            .filter(|input| {
+                !(input.host == host && input.summary.id == target_id)
+                    && !input.summary.archived
+                    && input.summary.agent != AgentKind::Shell
+            })
+            .map(|input| {
+                let unread = store.is_session_unread(&input.key, input.summary);
+                let context = VoiceSessionContext {
+                    id: input.summary.id.clone(),
+                    title: input.summary.title.clone(),
+                    working: input.summary.working,
+                    unread,
+                    recent_messages: Vec::new(),
+                };
+                (input.summary.updated_at_ms, context)
+            })
+            .collect();
+        others.sort_by(|(a_ms, a), (b_ms, b)| {
+            (b.working || b.unread)
+                .cmp(&(a.working || a.unread))
+                .then(b_ms.cmp(a_ms))
+        });
+        others
+            .into_iter()
+            .take(OTHER_SESSIONS)
+            .map(|(_, context)| context)
+            .collect()
+    }
+
+    pub(crate) fn toggle_voice_call_mute(&mut self, cx: &mut Context<Self>) {
+        let call = &mut self.voice_call;
+        call.muted = !call.muted;
+        call.send_audio(CallAudioCommand::SetMuted(call.muted));
+        if call.muted {
+            call.levels = [0.0; CALL_LEVEL_DOTS];
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_voice_call_speed(&mut self, cx: &mut Context<Self>) {
+        self.settings.voice.speed = self.settings.voice.speed.next();
+        self.sync_settings_to_shared(cx);
+        let saved = match self.update_ui.settings_path_override.as_deref() {
+            Some(path) => self.settings.save_to(path),
+            None if self.is_disk_persistence_enabled(cx) => self.settings.save(),
+            None => Ok(()),
+        };
+        if let Err(err) = saved {
+            self.notice = Some(format!("Failed to save settings: {err}"));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn follow_current_session_in_call(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self
+            .selection
+            .selected_session
+            .clone()
+            .filter(|session| session.agent != AgentKind::Shell)
+        {
+            let host = self.active_session_host().to_string();
+            self.pin_voice_call_target(host, &session);
+            self.voice_call.push_turn(
+                VoiceTurnRole::System,
+                format!("Switched call to {}", session.title),
+            );
+        }
+        self.voice_call.settings_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn post_voice_call_summary(&mut self, cx: &mut Context<Self>) {
+        let Some((host, session)) = self.voice_call_target() else {
+            return;
+        };
+        let Some(summary) = format_call_handoff(&session.title, &self.voice_call.turns) else {
+            return;
+        };
+        let title = session.title.clone();
+        self.dispatch_text_prompt_for_session(&host, session, summary, None, false, cx);
+        self.voice_call.summary_posted = true;
+        self.voice_call
+            .push_turn(VoiceTurnRole::System, format!("Sent summary to {title}"));
+        cx.notify();
+    }
+}

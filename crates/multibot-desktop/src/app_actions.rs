@@ -17,6 +17,7 @@ actions!(
         OpenShortcuts,
         CloseOverlay,
         VoiceDictation,
+        ToggleVoiceCall,
         NextSession,
         PrevSession,
         JumpSession1,
@@ -124,6 +125,7 @@ impl MultibotView {
             }),
         )
         .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+            this.voice_call.note_key_press();
             if this.handle_image_viewer_key(ev, window, cx) {
                 return;
             }
@@ -310,6 +312,9 @@ impl MultibotView {
         }))
         .on_action(cx.listener(|this, _: &VoiceDictation, window, cx| {
             this.toggle_dictation(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ToggleVoiceCall, _, cx| {
+            this.toggle_voice_call(cx);
         }))
         .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
             if let Some(draft) = this.chat_state.draft_session.as_mut()
