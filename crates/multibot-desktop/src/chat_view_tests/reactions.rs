@@ -1097,6 +1097,7 @@ fn message_context_menu_shows_posted_timestamp_and_reaction_picker_hides_it(
         window.click("chat-top-overlay", cx);
         assert!(!view.read(cx).chat_state.message_action_menu_open);
         view.update(cx, |v, cx| {
+            v.chat_state.focused_message_idx = None;
             v.inputs
                 .prompt_input
                 .update(cx, |input, cx| input.focus(window, cx));
