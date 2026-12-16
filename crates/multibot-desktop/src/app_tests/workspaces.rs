@@ -593,3 +593,195 @@ fn multi_window_workspace_create_waiting_and_unread_only_stay_synced(cx: &mut Te
     })
     .unwrap();
 }
+
+/// Clicking a workspace in the workspace dropdown must run on mouse-up and must
+/// never leak the release through to a chat Markdown link underneath the
+/// palette, which would open the external browser (MBRU-471).
+#[gpui_kit::test]
+fn workspace_dropdown_row_switches_on_mouse_up_without_click_through(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        crate::external_url::take_opened_urls();
+        let beta_id = view.update(cx, |v, cx| {
+            v.main_surface = crate::state::MainSurface::Chat;
+            let alpha = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Alpha", None)
+                .unwrap();
+            let beta = v
+                .sidebar_state
+                .workspace_store
+                .create_workspace("Beta", None)
+                .unwrap();
+            let session = make_session("workspace-link-chat", AgentKind::Claude, "Link chat", false);
+            v.connection.sessions = vec![session.clone()];
+            let key = v.session_key_for(&session);
+            v.sidebar_state
+                .workspace_store
+                .assign_session_workspace(&key, &alpha.id);
+            v.open_session_with_tracking(session, false, cx);
+            // A tall all-link paragraph so the palette row's press point sits
+            // over link text in the chat behind the modal.
+            let link_label = "should-not-open ".repeat(400);
+            v.history.messages = vec![multibot_proto::ChatMessage {
+                id: "workspace-link-message".into(),
+                role: multibot_proto::MessageRole::Assistant,
+                text: format!("[{link_label}](https://example.com/should-not-open)"),
+                ..Default::default()
+            }];
+            v.sidebar_state.active_workspace_id = alpha.id.clone();
+            v.sidebar_state.active_workspace_view = WorkspaceView::All;
+            cx.notify();
+            beta.id
+        });
+        window.render_frame(cx);
+        let link_bounds: Vec<_> = gpui_kit::base::test_support::texts(window)
+            .into_iter()
+            .filter(|text| text.visible() && text.text().contains("should-not-open"))
+            .map(|text| text.bounds())
+            .collect();
+        assert!(!link_bounds.is_empty(), "the chat link text is painted");
+
+        window.click("workspace-switcher", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        let beta_row_idx = view
+            .read(cx)
+            .build_palette_rows("", now_unix_ms())
+            .iter()
+            .filter(|row| matches!(row, PaletteRow::Workspace { .. }))
+            .position(|row| {
+                matches!(row, PaletteRow::Workspace { name, .. } if name.as_str() == "Beta")
+            })
+            .expect("Beta row exists");
+
+        let press_point = window
+            .find(format!("pal-ws-{beta_row_idx}"))
+            .bounds()
+            .center();
+        assert!(
+            link_bounds.iter().any(|bounds| bounds.contains(&press_point)),
+            "the workspace row press point {press_point:?} must sit over the chat link behind the palette {link_bounds:?}"
+        );
+
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: press_point,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).active_modal,
+            ActiveModal::Palette,
+            "pressing a workspace row must not run it or close the palette"
+        );
+        assert_ne!(view.read(cx).sidebar_state.active_workspace_id, beta_id);
+
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: press_point,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).active_modal,
+            ActiveModal::None,
+            "releasing on the workspace row closes the palette"
+        );
+        assert_eq!(view.read(cx).sidebar_state.active_workspace_id, beta_id);
+        assert!(
+            crate::external_url::take_opened_urls().is_empty(),
+            "no chat link behind the palette opens the external browser"
+        );
+    })
+    .unwrap();
+}
+
+/// Pressing the palette backdrop must keep the palette open; releasing closes
+/// it without the release reaching a chat Markdown link underneath.
+#[gpui_kit::test]
+fn palette_backdrop_dismisses_on_mouse_up_without_opening_chat_link(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, px};
+
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        crate::external_url::take_opened_urls();
+        view.update(cx, |v, cx| {
+            v.main_surface = crate::state::MainSurface::Chat;
+            let session = make_session("backdrop-link-chat", AgentKind::Claude, "Backdrop link chat", false);
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session);
+            v.history.messages = vec![multibot_proto::ChatMessage {
+                id: "backdrop-link-message".into(),
+                role: multibot_proto::MessageRole::Assistant,
+                text: "[should-not-open](https://example.com/should-not-open)".into(),
+                ..Default::default()
+            }];
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        let link_bounds = gpui_kit::base::test_support::texts(window)
+            .into_iter()
+            .find(|text| text.visible() && text.text().contains("should-not-open"))
+            .expect("the chat link text is painted")
+            .bounds();
+        let press_point = gpui_kit::point(
+            link_bounds.origin.x + px(16.),
+            link_bounds.origin.y + px(10.),
+        );
+        assert!(link_bounds.contains(&press_point));
+
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        let modal_bounds = window.find("palette-modal").bounds();
+        assert!(
+            !modal_bounds.contains(&press_point),
+            "backdrop press point {press_point:?} must stay outside the palette modal {modal_bounds:?}"
+        );
+
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: press_point,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).active_modal,
+            ActiveModal::Palette,
+            "pressing the backdrop must keep the palette open"
+        );
+        assert!(crate::external_url::take_opened_urls().is_empty());
+
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: press_point,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+        assert!(
+            crate::external_url::take_opened_urls().is_empty(),
+            "no chat link behind the palette opens the external browser"
+        );
+    })
+    .unwrap();
+}

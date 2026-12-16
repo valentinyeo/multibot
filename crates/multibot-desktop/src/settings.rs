@@ -779,19 +779,20 @@ impl MultibotView {
             .id("settings-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.58))
             .flex()
             .items_center()
             .justify_center()
             .p_5()
-            .on_mouse_down(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.set_main_surface(crate::state::MainSurface::Chat);
-                    this.focus_active_surface_default(window, cx);
-                    cx.notify();
-                }),
-            )
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.set_main_surface(crate::state::MainSurface::Chat);
+                this.focus_active_surface_default(window, cx);
+                cx.notify();
+            }))
             .child(
                 h_flex()
                     .id("settings-console")
@@ -810,6 +811,10 @@ impl MultibotView {
                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation()
                     })
+                    .on_mouse_up(gpui_kit::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation()
+                    })
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
                         if this.handle_settings_workspaces_key(ev, window, cx) {
                             cx.stop_propagation();

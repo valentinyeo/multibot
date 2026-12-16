@@ -445,10 +445,12 @@ impl MultibotView {
             .items_center()
             .justify_center()
             .p_6()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_room_editor(window, cx)),
-            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.close_room_editor(window, cx);
+            }))
             .child(
                 v_flex()
                     .id("room-editor-panel")
@@ -465,6 +467,8 @@ impl MultibotView {
                     .occlude()
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
                             .items_center()
