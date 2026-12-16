@@ -166,6 +166,7 @@ impl MultibotView {
                         id: msg_id.clone(),
                         role: MessageRole::User,
                         text: text.clone(),
+                        timestamp_ms: Some(now_unix_ms()),
                         ..Default::default()
                     });
                 }

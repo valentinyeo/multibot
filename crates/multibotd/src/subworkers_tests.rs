@@ -1062,3 +1062,155 @@ fn ticket_keys_scan_without_a_unicode_regex() {
         assert_eq!(super::ticket(text).as_deref(), key, "{text}");
     }
 }
+
+#[test]
+fn detached_shell_wrapper_with_cleared_child_env_attributes_worker() {
+    let snapshot = vec![
+        process(10, 1, "agy --conversation native-id", "/repo"),
+        systemd_detached(
+            30,
+            "bash -c 'timeout 600 pi -p work'",
+            "/repo/wt-wrapper",
+            DETACHED_CHAT,
+        ),
+        process(31, 30, "timeout 600 pi -p work", "/repo/wt-wrapper"),
+        process(32, 31, "pi -p work", "/repo/wt-wrapper"),
+    ];
+    let session = discover(
+        &snapshot,
+        DETACHED_CHAT,
+        AgentKind::Antigravity,
+        HashMap::new(),
+        HashMap::new(),
+    );
+    assert_eq!(session.subworkers.len(), 1, "{:?}", session.subworkers);
+    assert_eq!(session.subworkers[0].pid, 32);
+    assert_eq!(session.subworkers[0].runtime.as_deref(), Some("pi"));
+    assert_eq!(
+        session.subworkers[0].cwd.as_deref(),
+        Some("/repo/wt-wrapper")
+    );
+}
+
+#[test]
+fn tagged_shell_wrapper_without_agent_descendants_is_not_a_worker() {
+    let snapshot = vec![
+        systemd_detached(
+            10,
+            "agy --input-format stream-json --print=",
+            "/repo",
+            DETACHED_CHAT,
+        ),
+        systemd_detached(
+            30,
+            "bash /home/valentin/.local/share/vstack/tools/gh-wrapper/wait-checks valentinyeo/multibot 1",
+            "/repo",
+            DETACHED_CHAT,
+        ),
+        process(31, 30, "sleep 30", "/repo"),
+        systemd_detached(
+            40,
+            "bash -c 'multibotd sessions list'",
+            "/repo",
+            DETACHED_CHAT,
+        ),
+    ];
+    let session = discover(
+        &snapshot,
+        DETACHED_CHAT,
+        AgentKind::Antigravity,
+        HashMap::new(),
+        HashMap::new(),
+    );
+    assert!(session.subworkers.is_empty(), "{:?}", session.subworkers);
+}
+
+#[test]
+fn detached_opencode_worker_is_recognized() {
+    for command in [
+        "opencode run work",
+        "node /opt/opencode/packages/opencode/src/cli.js run",
+    ] {
+        let snapshot = vec![
+            systemd_detached(
+                10,
+                "agy --input-format stream-json --print=",
+                "/repo",
+                DETACHED_CHAT,
+            ),
+            systemd_detached(40, command, "/repo/detached-worker", DETACHED_CHAT),
+        ];
+        let session = discover(
+            &snapshot,
+            DETACHED_CHAT,
+            AgentKind::Antigravity,
+            HashMap::new(),
+            HashMap::new(),
+        );
+        assert_eq!(session.subworkers.len(), 1, "{command}");
+        assert_eq!(session.subworkers[0].pid, 40);
+        assert_eq!(session.subworkers[0].runtime.as_deref(), Some("opencode"));
+    }
+}
+
+#[test]
+fn tagged_shell_ancestor_of_primary_chat_is_not_a_subworker() {
+    for active in [
+        HashMap::new(),
+        HashMap::from([(DETACHED_CHAT.into(), 21)]),
+    ] {
+        let mut snapshot = vec![
+            systemd_detached(20, "bash -c 'claude -p chat'", "/repo", DETACHED_CHAT),
+            systemd_detached(21, "claude -p chat", "/repo", DETACHED_CHAT),
+        ];
+        snapshot[1].ppid = 20;
+        let session = discover(
+            &snapshot,
+            DETACHED_CHAT,
+            AgentKind::Claude,
+            active,
+            HashMap::new(),
+        );
+        assert!(
+            session.subworkers.is_empty(),
+            "{:?}",
+            session.subworkers
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_snapshot_finds_shell_wrapped_worker_and_ignores_chat_ancestor() {
+    let mut snapshot = vec![
+        systemd_detached(20, "bash -c 'claude -p chat'", "/repo", DETACHED_CHAT),
+        systemd_detached(21, "claude -p chat", "/repo", DETACHED_CHAT),
+        systemd_detached(
+            30,
+            "bash -c 'timeout 600 pi -p work'",
+            "/repo/wt-wrapper",
+            DETACHED_CHAT,
+        ),
+        process(31, 30, "timeout 600 pi -p work", "/repo/wt-wrapper"),
+        process(32, 31, "pi -p work", "/repo/wt-wrapper"),
+    ];
+    snapshot[1].ppid = 20;
+    let owned = session_processes_from_snapshot(
+        DETACHED_CHAT,
+        AgentKind::Claude,
+        &MetadataStore::default(),
+        &HashMap::from([(DETACHED_CHAT.into(), 21)]),
+        &snapshot,
+    );
+    assert_eq!(owned.primary_pids, vec![21]);
+    assert_eq!(
+        owned
+            .workers
+            .iter()
+            .map(|worker| worker.pid)
+            .collect::<Vec<_>>(),
+        vec![32]
+    );
+    let pids: HashSet<_> = owned.worker_pids.into_iter().collect();
+    assert_eq!(pids, HashSet::from([32]));
+}

@@ -1,4 +1,31 @@
 use super::*;
+use chrono::Datelike;
+use gpui_kit::base::TestTextExt;
+
+pub(crate) fn format_message_timestamp_at(
+    timestamp_ms: i64,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<String> {
+    if timestamp_ms <= 0 {
+        return None;
+    }
+    let at = chrono::DateTime::from_timestamp_millis(timestamp_ms)?.with_timezone(&chrono::Local);
+    if at.date_naive() == now.date_naive() {
+        return Some(format!("Today, {}", at.format("%H:%M")));
+    }
+    if now.date_naive().pred_opt() == Some(at.date_naive()) {
+        return Some(format!("Yesterday, {}", at.format("%H:%M")));
+    }
+    if at.year() == now.year() {
+        Some(at.format("%b %-d, %H:%M").to_string())
+    } else {
+        Some(at.format("%b %-d, %Y, %H:%M").to_string())
+    }
+}
+
+pub(crate) fn format_message_timestamp(timestamp_ms: i64) -> Option<String> {
+    format_message_timestamp_at(timestamp_ms, chrono::Local::now())
+}
 
 pub(crate) fn clamp_chat_popover(
     position: Point<Pixels>,
@@ -1154,6 +1181,31 @@ impl MultibotView {
                         ),
                 );
             }
+        }
+        if !self.chat_state.reaction_picker_open
+            && let Some(posted) = message
+                .message
+                .timestamp_ms
+                .and_then(format_message_timestamp)
+        {
+            menu = menu.child(
+                h_flex()
+                    .id("message-context-timestamp")
+                    .test_support()
+                    .mt_1()
+                    .pt_2()
+                    .px_3()
+                    .pb_1()
+                    .gap_1p5()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(theme::border_subtle())
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(lucide_icon(icons::CLOCK, 12.0))
+                    .child(posted.clone())
+                    .test_text(posted),
+            );
         }
         let position = self.chat_state.message_context_position.unwrap_or_else(|| {
             let bounds = self.chat_state.panel_bounds;

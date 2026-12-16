@@ -214,6 +214,8 @@ async fn switched_chat_watcher_preserves_history_and_translates_live_offsets() {
             target: HarnessChoice::defaults()[4].clone(),
             context: HandoverContext { turns: vec![] },
             started: true,
+            previous_segments: Vec::new(),
+            handover_note: None,
         },
     )
     .unwrap();

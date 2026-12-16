@@ -45,8 +45,12 @@ impl ProcessManager {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .claude_full_access_disabled;
+                let native_id = MetadataStore::load(&self.home)
+                    .get(session_id)
+                    .and_then(|entry| entry.native_session_id.clone());
+                let claude_session_id = native_id.as_deref().unwrap_or(session_id);
                 let args = build_claude_args(
-                    session_id,
+                    claude_session_id,
                     is_new_session || !has_transcript,
                     options,
                     disabled,
@@ -235,10 +239,7 @@ impl ProcessManager {
                             &json!({"type":"turn_context", "payload":payload}),
                         )?;
                     }
-                    append_history_record(
-                        &source_path,
-                        &json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":text}]}}),
-                    )?;
+                    append_codex_user_row(&source_path, text)?;
                     let stdout = child.stdout.take().expect("piped Codex stdout");
                     let stderr = child.stderr.take().expect("piped Codex stderr");
                     let mgr = Arc::clone(self);

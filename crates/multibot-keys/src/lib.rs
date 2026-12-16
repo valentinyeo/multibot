@@ -672,6 +672,14 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         wired: true,
     },
     ShortcutSpec {
+        id: "voice.call_toggle",
+        display: "Alt+Shift+V",
+        gpui_key: "alt-shift-v",
+        category: ShortcutCategory::Chat,
+        description: "Start / end live voice call",
+        wired: true,
+    },
+    ShortcutSpec {
         id: "voice.read_newest",
         display: "Alt+V",
         gpui_key: "alt-v",
@@ -1122,7 +1130,30 @@ mod tests {
             }
         }
 
-        assert_eq!(SHORTCUTS.len(), 104);
+        assert_eq!(SHORTCUTS.len(), 105);
+    }
+
+    #[test]
+    fn voice_call_toggle_has_a_distinct_chord() {
+        let spec = by_id("voice.call_toggle").unwrap();
+        assert_eq!(spec.display, "Alt+Shift+V");
+        assert_eq!(spec.gpui_key, "alt-shift-v");
+        assert_eq!(spec.category, ShortcutCategory::Chat);
+        assert!(spec.wired);
+        assert_eq!(
+            by_gpui_key("alt-shift-v").map(|s| s.id),
+            Some("voice.call_toggle")
+        );
+        let read_newest = by_id("voice.read_newest").unwrap();
+        assert_eq!(read_newest.gpui_key, "alt-v");
+        assert_ne!(spec.gpui_key, read_newest.gpui_key);
+        assert_eq!(
+            SHORTCUTS
+                .iter()
+                .filter(|s| s.gpui_key == "alt-shift-v")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1498,7 +1529,7 @@ mod tests {
         let fullscreen = by_id("view.fullscreen").unwrap();
         assert_eq!(fullscreen.gpui_key, "ctrl-shift-f");
         assert!(fullscreen.wired);
-        assert_eq!(SHORTCUTS.iter().filter(|s| s.wired).count(), 76);
+        assert_eq!(SHORTCUTS.iter().filter(|s| s.wired).count(), 77);
         assert_eq!(by_id("chat.send").unwrap().gpui_key, "enter");
         assert_eq!(by_id("chat.newline").unwrap().gpui_key, "shift-enter");
         assert!(!by_id("browser.close_tab").unwrap().wired);

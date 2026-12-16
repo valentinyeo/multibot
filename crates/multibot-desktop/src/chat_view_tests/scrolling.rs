@@ -960,3 +960,167 @@ fn chat_scroll_second_same_height_chat_still_opens_at_the_bottom(cx: &mut TestAp
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn turn_start_and_end_keeps_bottom_scroll_pinned_without_jumping_to_top(
+    cx: &mut TestAppContext,
+) {
+    use multibot_proto::ServerEvent;
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let session = SessionSummary {
+            id: "turn-scroll-bottom".into(),
+            ..Default::default()
+        };
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(session.clone());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::History {
+                    session_id: session.id.clone(),
+                    messages: chat_scroll_messages(),
+                    oldest_offset: None,
+                    latest_offset: None,
+                    has_more: false,
+                    file_size: None,
+                    file_mtime_ms: None,
+                    probe_sha256: None,
+                    todos: vec![],
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        let bottom = scroll.max_offset().y;
+        assert!(bottom > px(400.0), "long chat must overflow: {bottom:?}");
+        assert!(scroll.offset().y <= -bottom + px(1.0));
+        assert!(view.read(cx).chat_state.scroll.follow_bottom);
+
+        view.update(cx, |v, cx| {
+            v.selection.selected_session.as_mut().unwrap().working = true;
+            v.sync_busy_dots_timer(cx);
+            cx.notify();
+        });
+        for frame in 0..3 {
+            window.render_frame(cx);
+            let offset = scroll.offset().y;
+            assert_ne!(
+                offset,
+                px(0.0),
+                "frame {frame}: turn start must not jump to the top"
+            );
+            assert_eq!(
+                offset,
+                -scroll.max_offset().y,
+                "frame {frame}: bottom-following chat must stay pinned"
+            );
+            assert!(
+                window.try_find("chat-busy-dots").is_some(),
+                "frame {frame}: busy dots footer must mount"
+            );
+        }
+
+        view.update(cx, |v, cx| {
+            v.selection.selected_session.as_mut().unwrap().working = false;
+            v.sync_busy_dots_timer(cx);
+            cx.notify();
+        });
+        for frame in 0..3 {
+            window.render_frame(cx);
+            let offset = scroll.offset().y;
+            assert_ne!(
+                offset,
+                px(0.0),
+                "frame {frame}: turn end must not jump to the top"
+            );
+            assert_eq!(
+                offset,
+                -scroll.max_offset().y,
+                "frame {frame}: bottom-following chat must stay pinned"
+            );
+            assert!(
+                window.try_find("chat-busy-dots").is_none(),
+                "frame {frame}: busy dots footer must unmount"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn turn_start_and_end_preserves_scrolled_up_position(cx: &mut TestAppContext) {
+    use multibot_proto::ServerEvent;
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let session = SessionSummary {
+            id: "turn-scroll-up".into(),
+            ..Default::default()
+        };
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(session.clone());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::History {
+                    session_id: session.id.clone(),
+                    messages: chat_scroll_messages(),
+                    oldest_offset: None,
+                    latest_offset: None,
+                    has_more: false,
+                    file_size: None,
+                    file_mtime_ms: None,
+                    probe_sha256: None,
+                    todos: vec![],
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        assert!(scroll.max_offset().y > px(400.0));
+        view.update(cx, |_, cx| {
+            scroll.set_offset(gpui_kit::point(px(0.0), px(-200.0)));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(!view.read(cx).chat_state.scroll.follow_bottom);
+        assert_eq!(scroll.offset().y, px(-200.0));
+
+        view.update(cx, |v, cx| {
+            v.selection.selected_session.as_mut().unwrap().working = true;
+            v.sync_busy_dots_timer(cx);
+            cx.notify();
+        });
+        for frame in 0..3 {
+            window.render_frame(cx);
+            assert_eq!(
+                scroll.offset().y,
+                px(-200.0),
+                "frame {frame}: turn start must keep the scrolled-up position"
+            );
+            assert!(!view.read(cx).chat_state.scroll.follow_bottom);
+        }
+
+        view.update(cx, |v, cx| {
+            v.selection.selected_session.as_mut().unwrap().working = false;
+            v.sync_busy_dots_timer(cx);
+            cx.notify();
+        });
+        for frame in 0..3 {
+            window.render_frame(cx);
+            assert_eq!(
+                scroll.offset().y,
+                px(-200.0),
+                "frame {frame}: turn end must keep the scrolled-up position"
+            );
+            assert!(!view.read(cx).chat_state.scroll.follow_bottom);
+        }
+    })
+    .unwrap();
+}

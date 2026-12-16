@@ -33,6 +33,11 @@ mod terminal_pane;
 mod theme;
 mod update_ui;
 mod voice;
+// Linux builds the stub speaker only; the duplex processor runs on Windows.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod voice_audio;
+mod voice_call;
+mod voice_call_view;
 mod workspace_persistence;
 
 use app::{
@@ -47,8 +52,8 @@ use app::{
     OpenInbox, OpenPalette, OpenShortcuts, OpenWorkspaces, PrevSession, PrevWorkspace,
     ReconnectSession, RemindSession, RenameActiveSession, ReopenClosedSession, SnoozeWorkspace,
     ToggleBrowserPane, ToggleFavorite, ToggleFullscreen, ToggleGroup, ToggleHibernateMode,
-    ToggleInbox, ToggleSettings, ToggleSidebar, ToggleTerminal, ToggleUnreadOnly, UndoWaiting,
-    VoiceDictation, WorkspaceViewAll, WorkspaceViewFavorites, WorkspaceViewFrequent,
+    ToggleInbox, ToggleSettings, ToggleSidebar, ToggleTerminal, ToggleUnreadOnly, ToggleVoiceCall,
+    UndoWaiting, VoiceDictation, WorkspaceViewAll, WorkspaceViewFavorites, WorkspaceViewFrequent,
 };
 use gpui_kit::{
     App, AppContext, Bounds, KeyBinding, Pixels, TitlebarOptions, WindowBounds, WindowOptions, px,
@@ -121,6 +126,7 @@ pub fn bind_multibot_keys(cx: &mut App) {
         KeyBinding::new("escape", CloseOverlay, None),
         // Ctrl+D is captured in Chat View before the composer; terminal Ctrl+D stays local.
         KeyBinding::new("ctrl-shift-space", VoiceDictation, None),
+        KeyBinding::new("alt-shift-v", ToggleVoiceCall, None),
         KeyBinding::new("ctrl-tab", NextSession, None),
         KeyBinding::new("ctrl-shift-tab", PrevSession, None),
         KeyBinding::new("ctrl-1", JumpSession1, None),

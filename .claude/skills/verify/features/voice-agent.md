@@ -1,0 +1,90 @@
+# Live voice agent
+
+A user can start a live voice call from anywhere in Multibot Desktop with `Ctrl+K` then `Start / End Voice Call` (or `Alt+Shift+V`), then talk through a floating secondary conversation pill that stays above whichever session is open. Switching sessions does not drop the call, spoken replies can be interrupted mid-sentence, and a user can route an instruction or a spoken summary back into any session while keeping the live chat untouched.
+
+## Sub-features
+
+- `voice-turn-stdio` an isolated daemon accepts `{"op":"voice_turn","request_id":"...","target_session_id":"...","prompt":"..."}` and returns one `voice_turn_reply` line without touching any live session queue.
+- `voice-turn-empty-error` an empty prompt returns a clean `voice_turn_reply` with a non-empty `error` and the daemon keeps serving.
+- `voice-turn-memory` the daemon stays under 10 MB RSS (`< 10240` KB) after handling a voice turn.
+- `voice-call-desktop` on Windows (`laptop1`), starting a voice call (`Ctrl+K` -> `Start / End Voice Call` or `Alt+Shift+V`) mounts the floating pill, keeps 0% NVIDIA GPU (`last-gpu.txt`), and leaves zero idle background work after hang-up.
+
+## How to get to it (user POV)
+
+- Press `Ctrl+K` and run `Start / End Voice Call`.
+- Press `Alt+Shift+V` from any Multibot Desktop window.
+- Over the daemon protocol directly (`multibotd --stdio`) for deterministic server-side voice-turn proof.
+
+## Driving it with multibotd and lh
+
+Preconditions:
+
+- `~/.multibot/multibotd` is the installed release binary with `voice_turn` support.
+- A fresh `VERIFY_HOME` exists, so no write reaches the live profile.
+- `~/.local/bin/lh status` reports the `laptop1` agent connected for the Windows checks.
+
+- **Deterministic voice turn round-trip.** Override the agent command so no paid or live LLM call runs, then send one request through an isolated daemon. Run:
+
+  ```sh
+  VERIFY_HOME=$(mktemp -d /tmp/multibot-verify-XXXXXX)
+  printf '%s\n' '{"op":"voice_turn","request_id":"v1","target_session_id":"s1","prompt":"status"}' | \
+    HOME="$VERIFY_HOME" MULTIBOT_VOICE_TURN_CMD="/bin/echo" \
+    timeout 5 ~/.multibot/multibotd --stdio
+  ```
+
+  Expected: exit code `0` and one line of stdout matching `{"event":"voice_turn_reply","request_id":"v1","reply":"status"}`. Nothing is queued into any live session.
+
+- **Empty prompt is rejected cleanly.** Send a whitespace-only prompt into the same disposable profile. Run:
+
+  ```sh
+  printf '%s\n' '{"op":"voice_turn","request_id":"v2","target_session_id":"s1","prompt":"   "}' | \
+    HOME="$VERIFY_HOME" MULTIBOT_VOICE_TURN_CMD="/bin/echo" \
+    timeout 5 ~/.multibot/multibotd --stdio
+  ```
+
+  Expected: one `voice_turn_reply` line for `request_id` `v2` with `"error":"Voice turn prompt is empty."`, no panic on stderr, and the process still exits `0` cleanly.
+
+- **Live daemon memory budget.** A voice turn must not grow the daemon past its budget. Run:
+
+  ```sh
+  ps -o pid,rss,comm -C multibotd
+  ```
+
+  Expected: every `multibotd` row shows `rss` below `10240` KB after handling a voice turn.
+
+- **Windows desktop keeps off NVIDIA and leaves no idle work.** On `laptop1`, start a call through `Alt+Shift+V`, confirm the floating pill appears above the chat, switch sessions while the call stays up, then hang up. Read the processes and GPU choice:
+
+  ```sh
+  ~/.local/bin/lh shell 'Get-Process multibot -ErrorAction SilentlyContinue | Select-Object Id,ProcessName'
+  ~/.local/bin/lh shell 'Get-Content "$env:APPDATA\Multibot\last-gpu.txt"'
+  ```
+
+  Expected: one `multibot` process, `last-gpu.txt` names a non-NVIDIA adapter (or Windows WARP) with no NVIDIA mention, and after hang-up no voice capture, playback, or turn task remains running.
+
+- **Legacy profile stays untouched.** Confirm no voice-call write reached the legacy app. Run:
+
+  ```sh
+  ~/.local/bin/lh shell 'Get-ChildItem "$env:APPDATA\ZigShell" -ErrorAction SilentlyContinue | Select-Object Name,LastWriteTime'
+  ```
+
+  Expected: no file timestamp changes from the voice-call drive. Every write lands under `%APPDATA%\Multibot`.
+
+- **Proof.** Save the transcript. Run:
+
+  ```sh
+  RUN_ID=$(date +%Y%m%d-%H%M%S)
+  mkdir -p "/tmp/multibot-proof-$RUN_ID"
+  printf '%s\n' '{"op":"voice_turn","request_id":"v1","target_session_id":"s1","prompt":"status"}' | \
+    HOME="$VERIFY_HOME" MULTIBOT_VOICE_TURN_CMD="/bin/echo" \
+    timeout 5 ~/.multibot/multibotd --stdio > "/tmp/multibot-proof-$RUN_ID/voice-agent.jsonl" 2>&1
+  echo "exit=$?" >> "/tmp/multibot-proof-$RUN_ID/voice-agent.jsonl"
+  ```
+
+  Expected: `/tmp/multibot-proof-$RUN_ID/voice-agent.jsonl` holds the `voice_turn_reply` line and the `exit=0` line.
+
+## Gotchas
+
+- Using `MULTIBOT_VOICE_TURN_CMD="/bin/echo"` avoids paid or live LLM calls during automated verification while exercising the full daemon `VoiceTurn` path; `MULTIBOT_VOICE_TURN_CMD` splits on whitespace without shell quoting, so do not pass quoted shell snippets.
+- Older installed `multibotd` versions predating `MBRU-467` reject `"op":"voice_turn"` with `bad_request`; download the matching release artifact from GitHub Releases or confirm `~/.multibot/multibotd --version` includes `MBRU-467` before running the check.
+- Live audio capture and playback require a Windows microphone and Deepgram/Cohere key; on Linux CI only the deterministic `DuplexProcessor` and UI journey tests run.
+- Never write to `%APPDATA%\ZigShell`. It belongs to the legacy `multiprompt` app and stays read-only forever.

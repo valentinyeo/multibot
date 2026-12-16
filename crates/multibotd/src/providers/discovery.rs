@@ -190,9 +190,27 @@ pub fn discover_all_sessions_with_ctx(
             .filter(|entry| target_ids.contains(entry.1.as_str()))
             .map(|entry| entry.0.clone()),
     );
+    let superseded_paths = crate::continuity::superseded_source_paths(home, &target_ids);
+    let active_paths: HashSet<String> = ctx
+        .metadata
+        .sessions
+        .iter()
+        .filter(|(_, meta)| meta.archived != Some(true))
+        .filter_map(|(_, meta)| {
+            meta.agent?;
+            meta.source_path.as_deref().map(canonical_source_path)
+        })
+        .collect();
     for session in &mut all {
         if superseded.contains(&session.id)
             && ctx.metadata.get(&session.id).and_then(|m| m.archived) != Some(false)
+        {
+            session.archived = true;
+        }
+        let canonical = canonical_source_path(&session.source_path);
+        if (superseded_paths.contains(&session.source_path)
+            || superseded_paths.contains(&canonical))
+            && !active_paths.contains(&canonical)
         {
             session.archived = true;
         }
@@ -206,6 +224,12 @@ pub fn discover_all_sessions_with_ctx(
     }
     repo_favicon::populate(home, &mut all);
     all
+}
+
+fn canonical_source_path(source: &str) -> String {
+    let path = Path::new(source);
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical.to_string_lossy().into_owned()
 }
 
 pub(super) fn deduplicate_sessions(

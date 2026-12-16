@@ -983,3 +983,102 @@ fn image_viewer_fits_inline_images_and_closes_on_backdrop_or_session_switch(
     .unwrap();
     std::fs::remove_file(path).unwrap();
 }
+
+#[gpui_kit::test]
+fn failed_remote_markdown_link_omits_broken_image_card(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let url = "https://yeoux.net/explorations/mbru-478-test.png";
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "failed-markdown-embed".into(),
+                ..Default::default()
+            });
+            v.history.messages = vec![ChatMessage {
+                id: "failed-markdown".into(),
+                role: MessageRole::Assistant,
+                text: format!("[desktop proof]({url})"),
+                ..Default::default()
+            }];
+            v.chat_state
+                .image_fetch_state
+                .insert(url.into(), ImageFetchState::Failed);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("chat-image-0-url-0").is_none());
+        let texts = gpui_kit::base::test_support::texts(window);
+        assert!(
+            texts.iter().any(|t| t.text() == "desktop proof"),
+            "{texts:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn collapsed_cli_message_never_renders_auto_image_card(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let url = "https://yeoux.net/explorations/mbru-478-cli.png";
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "collapsed-cli-embed".into(),
+                ..Default::default()
+            });
+            v.history.messages = vec![ChatMessage {
+                id: "collapsed-cli".into(),
+                role: MessageRole::User,
+                text: format!("[Message from CLI]: [worker-done] finished {url}"),
+                ..Default::default()
+            }];
+            v.chat_state
+                .image_fetch_state
+                .insert(url.into(), ImageFetchState::Failed);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find("incoming-msg-toggle-0").expanded(), Some(false));
+        assert!(window.try_find("incoming-msg-body-0").is_none());
+        assert!(window.try_find("chat-image-0-url-0").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn cached_remote_image_still_renders_preview_card(cx: &mut TestAppContext) {
+    const TINY_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8,
+        4, 0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1,
+        5, 1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let (handle, view) = open_test_chat_window(cx);
+    let url = "https://yeoux.net/explorations/mbru-478-cached.png";
+    let path = image_cache_path(url, image_ext_from_url(url));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&path, TINY_PNG).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "cached-embed".into(),
+                ..Default::default()
+            });
+            v.history.messages = vec![ChatMessage {
+                id: "cached-image".into(),
+                role: MessageRole::Assistant,
+                text: format!("See {url}"),
+                ..Default::default()
+            }];
+            v.chat_state
+                .image_fetch_state
+                .insert(url.into(), ImageFetchState::Cached);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("chat-image-0-url-0").visible());
+    })
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+}

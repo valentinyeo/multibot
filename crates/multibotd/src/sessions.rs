@@ -113,6 +113,55 @@ impl Sessions {
         Ok(rx.await?)
     }
 
+    pub(crate) async fn restart(
+        &self,
+        target: &str,
+        handover_note: Option<String>,
+    ) -> Result<(String, AgentKind, String)> {
+        let sessions = self.list().await?;
+        let metadata = providers::MetadataStore::load(&self.home);
+        let current = resolve(&sessions, target, &metadata)?.clone();
+        ensure!(
+            current.agent != AgentKind::Shell,
+            "Shell sessions cannot restart"
+        );
+        let page = crate::continuity::read_page(
+            &self.home,
+            &current.id,
+            current.agent,
+            std::path::Path::new(&current.source_path),
+            None,
+            None,
+            Some(12),
+            None,
+        )?;
+        let context = multibot_proto::HandoverContext::from_messages(&page.messages);
+        let choice = multibot_proto::HarnessChoice {
+            agent: current.agent,
+            model: current.model.clone(),
+            label: current.agent.label().into(),
+        };
+        let events = self.manager.event_sender();
+        self.manager
+            .switch_harness_with_note(
+                &events,
+                current.clone(),
+                choice,
+                context,
+                handover_note,
+            )
+            .await?;
+        Ok((
+            current.id.clone(),
+            current.agent,
+            format!(
+                "Restarted {} session {} in place",
+                current.agent.label(),
+                current.id
+            ),
+        ))
+    }
+
     fn next_depth(&self, from: &str) -> Result<u8> {
         let mut depths = self.depths.lock().unwrap();
         depths.retain(|_, (_, time)| time.elapsed() < DEPTH_TTL);

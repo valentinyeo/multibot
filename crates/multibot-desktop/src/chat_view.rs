@@ -406,12 +406,14 @@ impl MultibotView {
                 let msg_id_up = msg.id.clone();
                 let msg_visible_text = message_visible_text(msg);
                 let msg_text_up = msg_visible_text.clone();
+                let has_timestamp = msg.timestamp_ms.is_some();
                 let incoming = is_user
                     .then(|| classify_incoming(&msg_visible_text))
                     .flatten();
                 let user_bubble = is_user && incoming.is_none();
 
                 let mut body_col = v_flex().w_full().min_w_0().gap_2();
+                let mut has_rendered_text = false;
 
                 // Compact 1-line clickable quote header when message quotes an earlier turn.
                 let parsed_quote = parse_quoted_message(&msg_visible_text)
@@ -488,6 +490,8 @@ impl MultibotView {
                                     text.clone()
                                 };
                                 if !display_text.is_empty() {
+                                    has_rendered_text =
+                                        has_rendered_text || !display_text.trim().is_empty();
                                     if is_user {
                                         body_col = body_col.child(
                                             div()
@@ -606,6 +610,7 @@ impl MultibotView {
                         .as_ref()
                         .map(|pq| pq.body.clone())
                         .unwrap_or_else(|| msg.text.clone());
+                    has_rendered_text = has_rendered_text || !display_text.trim().is_empty();
                     if is_user {
                         body_col = body_col.child(
                             div()
@@ -628,14 +633,22 @@ impl MultibotView {
                     }
                 }
 
-                for (image_idx, url) in message_image_urls(msg).iter().enumerate() {
-                    body_col = body_col.child(self.render_image_block(
-                        Some(url),
-                        None,
-                        "",
-                        &format!("{orig_idx}-url-{image_idx}"),
-                        cx,
-                    ));
+                if incoming.is_none() {
+                    for (image_idx, url) in message_image_urls(msg).iter().enumerate() {
+                        let failed_without_cache = self.chat_state.image_fetch_state.get(url)
+                            == Some(&ImageFetchState::Failed)
+                            && !image_cache_path(url, image_ext_from_url(url)).is_file();
+                        if failed_without_cache && has_rendered_text {
+                            continue;
+                        }
+                        body_col = body_col.child(self.render_image_block(
+                            Some(url),
+                            None,
+                            "",
+                            &format!("{orig_idx}-url-{image_idx}"),
+                            cx,
+                        ));
+                    }
                 }
 
                 // Strictly gated trailing prose option fallback on latest assistant message ONLY.
@@ -801,12 +814,13 @@ impl MultibotView {
                         this.chat_state.message_action_menu_open = true;
                         this.chat_state.reaction_picker_open = false;
                         this.chat_state.message_action_index = 1;
+                        let menu_height = if has_timestamp { 264.0 } else { 232.0 };
                         this.chat_state.message_context_position =
                             Some(interaction::clamp_chat_popover(
                                 ev.position,
                                 this.chat_state.panel_bounds,
                                 224.0,
-                                232.0,
+                                menu_height,
                             ));
                         this.focus_chat_panel(window, cx);
                         cx.notify();

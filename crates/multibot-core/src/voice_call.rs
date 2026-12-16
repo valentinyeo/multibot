@@ -1,0 +1,1459 @@
+use crate::voice::VoiceSettings;
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::time::Duration;
+
+pub const DEEPGRAM_TTS_MODEL: &str = "aura-2-thalia-en";
+pub const DEEPGRAM_TTS_SAMPLE_RATE: u32 = 24_000;
+pub const TTS_ECHO_LEARN_FRAMES: u32 = 20;
+pub const PRE_ROLL_SAMPLES: usize = 9600;
+pub const CALL_SILENCE_END_MS: u32 = 900;
+pub const CALL_MIN_SPEECH_MS: u32 = 240;
+pub const CALL_MAX_UTTERANCE_MS: u32 = 30_000;
+
+const SPEECH_MAX_CHARS: usize = 600;
+const MAX_TTS_BYTES: u64 = 4 * 1024 * 1024;
+const TOOL_NAMES: [&str; 16] = [
+    "Bash",
+    "Read",
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "Glob",
+    "Grep",
+    "LS",
+    "Task",
+    "WebFetch",
+    "WebSearch",
+    "NotebookEdit",
+    "TodoWrite",
+    "TodoRead",
+    "BashOutput",
+    "KillShell",
+];
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceCallPhase {
+    #[default]
+    Off,
+    Listening,
+    Thinking,
+    Speaking,
+}
+
+impl VoiceCallPhase {
+    pub fn start(&mut self) {
+        if *self == Self::Off {
+            *self = Self::Listening;
+        }
+    }
+
+    pub fn start_thinking(&mut self) {
+        if *self == Self::Listening {
+            *self = Self::Thinking;
+        }
+    }
+
+    pub fn start_speaking(&mut self) {
+        if *self == Self::Thinking {
+            *self = Self::Speaking;
+        }
+    }
+
+    pub fn barge_in(&mut self) {
+        if *self == Self::Speaking {
+            *self = Self::Listening;
+        }
+    }
+
+    pub fn finish_speaking(&mut self) {
+        if *self == Self::Speaking {
+            *self = Self::Listening;
+        }
+    }
+
+    pub fn end(&mut self) {
+        *self = Self::Off;
+    }
+
+    pub fn is_active(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "",
+            Self::Listening => "● Listening",
+            Self::Thinking => "Thinking…",
+            Self::Speaking => "Speaking…",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceTurnRole {
+    User,
+    Agent,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceCallTurn {
+    pub role: VoiceTurnRole,
+    pub text: String,
+    pub session_title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceCallAction {
+    SendToSession { session_id: String, text: String },
+    SwitchSession { session_id: String },
+    HandoffToMain { summary: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedVoiceReply {
+    pub spoken: String,
+    pub actions: Vec<VoiceCallAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceSessionContext {
+    pub id: String,
+    pub title: String,
+    pub working: bool,
+    pub unread: bool,
+    pub recent_messages: Vec<(String, String)>,
+}
+
+fn session_status(session: &VoiceSessionContext) -> &'static str {
+    match (session.working, session.unread) {
+        (true, true) => "working, unread",
+        (true, false) => "working",
+        (false, true) => "unread",
+        (false, false) => "idle",
+    }
+}
+
+pub fn build_voice_agent_prompt(
+    target: &VoiceSessionContext,
+    other_sessions: &[VoiceSessionContext],
+    call_history: &[VoiceCallTurn],
+    user_utterance: &str,
+) -> String {
+    let mut prompt = String::new();
+    prompt.push_str("You are the fast voice layer for Multibot during a live voice call.\n");
+    prompt.push_str("Reply in 1-3 short plain spoken sentences.\n");
+    prompt.push_str("Do not use markdown, bullet lists, file paths, or code blocks.\n\n");
+    prompt.push_str(&format!(
+        "Target session: \"{}\" (id: {}) - {}.\n",
+        target.title.trim(),
+        target.id.trim(),
+        session_status(target)
+    ));
+    if target.recent_messages.is_empty() {
+        prompt.push_str("Recent messages in target session: none.\n\n");
+    } else {
+        prompt.push_str("Recent messages in target session:\n");
+        for (role, text) in &target.recent_messages {
+            prompt.push_str(&format!("- {}: {}\n", role.trim(), text.trim()));
+        }
+        prompt.push('\n');
+    }
+    if other_sessions.is_empty() {
+        prompt.push_str("Other sessions: none.\n\n");
+    } else {
+        prompt.push_str("Other sessions the user can switch to or message:\n");
+        for session in other_sessions {
+            prompt.push_str(&format!(
+                "- \"{}\" (id: {}) - {}\n",
+                session.title.trim(),
+                session.id.trim(),
+                session_status(session)
+            ));
+        }
+        prompt.push('\n');
+    }
+    if call_history.is_empty() {
+        prompt.push_str("Call history: none.\n\n");
+    } else {
+        prompt.push_str("Call history:\n");
+        for turn in call_history {
+            let role = match turn.role {
+                VoiceTurnRole::User => "User",
+                VoiceTurnRole::Agent => "Agent",
+                VoiceTurnRole::System => "System",
+            };
+            prompt.push_str(&format!("{}: {}\n", role, turn.text.trim()));
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str(
+        "You may append at most one structured action line after your spoken reply, only when the user asks for it:\n",
+    );
+    prompt.push_str("ACTION: SEND_TO_SESSION <session_id> | <message>\n");
+    prompt.push_str("ACTION: SWITCH_SESSION <session_id>\n");
+    prompt.push_str("ACTION: HANDOFF_TO_MAIN | <summary>\n");
+    prompt.push_str("Do not emit an action line otherwise.\n\n");
+    prompt.push_str(&format!("User: {}\nAssistant: ", user_utterance.trim()));
+    prompt
+}
+
+pub fn parse_voice_agent_reply(raw: &str) -> ParsedVoiceReply {
+    let mut spoken_lines = Vec::new();
+    let mut actions = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = strip_action_prefix(trimmed) {
+            if let Some(action) = parse_voice_action(rest) {
+                actions.push(action);
+            }
+            continue;
+        }
+        spoken_lines.push(line);
+    }
+    let spoken = prepare_for_speech(&spoken_lines.join("\n"));
+    ParsedVoiceReply { spoken, actions }
+}
+
+fn strip_action_prefix(line: &str) -> Option<&str> {
+    let prefix = line.get(..7)?;
+    if prefix.eq_ignore_ascii_case("ACTION:") {
+        Some(line[7..].trim())
+    } else {
+        None
+    }
+}
+
+fn parse_voice_action(rest: &str) -> Option<VoiceCallAction> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let split = rest
+        .find(|ch: char| ch.is_whitespace() || ch == '|')
+        .unwrap_or(rest.len());
+    let command = &rest[..split];
+    let args = rest[split..].trim();
+    if command.eq_ignore_ascii_case("SEND_TO_SESSION") {
+        let (session_id, message) = args.split_once('|')?;
+        let session_id = session_id.trim();
+        let message = message.trim();
+        if session_id.is_empty() || message.is_empty() {
+            return None;
+        }
+        Some(VoiceCallAction::SendToSession {
+            session_id: session_id.to_owned(),
+            text: message.to_owned(),
+        })
+    } else if command.eq_ignore_ascii_case("SWITCH_SESSION") {
+        let session_id = args.trim();
+        if session_id.is_empty() || session_id.contains('|') {
+            return None;
+        }
+        Some(VoiceCallAction::SwitchSession {
+            session_id: session_id.to_owned(),
+        })
+    } else if command.eq_ignore_ascii_case("HANDOFF_TO_MAIN") {
+        let summary = args.strip_prefix('|').unwrap_or(args).trim();
+        if summary.is_empty() {
+            return None;
+        }
+        Some(VoiceCallAction::HandoffToMain {
+            summary: summary.to_owned(),
+        })
+    } else {
+        None
+    }
+}
+
+pub fn format_call_handoff(target_title: &str, turns: &[VoiceCallTurn]) -> Option<String> {
+    let has_user = turns.iter().any(|turn| {
+        turn.role == VoiceTurnRole::User && !collapse_whitespace(&turn.text).is_empty()
+    });
+    if !has_user {
+        return None;
+    }
+    let mut sentences = Vec::new();
+    let title = collapse_whitespace(target_title);
+    if !title.is_empty() {
+        sentences.push(format!("Topic: {title}"));
+    }
+    for turn in turns {
+        let text = collapse_whitespace(&turn.text);
+        if text.is_empty() {
+            continue;
+        }
+        match turn.role {
+            VoiceTurnRole::User => sentences.push(format!("User asked: {text}")),
+            VoiceTurnRole::Agent => sentences.push(format!("Agent confirmed: {text}")),
+            VoiceTurnRole::System => {}
+        }
+    }
+    let mut summary = String::from("From our call: ");
+    let mut first = true;
+    for sentence in sentences {
+        if !first {
+            if !(summary.ends_with('.') || summary.ends_with('!') || summary.ends_with('?')) {
+                summary.push('.');
+            }
+            summary.push(' ');
+        }
+        summary.push_str(&sentence);
+        first = false;
+    }
+    Some(summary)
+}
+
+pub fn prepare_for_speech(raw: &str) -> String {
+    let without_fences = strip_code_fences(raw);
+    let mut lines = Vec::new();
+    for line in without_fences.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_tool_call_line(trimmed) {
+            continue;
+        }
+        let head = trim_markdown_prefix(trimmed);
+        let mut cleaned = strip_markdown_links(head);
+        cleaned = strip_raw_urls(&cleaned);
+        cleaned = cleaned
+            .replace("**", "")
+            .replace("__", "")
+            .replace(['*', '`'], "");
+        if !cleaned.trim().is_empty() {
+            lines.push(cleaned);
+        }
+    }
+    let joined = lines.join(" ");
+    let collapsed = collapse_whitespace(&joined);
+    cap_spoken_length(collapsed, SPEECH_MAX_CHARS)
+}
+
+fn strip_code_fences(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_fence = false;
+    for line in raw.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(&strip_inline_triple_backticks(line));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn strip_inline_triple_backticks(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        result.push_str(&rest[..start]);
+        let after = &rest[start + 3..];
+        if let Some(end) = after.find("```") {
+            rest = &after[end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
+fn is_tool_call_line(line: &str) -> bool {
+    let Some(paren) = line.find('(') else {
+        return false;
+    };
+    let name = line[..paren].trim();
+    if name.is_empty() {
+        return false;
+    }
+    let known = TOOL_NAMES
+        .iter()
+        .any(|tool| name.eq_ignore_ascii_case(tool));
+    known && line[paren..].contains(')')
+}
+
+fn trim_markdown_prefix(line: &str) -> &str {
+    let line = line.trim_start();
+    let line = if line.starts_with('#') {
+        line.trim_start_matches('#').trim_start()
+    } else {
+        line
+    };
+    let line = line.trim_start();
+    for marker in ["- ", "* ", "+ ", "• "] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            return rest.trim_start();
+        }
+    }
+    let bytes = line.as_bytes();
+    let mut digits = 0;
+    while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    if digits > 0
+        && digits + 1 < bytes.len()
+        && matches!(bytes[digits], b'.' | b')')
+        && bytes[digits + 1].is_ascii_whitespace()
+    {
+        return line[digits + 2..].trim_start();
+    }
+    line
+}
+
+fn strip_markdown_links(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let Some(close_rel) = rest[open + 1..].find(']') else {
+            result.push_str(rest);
+            return result;
+        };
+        let close = open + 1 + close_rel;
+        let after = &rest[close + 1..];
+        if let Some(after_paren) = after.strip_prefix('(')
+            && let Some(end_rel) = after_paren.find(')')
+        {
+            let label = &rest[open + 1..close];
+            result.push_str(&rest[..open]);
+            if result.ends_with('!') {
+                result.pop();
+            }
+            result.push_str(label);
+            rest = &after_paren[end_rel + 1..];
+            continue;
+        }
+        result.push_str(&rest[..close + 1]);
+        rest = &rest[close + 1..];
+    }
+    result.push_str(rest);
+    result
+}
+
+fn strip_raw_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let next = ["https://", "http://", "www."]
+            .into_iter()
+            .filter_map(|prefix| rest.find(prefix))
+            .min();
+        let Some(start) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let mut end = tail
+            .char_indices()
+            .find(|(_, ch)| {
+                ch.is_whitespace()
+                    || matches!(*ch, '"' | '\'' | ')' | ']' | '>' | '<' | ',' | ';')
+            })
+            .map_or(tail.len(), |(index, _)| index);
+        while let Some(ch) = tail[..end].chars().next_back() {
+            if matches!(ch, '.' | ',' | ';' | ':' | '!' | '?') {
+                end -= ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if end == 0 {
+            let skip = rest[start..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&rest[start..start + skip]);
+            rest = &rest[start + skip..];
+        } else {
+            rest = &rest[start + end..];
+        }
+    }
+    out
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pending_space = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space
+            && !matches!(
+                ch,
+                '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}'
+            )
+        {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+    }
+    out
+}
+
+fn cap_spoken_length(text: String, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let mut byte_end = 0usize;
+    let mut last_sentence_end = None;
+    let mut last_space_end = None;
+    for (char_count, (byte_index, ch)) in text.char_indices().enumerate() {
+        if char_count >= max_chars {
+            break;
+        }
+        byte_end = byte_index + ch.len_utf8();
+        if matches!(ch, '.' | '!' | '?') {
+            last_sentence_end = Some(byte_end);
+        } else if ch.is_whitespace() {
+            last_space_end = Some(byte_index);
+        }
+    }
+    if let Some(end) = last_sentence_end {
+        let candidate = text[..end].trim_end();
+        if !candidate.is_empty() {
+            return candidate.to_owned();
+        }
+    }
+    if let Some(end) = last_space_end {
+        let candidate = text[..end].trim_end();
+        if !candidate.is_empty() {
+            return candidate.to_owned();
+        }
+    }
+    text[..byte_end].trim_end().to_owned()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoiseFloor {
+    pub value: f32,
+}
+
+impl Default for NoiseFloor {
+    fn default() -> Self {
+        Self { value: 100.0 }
+    }
+}
+
+impl NoiseFloor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn step(&mut self, rms: f32) {
+        let rate = if rms > self.value { 0.002 } else { 0.12 };
+        self.value += (rms - self.value) * rate;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TtsEchoPeak {
+    pub value: f32,
+    pub frames: u32,
+}
+
+impl Default for TtsEchoPeak {
+    fn default() -> Self {
+        Self {
+            value: 100.0,
+            frames: 0,
+        }
+    }
+}
+
+impl TtsEchoPeak {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn step(&mut self, rms: f32, threshold: f32) {
+        self.frames = self.frames.saturating_add(1);
+        let learning = self.frames <= TTS_ECHO_LEARN_FRAMES;
+        if !learning && rms >= threshold {
+            return;
+        }
+        let rise = if learning { 0.6 } else { 0.05 };
+        let rate = if rms > self.value { rise } else { 0.002 };
+        self.value += (rms - self.value) * rate;
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum AecState {
+    #[default]
+    Unknown,
+    On,
+    Off,
+    Absent,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum EchoPath {
+    #[default]
+    Unknown,
+    Clean,
+    Echoey,
+}
+
+pub fn classify_echo_path(idle: f32, tts: f32, tts_ms: u32) -> EchoPath {
+    if tts_ms < 3000 {
+        return EchoPath::Unknown;
+    }
+    if tts <= 2.0 * idle.max(1.0) {
+        EchoPath::Clean
+    } else {
+        EchoPath::Echoey
+    }
+}
+
+pub fn barge_in_threshold(
+    idle: f32,
+    tts: f32,
+    audible: bool,
+    aec: AecState,
+    ms_into_reply: u32,
+) -> f32 {
+    let base = 500.0f32.max(3.0 * idle);
+    if !audible {
+        return base;
+    }
+    let echo_gate = if aec == AecState::On && tts <= 2.0 * idle.max(1.0) {
+        base
+    } else {
+        base.max(2.5 * tts)
+    };
+    let early = if ms_into_reply < 400 { 1.6 } else { 1.0 };
+    echo_gate * early
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OnsetDetector {
+    high_ms: u32,
+    gap_ms: u32,
+}
+
+impl OnsetDetector {
+    pub fn step(
+        &mut self,
+        rms: f32,
+        frame_ms: u32,
+        threshold: f32,
+        ms_since_key: u32,
+        continuous: bool,
+    ) -> bool {
+        if ms_since_key < 400 {
+            *self = Self::default();
+            return false;
+        }
+        if rms >= threshold {
+            self.high_ms = self.high_ms.saturating_add(frame_ms);
+            self.gap_ms = 0;
+        } else {
+            self.gap_ms = self.gap_ms.saturating_add(frame_ms);
+            if continuous || self.gap_ms > 20 {
+                *self = Self::default();
+            }
+        }
+        if self.high_ms < 200 {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
+
+#[derive(Clone)]
+pub struct PreRoll {
+    samples: [i16; PRE_ROLL_SAMPLES],
+    pos: usize,
+    filled: usize,
+}
+
+impl Default for PreRoll {
+    fn default() -> Self {
+        Self {
+            samples: [0; PRE_ROLL_SAMPLES],
+            pos: 0,
+            filled: 0,
+        }
+    }
+}
+
+impl PreRoll {
+    pub fn append(&mut self, samples: &[i16]) {
+        for &sample in samples {
+            self.samples[self.pos] = sample;
+            self.pos = (self.pos + 1) % PRE_ROLL_SAMPLES;
+            self.filled = (self.filled + 1).min(PRE_ROLL_SAMPLES);
+        }
+    }
+
+    pub fn copy_last_ms(&self, ms: u32) -> Vec<i16> {
+        let requested = (ms as usize).saturating_mul(16);
+        let count = self.filled.min(requested);
+        let start = (self.pos + PRE_ROLL_SAMPLES - count) % PRE_ROLL_SAMPLES;
+        (0..count)
+            .map(|index| self.samples[(start + index) % PRE_ROLL_SAMPLES])
+            .collect()
+    }
+
+    pub fn copy_last_pcm_bytes(&self, ms: u32) -> Vec<u8> {
+        let samples = self.copy_last_ms(ms);
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CallUtteranceTracker {
+    active: bool,
+    elapsed_ms: u32,
+    silence_ms: u32,
+    speech_ms: u32,
+}
+
+impl CallUtteranceTracker {
+    pub fn open(&mut self) {
+        self.active = true;
+        self.elapsed_ms = 0;
+        self.silence_ms = 0;
+        self.speech_ms = 0;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.active
+    }
+
+    pub fn step(&mut self, rms: f32, threshold: f32, frame_ms: u32) -> Option<bool> {
+        if !self.active {
+            return None;
+        }
+        self.elapsed_ms = self.elapsed_ms.saturating_add(frame_ms);
+        if rms >= threshold {
+            self.speech_ms = self.speech_ms.saturating_add(frame_ms);
+            self.silence_ms = 0;
+        } else {
+            self.silence_ms = self.silence_ms.saturating_add(frame_ms);
+        }
+        if self.silence_ms < CALL_SILENCE_END_MS && self.elapsed_ms < CALL_MAX_UTTERANCE_MS {
+            return None;
+        }
+        self.active = false;
+        Some(self.speech_ms >= CALL_MIN_SPEECH_MS)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WordSpan<'a> {
+    text: &'a str,
+    end: usize,
+}
+
+fn word_spans(text: &str) -> Vec<WordSpan<'_>> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_alphanumeric() {
+            if start.is_none() {
+                start = Some(index);
+            }
+        } else if let Some(begin) = start.take() {
+            spans.push(WordSpan {
+                text: &text[begin..index],
+                end: index,
+            });
+        }
+    }
+    if let Some(begin) = start {
+        spans.push(WordSpan {
+            text: &text[begin..],
+            end: text.len(),
+        });
+    }
+    spans
+}
+
+fn word_eq_ignore_case(left: &str, right: &str) -> bool {
+    left.chars()
+        .flat_map(char::to_lowercase)
+        .eq(right.chars().flat_map(char::to_lowercase))
+}
+
+fn lower_words(text: &str) -> Vec<String> {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+pub fn transcript_echoes_spoken_text(text: &str, spoken: &str) -> bool {
+    let text_words = lower_words(text);
+    if text_words.len() < 3 {
+        return false;
+    }
+    let spoken_words = lower_words(spoken);
+    if spoken_words.len() < 3 {
+        return false;
+    }
+    let spoken_grams: HashSet<(&str, &str, &str)> = spoken_words
+        .windows(3)
+        .map(|window| (window[0].as_str(), window[1].as_str(), window[2].as_str()))
+        .collect();
+    let total = text_words.len() - 2;
+    let hits = text_words
+        .windows(3)
+        .filter(|window| {
+            spoken_grams.contains(&(window[0].as_str(), window[1].as_str(), window[2].as_str()))
+        })
+        .count();
+    hits * 5 >= total * 3
+}
+
+pub fn strip_echo_prefix(text: &str, spoken: &str) -> String {
+    let text_words = word_spans(text);
+    let spoken_words = word_spans(spoken);
+    let mut spoken_index = 0usize;
+    let mut matched = 0usize;
+    let mut end = 0usize;
+    for word in &text_words {
+        let mut found = false;
+        while spoken_index < spoken_words.len() {
+            let candidate = spoken_words[spoken_index];
+            spoken_index += 1;
+            if word_eq_ignore_case(candidate.text, word.text) {
+                found = true;
+                break;
+            }
+            if matched != 0 {
+                break;
+            }
+        }
+        if !found {
+            break;
+        }
+        matched += 1;
+        end = word.end;
+    }
+    if matched >= 3 {
+        text[end..]
+            .trim_start_matches(|ch: char| {
+                ch.is_whitespace() || matches!(ch, ',' | '.' | ':' | ';' | '!' | '?')
+            })
+            .to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+pub fn speak_url(config: &VoiceSettings) -> Result<String> {
+    config.validate_deepgram_key()?;
+    Ok(format!(
+        "https://api.eu.deepgram.com/v1/speak?model={DEEPGRAM_TTS_MODEL}&encoding=linear16&sample_rate={DEEPGRAM_TTS_SAMPLE_RATE}&container=none&speed={}&mip_opt_out=true",
+        config.speed.query_value()
+    ))
+}
+
+pub fn synthesize_speech(config: &VoiceSettings, text: &str) -> Result<Vec<u8>> {
+    let url = speak_url(config)?;
+    synthesize_speech_at(config, text, &url)
+}
+
+pub fn synthesize_speech_at(config: &VoiceSettings, text: &str, url: &str) -> Result<Vec<u8>> {
+    config.validate_deepgram_key()?;
+    let cleaned = prepare_for_speech(text);
+    if cleaned.is_empty() {
+        bail!("No speakable text to send to Deepgram.");
+    }
+    let payload = serde_json::json!({ "text": cleaned }).to_string();
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build(),
+    );
+    let mut response = agent
+        .post(url)
+        .header("Authorization", format!("Token {}", config.api_key.trim()))
+        .header("Content-Type", "application/json")
+        .send(payload.as_bytes())
+        .map_err(|_| {
+            anyhow::anyhow!("Cannot reach Deepgram. Check your connection and try again.")
+        })?;
+    let status = response.status().as_u16();
+    match status {
+        200..=299 => {}
+        401 | 403 => bail!("Deepgram rejected the API key. Check Settings → Voice."),
+        429 => bail!("Deepgram is rate limited. Try speaking again shortly."),
+        _ => bail!("Deepgram speech request failed (HTTP {status})."),
+    }
+    let mut pcm = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_TTS_BYTES)
+        .read_to_vec()
+        .map_err(|_| anyhow::anyhow!("Could not read the Deepgram speech audio."))?;
+    if pcm.is_empty() {
+        bail!("Deepgram returned no speech audio.");
+    }
+    if !pcm.len().is_multiple_of(2) {
+        pcm.pop();
+    }
+    if pcm.is_empty() {
+        bail!("Deepgram returned no valid speech audio.");
+    }
+    Ok(pcm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voice::{VoiceProvider, VoiceSpeed};
+    use std::io::{Read, Write};
+
+    #[test]
+    fn call_phase_transitions_are_explicit_and_guarded() {
+        let mut phase = VoiceCallPhase::default();
+        assert_eq!(phase, VoiceCallPhase::Off);
+        assert!(!phase.is_active());
+        assert_eq!(phase.label(), "");
+        phase.start_thinking();
+        phase.start_speaking();
+        phase.barge_in();
+        phase.finish_speaking();
+        assert_eq!(phase, VoiceCallPhase::Off);
+
+        phase.start();
+        assert_eq!(phase, VoiceCallPhase::Listening);
+        assert!(phase.is_active());
+        assert_eq!(phase.label(), "● Listening");
+
+        phase.start_thinking();
+        assert_eq!(phase, VoiceCallPhase::Thinking);
+        assert_eq!(phase.label(), "Thinking…");
+        phase.start_thinking();
+        assert_eq!(phase, VoiceCallPhase::Thinking);
+
+        phase.start_speaking();
+        assert_eq!(phase, VoiceCallPhase::Speaking);
+        assert_eq!(phase.label(), "Speaking…");
+        phase.start();
+        assert_eq!(phase, VoiceCallPhase::Speaking);
+
+        phase.barge_in();
+        assert_eq!(phase, VoiceCallPhase::Listening);
+        phase.barge_in();
+        assert_eq!(phase, VoiceCallPhase::Listening);
+
+        phase.start_thinking();
+        phase.start_speaking();
+        phase.finish_speaking();
+        assert_eq!(phase, VoiceCallPhase::Listening);
+
+        phase.end();
+        assert_eq!(phase, VoiceCallPhase::Off);
+        phase.end();
+        assert_eq!(phase, VoiceCallPhase::Off);
+    }
+
+    #[test]
+    fn noise_floor_and_tts_echo_peak_learn_and_hold() {
+        let mut floor = NoiseFloor::new();
+        for _ in 0..500 {
+            floor.step(200.0);
+        }
+        assert!(floor.value > 160.0 && floor.value < 200.0);
+        floor.step(20_000.0);
+        assert!(floor.value < 250.0);
+        for _ in 0..30 {
+            floor.step(50.0);
+        }
+        assert!(floor.value < 100.0);
+
+        let mut tts = TtsEchoPeak::new();
+        tts.step(1200.0, 500.0);
+        assert!(tts.value > 700.0);
+        for _ in 1..TTS_ECHO_LEARN_FRAMES {
+            tts.step(1200.0, 2.5 * tts.value);
+        }
+        let learned = tts.value;
+        assert!(learned > 1150.0 && learned < 1250.0);
+        tts.step(20_000.0, 2.5 * tts.value);
+        assert_eq!(tts.value, learned);
+    }
+
+    #[test]
+    fn echo_path_classification_and_barge_in_thresholds() {
+        assert_eq!(classify_echo_path(100.0, 900.0, 2999), EchoPath::Unknown);
+        assert_eq!(classify_echo_path(100.0, 200.0, 3000), EchoPath::Clean);
+        assert_eq!(classify_echo_path(100.0, 201.0, 3000), EchoPath::Echoey);
+        assert_eq!(classify_echo_path(0.0, 2.0, 3000), EchoPath::Clean);
+        assert_eq!(classify_echo_path(0.0, 2.1, 3000), EchoPath::Echoey);
+
+        assert_eq!(
+            barge_in_threshold(100.0, 200.0, true, AecState::On, 0),
+            800.0
+        );
+        assert_eq!(
+            barge_in_threshold(100.0, 500.0, true, AecState::Absent, 500),
+            1250.0
+        );
+        assert_eq!(
+            barge_in_threshold(100.0, 200.0, false, AecState::On, 0),
+            500.0
+        );
+        assert_eq!(
+            barge_in_threshold(100.0, 500.0, true, AecState::On, 400),
+            1250.0
+        );
+    }
+
+    #[test]
+    fn onset_detector_waits_200ms_and_ignores_key_clicks() {
+        let mut onset = OnsetDetector::default();
+        assert!(!onset.step(3000.0, 20, 500.0, 100, false));
+        for _ in 0..9 {
+            assert!(!onset.step(3000.0, 20, 500.0, 500, false));
+        }
+        assert!(!onset.step(0.0, 20, 500.0, 500, false));
+        assert!(onset.step(3000.0, 20, 500.0, 500, false));
+        assert!(!onset.step(3000.0, 20, 500.0, 500, false));
+
+        let mut gap = OnsetDetector::default();
+        for _ in 0..9 {
+            assert!(!gap.step(3000.0, 20, 500.0, 500, false));
+        }
+        assert!(!gap.step(0.0, 20, 500.0, 500, false));
+        assert!(!gap.step(0.0, 20, 500.0, 500, false));
+        assert!(!gap.step(3000.0, 20, 500.0, 500, false));
+
+        let mut continuous = OnsetDetector::default();
+        for _ in 0..9 {
+            assert!(!continuous.step(3000.0, 20, 500.0, 500, true));
+        }
+        assert!(!continuous.step(0.0, 20, 500.0, 500, true));
+        assert!(!continuous.step(3000.0, 20, 500.0, 500, true));
+    }
+
+    #[test]
+    fn preroll_wraps_and_returns_recent_pcm_bytes() {
+        let mut roll = PreRoll::default();
+        roll.append(&[1i16; 9600]);
+        roll.append(&[2, 3]);
+        let out = roll.copy_last_ms(200);
+        assert_eq!(out.len(), 3200);
+        assert_eq!(&out[out.len() - 4..], &[1, 1, 2, 3]);
+        let bytes = roll.copy_last_pcm_bytes(1);
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(&bytes[28..], &[2, 0, 3, 0]);
+
+        let mut wrapped = PreRoll::default();
+        wrapped.append(&[7i16; 9600]);
+        wrapped.append(&[9i16; 9600]);
+        let all = wrapped.copy_last_ms(600);
+        assert_eq!(all.len(), 9600);
+        assert!(all.iter().all(|&sample| sample == 9));
+
+        let mut short = PreRoll::default();
+        short.append(&[4i16; 100]);
+        assert_eq!(short.copy_last_ms(600).len(), 100);
+        assert!(short.copy_last_ms(0).is_empty());
+    }
+
+    #[test]
+    fn utterance_tracker_handles_silence_min_speech_and_max_length() {
+        let mut tracker = CallUtteranceTracker::default();
+        assert!(!tracker.is_open());
+        assert_eq!(tracker.step(2000.0, 500.0, 100), None);
+
+        tracker.open();
+        assert!(tracker.is_open());
+        assert_eq!(tracker.step(2000.0, 500.0, 120), None);
+        assert_eq!(tracker.step(0.0, 500.0, 899), None);
+        assert_eq!(tracker.step(0.0, 500.0, 1), Some(false));
+        assert!(!tracker.is_open());
+        assert_eq!(tracker.step(2000.0, 500.0, 100), None);
+
+        tracker.open();
+        assert_eq!(tracker.step(2000.0, 500.0, 120), None);
+        assert_eq!(tracker.step(0.0, 500.0, 500), None);
+        assert_eq!(tracker.step(2000.0, 500.0, 120), None);
+        assert_eq!(tracker.step(0.0, 500.0, 900), Some(true));
+
+        tracker.open();
+        assert_eq!(tracker.step(0.0, 500.0, 900), Some(false));
+
+        tracker.open();
+        assert_eq!(tracker.step(2000.0, 500.0, CALL_MAX_UTTERANCE_MS), Some(true));
+
+        tracker.open();
+        assert_eq!(tracker.step(0.0, 500.0, CALL_MAX_UTTERANCE_MS), Some(false));
+    }
+
+    #[test]
+    fn transcript_echo_matching_uses_case_insensitive_three_word_overlap() {
+        assert!(transcript_echoes_spoken_text(
+            "Hello, this is THE reply.",
+            "Hello this is the reply"
+        ));
+        assert!(!transcript_echoes_spoken_text(
+            "yes stop that",
+            "Hello this is the reply"
+        ));
+        assert!(!transcript_echoes_spoken_text("two words", "two words"));
+        assert!(transcript_echoes_spoken_text(
+            "MÜNCHEN IST SCHÖN",
+            "münchen ist schön"
+        ));
+        assert!(!transcript_echoes_spoken_text(
+            "MÜNCHEN IST SCHÖN",
+            "ganz andere worte hier"
+        ));
+
+        let mut spoken = " ".repeat(10_000);
+        spoken.push_str("words near the very end of this long reply");
+        assert!(transcript_echoes_spoken_text(
+            "words near the very end",
+            &spoken
+        ));
+    }
+
+    #[test]
+    fn strip_echo_prefix_removes_leading_echoed_words_only() {
+        assert_eq!(
+            strip_echo_prefix("This is the reply, please wait", "This is the reply"),
+            "please wait"
+        );
+        assert_eq!(
+            strip_echo_prefix("Hello, this is THE reply.", "Hello this is the reply"),
+            ""
+        );
+        assert_eq!(
+            strip_echo_prefix("two words", "two words"),
+            "two words"
+        );
+        assert_eq!(
+            strip_echo_prefix("Something else entirely", "Nothing matches here"),
+            "Something else entirely"
+        );
+    }
+
+    #[test]
+    fn speech_cleanup_strips_markup_code_links_urls_and_tool_lines() {
+        let raw = "## Plan\n- Use `cargo test` **now**\n```rust\nfn main() {}\n```\nSee [the docs](https://example.com/docs) or https://example.com/raw.\nBash(ls -la)\nRead(src/main.rs)\nDone!";
+        let spoken = prepare_for_speech(raw);
+        assert!(spoken.contains("Plan"));
+        assert!(spoken.contains("Use cargo test now"));
+        assert!(spoken.contains("See the docs or."));
+        assert!(spoken.contains("Done!"));
+        assert!(!spoken.contains("```"));
+        assert!(!spoken.contains("fn main"));
+        assert!(!spoken.contains("Bash("));
+        assert!(!spoken.contains("Read("));
+        assert!(!spoken.contains("http"));
+        assert!(!spoken.contains('*'));
+        assert!(!spoken.contains('`'));
+        assert!(!spoken.contains('#'));
+
+        assert_eq!(prepare_for_speech("__bold__ text"), "bold text");
+        assert_eq!(prepare_for_speech("Before ```code``` after"), "Before after");
+        assert_eq!(
+            prepare_for_speech("  Too   many\n\nspaces\there  "),
+            "Too many spaces here"
+        );
+        assert_eq!(prepare_for_speech("1. First item\n2) Second item"), "First item Second item");
+        assert_eq!(prepare_for_speech("![Diagram](https://x.test/a.png)"), "Diagram");
+    }
+
+    #[test]
+    fn speech_cleanup_caps_long_replies_at_a_sentence_boundary() {
+        let long = "This is a sentence. ".repeat(60);
+        let spoken = prepare_for_speech(&long);
+        assert!(spoken.chars().count() <= SPEECH_MAX_CHARS);
+        assert!(spoken.ends_with('.'));
+        assert!(spoken.starts_with("This is a sentence."));
+
+        let no_periods = "word ".repeat(200);
+        let spoken = prepare_for_speech(&no_periods);
+        assert!(spoken.chars().count() <= SPEECH_MAX_CHARS);
+        assert!(spoken.ends_with("word"));
+    }
+
+    #[test]
+    fn prompt_includes_target_context_actions_and_utterance() {
+        let target = VoiceSessionContext {
+            id: "sess-1".into(),
+            title: "Release train".into(),
+            working: true,
+            unread: false,
+            recent_messages: vec![("User".into(), "Ship the fix?".into())],
+        };
+        let other = VoiceSessionContext {
+            id: "sess-2".into(),
+            title: "Design review".into(),
+            working: false,
+            unread: true,
+            recent_messages: Vec::new(),
+        };
+        let history = vec![VoiceCallTurn {
+            role: VoiceTurnRole::User,
+            text: "What is the status?".into(),
+            session_title: Some("Release train".into()),
+        }];
+        let prompt = build_voice_agent_prompt(&target, &[other], &history, "Send an update");
+        assert!(prompt.contains("1-3 short plain spoken sentences"));
+        assert!(prompt.contains("Release train"));
+        assert!(prompt.contains("sess-1"));
+        assert!(prompt.contains("working"));
+        assert!(prompt.contains("Ship the fix?"));
+        assert!(prompt.contains("Design review"));
+        assert!(prompt.contains("sess-2"));
+        assert!(prompt.contains("unread"));
+        assert!(prompt.contains("What is the status?"));
+        assert!(prompt.contains("ACTION: SEND_TO_SESSION <session_id> | <message>"));
+        assert!(prompt.contains("ACTION: SWITCH_SESSION <session_id>"));
+        assert!(prompt.contains("ACTION: HANDOFF_TO_MAIN | <summary>"));
+        assert!(prompt.contains("User: Send an update"));
+
+        let empty_prompt = build_voice_agent_prompt(
+            &VoiceSessionContext {
+                id: "sess-1".into(),
+                title: "Solo".into(),
+                working: false,
+                unread: false,
+                recent_messages: Vec::new(),
+            },
+            &[],
+            &[],
+            "Hello",
+        );
+        assert!(empty_prompt.contains("Recent messages in target session: none."));
+        assert!(empty_prompt.contains("Other sessions: none."));
+        assert!(empty_prompt.contains("Call history: none."));
+    }
+
+    #[test]
+    fn reply_parser_extracts_actions_and_ignores_malformed_lines() {
+        let parsed = parse_voice_agent_reply(
+            "Sure, I can do that.\naction: send_to_session sess-2 | Please check the build\nACTION: SWITCH_SESSION sess-3\nACTION: HANDOFF_TO_MAIN | Deploy is green",
+        );
+        assert_eq!(parsed.spoken, "Sure, I can do that.");
+        assert_eq!(
+            parsed.actions,
+            vec![
+                VoiceCallAction::SendToSession {
+                    session_id: "sess-2".into(),
+                    text: "Please check the build".into(),
+                },
+                VoiceCallAction::SwitchSession {
+                    session_id: "sess-3".into(),
+                },
+                VoiceCallAction::HandoffToMain {
+                    summary: "Deploy is green".into(),
+                },
+            ]
+        );
+
+        let parsed = parse_voice_agent_reply(
+            "**On it.**\naction: switch_session abc\nACTION: HANDOFF_TO_MAIN|ready",
+        );
+        assert_eq!(parsed.spoken, "On it.");
+        assert_eq!(
+            parsed.actions,
+            vec![
+                VoiceCallAction::SwitchSession {
+                    session_id: "abc".into(),
+                },
+                VoiceCallAction::HandoffToMain {
+                    summary: "ready".into(),
+                },
+            ]
+        );
+
+        let parsed = parse_voice_agent_reply(
+            "Hello there.\nACTION:\nACTION: NOPE\nACTION: SEND_TO_SESSION only-id\nACTION: SEND_TO_SESSION id |\nACTION: SWITCH_SESSION\nACTION: HANDOFF_TO_MAIN\nStill here.",
+        );
+        assert_eq!(parsed.spoken, "Hello there. Still here.");
+        assert!(parsed.actions.is_empty());
+    }
+
+    #[test]
+    fn handoff_formatter_requires_user_turns_and_captures_decisions() {
+        let agent_only = vec![
+            VoiceCallTurn {
+                role: VoiceTurnRole::Agent,
+                text: "Ready.".into(),
+                session_title: None,
+            },
+            VoiceCallTurn {
+                role: VoiceTurnRole::System,
+                text: "Call started.".into(),
+                session_title: None,
+            },
+        ];
+        assert_eq!(format_call_handoff("Release train", &agent_only), None);
+
+        let turns = vec![
+            VoiceCallTurn {
+                role: VoiceTurnRole::System,
+                text: "Call started.".into(),
+                session_title: None,
+            },
+            VoiceCallTurn {
+                role: VoiceTurnRole::User,
+                text: "Please check the deploy".into(),
+                session_title: None,
+            },
+            VoiceCallTurn {
+                role: VoiceTurnRole::Agent,
+                text: "The deploy is green.".into(),
+                session_title: None,
+            },
+            VoiceCallTurn {
+                role: VoiceTurnRole::User,
+                text: "Send it to the team".into(),
+                session_title: None,
+            },
+        ];
+        let summary = format_call_handoff("Release train", &turns).unwrap();
+        assert!(summary.starts_with("From our call: "));
+        assert!(summary.contains("Topic: Release train"));
+        assert!(summary.contains("User asked: Please check the deploy"));
+        assert!(summary.contains("Agent confirmed: The deploy is green."));
+        assert!(summary.contains("User asked: Send it to the team"));
+        assert!(!summary.contains("Call started."));
+    }
+
+    #[test]
+    fn speak_url_uses_deepgram_key_even_when_cohere_is_selected() {
+        let config = VoiceSettings {
+            api_key: "test-key".into(),
+            speed: VoiceSpeed::S140,
+            ..Default::default()
+        };
+        assert_eq!(
+            speak_url(&config).unwrap(),
+            "https://api.eu.deepgram.com/v1/speak?model=aura-2-thalia-en&encoding=linear16&sample_rate=24000&container=none&speed=1.4&mip_opt_out=true"
+        );
+
+        let cohere = VoiceSettings {
+            provider: VoiceProvider::Cohere,
+            api_key: "deepgram-key".into(),
+            cohere_api_key: "cohere-key".into(),
+            language: "en".into(),
+            speed: VoiceSpeed::S150,
+        };
+        let url = speak_url(&cohere).unwrap();
+        assert!(url.contains("speed=1.5"));
+        assert!(url.contains("model=aura-2-thalia-en"));
+        assert!(url.contains("sample_rate=24000"));
+        assert!(url.contains("mip_opt_out=true"));
+
+        let missing = VoiceSettings::default();
+        assert!(speak_url(&missing).unwrap_err().to_string().contains("API key"));
+        let invalid = VoiceSettings {
+            api_key: "Bearer token".into(),
+            ..Default::default()
+        };
+        assert!(speak_url(&invalid).unwrap_err().to_string().contains("Token"));
+    }
+
+    fn serve_tts_once(
+        status: &'static str,
+        response_body: Vec<u8>,
+        expected_text: &'static str,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/speak?model=test", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut header_bytes = Vec::new();
+            let mut byte = [0u8; 1];
+            while !header_bytes.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                header_bytes.push(byte[0]);
+            }
+            let headers = String::from_utf8(header_bytes).unwrap();
+            let lower = headers.to_ascii_lowercase();
+            assert!(lower.starts_with("post /v1/speak?model=test "));
+            assert!(lower.contains("authorization: token test-key"));
+            assert!(lower.contains("content-type: application/json"));
+            let length: usize = lower
+                .split("content-length: ")
+                .nth(1)
+                .and_then(|rest| rest.split("\r\n").next())
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut body = vec![0u8; length];
+            stream.read_exact(&mut body).unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload["text"], expected_text);
+            let mut response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(&response_body);
+            stream.write_all(&response).unwrap();
+        });
+        (url, worker)
+    }
+
+    #[test]
+    fn synthesizes_pcm_through_a_local_http_server() {
+        let (url, worker) = serve_tts_once("200 OK", vec![1, 0, 2, 0, 9], "Hello there code");
+        let config = VoiceSettings {
+            api_key: "test-key".into(),
+            ..Default::default()
+        };
+        let pcm = synthesize_speech_at(&config, "**Hello** there `code`", &url).unwrap();
+        assert_eq!(pcm, vec![1, 0, 2, 0]);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn synthesis_maps_auth_and_rate_limit_errors() {
+        let (url, worker) = serve_tts_once("401 Unauthorized", b"denied".to_vec(), "Hello.");
+        let config = VoiceSettings {
+            api_key: "test-key".into(),
+            ..Default::default()
+        };
+        let error = synthesize_speech_at(&config, "Hello.", &url).unwrap_err();
+        assert!(error.to_string().contains("API key"));
+        worker.join().unwrap();
+
+        let (url, worker) =
+            serve_tts_once("429 Too Many Requests", b"slow down".to_vec(), "Hello.");
+        let error = synthesize_speech_at(&config, "Hello.", &url).unwrap_err();
+        assert!(error.to_string().contains("rate limited"));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn synthesis_maps_server_errors_and_empty_text() {
+        let (url, worker) = serve_tts_once("500 Server Error", b"oops".to_vec(), "Hello.");
+        let config = VoiceSettings {
+            api_key: "test-key".into(),
+            ..Default::default()
+        };
+        let error = synthesize_speech_at(&config, "Hello.", &url).unwrap_err();
+        assert!(error.to_string().contains("HTTP 500"));
+        worker.join().unwrap();
+
+        let error = synthesize_speech(&config, "```code```").unwrap_err();
+        assert!(error.to_string().contains("speakable text"));
+    }
+}

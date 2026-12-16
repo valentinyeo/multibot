@@ -70,6 +70,13 @@ impl MultibotView {
                 ServerEvent::CrashRecorded { .. }
                 | ServerEvent::RepoFavicon { .. }
                 | ServerEvent::Unknown => {}
+                ServerEvent::VoiceTurnReply {
+                    request_id,
+                    reply,
+                    error,
+                } => {
+                    self.handle_voice_turn_reply(&request_id, &reply, error.as_deref(), cx);
+                }
                 ServerEvent::ProjectDirReady {
                     path,
                     created,

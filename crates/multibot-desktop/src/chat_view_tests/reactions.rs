@@ -995,3 +995,114 @@ fn keyboard_message_reply_reaction_copy_and_printable_return(cx: &mut TestAppCon
     })
     .unwrap();
 }
+
+#[test]
+fn message_timestamp_formats_today_yesterday_and_dates() {
+    use chrono::TimeZone;
+    let now = chrono::Local.with_ymd_and_hms(2025, 12, 15, 9, 30, 0).unwrap();
+    let at = |month: u32, day: u32, hour: u32, minute: u32, year: i32| {
+        chrono::Local
+            .with_ymd_and_hms(year, month, day, hour, minute, 0)
+            .unwrap()
+            .timestamp_millis()
+    };
+    assert_eq!(
+        interaction::format_message_timestamp_at(at(12, 15, 8, 5, 2025), now),
+        Some("Today, 08:05".to_string())
+    );
+    assert_eq!(
+        interaction::format_message_timestamp_at(at(12, 14, 19, 39, 2025), now),
+        Some("Yesterday, 19:39".to_string())
+    );
+    assert_eq!(
+        interaction::format_message_timestamp_at(at(12, 1, 19, 39, 2025), now),
+        Some("Dec 1, 19:39".to_string())
+    );
+    assert_eq!(
+        interaction::format_message_timestamp_at(at(12, 14, 19, 39, 2024), now),
+        Some("Dec 14, 2024, 19:39".to_string())
+    );
+    assert_eq!(interaction::format_message_timestamp_at(0, now), None);
+    assert_eq!(interaction::format_message_timestamp_at(-1, now), None);
+}
+
+#[gpui_kit::test]
+fn message_context_menu_shows_posted_timestamp_and_reaction_picker_hides_it(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    let posted_ms = chrono::Local::now().timestamp_millis();
+    let expected = interaction::format_message_timestamp(posted_ms).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.history.messages = vec![
+                ChatMessage {
+                    id: "unstamped".into(),
+                    role: MessageRole::Assistant,
+                    text: "Unstamped message".into(),
+                    timestamp_ms: None,
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "stamped".into(),
+                    role: MessageRole::Assistant,
+                    text: "Stamped message".into(),
+                    timestamp_ms: Some(posted_ms),
+                    ..Default::default()
+                },
+            ];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.right_click("msg-bubble-1", cx);
+        assert!(window.find("message-context-timestamp").visible());
+        let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+            .iter()
+            .map(|snapshot| snapshot.text().to_string())
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == &expected),
+            "missing {expected:?} in {texts:?}"
+        );
+        let menu = window.find("message-context-menu").bounds();
+        let panel = view.read(cx).chat_state.panel_bounds;
+        assert!(panel.contains(&menu.origin));
+        assert!(menu.right() <= panel.right());
+        assert!(menu.bottom() <= panel.bottom());
+        window.click("message-action-0", cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "Stamped message"
+        );
+        window.right_click("msg-bubble-1", cx);
+        window.click("message-action-1", cx);
+        assert_eq!(
+            view.read(cx)
+                .chat_state
+                .reply_quote
+                .as_ref()
+                .unwrap()
+                .message_id,
+            "stamped"
+        );
+        window.right_click("msg-bubble-1", cx);
+        window.click("message-action-2", cx);
+        assert_eq!(
+            view.read(cx).chat_state.quoted_snippets[0].full_text,
+            "Stamped message"
+        );
+        window.right_click("msg-bubble-0", cx);
+        assert!(window.find("message-context-menu").visible());
+        assert!(window.try_find("message-context-timestamp").is_none());
+        window.press("escape", cx);
+        assert!(!view.read(cx).chat_state.message_action_menu_open);
+        assert_eq!(view.read(cx).chat_state.focused_message_idx, Some(0));
+        window.press("down", cx);
+        assert_eq!(view.read(cx).chat_state.focused_message_idx, Some(1));
+        window.press("r", cx);
+        assert!(view.read(cx).chat_state.reaction_picker_open);
+        assert!(window.find("message-context-menu").visible());
+        assert!(window.try_find("message-context-timestamp").is_none());
+    })
+    .unwrap();
+}

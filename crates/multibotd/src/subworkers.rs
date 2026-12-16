@@ -81,16 +81,19 @@ pub(crate) fn read_proc_snapshot() -> Vec<ProcInfo> {
             let exe = executable(&argv);
             // Antigravity runs its commands in transient systemd scopes, so a worker's only link
             // to its chat is the inherited variable. Launchers carry it too.
-            let session_id =
-                if (runtime(exe).is_some() || launcher(exe, &argv)) && owner_id(&argv).is_none() {
-                    fs::File::open(path.join("environ")).ok().and_then(|file| {
-                        let mut raw = Vec::new();
-                        file.take(64 * 1024).read_to_end(&mut raw).ok()?;
-                        parse_multibot_session_id_from_environ(&raw)
-                    })
-                } else {
-                    None
-                };
+            let session_id = if (runtime(exe).is_some()
+                || launcher(exe, &argv)
+                || shell_wrapper(exe))
+                && owner_id(&argv).is_none()
+            {
+                fs::File::open(path.join("environ")).ok().and_then(|file| {
+                    let mut raw = Vec::new();
+                    file.take(64 * 1024).read_to_end(&mut raw).ok()?;
+                    parse_multibot_session_id_from_environ(&raw)
+                })
+            } else {
+                None
+            };
             let cwd = fs::read_link(path.join("cwd"))
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned());
@@ -142,6 +145,7 @@ fn executable<'a>(args: &[&'a str]) -> &'a str {
                 ("/codex/", "codex"),
                 ("/pi-coding-agent/", "pi"),
                 ("/cursor-agent/", "cursor-agent"),
+                ("/opencode/", "opencode"),
             ] {
                 if script.contains(package) {
                     return binary;
@@ -167,7 +171,7 @@ fn flag<'a>(args: &[&'a str], name: &str) -> Option<&'a str> {
 
 fn runtime(exe: &str) -> Option<&str> {
     match exe {
-        "claude" | "codex" | "agy" | "pi" | "hax" => Some(exe),
+        "claude" | "codex" | "agy" | "pi" | "hax" | "opencode" => Some(exe),
         "claude.js" => Some("claude"),
         "codex.js" => Some("codex"),
         "cursor-agent" => Some("cursor"),
@@ -179,6 +183,23 @@ fn launcher(exe: &str, args: &[&str]) -> bool {
     (exe == "lease" && args.contains(&"run"))
         || (exe == "plan-pick" && args.contains(&"--run"))
         || exe == "token-ladder"
+}
+
+/// Shells and process wrappers that can sit between a chat and a detached worker.
+fn shell_wrapper(exe: &str) -> bool {
+    matches!(
+        exe,
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "fish"
+            | "timeout"
+            | "setsid"
+            | "systemd-run"
+            | "env"
+            | "nohup"
+            | "nice"
+    ) || exe.ends_with(".sh")
 }
 
 fn owner_id<'a>(args: &[&'a str]) -> Option<&'a str> {
@@ -348,6 +369,25 @@ impl<'a> ProcessTree<'a> {
         self.collect(root_pid, &HashSet::new())
     }
 
+    /// Every strict ancestor of one of `pids` in the snapshot.
+    fn ancestor_pids(&self, pids: &[u32]) -> HashSet<u32> {
+        let mut ancestors = HashSet::new();
+        for pid in pids {
+            let mut current = *pid;
+            for _ in 0..4096 {
+                let Some(p) = self.processes.get(&current) else {
+                    break;
+                };
+                let parent = p.ppid;
+                if parent == current || parent == 0 || !ancestors.insert(parent) {
+                    break;
+                }
+                current = parent;
+            }
+        }
+        ancestors
+    }
+
     /// True when one of `set` sits above `pid`, so `pid` is already inside that chain.
     fn has_ancestor_in(&self, pid: u32, set: &HashSet<u32>) -> bool {
         let mut current = pid;
@@ -502,6 +542,7 @@ pub(crate) fn populate_from_snapshot(
         let has_explicit_owner = !pids.is_empty();
         let hosted_roots: HashSet<u32> = pids.iter().chain(&launchers).copied().collect();
         let mut detached = Vec::new();
+        let mut wrapper_roots = Vec::new();
         for p in env_procs
             .iter()
             .filter(|p| p.session_id.as_deref().is_some_and(|id| ids.contains(&id)))
@@ -520,6 +561,7 @@ pub(crate) fn populate_from_snapshot(
                 continue;
             }
             let Some(agent) = runtime(exe) else {
+                wrapper_roots.push(p.pid);
                 continue;
             };
             if has_explicit_owner || !runtime_matches_agent(agent, session.agent) {
@@ -530,6 +572,12 @@ pub(crate) fn populate_from_snapshot(
         }
         pids.sort_unstable();
         pids.dedup();
+        let owner_ancestors = tree.ancestor_pids(&pids);
+        detached.extend(
+            wrapper_roots
+                .into_iter()
+                .filter(|pid| !pids.contains(pid) && !owner_ancestors.contains(pid)),
+        );
         detached.sort_unstable();
         detached.dedup();
 
@@ -639,14 +687,19 @@ fn session_processes_from_snapshot(
             workers.entry(worker.pid).or_insert(worker);
         }
     }
+    let primary_list: Vec<_> = primary_pids.iter().copied().collect();
+    let excluded_ancestors: HashSet<_> = tree
+        .ancestor_pids(&primary_list)
+        .into_iter()
+        .chain(tree.ancestor_pids(&[std::process::id()]))
+        .collect();
     let detached: HashSet<_> = snapshot
         .iter()
         .filter(|p| {
-            let argv = args(&p.cmdline);
             p.session_id.as_deref().is_some_and(owns)
                 && !primary_pids.contains(&p.pid)
+                && !excluded_ancestors.contains(&p.pid)
                 && !tree.has_ancestor_in(p.pid, &primary_pids)
-                && (runtime(executable(&argv)).is_some() || launcher(executable(&argv), &argv))
         })
         .map(|p| p.pid)
         .collect();

@@ -396,6 +396,7 @@ impl MultibotView {
                         .read(cx)
                         .value()
                         .to_string(),
+                    speed: self.settings.voice.speed,
                 };
                 let (_, source) = draft.resolved_with_accounts(
                     deepgram_key.as_deref(),
@@ -945,6 +946,7 @@ impl MultibotView {
                 .value()
                 .trim()
                 .to_owned(),
+            speed: self.settings.voice.speed,
         };
         let active_key = match provider {
             VoiceProvider::Deepgram => &config.api_key,
