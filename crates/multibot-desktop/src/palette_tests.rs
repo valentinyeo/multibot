@@ -4521,13 +4521,12 @@ fn palette_centers_without_computer_view_and_shifts_left_of_it(cx: &mut TestAppC
         window.render_frame(cx);
 
         let centered = window.find("palette-modal").bounds();
-        let window_bounds = window.bounds();
-        let window_center =
-            (window_bounds.left().as_f32() + window_bounds.right().as_f32()) / 2.0;
+        let viewport_width: f32 = window.viewport_size().width.into();
+        let window_center = viewport_width * 0.5;
         let modal_center = (centered.left().as_f32() + centered.right().as_f32()) / 2.0;
         assert!(
             (modal_center - window_center).abs() <= 2.0,
-            "closed Computer View must keep the palette centered: modal={centered:?} window={window_bounds:?}"
+            "closed Computer View must keep the palette centered: modal={centered:?} viewport_width={viewport_width}"
         );
 
         window.press("escape", cx);
