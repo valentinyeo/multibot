@@ -923,6 +923,13 @@ pub enum ClientRequest {
         self_name: String,
         peers: Vec<PeerHost>,
     },
+    /// One-shot text turn for the secondary voice call conversation. Runs isolated from every
+    /// live session and never queues into or interrupts the target session.
+    VoiceTurn {
+        request_id: String,
+        target_session_id: String,
+        prompt: String,
+    },
 }
 
 // Wire protocol enum: boxing a variant would ripple through every caller.
@@ -1095,6 +1102,12 @@ pub enum ServerEvent {
         #[serde(default)]
         cwd: Option<String>,
         items: Vec<SlashCommandItem>,
+    },
+    VoiceTurnReply {
+        request_id: String,
+        reply: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Error {
         code: String,
@@ -2101,6 +2114,11 @@ mod tests {
                 agent: AgentKind::Claude,
                 cwd: Some("/repo".into()),
             },
+            ClientRequest::VoiceTurn {
+                request_id: "voice-1".into(),
+                target_session_id: "s1".into(),
+                prompt: "Is option two ready?".into(),
+            },
         ];
         for req in requests {
             let line = encode_line(&req).unwrap();
@@ -2197,6 +2215,16 @@ mod tests {
                     opens_in_terminal: false,
                 }],
             },
+            ServerEvent::VoiceTurnReply {
+                request_id: "voice-1".into(),
+                reply: "All set, option two is sent.".into(),
+                error: None,
+            },
+            ServerEvent::VoiceTurnReply {
+                request_id: "voice-2".into(),
+                reply: String::new(),
+                error: Some("No supported voice turn agent (claude or codex) is installed on this host.".into()),
+            },
         ];
         for ev in events {
             let line = encode_line(&ev).unwrap();
@@ -2215,6 +2243,51 @@ mod tests {
             SlashCommandItem {
                 name: "plan".into(),
                 ..SlashCommandItem::default()
+            }
+        );
+    }
+
+    #[test]
+    fn voice_turn_wire_messages_roundtrip() {
+        let request = ClientRequest::VoiceTurn {
+            request_id: "voice-9".into(),
+            target_session_id: "s1".into(),
+            prompt: "Read me the last update".into(),
+        };
+        let line = encode_line(&request).unwrap();
+        let decoded: ClientRequest = decode_line(&line).unwrap();
+        assert_eq!(decoded, request);
+
+        let ok = ServerEvent::VoiceTurnReply {
+            request_id: "voice-9".into(),
+            reply: "All set, option two is sent.".into(),
+            error: None,
+        };
+        let ok_json = encode_line(&ok).unwrap();
+        assert!(!ok_json.contains("error"));
+        let decoded_ok: ServerEvent = decode_line(&ok_json).unwrap();
+        assert_eq!(decoded_ok, ok);
+
+        let failed = ServerEvent::VoiceTurnReply {
+            request_id: "voice-10".into(),
+            reply: String::new(),
+            error: Some(
+                "No supported voice turn agent (claude or codex) is installed on this host."
+                    .into(),
+            ),
+        };
+        let failed_json = encode_line(&failed).unwrap();
+        let decoded_failed: ServerEvent = decode_line(&failed_json).unwrap();
+        assert_eq!(decoded_failed, failed);
+        let missing_error: ServerEvent =
+            decode_line(r#"{"event":"voice_turn_reply","request_id":"v","reply":"hi"}"#)
+                .unwrap();
+        assert_eq!(
+            missing_error,
+            ServerEvent::VoiceTurnReply {
+                request_id: "v".into(),
+                reply: "hi".into(),
+                error: None,
             }
         );
     }
