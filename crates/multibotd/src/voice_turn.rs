@@ -71,6 +71,7 @@ pub(crate) fn build_claude_voice_args(prompt: &str) -> Vec<String> {
         "--no-session-persistence".into(),
         "--tools".into(),
         String::new(),
+        "--".into(),
         prompt.into(),
     ]
 }
@@ -296,6 +297,31 @@ mod tests {
         assert!(args.contains(&"--no-session-persistence".to_string()));
         assert!(has_pair("--tools", ""));
         assert_eq!(args.last().map(String::as_str), Some("hello there"));
+        let separator = args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("-- separator present");
+        assert_eq!(
+            args[separator - 2..=separator + 1],
+            ["--tools", "", "--", "hello there"]
+        );
+    }
+
+    #[test]
+    fn claude_args_keep_the_prompt_after_the_separator_for_leading_dashes_and_spaces() {
+        for prompt in ["--tools evil", "   spaced  ", "-x"] {
+            let args = build_claude_voice_args(prompt);
+            let separator = args
+                .iter()
+                .position(|arg| arg == "--")
+                .expect("-- separator present");
+            assert_eq!(
+                args[separator - 2..=separator + 1][..3],
+                ["--tools", "", "--"]
+            );
+            assert_eq!(args[separator + 1], prompt);
+            assert_eq!(args.len(), separator + 2);
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::app::MultibotView;
 use crate::icons::{self, lucide_icon};
-use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_MODAL};
+use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_MODAL, RADIUS_ROW};
 use gpui_kit::{
     AnyElement, App, Context, Hsla, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt,
@@ -301,7 +301,9 @@ impl MultibotView {
                         .pt_2()
                         .text_xs()
                         .text_color(theme::danger_text())
-                        .child(Label::new(error)),
+                        .w_full()
+                        .min_w_0()
+                        .child(error),
                 )
             })
             .child(
@@ -322,7 +324,9 @@ impl MultibotView {
                                 .px_1()
                                 .text_sm()
                                 .text_color(theme::text_muted())
-                                .child(Label::new(EMPTY_DRAWER_HINT)),
+                                .w_full()
+                                .min_w_0()
+                                .child(EMPTY_DRAWER_HINT),
                         )
                     })
                     .children(
@@ -367,13 +371,15 @@ fn render_call_turn(index: usize, turn: &VoiceCallTurn) -> AnyElement {
             .child(
                 div()
                     .max_w(px(280.0))
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2()
                     .rounded(RADIUS_BUBBLE)
                     .bg(theme::bg_user_bubble())
                     .text_sm()
                     .text_color(theme::text_primary())
-                    .child(Label::new(turn.text.clone())),
+                    .child(turn.text.clone()),
             )
             .into_any_element(),
         VoiceTurnRole::Agent => h_flex()
@@ -384,6 +390,8 @@ fn render_call_turn(index: usize, turn: &VoiceCallTurn) -> AnyElement {
             .child(
                 div()
                     .max_w(px(280.0))
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2()
                     .rounded(RADIUS_BUBBLE)
@@ -392,7 +400,7 @@ fn render_call_turn(index: usize, turn: &VoiceCallTurn) -> AnyElement {
                     .border_color(theme::border_subtle())
                     .text_sm()
                     .text_color(theme::text_primary())
-                    .child(Label::new(turn.text.clone())),
+                    .child(turn.text.clone()),
             )
             .into_any_element(),
         VoiceTurnRole::System => h_flex()
@@ -402,13 +410,16 @@ fn render_call_turn(index: usize, turn: &VoiceCallTurn) -> AnyElement {
             .justify_center()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .px_3()
-                    .py_1()
-                    .rounded(RADIUS_CHIP)
+                    .py_1p5()
+                    .rounded(RADIUS_ROW)
                     .bg(theme::chip_bg())
                     .text_xs()
                     .text_color(theme::text_muted())
-                    .child(Label::new(turn.text.clone())),
+                    .overflow_hidden()
+                    .child(turn.text.clone()),
             )
             .into_any_element(),
     }
