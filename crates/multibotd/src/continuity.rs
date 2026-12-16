@@ -246,12 +246,64 @@ fn nonempty(value: &str) -> Option<&str> {
 }
 
 #[inline(never)]
-fn agent_loop_names(home: &Path, session_id: &str) -> Vec<String> {
+fn token_file_from_check(check: &str) -> Option<String> {
+    let mut args = check.split_whitespace();
+    while let Some(arg) = args.next() {
+        let value = if let Some(value) = arg.strip_prefix("--token-file=") {
+            value
+        } else if arg == "--token-file" {
+            let Some(value) = args.next() else {
+                break;
+            };
+            value
+        } else {
+            continue;
+        };
+        let path = value.trim_matches(['\'', '"']);
+        if !path.is_empty() {
+            return Some(path.to_string());
+        }
+    }
+    None
+}
+
+#[inline(never)]
+fn slugify_session_title(title: &str) -> String {
+    let mut slug = String::new();
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').to_string()
+}
+
+#[inline(never)]
+fn fallback_token_file(home: &Path, title: Option<&str>) -> Option<String> {
+    let slug = slugify_session_title(title?);
+    if slug.is_empty() {
+        return None;
+    }
+    let path = home
+        .join(".config/hypertask-agents/credentials/sessions")
+        .join(format!("{slug}-agent-token"));
+    if path.exists() {
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+fn agent_loop_details(home: &Path, session_id: &str) -> (Vec<String>, Option<String>) {
     let dir = home.join(".local/state/agent-loop");
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let mut names = Vec::new();
+    let mut token_file = None;
     for entry in entries.flatten().take(64) {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -263,6 +315,12 @@ fn agent_loop_names(home: &Path, session_id: &str) -> Vec<String> {
         if value.get("session").and_then(|v| v.as_str()) != Some(session_id) {
             continue;
         }
+        if token_file.is_none() {
+            token_file = value
+                .get("check")
+                .and_then(|v| v.as_str())
+                .and_then(token_file_from_check);
+        }
         let Some(name) = value.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
@@ -271,7 +329,7 @@ fn agent_loop_names(home: &Path, session_id: &str) -> Vec<String> {
         }
     }
     names.truncate(32);
-    names
+    (names, token_file)
 }
 
 #[inline(never)]
@@ -285,11 +343,11 @@ fn build_operational_card(home: &Path, session_id: &str, handover: &Handover) ->
         .and_then(|meta| meta.agent)
         .unwrap_or(previous.agent);
     card.insert("agent".into(), serde_json::json!(agent.label()));
-    if let Some(title) = entry
+    let title = entry
         .and_then(|meta| meta.title.as_deref())
         .and_then(nonempty)
-        .or_else(|| nonempty(&previous.title))
-    {
+        .or_else(|| nonempty(&previous.title));
+    if let Some(title) = title {
         card.insert("title".into(), serde_json::json!(title));
     }
     if let Some(cwd) = entry
@@ -338,9 +396,15 @@ fn build_operational_card(home: &Path, session_id: &str, handover: &Handover) ->
             card.insert("board_pulse".into(), serde_json::Value::Object(snapshot));
         }
     }
-    let loops = agent_loop_names(home, session_id);
+    let (loops, mut token_file) = agent_loop_details(home, session_id);
     if !loops.is_empty() {
         card.insert("agent_loops".into(), serde_json::json!(loops));
+    }
+    if token_file.is_none() {
+        token_file = fallback_token_file(home, title);
+    }
+    if let Some(token_file) = token_file {
+        card.insert("hypertask_token_file".into(), serde_json::json!(token_file));
     }
     if let Some(note) = handover
         .handover_note
@@ -509,10 +573,8 @@ fn empty_history_page() -> HistoryPage {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn read_frozen_segment(
     home: &Path,
-    id: &str,
     segment: &FrozenSegment,
     start: u64,
     local_before: Option<u64>,
@@ -577,7 +639,6 @@ fn read_prior(
         let local_before = before.min(segment.end_offset).saturating_sub(start);
         let mut page = read_frozen_segment(
             home,
-            id,
             segment,
             start,
             Some(local_before),
@@ -620,7 +681,6 @@ fn read_prior(
                 older_start = candidate_start;
                 older = Some(read_frozen_segment(
                     home,
-                    id,
                     candidate,
                     candidate_start,
                     Some(candidate_before),
@@ -1678,6 +1738,80 @@ mod tests {
         strip_context(&mut messages);
         assert_eq!(messages[0].text, "Next step");
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn operational_card_preserves_hypertask_token_file_path_only() {
+        let home = std::env::temp_dir().join(format!(
+            "multibot-hypertask-token-file-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".local/state/agent-loop")).unwrap();
+        std::fs::write(
+            home.join(".local/state/agent-loop/token-loop.json"),
+            serde_json::json!({
+                "session": "token-chat",
+                "name": "token-loop",
+                "check": "agent-loop check board --token-file /path/to/agent-token"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let handover = |title: &str| Handover {
+            previous: SessionSummary {
+                id: "token-chat".into(),
+                title: title.into(),
+                ..Default::default()
+            },
+            previous_end: 0,
+            target: HarnessChoice::defaults()[0].clone(),
+            context: HandoverContext { turns: Vec::new() },
+            started: false,
+            previous_segments: Vec::new(),
+            handover_note: None,
+        };
+        let card = build_operational_card(&home, "token-chat", &handover("Token Chat"));
+        assert_eq!(
+            card.get("hypertask_token_file").and_then(|v| v.as_str()),
+            Some("/path/to/agent-token")
+        );
+        assert_eq!(
+            token_file_from_check("agent-loop check board --token-file=/path/to/agent-token"),
+            Some("/path/to/agent-token".into())
+        );
+        assert_eq!(
+            token_file_from_check("agent-loop check board --token-file '/path/to/agent-token'"),
+            Some("/path/to/agent-token".into())
+        );
+
+        let fallback_home = std::env::temp_dir().join(format!(
+            "multibot-hypertask-token-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&fallback_home);
+        let token_dir = fallback_home.join(".config/hypertask-agents/credentials/sessions");
+        std::fs::create_dir_all(&token_dir).unwrap();
+        let token_path = token_dir.join("token-fallback-agent-token");
+        std::fs::write(&token_path, "secret-agent-token-contents").unwrap();
+        let card = build_operational_card(
+            &fallback_home,
+            "token-chat",
+            &handover("Token Fallback"),
+        );
+        let expected = token_path.to_string_lossy().into_owned();
+        assert_eq!(
+            card.get("hypertask_token_file").and_then(|v| v.as_str()),
+            Some(expected.as_str())
+        );
+        assert!(
+            !serde_json::to_string(&card)
+                .unwrap()
+                .contains("secret-agent-token-contents")
+        );
+
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(fallback_home).unwrap();
     }
 
     #[test]

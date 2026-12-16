@@ -197,9 +197,7 @@ pub fn discover_all_sessions_with_ctx(
         .iter()
         .filter(|(_, meta)| meta.archived != Some(true))
         .filter_map(|(_, meta)| {
-            if meta.agent.is_none() {
-                return None;
-            }
+            meta.agent?;
             meta.source_path.as_deref().map(canonical_source_path)
         })
         .collect();
