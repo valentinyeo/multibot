@@ -629,7 +629,7 @@ fn workspace_dropdown_row_switches_on_mouse_up_without_click_through(cx: &mut Te
             // asynchronously and paints nothing on the first frame.
             let link_label = "should-not-open ".repeat(4);
             let link_line = format!("[{link_label}](https://example.com/should-not-open)");
-            let message_text = vec![link_line.as_str(); 4].join("\n\n");
+            let message_text = [link_line.as_str(); 4].join("\n\n");
             v.history.messages = (0..20)
                 .map(|i| multibot_proto::ChatMessage {
                     id: format!("workspace-link-message-{i}"),
