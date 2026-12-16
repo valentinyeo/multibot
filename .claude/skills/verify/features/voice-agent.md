@@ -1,19 +1,18 @@
 # Live voice agent
 
-A user can start a live voice call from anywhere in Multibot Desktop with `Alt+Shift+V`, the phone button in the chat header, or `Ctrl+K` then `Start / End Voice Call`, then talk through a floating secondary conversation pill that stays above whichever session is open. Switching sessions does not drop the call, spoken replies can be interrupted mid-sentence, and a user can route an instruction or a spoken summary back into any session while keeping the live chat untouched.
+A user can start a live voice call from anywhere in Multibot Desktop with `Ctrl+K` then `Start / End Voice Call` (or `Alt+Shift+V`), then talk through a floating secondary conversation pill that stays above whichever session is open. Switching sessions does not drop the call, spoken replies can be interrupted mid-sentence, and a user can route an instruction or a spoken summary back into any session while keeping the live chat untouched.
 
 ## Sub-features
 
 - `voice-turn-stdio` an isolated daemon accepts `{"op":"voice_turn","request_id":"...","target_session_id":"...","prompt":"..."}` and returns one `voice_turn_reply` line without touching any live session queue.
 - `voice-turn-empty-error` an empty prompt returns a clean `voice_turn_reply` with a non-empty `error` and the daemon keeps serving.
 - `voice-turn-memory` the daemon stays under 10 MB RSS (`< 10240` KB) after handling a voice turn.
-- `voice-call-desktop` on Windows (`laptop1`), starting a voice call (`Alt+Shift+V`, header button, or Command Palette) mounts the floating pill, keeps 0% NVIDIA GPU (`last-gpu.txt`), and leaves zero idle background work after hang-up.
+- `voice-call-desktop` on Windows (`laptop1`), starting a voice call (`Ctrl+K` -> `Start / End Voice Call` or `Alt+Shift+V`) mounts the floating pill, keeps 0% NVIDIA GPU (`last-gpu.txt`), and leaves zero idle background work after hang-up.
 
 ## How to get to it (user POV)
 
-- Press `Alt+Shift+V` from any Multibot Desktop window.
-- Click the Voice Call phone button in the top chat header bar.
 - Press `Ctrl+K` and run `Start / End Voice Call`.
+- Press `Alt+Shift+V` from any Multibot Desktop window.
 - Over the daemon protocol directly (`multibotd --stdio`) for deterministic server-side voice-turn proof.
 
 ## Driving it with multibotd and lh
