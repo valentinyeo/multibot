@@ -1,5 +1,6 @@
 use super::*;
 use chrono::Datelike;
+use gpui_kit::base::TestTextExt;
 
 pub(crate) fn format_message_timestamp_at(
     timestamp_ms: i64,

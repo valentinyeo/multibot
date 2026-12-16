@@ -291,7 +291,7 @@ fn codex_owned_rows_carry_posted_timestamps() {
     let home = temp_home("codex-timestamps");
     let sink = home.join(".multibot/codex/session.jsonl");
     append_codex_user_row(&sink, "hello there").unwrap();
-    let _ = codex_app_server::mirror_item(
+    let _ = crate::process::codex_app_server::mirror_item(
         &sink,
         &json!({"item": {"id": "m1", "type": "agentMessage", "text": "hi back"}}),
         false,
