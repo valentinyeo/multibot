@@ -386,6 +386,47 @@ fn stale_errors_and_echoes_never_change_the_call(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn long_system_notice_stays_within_drawer_bounds(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let _fixture = start_call_with_sessions(&view, cx);
+        let notice = "Voice turn agent exited with exit status 1: the harness refused \
+                      this call because --tools consumed the prompt as a second tool name \
+                      and then stopped with no reply.";
+        assert!(
+            notice.chars().count() > 150,
+            "notice must be long enough to clip"
+        );
+        view.update(cx, |v, cx| {
+            v.voice_call.drawer_open = true;
+            v.voice_call.turns.push(multibot_core::voice_call::VoiceCallTurn {
+                role: VoiceTurnRole::System,
+                text: notice.into(),
+                session_title: None,
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let drawer = window.find("voice-call-drawer").bounds();
+        let turn = window.find("voice-call-turn-0").bounds();
+        assert!(
+            turn.origin.x >= drawer.origin.x,
+            "turn left {} is left of drawer left {}",
+            turn.origin.x,
+            drawer.origin.x
+        );
+        let turn_right = turn.origin.x + turn.size.width;
+        let drawer_right = drawer.origin.x + drawer.size.width;
+        assert!(
+            turn_right <= drawer_right,
+            "turn right {turn_right} is right of drawer right {drawer_right}"
+        );
+        assert!(turn.size.height > gpui_kit::px(0.0));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn call_pill_and_drawer_render_in_day_and_night(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     cx.update_window(handle, |_, window, cx| {
