@@ -238,7 +238,9 @@ pub(super) fn append_agy_user_row(
 pub(super) fn append_codex_user_row(history_path: &Path, text: &str) -> Result<()> {
     append_history_record(
         history_path,
-        &json!({"type":"response_item", "payload":{
+        &json!({
+            "timestamp": codex_app_server::codex_rfc3339_now(),
+            "type":"response_item", "payload":{
             "type":"message", "role":"user",
             "content":[{"type":"input_text", "text":text}]}}),
     )

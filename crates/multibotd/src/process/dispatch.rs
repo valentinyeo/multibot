@@ -235,10 +235,7 @@ impl ProcessManager {
                             &json!({"type":"turn_context", "payload":payload}),
                         )?;
                     }
-                    append_history_record(
-                        &source_path,
-                        &json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":text}]}}),
-                    )?;
+                    append_codex_user_row(&source_path, text)?;
                     let stdout = child.stdout.take().expect("piped Codex stdout");
                     let stderr = child.stderr.take().expect("piped Codex stderr");
                     let mgr = Arc::clone(self);
