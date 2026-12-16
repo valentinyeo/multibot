@@ -19,6 +19,7 @@ mod server_workspaces;
 mod sessions;
 mod shell_watch;
 mod subworkers;
+mod voice_turn;
 mod watcher;
 
 use anyhow::Result;
@@ -982,6 +983,27 @@ impl Daemon {
                     let items = commands::list_commands(&home_c, agent, cwd_path.as_deref());
                     let _ = tx.send(ServerEvent::Commands { agent, cwd, items });
                 }));
+            }
+            ClientRequest::VoiceTurn {
+                request_id,
+                prompt,
+                ..
+            } => {
+                // Detached so a 25-second agent turn never blocks the request loop for other
+                // clients of the shared hub or the stdio bridge.
+                let home_c = home.clone();
+                let tx = out_tx.clone();
+                tokio::spawn(async move {
+                    let (reply, error) = match voice_turn::run_voice_turn(&home_c, &prompt).await {
+                        Ok(reply) => (reply, None),
+                        Err(message) => (String::new(), Some(message)),
+                    };
+                    let _ = tx.send(ServerEvent::VoiceTurnReply {
+                        request_id,
+                        reply,
+                        error,
+                    });
+                });
             }
         }
     }
