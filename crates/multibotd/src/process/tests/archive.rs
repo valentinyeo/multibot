@@ -133,7 +133,10 @@ async fn handover_archives_source_and_clears_stale_queue_only_after_target_is_cr
                     source_path: source.to_string_lossy().into(),
                     ..Default::default()
                 },
-                HarnessChoice::defaults()[0].clone(),
+                HarnessChoice::defaults()
+                    .into_iter()
+                    .find(|h| h.agent == AgentKind::Codex)
+                    .unwrap(),
                 HandoverContext { turns: vec![] },
             )
             .await;

@@ -85,8 +85,8 @@ impl MultibotView {
         );
     }
 
-    /// Restarts the open session on the same harness and model: the daemon archives the
-    /// old chat, starts a fresh session and carries the conversation over.
+    /// Restarts the open session on the same harness and model: the daemon rotates the
+    /// provider thread in place, keeps the permanent chat id and carries the conversation over.
     pub(crate) fn restart_active_session(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.selection.selected_session.clone() else {
             self.notice = Some("Open an agent chat before restarting the session.".into());

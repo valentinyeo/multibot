@@ -286,6 +286,10 @@ impl ProcessManager {
         resolve_binary(&self.home, bin_name)
     }
 
+    pub(crate) fn event_sender(&self) -> mpsc::UnboundedSender<ServerEvent> {
+        self.out_tx.clone()
+    }
+
     pub async fn shutdown(&self) {
         self.remote_control.stop_all().await;
         self.shutdown_idle_hosts();
@@ -958,7 +962,7 @@ impl ProcessManager {
             .as_ref()
             .is_some_and(|h| !h.started || codex_needs_thread);
         let enriched = if let Some(h) = handover.as_ref().filter(|_| first_turn) {
-            crate::continuity::prompt(&h.context, text)?
+            crate::continuity::prompt_for_session(&self.home, session_id, h, text)?
         } else {
             text.to_string()
         };
@@ -1486,11 +1490,34 @@ impl ProcessManager {
                     .get(session_id)
                     .and_then(|e| e.source_path.clone())
                     .map(PathBuf::from)
-                    .filter(|p| p.is_file());
+                    .filter(|p| p.is_file() || p.starts_with(self.home.join(".multibot")));
                 recorded.unwrap_or_else(|| hosted_history_path(&self.home, session_id))
             }
             AgentKind::Claude => {
                 let sanitized = sanitize_claude_project_dir(cwd.unwrap_or("."));
+                if let Some(entry) = MetadataStore::load(&self.home).get(session_id) {
+                    if let Some(source) = entry
+                        .source_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|source| !source.is_empty())
+                    {
+                        return PathBuf::from(source);
+                    }
+                    if let Some(native) = entry
+                        .native_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|native| !native.is_empty())
+                    {
+                        return self
+                            .home
+                            .join(".claude")
+                            .join("projects")
+                            .join(sanitized)
+                            .join(format!("{native}.jsonl"));
+                    }
+                }
                 self.home
                     .join(".claude")
                     .join("projects")
