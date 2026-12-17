@@ -1190,6 +1190,7 @@ pub fn canonicalize_hoisted_slash_quote(text: &str) -> std::borrow::Cow<'_, str>
     } else {
         text
     };
+    let source = source.trim_start();
     if !source.starts_with('/') || !source.contains("\n>") {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -1213,14 +1214,18 @@ pub fn canonicalize_hoisted_slash_quote(text: &str) -> std::borrow::Cow<'_, str>
     }
 
     let lines: Vec<&str> = rest.split('\n').collect();
-    let mut quote_end = 0usize;
     let mut i = 0usize;
+    while i < lines.len() && lines[i].trim().is_empty() {
+        i += 1;
+    }
+    let quote_start = i;
+    let mut quote_end = quote_start;
     while i < lines.len() {
         if lines[i].starts_with('>') {
             quote_end = i + 1;
             i += 1;
         } else if lines[i].trim().is_empty()
-            && quote_end > 0
+            && quote_end > quote_start
             && lines[i + 1..]
                 .iter()
                 .find(|l| !l.trim().is_empty())
@@ -1231,11 +1236,11 @@ pub fn canonicalize_hoisted_slash_quote(text: &str) -> std::borrow::Cow<'_, str>
             break;
         }
     }
-    if quote_end == 0 {
+    if quote_end == quote_start {
         return std::borrow::Cow::Borrowed(text);
     }
 
-    let quote_part = lines[..quote_end].join("\n");
+    let quote_part = lines[quote_start..quote_end].join("\n");
     let quote_part = quote_part.trim_end();
     let body_part = lines[quote_end..].join("\n").trim().to_string();
     let canonical = if body_part.is_empty() {
@@ -2871,6 +2876,30 @@ mod correlation_tests {
         assert!(!prompt_text_matches_delivered(
             "/tmp/foo\n> quoted\n\nbody",
             "> quoted\n\n/tmp/foo body",
+        ));
+    }
+
+    #[test]
+    fn prompt_text_matches_delivered_inline_quote_after_slash_command_blank_line() {
+        // MBRU-486: inline snippet quote separated by a blank line after the command.
+        assert!(prompt_text_matches_delivered(
+            "/pstack:poteto-mode\n\n> 1. Your yes reached me...\n\nwhere does this nonsense come from",
+            "> 1. Your yes reached me...\n\n/pstack:poteto-mode where does this nonsense come from",
+        ));
+        // Multiple blank lines between the command and the quote.
+        assert!(prompt_text_matches_delivered(
+            "/plan\n\n\n> quoted\n\nbody",
+            "> quoted\n\n/plan body",
+        ));
+        // Leading whitespace before the slash command.
+        assert!(prompt_text_matches_delivered(
+            "  /plan\n\n> quoted\n\nbody",
+            "> quoted\n\n/plan body",
+        ));
+        // Mismatched quoted text is still rejected.
+        assert!(!prompt_text_matches_delivered(
+            "/plan\n\n> quoted one\n\nbody",
+            "> quoted two\n\n/plan body",
         ));
     }
 
