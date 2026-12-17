@@ -7,6 +7,7 @@ A user can start a live voice call from anywhere in Multibot Desktop with `Ctrl+
 - `voice-turn-stdio` an isolated daemon accepts `{"op":"voice_turn","request_id":"...","target_session_id":"...","prompt":"..."}` and returns one `voice_turn_reply` line without touching any live session queue.
 - `voice-turn-empty-error` an empty prompt returns a clean `voice_turn_reply` with a non-empty `error` and the daemon keeps serving.
 - `voice-turn-memory` the daemon stays under 10 MB RSS (`< 10240` KB) after handling a voice turn.
+- `voice-turn-warm-worker` on a host with `claude` and no `MULTIBOT_VOICE_TURN_CMD`, the first voice turn starts one `claude --print --input-format stream-json ... --strict-mcp-config` child, later turns of the same call reuse it, and it is gone 90 seconds after the last turn. No such child exists before the first turn.
 - `voice-call-desktop` on Windows (`laptop1`), starting a voice call (`Ctrl+K` -> `Start / End Voice Call` or `Alt+Shift+V`) mounts the floating pill, keeps 0% NVIDIA GPU (`last-gpu.txt`), and leaves zero idle background work after hang-up.
 
 ## How to get to it (user POV)
@@ -51,6 +52,22 @@ Preconditions:
   ```
 
   Expected: every `multibotd` row shows `rss` below `10240` KB after handling a voice turn.
+
+- **Warm Claude worker starts lazily and is reaped.** Uses the host's Claude subscription (two short Haiku turns), so run it only when proving a change to `voice_turn.rs`. Run:
+
+  ```sh
+  warm() { pgrep -af 'input-format stream-json.*strict-mcp-config' >&2 || echo "$1" >&2; }
+  warm "no warm worker"
+  { printf '%s\n' '{"op":"voice_turn","request_id":"w1","target_session_id":"s1","prompt":"Say ok."}'; sleep 8
+    printf '%s\n' '{"op":"voice_turn","request_id":"w2","target_session_id":"s1","prompt":"Say ok again."}'; sleep 5
+    warm "MISSING"; sleep 95; warm "reaped"; } | \
+    CLAUDE_CONFIG_DIR="$HOME/.claude" HOME="$VERIFY_HOME" PATH="$HOME/.local/bin:$PATH" \
+    timeout 120 ~/.multibot/multibotd --stdio
+  ```
+
+  `CLAUDE_CONFIG_DIR` keeps Claude's login while the disposable `HOME` keeps the daemon off the live hub. The `warm` checks print to stderr so they never reach the daemon's stdin.
+
+  Expected: `no warm worker` first, two `voice_turn_reply` lines without `error`, exactly one warm worker PID listed between the turns, and `reaped` at the end.
 
 - **Windows desktop keeps off NVIDIA and leaves no idle work.** On `laptop1`, start a call through `Alt+Shift+V`, confirm the floating pill appears above the chat, switch sessions while the call stays up, then hang up. Read the processes and GPU choice:
 

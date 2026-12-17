@@ -22,7 +22,12 @@ pub(crate) enum CallAudioEvent {
 
 pub(crate) enum CallAudioCommand {
     SetMuted(bool),
-    SpeakPcm(Vec<u8>),
+    /// Opens a spoken reply. Its audio follows as `StreamPcmChunk`s while it downloads.
+    StartStreamPlayback,
+    /// Whole 16-bit samples of the open reply, played as soon as they arrive.
+    StreamPcmChunk(Vec<u8>),
+    /// The reply has fully downloaded; `SpeakingFinished` follows once it has played out.
+    FinishStreamPlayback,
     StopSpeaking,
     NoteKeyPress,
     Stop,
@@ -200,6 +205,50 @@ impl DuplexProcessor {
     }
 }
 
+/// Bytes handed to the speaker per buffer: 4096 bytes is 85 ms at 24 kHz.
+#[cfg(any(target_os = "windows", test))]
+const PLAY_SLICE_BYTES: usize = 4096;
+
+/// Speech audio of the open reply that the speaker has not taken yet. Full slices leave as soon
+/// as they exist; a shorter tail leaves only when the speaker is about to run dry or the reply
+/// has finished downloading, so the first syllable plays without waiting for a full slice.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default)]
+struct StreamQueue {
+    bytes: std::collections::VecDeque<u8>,
+    finished: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl StreamQueue {
+    fn push(&mut self, pcm: &[u8]) {
+        self.bytes.extend(pcm);
+    }
+
+    fn finish(&mut self) {
+        self.finished = true;
+    }
+
+    /// The next buffer for the speaker. `running_low` means the speaker has under two
+    /// buffers queued.
+    fn next_slice(&mut self, running_low: bool) -> Option<Vec<u8>> {
+        let whole = self.bytes.len() & !1;
+        let take = if whole >= PLAY_SLICE_BYTES {
+            PLAY_SLICE_BYTES
+        } else if whole > 0 && (running_low || self.finished) {
+            whole
+        } else {
+            return None;
+        };
+        Some(self.bytes.drain(..take).collect())
+    }
+
+    /// The reply finished downloading and every whole sample has gone to the speaker.
+    fn drained(&self) -> bool {
+        self.finished && self.bytes.len() < 2
+    }
+}
+
 fn pcm_rms(pcm: &[u8]) -> f32 {
     let mut sum = 0.0f64;
     let mut count = 0usize;
@@ -250,7 +299,7 @@ mod stub_audio {
 
 #[cfg(target_os = "windows")]
 mod windows_audio {
-    use super::{CallAudioCommand, CallAudioEvent, DuplexProcessor, DuplexSignal};
+    use super::{CallAudioCommand, CallAudioEvent, DuplexProcessor, DuplexSignal, StreamQueue};
     use anyhow::{Result, bail};
     use multibot_core::voice::{VoiceSettings, transcribe_pcm};
     use multibot_core::voice_call::DEEPGRAM_TTS_SAMPLE_RATE;
@@ -270,7 +319,6 @@ mod windows_audio {
     const INPUT_RATE: u32 = 16_000;
     const INPUT_FRAME_BYTES: usize = 640; // 20 ms of 16 kHz mono PCM16.
     const INPUT_BUFFERS: usize = 8;
-    const PLAY_SLICE_BYTES: usize = 4096;
     const MAX_PENDING_BUFFERS: usize = 4;
     const HEADER_BYTES: u32 = std::mem::size_of::<WaveHeader>() as u32;
     const CALLBACK_EVENT: u32 = 0x0005_0000;
@@ -359,7 +407,9 @@ mod windows_audio {
     }
 
     enum TtsCommand {
-        SpeakPcm(Vec<u8>),
+        Start,
+        Chunk(Vec<u8>),
+        Finish,
         StopSpeaking,
         Stop,
     }
@@ -487,20 +537,10 @@ mod windows_audio {
                 CallAudioCommand::SetMuted(muted) => {
                     let _ = self.mic_tx.send(MicCommand::SetMuted(muted));
                 }
-                CallAudioCommand::SpeakPcm(pcm) => {
-                    if self.tts_tx.send(TtsCommand::SpeakPcm(pcm)).is_ok() {
-                        unsafe {
-                            SetEvent(self.wake as Handle);
-                        }
-                    }
-                }
-                CallAudioCommand::StopSpeaking => {
-                    if self.tts_tx.send(TtsCommand::StopSpeaking).is_ok() {
-                        unsafe {
-                            SetEvent(self.wake as Handle);
-                        }
-                    }
-                }
+                CallAudioCommand::StartStreamPlayback => self.send_tts(TtsCommand::Start),
+                CallAudioCommand::StreamPcmChunk(pcm) => self.send_tts(TtsCommand::Chunk(pcm)),
+                CallAudioCommand::FinishStreamPlayback => self.send_tts(TtsCommand::Finish),
+                CallAudioCommand::StopSpeaking => self.send_tts(TtsCommand::StopSpeaking),
                 CallAudioCommand::NoteKeyPress => {
                     let _ = self.mic_tx.send(MicCommand::NoteKeyPress);
                 }
@@ -512,6 +552,14 @@ mod windows_audio {
                         SetEvent(self.stop as Handle);
                         SetEvent(self.wake as Handle);
                     }
+                }
+            }
+        }
+
+        fn send_tts(&self, command: TtsCommand) {
+            if self.tts_tx.send(command).is_ok() {
+                unsafe {
+                    SetEvent(self.wake as Handle);
                 }
             }
         }
@@ -836,64 +884,59 @@ mod windows_audio {
                 return;
             }
         };
-        let mut queued: Option<Vec<u8>> = None;
-        'utterances: loop {
-            let mut pcm = match queued.take() {
-                Some(pcm) => pcm,
-                None => loop {
-                    match rx.recv() {
-                        Ok(TtsCommand::SpeakPcm(pcm)) => break pcm,
-                        Ok(TtsCommand::StopSpeaking) => continue,
-                        Ok(TtsCommand::Stop) | Err(_) => break 'utterances,
-                    }
-                },
-            };
+        'replies: loop {
+            // Idle: sleep on the channel. Chunks of a reply that was already stopped, for
+            // example by a barge-in, land here and are dropped.
+            loop {
+                match rx.recv() {
+                    Ok(TtsCommand::Start) => break,
+                    Ok(TtsCommand::Chunk(_) | TtsCommand::Finish | TtsCommand::StopSpeaking) => {}
+                    Ok(TtsCommand::Stop) | Err(_) => break 'replies,
+                }
+            }
             if stopped.load(Ordering::Acquire) {
                 break;
             }
-            if !pcm.len().is_multiple_of(2) {
-                pcm.pop();
-            }
-            if pcm.is_empty() {
-                continue;
-            }
             let _ = events.send(CallAudioEvent::SpeakingStarted);
             let _ = mic_tx.send(MicCommand::SetSpeaking(true));
-            let mut offset = 0usize;
-            let mut next_pcm: Option<Vec<u8>> = None;
+            let mut queue = StreamQueue::default();
             let mut exit = false;
             'play: loop {
-                while out.pending.len() < MAX_PENDING_BUFFERS && offset < pcm.len() {
-                    let end = (offset + PLAY_SLICE_BYTES).min(pcm.len());
-                    if let Err(err) = out.submit(&pcm[offset..end]) {
+                // `wake` auto-resets, so one signal can stand for many commands: drain them all.
+                while let Ok(command) = rx.try_recv() {
+                    match command {
+                        TtsCommand::Start => {
+                            out.stop();
+                            queue = StreamQueue::default();
+                        }
+                        TtsCommand::Chunk(pcm) => queue.push(&pcm),
+                        TtsCommand::Finish => queue.finish(),
+                        TtsCommand::StopSpeaking => break 'play,
+                        TtsCommand::Stop => {
+                            exit = true;
+                            break 'play;
+                        }
+                    }
+                }
+                out.reap();
+                while out.pending.len() < MAX_PENDING_BUFFERS {
+                    let Some(slice) = queue.next_slice(out.pending.len() < 2) else {
+                        break;
+                    };
+                    if let Err(err) = out.submit(&slice) {
                         let _ = events.send(CallAudioEvent::Error(err.to_string()));
                         break 'play;
                     }
-                    offset = end;
                 }
-                out.reap();
-                if out.pending.is_empty() && offset >= pcm.len() {
+                // A download stall can empty the speaker mid-reply; only the end of the
+                // download plus an empty speaker ends playback.
+                if queue.drained() && out.pending.is_empty() {
                     break 'play;
                 }
                 let handles = [play_event, wake, stop];
                 let result = unsafe { WaitForMultipleObjects(3, handles.as_ptr(), 0, u32::MAX) };
                 match result {
-                    0 => {}
-                    1 => {
-                        if let Ok(command) = rx.try_recv() {
-                            match command {
-                                TtsCommand::StopSpeaking => break 'play,
-                                TtsCommand::Stop => {
-                                    exit = true;
-                                    break 'play;
-                                }
-                                TtsCommand::SpeakPcm(next) => {
-                                    next_pcm = Some(next);
-                                    break 'play;
-                                }
-                            }
-                        }
-                    }
+                    0 | 1 => {}
                     2 => {
                         exit = true;
                         break 'play;
@@ -912,7 +955,6 @@ mod windows_audio {
             if exit {
                 break;
             }
-            queued = next_pcm;
         }
         drop(out);
         unsafe {
@@ -1009,11 +1051,12 @@ mod tests {
     }
 
     #[test]
-    fn utterance_needs_900ms_silence_and_discards_short_clicks() {
+    fn utterance_needs_560ms_silence_and_discards_short_clicks() {
         let mut processor = DuplexProcessor::new();
         let _ = feed(&mut processor, 4000, 12);
         let mut signals = Vec::new();
-        for _ in 0..44 {
+        // 27 quiet 20 ms frames (540 ms) keep the turn open; the 28th (560 ms) ends it.
+        for _ in 0..27 {
             signals.extend(processor.step_frame(&frame(0)));
             assert!(!signals
                 .iter()
@@ -1037,6 +1080,41 @@ mod tests {
         assert!(!click_signals
             .iter()
             .any(|s| matches!(s, DuplexSignal::UtteranceReady(_))));
+    }
+
+    #[test]
+    fn stream_queue_plays_the_first_syllable_at_once_then_full_slices() {
+        let mut queue = StreamQueue::default();
+        assert_eq!(queue.next_slice(true), None);
+        queue.push(&[1, 0, 2, 0, 3]);
+        assert_eq!(queue.next_slice(false), None, "a short tail waits while audio plays");
+        assert_eq!(queue.next_slice(true), Some(vec![1, 0, 2, 0]));
+        assert!(!queue.drained());
+
+        queue.push(&[0u8; PLAY_SLICE_BYTES + 1]);
+        let slice = queue.next_slice(false).expect("a full slice leaves at once");
+        assert_eq!(slice.len(), PLAY_SLICE_BYTES);
+        assert_eq!(slice[0], 3, "the held odd byte leads the next slice");
+        assert_eq!(queue.next_slice(false), None);
+        assert!(!queue.drained());
+
+        queue.finish();
+        assert_eq!(queue.next_slice(false), Some(vec![0, 0]));
+        assert!(queue.drained());
+        assert_eq!(queue.next_slice(true), None);
+    }
+
+    #[test]
+    fn stream_queue_is_drained_only_after_finish() {
+        let mut queue = StreamQueue::default();
+        assert!(!queue.drained(), "a stalled download is not the end of the reply");
+        queue.finish();
+        assert!(queue.drained());
+        let mut odd = StreamQueue::default();
+        odd.push(&[9]);
+        odd.finish();
+        assert_eq!(odd.next_slice(true), None);
+        assert!(odd.drained(), "a lone trailing byte is never played");
     }
 
     #[test]
