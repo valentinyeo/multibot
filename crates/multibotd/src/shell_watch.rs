@@ -13,14 +13,25 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
+fn is_live_socket(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(path).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        path.exists()
+    }
+}
+
 fn has_tmux_socket(dir: &Path) -> bool {
     if let Ok(tmux) = std::env::var("TMUX")
         && let Some(socket) = tmux.split(',').next().filter(|s| !s.is_empty())
     {
-        return Path::new(socket).exists();
+        return is_live_socket(Path::new(socket));
     }
     std::fs::read_dir(dir)
-        .map(|mut entries| entries.next().is_some())
+        .map(|entries| entries.flatten().any(|entry| is_live_socket(&entry.path())))
         .unwrap_or(false)
 }
 
@@ -260,7 +271,12 @@ pub fn start(
                                     || line.starts_with("%window-renamed ") || line.starts_with("%unlinked-window-renamed ")
                                     || line.starts_with("%window-pane-changed") || line.starts_with("%session-window-changed");
                             }
-                            _ => { lines = None; drop(child.take()); refresh = true; }
+                            _ => {
+                                lines = None;
+                                drop(child.take());
+                                while wakes.try_recv().is_ok() {}
+                                refresh = true;
+                            }
                         }
                     }
                 }
@@ -352,7 +368,7 @@ mod tests {
     #[test]
     fn has_tmux_socket_requires_existing_entry() {
         let dir = std::env::temp_dir().join(format!(
-            "shell-watch-socket-{}-{}",
+            "sw-sock-{}-{}",
             std::process::id(),
             crate::providers::now_ms()
         ));
@@ -360,8 +376,23 @@ mod tests {
         assert!(!has_tmux_socket(&dir));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!has_tmux_socket(&dir));
-        std::fs::write(dir.join("default"), b"").unwrap();
-        assert!(has_tmux_socket(&dir));
+        let sock = dir.join("default");
+        #[cfg(unix)]
+        {
+            std::fs::write(dir.join("plain"), b"").unwrap();
+            assert!(!has_tmux_socket(&dir));
+            std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            assert!(!has_tmux_socket(&dir));
+            let _ = std::fs::remove_file(&sock);
+            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            assert!(has_tmux_socket(&dir));
+            drop(listener);
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&sock, b"").unwrap();
+            assert!(has_tmux_socket(&dir));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
