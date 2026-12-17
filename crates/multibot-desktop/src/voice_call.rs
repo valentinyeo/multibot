@@ -75,6 +75,7 @@ impl Default for VoiceCallState {
             audio: None,
             audio_task: None,
             tts_task: None,
+            tts_cancel: None,
         }
     }
 }
