@@ -13,6 +13,38 @@ pub(super) fn is_uuid_suffix(id: &str, file_name: &str) -> bool {
         .ends_with(id)
 }
 
+fn claude_model_family(model: &str) -> String {
+    let lowered = model.trim().to_ascii_lowercase();
+    let stripped = lowered.strip_prefix("claude-").unwrap_or(&lowered);
+    stripped
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// True when the transcript's latest model still belongs to the model the user persisted,
+/// so a fresh pick only replaces stale reported models and aliases keep their nicer label.
+fn model_family_matches(agent: AgentKind, reported: &str, persisted: &str) -> bool {
+    let reported = reported.trim();
+    let persisted = persisted.trim();
+    if reported.is_empty() || persisted.is_empty() {
+        return false;
+    }
+    match agent {
+        AgentKind::Claude => claude_model_family(reported) == claude_model_family(persisted),
+        AgentKind::Antigravity => {
+            let reported = reported.to_ascii_lowercase();
+            let persisted = persisted.to_ascii_lowercase();
+            reported == persisted
+                || reported
+                    .strip_prefix(persisted.as_str())
+                    .is_some_and(|suffix| suffix.starts_with('-'))
+        }
+        _ => reported.eq_ignore_ascii_case(persisted),
+    }
+}
+
 pub fn summarize_session_by_agent(
     agent: AgentKind,
     path: &Path,
@@ -164,6 +196,35 @@ pub fn summarize_session(
         .count() as u32;
     let todos_total = tail.todos.len() as u32;
 
+    let persisted_model = meta_entry
+        .and_then(|m| m.model.as_deref())
+        .filter(|m| !m.trim().is_empty())
+        .map(|m| {
+            if provider.kind() == AgentKind::Claude {
+                crate::providers::claude::format_claude_model(m)
+            } else {
+                m.to_string()
+            }
+        });
+    // A picked model that differs from the last transcript turn must win immediately, before
+    // the next turn writes a new model line. A same-family alias keeps the transcript label.
+    let reported_model = tail.model.or(header.model);
+    let model = match (reported_model, persisted_model) {
+        (Some(reported), Some(persisted)) => {
+            if model_family_matches(provider.kind(), &reported, &persisted) {
+                Some(reported)
+            } else {
+                Some(persisted)
+            }
+        }
+        (reported, None) => reported,
+        (None, persisted) => persisted,
+    };
+    let effort = meta_entry
+        .and_then(|m| m.effort)
+        .or(tail.effort)
+        .or(header.effort);
+
     SessionSummary {
         waiting_for_permission: false,
         effective_permission: tail.effective_permission.or(header.effective_permission),
@@ -196,8 +257,8 @@ pub fn summarize_session(
             .archived
             .get(&id)
             .is_some_and(|entry| entry.kill_process),
-        model: tail.model.or(header.model),
-        effort: tail.effort.or(header.effort),
+        model,
+        effort,
         context_tokens: tail.context_tokens,
         context_limit: tail.context_limit,
         workspace: meta_entry

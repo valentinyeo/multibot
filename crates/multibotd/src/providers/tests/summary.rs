@@ -307,6 +307,71 @@ fn summaries_forward_reported_effort_and_context() {
 }
 
 #[test]
+fn summaries_prefer_persisted_model_and_effort_over_stale_transcript() {
+    let dir = unique_temp_dir("summary-persisted-options");
+    let stale = dir.join("stale.jsonl");
+    let same_family = dir.join("same-family.jsonl");
+    fs::write(
+        &stale,
+        "{\"type\":\"assistant\",\"uuid\":\"a1\",\"effort\":\"low\",\"message\":{\"model\":\"claude-fable-5-2\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}\n",
+    )
+    .unwrap();
+    fs::write(
+        &same_family,
+        "{\"type\":\"assistant\",\"uuid\":\"a2\",\"message\":{\"model\":\"claude-opus-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}\n",
+    )
+    .unwrap();
+    let mut metadata = MetadataStore::default();
+    metadata.sessions.insert(
+        "stale".into(),
+        SessionMetaEntry {
+            model: Some("opus".into()),
+            effort: Some(EffortLevel::High),
+            ..Default::default()
+        },
+    );
+    metadata.sessions.insert(
+        "same-family".into(),
+        SessionMetaEntry {
+            model: Some("opus".into()),
+            ..Default::default()
+        },
+    );
+    let active = HashSet::new();
+    let archive = ArchiveStore::default();
+    let live = LiveActivity::default();
+    let workspaces = ServerWorkspaceIndex::default();
+    let ctx = DiscoveryContext {
+        active_session_ids: &active,
+        active_session_pids: &std::collections::HashMap::new(),
+        connected_session_ids: &active,
+        metadata: &metadata,
+        archive: &archive,
+        live: &live,
+        include_archived: true,
+        server_workspaces: &workspaces,
+    };
+    let stale = summarize_session(&ClaudeProvider, &stale, 0, &ctx);
+    assert_eq!(
+        stale.model.as_deref(),
+        Some("opus"),
+        "a freshly picked model must beat the stale Fable line"
+    );
+    assert_eq!(
+        stale.effort,
+        Some(EffortLevel::High),
+        "persisted effort wins over the stale turn effort"
+    );
+    let same = summarize_session(&ClaudeProvider, &same_family, 0, &ctx);
+    assert_eq!(
+        same.model.as_deref(),
+        Some("Opus 4.6"),
+        "a same-family alias keeps the reported version label"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn summaries_preserve_each_agents_working_directory() {
     let home = unique_temp_dir("agent-cwd");
     let metadata = MetadataStore::default();

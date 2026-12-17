@@ -337,6 +337,179 @@ async fn codex_model_override_persists_records_turn_context_and_replays_on_resum
     fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(unix)]
+fn fake_claude_args_recorder(home: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = home.join("argv");
+    let script = home.join("fake-claude");
+    fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/env python3\nimport json, sys\nargs = sys.argv[1:]\nopen({:?}, 'w').write('\\n'.join(args))\nsys.stdin.readline()\nprint(json.dumps({{'type':'result','subtype':'success'}}), flush=True)\n",
+            log.to_string_lossy().to_string()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    (script, log)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_model_override_persists_and_replays_on_options_none_turn() {
+    let home = temp_home("claude-model-override");
+    let transcript = home.join("claude-chat.jsonl");
+    fs::write(
+        &transcript,
+        "{\"type\":\"user\",\"message\":{\"content\":\"prior\"}}\n",
+    )
+    .unwrap();
+    MetadataStore::update(&home, |meta| {
+        meta.sessions.insert(
+            "claude-chat".into(),
+            SessionMetaEntry {
+                agent: Some(AgentKind::Claude),
+                source_path: Some(transcript.to_string_lossy().into()),
+                ..Default::default()
+            },
+        );
+    })
+    .unwrap();
+    let (script, log) = fake_claude_args_recorder(&home);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(script));
+    let mut captured = Vec::new();
+    for turn in 1..=2 {
+        let options = (turn == 1).then_some(SessionOptions {
+            model: Some("opus".into()),
+            effort: Some(EffortLevel::High),
+            permission: None,
+        });
+        mgr.submit_prompt(
+            "claude-chat",
+            AgentKind::Claude,
+            Some(home.to_str().unwrap()),
+            "Hello",
+            false,
+            options.as_ref(),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                if matches!(
+                    event,
+                    ServerEvent::HistoryAppend {
+                        working: Some(false),
+                        ..
+                    }
+                ) {
+                    return;
+                }
+            }
+            panic!("missing exit event");
+        })
+        .await
+        .unwrap();
+        captured.push(fs::read_to_string(&log).unwrap());
+    }
+
+    let picked = captured[0].lines().collect::<Vec<_>>();
+    assert!(
+        picked.windows(2).any(|pair| pair == ["--model", "opus"]),
+        "the picked model reaches claude: {}",
+        captured[0]
+    );
+    assert!(picked.windows(2).any(|pair| pair == ["--effort", "high"]));
+    assert!(picked.contains(&"--resume"));
+    let stored = MetadataStore::load(&home)
+        .get("claude-chat")
+        .cloned()
+        .unwrap();
+    assert_eq!(stored.model.as_deref(), Some("opus"));
+    assert_eq!(stored.effort, Some(EffortLevel::High));
+
+    let replayed = captured[1].lines().collect::<Vec<_>>();
+    assert!(replayed.contains(&"--resume"));
+    assert!(
+        replayed.windows(2).any(|pair| pair == ["--model", "opus"]),
+        "a turn with no options replays the persisted model: {}",
+        captured[1]
+    );
+    assert!(replayed.windows(2).any(|pair| pair == ["--effort", "high"]));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn set_session_options_persists_before_the_next_claude_turn() {
+    let home = temp_home("claude-set-options");
+    let transcript = home.join("claude-chat.jsonl");
+    fs::write(
+        &transcript,
+        "{\"type\":\"user\",\"message\":{\"content\":\"prior\"}}\n",
+    )
+    .unwrap();
+    let (script, log) = fake_claude_args_recorder(&home);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    mgr.set_test_bin_override(Some(script));
+    let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
+    mgr.set_session_options(
+        &reply_tx,
+        "claude-chat".into(),
+        AgentKind::Claude,
+        Some(transcript.to_string_lossy().into()),
+        SessionOptions {
+            model: Some("sonnet".into()),
+            effort: Some(EffortLevel::Max),
+            permission: None,
+        },
+    );
+    let stored = MetadataStore::load(&home)
+        .get("claude-chat")
+        .cloned()
+        .unwrap();
+    assert_eq!(stored.model.as_deref(), Some("sonnet"));
+    assert_eq!(stored.effort, Some(EffortLevel::Max));
+    let ServerEvent::SessionUpdated { session } = reply_rx.try_recv().unwrap() else {
+        panic!("expected SessionUpdated");
+    };
+    assert_eq!(session.model.as_deref(), Some("sonnet"));
+    assert_eq!(session.effort, Some(EffortLevel::Max));
+
+    mgr.submit_prompt(
+        "claude-chat",
+        AgentKind::Claude,
+        Some(home.to_str().unwrap()),
+        "Hello",
+        false,
+        None,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            if matches!(
+                event,
+                ServerEvent::HistoryAppend {
+                    working: Some(false),
+                    ..
+                }
+            ) {
+                return;
+            }
+        }
+        panic!("missing exit event");
+    })
+    .await
+    .unwrap();
+    let args = fs::read_to_string(&log).unwrap();
+    let args = args.lines().collect::<Vec<_>>();
+    assert!(args.windows(2).any(|pair| pair == ["--model", "sonnet"]));
+    assert!(args.windows(2).any(|pair| pair == ["--effort", "max"]));
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn composer_options_map_to_provider_flags_before_prompt_separator() {
     let options = SessionOptions {

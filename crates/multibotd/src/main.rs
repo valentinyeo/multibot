@@ -901,6 +901,20 @@ impl Daemon {
             } => {
                 process_mgr.rename_session(&out_tx, session_id, agent, source_path, title);
             }
+            ClientRequest::SetSessionOptions {
+                session_id,
+                agent,
+                source_path,
+                options,
+            } => {
+                process_mgr.set_session_options(
+                    &out_tx,
+                    session_id,
+                    agent,
+                    source_path,
+                    options,
+                );
+            }
             ClientRequest::ArchiveSession {
                 session_id,
                 agent,

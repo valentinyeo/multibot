@@ -698,6 +698,74 @@ impl ProcessManager {
         self.send_session_updated(reply, session);
     }
 
+    pub(crate) fn set_session_options(
+        &self,
+        reply: &mpsc::UnboundedSender<ServerEvent>,
+        session_id: String,
+        agent: AgentKind,
+        source_path: Option<String>,
+        options: SessionOptions,
+    ) {
+        if let Err(err) = validate_options(agent, Some(&options)) {
+            let _ = reply.send(ServerEvent::Error {
+                code: "invalid_options".to_string(),
+                message: err.to_string(),
+            });
+            return;
+        }
+        if let Err(err) = MetadataStore::update(&self.home, |meta| {
+            let entry = meta.sessions.entry(session_id.clone()).or_default();
+            entry.agent = Some(agent);
+            if options.model.is_some() {
+                entry.model = options.model.clone();
+            }
+            if options.effort.is_some() {
+                entry.effort = options.effort;
+            }
+        }) {
+            let _ = reply.send(ServerEvent::Error {
+                code: "set_options_failed".to_string(),
+                message: format!("Failed to save session metadata: {err}"),
+            });
+            return;
+        }
+
+        let Some(source_path) = source_path.filter(|path| !path.trim().is_empty()) else {
+            return;
+        };
+        let path = Path::new(&source_path);
+        if !path.is_file() {
+            return;
+        }
+        let meta = MetadataStore::load(&self.home);
+        let archive = ArchiveStore::load(&self.home);
+        let live = LiveActivity::load(&self.home);
+        let active_ids = self.active_session_ids();
+        let active_pids = self.active_session_pids();
+        let connected_ids = self.connected_session_ids();
+        let server_workspaces =
+            crate::server_workspaces::ServerWorkspaceIndex::load_default_cached();
+        let ctx = DiscoveryContext {
+            active_session_ids: &active_ids,
+            active_session_pids: &active_pids,
+            connected_session_ids: &connected_ids,
+            metadata: &meta,
+            archive: &archive,
+            live: &live,
+            include_archived: true,
+            server_workspaces: &server_workspaces,
+        };
+        let mtime_ms = path
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(system_time_ms)
+            .unwrap_or_else(now_ms);
+        let mut session = summarize_session_by_agent(agent, path, mtime_ms, &ctx);
+        crate::providers::repo_favicon::populate(&self.home, std::slice::from_mut(&mut session));
+        self.send_session_updated(reply, session);
+    }
+
     pub async fn archive_session(
         &self,
         reply: &mpsc::UnboundedSender<ServerEvent>,

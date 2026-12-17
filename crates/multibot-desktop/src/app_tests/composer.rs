@@ -327,6 +327,15 @@ fn wave1_composer_controls_preserve_drafts_and_stop_working_session(cx: &mut Tes
         window.click("composer-effort-2", cx);
         window.render_frame(cx);
         assert_eq!(window.find("composer-effort-2").checked(), Some(true));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetSessionOptions {
+                session_id,
+                options,
+                ..
+            }) if session_id == "active"
+                && options.effort == Some(multibot_proto::EffortLevel::High)
+        ));
         assert_eq!(view.read(cx).inputs.prompt_input.read(cx).value().as_str(), "Unsent draft");
         let stop = window.find("stop-agent");
         assert_eq!(stop.label(), Some("Stop response"));
