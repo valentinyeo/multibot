@@ -1319,7 +1319,8 @@ fn keyboard_menu_selects_rewind_like_the_rendered_menu(cx: &mut TestAppContext) 
         window.render_frame(cx);
         window.right_click("msg-bubble-0", cx);
         window.render_frame(cx);
-        // Up from the first action wraps to the last one, which is Rewind here.
+        // Right-click opens on Reply (index 1); Up twice wraps through index 0 to Rewind here.
+        window.press("up", cx);
         window.press("up", cx);
         window.render_frame(cx);
         let actions = ChatViewState::menu_actions_for_message(false, false, true);
