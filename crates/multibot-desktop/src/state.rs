@@ -206,6 +206,8 @@ pub(crate) struct SharedAppStore {
     pub(crate) host_sessions: Vec<(String, SessionSummary)>,
     /// Rooms per connected host (MBRU-10), applied once at App scope for every window.
     pub(crate) host_rooms: HashMap<String, Vec<RoomSummary>>,
+    /// Windows currently watching each `(host, session_id)` over the shared daemon connection.
+    pub(crate) watched_session_refs: HashMap<(String, String), usize>,
     pub settings: MultibotSettings,
     pub sessions: Vec<SessionSummary>,
     pub workspace_store: WorkspaceStore,
@@ -324,6 +326,7 @@ impl SharedAppStore {
             host_connections: HashMap::new(),
             host_sessions: Vec::new(),
             host_rooms: HashMap::new(),
+            watched_session_refs: HashMap::new(),
             settings,
             sessions: Vec::new(),
             workspace_store: WorkspaceStore::new(),
@@ -379,6 +382,7 @@ impl SharedAppStore {
             host_connections: HashMap::new(),
             host_sessions: Vec::new(),
             host_rooms: HashMap::new(),
+            watched_session_refs: HashMap::new(),
             settings,
             sessions: Vec::new(),
             workspace_store: WorkspaceStore::load(),
@@ -632,6 +636,24 @@ impl SharedAppStore {
         self.queue_sidebar_sync();
         self.revision = self.revision.wrapping_add(1);
         self.revision
+    }
+
+    /// Records that a window is watching `key` on the shared daemon connection.
+    pub(crate) fn hold_watched_session(&mut self, key: (String, String)) {
+        *self.watched_session_refs.entry(key).or_insert(0) += 1;
+    }
+
+    /// Drops one window's watch on `key`. Returns `true` when no window watches it anymore.
+    pub(crate) fn release_watched_session(&mut self, key: &(String, String)) -> bool {
+        let Some(count) = self.watched_session_refs.get_mut(key) else {
+            return true;
+        };
+        if *count > 1 {
+            *count -= 1;
+            return false;
+        }
+        self.watched_session_refs.remove(key);
+        true
     }
 }
 

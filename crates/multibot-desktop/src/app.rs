@@ -516,6 +516,7 @@ impl MultibotView {
         // + `daemon_tx`) so closing Window 1 while Window 2 stays open keeps the connection live.
         cx.on_release(|view, cx| {
             crate::workspace_persistence::flush();
+            view.release_watched_session_on_close(cx);
             if cx.has_global::<SharedAppStore>() {
                 view.capture_startup_view(cx);
                 let store = cx.global_mut::<SharedAppStore>();
@@ -641,6 +642,7 @@ impl MultibotView {
                 pending_spawn_host: None,
                 pending_spawn_workspace_id: None,
                 selected_session: None,
+                watched_session: None,
                 closed_sessions: Vec::new(),
                 pending_spawn_open: false,
                 last_dispatched_prompt: None,

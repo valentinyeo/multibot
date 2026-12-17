@@ -359,7 +359,12 @@ pub(super) fn sync_dir_watches(
                 watched_root_set.insert(canon.clone());
                 watched_roots.push((canon.clone(), *agent));
                 if scan_new_roots {
-                    for entry in WalkDir::new(&canon).max_depth(5).into_iter().flatten() {
+                    for entry in WalkDir::new(&canon)
+                        .max_depth(5)
+                        .into_iter()
+                        .filter_entry(keep_watch_dir_entry)
+                        .flatten()
+                    {
                         let ep = entry.path();
                         if ep.is_file()
                             && ep.extension().and_then(|e| e.to_str()) == Some("jsonl")

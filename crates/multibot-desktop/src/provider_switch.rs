@@ -238,11 +238,6 @@ impl MultibotView {
             self.history
                 .chat_cache
                 .put(CacheKey::new(host, session.agent, &session.id), cached);
-            if let Some(tx) = self.active_session_tx() {
-                let _ = tx.send(ClientRequest::UnwatchSession {
-                    session_id: Some(previous.id.clone()),
-                });
-            }
             self.open_session_on_host(host.into(), session.clone(), false, cx);
             if let Some(draft) = self.chat_state.session_drafts.remove(&old) {
                 self.chat_state.pending_draft_content = Some(draft.content);

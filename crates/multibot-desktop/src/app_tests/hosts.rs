@@ -259,7 +259,14 @@ fn multi_host_chat_routes_identical_session_ids_and_rejects_other_host_history(
             rx.try_recv().unwrap(),
             ClientRequest::InterruptSession { .. }
         ));
-        assert!(other.try_recv().is_err());
+        if host == "host-a" {
+            assert!(other.try_recv().is_err());
+        } else {
+            assert!(matches!(
+                other.try_recv().unwrap(),
+                ClientRequest::UnwatchSession { session_id: Some(ref id) } if id == "same-session"
+            ));
+        }
     }
     cx.update_window(handle, |_, _, cx| {
         view.update(cx, |v, cx| {

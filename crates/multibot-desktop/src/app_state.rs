@@ -27,6 +27,8 @@ pub(crate) struct SessionSelectionState {
     pub(crate) pending_spawn_host: Option<String>,
     pub(crate) pending_spawn_workspace_id: Option<String>,
     pub(crate) selected_session: Option<SessionSummary>,
+    /// The `(host, session_id)` this window last asked its daemon to watch.
+    pub(crate) watched_session: Option<(String, String)>,
     pub(crate) closed_sessions: Vec<(String, SessionSummary)>,
     pub(crate) pending_spawn_open: bool,
     pub(crate) last_dispatched_prompt: Option<(String, String)>,
