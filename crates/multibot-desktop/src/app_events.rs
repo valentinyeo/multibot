@@ -493,6 +493,9 @@ impl MultibotView {
             } => {
                 self.handle_voice_turn_reply(&request_id, &reply, error.as_deref(), cx);
             }
+            ev @ ServerEvent::SessionRewound { .. } => {
+                changed |= self.on_session_rewound(host_label, ev, cx);
+            }
         }
         // Reconcile the completed turn before starting the next queued prompt.
         if should_flush {

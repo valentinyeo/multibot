@@ -320,6 +320,75 @@ impl CodexLink {
     }
 }
 
+/// Replaces a Codex thread's durable history with the turns before `before_turn_id`, over a
+/// one-shot `codex app-server`. Files the dropped turns changed stay as they are.
+#[cold]
+#[inline(never)]
+pub(super) async fn revert_thread(bin: &Path, thread: &str, before_turn_id: &str) -> Result<()> {
+    let probe = bin.to_path_buf();
+    if !tokio::task::spawn_blocking(move || binary_supports_app_server(&probe))
+        .await
+        .unwrap_or(false)
+    {
+        return Err(anyhow!("this codex has no app-server"));
+    }
+    let mut cmd = Command::new(bin);
+    cmd.kill_on_drop(true)
+        .arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = spawn_with_retry(&mut cmd)
+        .with_context(|| format!("spawning {} app-server", bin.display()))?;
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(anyhow!("failed to capture codex app-server stdio"));
+    };
+    let (tx, mut lines) = mpsc::unbounded_channel();
+    let reader = tokio::spawn(read_rpc_lines(stdout, tx));
+    let mut link = CodexLink { stdin, next_id: 0 };
+    let mut deferred = Vec::new();
+    let result = timeout(THREAD_TIMEOUT, async {
+        link.call(
+            &mut lines,
+            "initialize",
+            json!({"clientInfo": {
+                "name": "multibotd",
+                "title": "Multibot",
+                "version": env!("CARGO_PKG_VERSION"),
+            }}),
+            &mut deferred,
+        )
+        .await?;
+        link.write("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n")
+            .await
+            .context("acknowledging codex app-server")?;
+        link.call(
+            &mut lines,
+            "thread/resume",
+            json!({"threadId": thread, "excludeTurns": true}),
+            &mut deferred,
+        )
+        .await?;
+        link.call(
+            &mut lines,
+            "thread/revert",
+            json!({"threadId": thread, "beforeTurnId": before_turn_id}),
+            &mut deferred,
+        )
+        .await
+        .map(|_| ())
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow!("codex app-server timed out")));
+    drop(link);
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    reader.abort();
+    result
+}
+
 #[cold]
 #[inline(never)]
 fn turn_params(launch: &CodexLaunch, thread: &str, text: &str) -> Value {

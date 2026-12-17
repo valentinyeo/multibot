@@ -241,14 +241,7 @@ impl AcpLink {
             self.call(
                 lines,
                 "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {
-                        "fs": {"readTextFile": false, "writeTextFile": false},
-                        "terminal": false,
-                    },
-                    "clientInfo": {"name": "multibotd", "version": env!("CARGO_PKG_VERSION")},
-                }),
+                initialize_params(),
             ),
         )
         .await
@@ -319,6 +312,85 @@ impl AcpLink {
         }
         Ok(conversation.clone())
     }
+}
+
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+        },
+        "clientInfo": {"name": "multibotd", "version": env!("CARGO_PKG_VERSION")},
+    })
+}
+
+/// Branches an Antigravity conversation after the turn that holds `step-<after_step>` over a
+/// one-shot `agy acp`, or opens an empty one when `after_step` is `None`. Returns the new
+/// conversation's id. The original conversation is left as it was.
+#[cold]
+#[inline(never)]
+pub(super) async fn fork_conversation(
+    bin: &Path,
+    cwd: &Path,
+    conversation: &str,
+    after_step: Option<u64>,
+) -> Result<String> {
+    let mut cmd = Command::new(bin);
+    cmd.kill_on_drop(true)
+        .args(["acp", "--stdio", "--dangerously-skip-permissions"])
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child =
+        spawn_with_retry(&mut cmd).with_context(|| format!("spawning {} acp", bin.display()))?;
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(anyhow!("failed to capture agy acp stdio"));
+    };
+    let (tx, mut lines) = mpsc::unbounded_channel();
+    let reader = tokio::spawn(read_rpc_lines(stdout, tx));
+    let mut link = AcpLink { stdin, next_id: 0 };
+    let cwd = cwd.to_string_lossy();
+    let params = match after_step {
+        Some(step) => json!({
+            "sessionId": conversation,
+            "cwd": cwd,
+            "_meta": {"jetbrains": {"air": {"fork": {"messageId": format!("step-{step}")}}}},
+        }),
+        None => json!({"cwd": cwd, "mcpServers": []}),
+    };
+    let method = if after_step.is_some() {
+        "session/fork"
+    } else {
+        "session/new"
+    };
+    let result = async {
+        timeout(
+            INIT_TIMEOUT,
+            link.call(&mut lines, "initialize", initialize_params()),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("initialize timed out")))?;
+        let opened = timeout(SESSION_TIMEOUT, link.call(&mut lines, method, params))
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("{method} timed out")))?;
+        opened
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(String::from)
+            .ok_or_else(|| anyhow!("{method} returned no sessionId"))
+    }
+    .await;
+    drop(link);
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    reader.abort();
+    result
 }
 
 struct AcpLaunch {

@@ -159,6 +159,7 @@ impl MultibotView {
             .cloned()
             .unwrap_or_default();
         self.chat_state.pending_draft_content = Some(draft.content);
+        self.chat_state.pending_composer_restore = None;
         self.chat_state.reply_quote = draft.reply_quote;
         self.chat_state.quoted_snippets = draft.quoted_snippets;
         self.chat_state.pending_attachments = draft.pending_attachments;
@@ -174,6 +175,100 @@ impl MultibotView {
                 .prompt_input
                 .update(cx, |input, cx| input.set_value(text, window, cx));
         }
+    }
+
+    pub(crate) fn apply_pending_composer_restore(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(text) = self.chat_state.pending_composer_restore.take() {
+            self.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value(text, window, cx);
+                input.focus(window, cx);
+            });
+        }
+    }
+
+    /// The daemon rolled the open chat back to just before one of its messages. That message
+    /// returns to the composer, local rows for the dropped turns go, and the chat is watched
+    /// again from its rewound transcript.
+    pub(crate) fn on_session_rewound(
+        &mut self,
+        host_label: &str,
+        event: ServerEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ServerEvent::SessionRewound {
+            session_id,
+            agent,
+            restored_text,
+            new_session_id,
+            new_source_path,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        let Some(selected) = self
+            .selection
+            .selected_session
+            .clone()
+            .filter(|s| s.id == session_id && s.agent == agent)
+        else {
+            return false;
+        };
+        let host = self.active_session_host().to_string();
+        if host != host_label {
+            return false;
+        }
+        let key = canonical_session_key(&host, agent, &session_id);
+        self.chat_state.queued_prompts.remove(&key);
+        self.history.pending_sent_messages.remove(&key);
+        for message in &self.history.messages {
+            self.chat_state.failed_sends.remove(&message.id);
+        }
+        self.chat_state.close_message_menu();
+        self.chat_state.focused_message_idx = None;
+        let mut session = selected;
+        let moved_id = new_session_id.filter(|id| *id != session.id);
+        let moved_path = new_source_path.filter(|path| *path != session.source_path);
+        if let Some(path) = moved_path.clone() {
+            session.source_path = path;
+        }
+        if let Some(id) = moved_id {
+            session.id = id;
+            self.open_session_on_host(host, session, false, cx);
+        } else {
+            self.selection.selected_session = Some(session.clone());
+            if let Some(tx) = self.active_session_tx() {
+                // Re-watch so the watcher's cursor starts at the rewound transcript's end.
+                let _ = tx.send(ClientRequest::WatchSession {
+                    session_id: session.id.clone(),
+                    source_path: session.source_path.clone(),
+                    agent: session.agent,
+                    skip_initial_history: true,
+                });
+            }
+            // The daemon already sends the rewound history; a moved chat is read again here.
+            if moved_path.is_some()
+                && let Some(tx) = self.active_session_tx()
+            {
+                let _ = tx.send(ClientRequest::ReadHistory {
+                    session_id: session.id.clone(),
+                    source_path: session.source_path.clone(),
+                    agent: session.agent,
+                    tail: Some(200),
+                    before_offset: None,
+                    max_bytes: Some(MAX_SESSION_CACHE_BYTES),
+                    known_probe: None,
+                });
+            }
+        }
+        // After any switch above: opening a chat clears a pending restore.
+        self.chat_state.pending_composer_restore = Some(restored_text);
+        self.notice = Some("Rewound chat.".into());
+        true
     }
 
     pub(crate) fn clear_active_session_view(&mut self, cx: &mut Context<Self>) {

@@ -1183,3 +1183,320 @@ fn message_context_menu_shows_posted_timestamp_and_reaction_picker_hides_it(
     })
     .unwrap();
 }
+
+fn rewind_chat(agent: AgentKind) -> SessionSummary {
+    SessionSummary {
+        id: "rewind-chat".into(),
+        agent,
+        source_path: "/t/rewind.jsonl".into(),
+        ..Default::default()
+    }
+}
+
+#[gpui_kit::test]
+fn rewind_here_is_offered_only_on_sent_messages_of_rewindable_chats(cx: &mut TestAppContext) {
+    let rewind_index = ChatViewState::menu_actions_for_message(false, false, true)
+        .iter()
+        .position(|action| *action == MessageMenuAction::Rewind)
+        .expect("a sent message offers Rewind here");
+    assert!(
+        !ChatViewState::menu_actions_for_message(false, true, true)
+            .contains(&MessageMenuAction::Rewind),
+        "a waiting message has nothing to rewind to"
+    );
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    for agent in [
+        AgentKind::Claude,
+        AgentKind::Antigravity,
+        AgentKind::Codex,
+        AgentKind::Shell,
+        AgentKind::Pi,
+    ] {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.connection.daemon_tx = Some(tx.clone());
+                v.notice = None;
+                v.selection.selected_session = Some(rewind_chat(agent));
+                v.history.messages = vec![
+                    ChatMessage {
+                        id: "sent-1".into(),
+                        role: MessageRole::User,
+                        text: "First prompt".into(),
+                        ..Default::default()
+                    },
+                    ChatMessage {
+                        id: "reply-1".into(),
+                        role: MessageRole::Assistant,
+                        text: "First answer".into(),
+                        ..Default::default()
+                    },
+                    ChatMessage {
+                        id: "waiting-2".into(),
+                        role: MessageRole::User,
+                        text: "Waiting prompt".into(),
+                        ..Default::default()
+                    },
+                ];
+                v.chat_state.failed_sends.insert(
+                    "waiting-2".into(),
+                    FailedSend {
+                        message_id: "waiting-2".into(),
+                        text: "Waiting prompt".into(),
+                        reason: "Offline".into(),
+                        skipped: None,
+                    },
+                );
+                cx.notify();
+            });
+            window.render_frame(cx);
+            for bubble in ["msg-bubble-1", "msg-bubble-2"] {
+                window.right_click(bubble, cx);
+                window.render_frame(cx);
+                assert!(window.find("message-context-menu").visible());
+                assert!(
+                    !gpui_kit::base::test_support::texts(window)
+                        .iter()
+                        .any(|text| text.text() == "Rewind here"),
+                    "{agent:?}: {bubble} must not offer Rewind here"
+                );
+                window.press("escape", cx);
+            }
+            window.right_click("msg-bubble-0", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .any(|text| text.text() == "Rewind here"),
+                agent.supports_rewind(),
+                "{agent:?}: a sent message offers Rewind here only where the harness can rewind"
+            );
+            if agent.supports_rewind() {
+                window.click(format!("message-action-{rewind_index}"), cx);
+                assert_eq!(view.read(cx).notice.as_deref(), Some("Rewinding chat…"));
+                assert!(!view.read(cx).chat_state.message_action_menu_open);
+            } else {
+                window.press("escape", cx);
+            }
+        })
+        .unwrap();
+        let rewinds: Vec<ClientRequest> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|request| matches!(request, ClientRequest::RewindSession { .. }))
+            .collect();
+        if agent.supports_rewind() {
+            assert_eq!(
+                rewinds,
+                vec![ClientRequest::RewindSession {
+                    session_id: "rewind-chat".into(),
+                    agent,
+                    source_path: "/t/rewind.jsonl".into(),
+                    message_id: "sent-1".into(),
+                }]
+            );
+        } else {
+            assert!(rewinds.is_empty(), "{agent:?}: {rewinds:?}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn keyboard_menu_selects_rewind_like_the_rendered_menu(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.daemon_tx = Some(tx);
+            v.selection.selected_session = Some(rewind_chat(AgentKind::Codex));
+            v.history.messages = vec![ChatMessage {
+                id: "codex-120".into(),
+                role: MessageRole::User,
+                text: "Only prompt".into(),
+                ..Default::default()
+            }];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.right_click("msg-bubble-0", cx);
+        window.render_frame(cx);
+        // Up from the first action wraps to the last one, which is Rewind here.
+        window.press("up", cx);
+        window.render_frame(cx);
+        let actions = ChatViewState::menu_actions_for_message(false, false, true);
+        assert_eq!(
+            view.read(cx).chat_state.message_action_index,
+            actions.len() - 1
+        );
+        assert_eq!(actions.last(), Some(&MessageMenuAction::Rewind));
+        window.press("enter", cx);
+    })
+    .unwrap();
+    let requests: Vec<ClientRequest> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(
+        requests.iter().any(|request| matches!(
+            request,
+            ClientRequest::RewindSession { message_id, agent: AgentKind::Codex, .. }
+                if message_id == "codex-120"
+        )),
+        "{requests:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn session_rewound_restores_the_message_and_clears_stale_local_rows(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = rewind_chat(AgentKind::Claude);
+            v.connection.daemon_tx = Some(tx);
+            v.selection.selected_session = Some(session.clone());
+            let host = v.active_session_host().to_string();
+            let key = v.session_key_for(&session);
+            v.history.messages = vec![ChatMessage {
+                id: "failed-3".into(),
+                role: MessageRole::User,
+                text: "Failed prompt".into(),
+                ..Default::default()
+            }];
+            v.chat_state.failed_sends.insert(
+                "failed-3".into(),
+                FailedSend {
+                    message_id: "failed-3".into(),
+                    text: "Failed prompt".into(),
+                    reason: "Offline".into(),
+                    skipped: None,
+                },
+            );
+            v.record_pending_sent_message(&host, &session, "local-4".into(), "Sent".into());
+            v.chat_state.queued_prompts.insert(
+                key.clone(),
+                vec![QueuedTrayRow {
+                    message_id: "queued-5".into(),
+                    preview: "Queued".into(),
+                    full_text: "Queued".into(),
+                }],
+            );
+            // Another chat's rewind changes nothing here.
+            v.handle_daemon_server_event(
+                multibot_proto::ServerEvent::SessionRewound {
+                    session_id: "other-chat".into(),
+                    agent: AgentKind::Claude,
+                    source_path: "/t/other.jsonl".into(),
+                    restored_text: "Not mine".into(),
+                    new_session_id: None,
+                    new_source_path: None,
+                },
+                cx,
+            );
+            assert!(v.chat_state.pending_composer_restore.is_none());
+            assert!(v.chat_state.queued_prompts.contains_key(&key));
+
+            v.handle_daemon_server_event(
+                multibot_proto::ServerEvent::SessionRewound {
+                    session_id: "rewind-chat".into(),
+                    agent: AgentKind::Claude,
+                    source_path: "/t/rewind.jsonl".into(),
+                    restored_text: "Second prompt".into(),
+                    new_session_id: None,
+                    new_source_path: None,
+                },
+                cx,
+            );
+            assert!(!v.chat_state.queued_prompts.contains_key(&key));
+            assert!(!v.history.pending_sent_messages.contains_key(&key));
+            assert!(!v.chat_state.failed_sends.contains_key("failed-3"));
+            assert_eq!(v.notice.as_deref(), Some("Rewound chat."));
+            assert_eq!(
+                v.chat_state.pending_composer_restore.as_deref(),
+                Some("Second prompt")
+            );
+        });
+        window.render_frame(cx);
+        let input = view.read(cx).inputs.prompt_input.read(cx);
+        assert_eq!(input.value().as_ref(), "Second prompt");
+        assert!(input.focus_handle(cx).is_focused(window));
+        assert!(view.read(cx).chat_state.pending_composer_restore.is_none());
+    })
+    .unwrap();
+    let requests: Vec<ClientRequest> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(
+        requests.iter().any(|request| matches!(
+            request,
+            ClientRequest::WatchSession { session_id, source_path, skip_initial_history: true, .. }
+                if session_id == "rewind-chat" && source_path == "/t/rewind.jsonl"
+        )),
+        "the rewound chat is watched again: {requests:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn session_rewound_follows_a_moved_transcript_and_a_new_chat_id(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.daemon_tx = Some(tx);
+            v.selection.selected_session = Some(rewind_chat(AgentKind::Antigravity));
+            v.handle_daemon_server_event(
+                multibot_proto::ServerEvent::SessionRewound {
+                    session_id: "rewind-chat".into(),
+                    agent: AgentKind::Antigravity,
+                    source_path: "/t/rewind.jsonl".into(),
+                    restored_text: "Forked prompt".into(),
+                    new_session_id: None,
+                    new_source_path: Some("/t/rewind-r1.jsonl".into()),
+                },
+                cx,
+            );
+            let selected = v.selection.selected_session.as_ref().unwrap();
+            assert_eq!(selected.id, "rewind-chat");
+            assert_eq!(selected.source_path, "/t/rewind-r1.jsonl");
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            "Forked prompt"
+        );
+    })
+    .unwrap();
+    let requests: Vec<ClientRequest> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    for wanted in ["watch", "read"] {
+        assert!(
+            requests.iter().any(|request| match request {
+                ClientRequest::WatchSession { source_path, .. } => {
+                    wanted == "watch" && source_path == "/t/rewind-r1.jsonl"
+                }
+                ClientRequest::ReadHistory { source_path, .. } => {
+                    wanted == "read" && source_path == "/t/rewind-r1.jsonl"
+                }
+                _ => false,
+            }),
+            "missing {wanted} of the moved transcript: {requests:?}"
+        );
+    }
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                multibot_proto::ServerEvent::SessionRewound {
+                    session_id: "rewind-chat".into(),
+                    agent: AgentKind::Antigravity,
+                    source_path: "/t/rewind-r1.jsonl".into(),
+                    restored_text: "Moved prompt".into(),
+                    new_session_id: Some("rewind-chat-2".into()),
+                    new_source_path: Some("/t/rewind-2.jsonl".into()),
+                },
+                cx,
+            );
+            let selected = v.selection.selected_session.as_ref().unwrap();
+            assert_eq!(selected.id, "rewind-chat-2");
+            assert_eq!(selected.source_path, "/t/rewind-2.jsonl");
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            "Moved prompt"
+        );
+    })
+    .unwrap();
+}

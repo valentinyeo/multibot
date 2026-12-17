@@ -963,6 +963,60 @@ impl Daemon {
             ClientRequest::UnarchiveSession { session_id } => {
                 process_mgr.unarchive_session(&out_tx, session_id);
             }
+            ClientRequest::RewindSession {
+                session_id,
+                agent,
+                source_path,
+                message_id,
+            } => {
+                // Detached: an `agy acp` fork or `codex app-server` revert can take a minute.
+                let mgr = Arc::clone(process_mgr);
+                let sessions = sessions.clone();
+                let tx = out_tx.clone();
+                tokio::spawn(async move {
+                    // Nothing stops or changes before the request is known to be good.
+                    let plan = match mgr
+                        .prepare_rewind(&session_id, agent, &source_path, &message_id)
+                        .await
+                    {
+                        Ok(plan) => plan,
+                        Err(err) => {
+                            let _ = tx.send(ServerEvent::Error {
+                                code: "rewind_failed".into(),
+                                message: format!("{err:#}"),
+                            });
+                            return;
+                        }
+                    };
+                    // A chat another daemon instance runs is stopped there first.
+                    match sessions
+                        .forward_user_operation(
+                            &session_id,
+                            sessions::UserOperation::ArchiveStop {
+                                session_id: session_id.clone(),
+                            },
+                        )
+                        .await
+                    {
+                        Ok(None | Some(sessions::OwnerReply::Stopped)) => {}
+                        result => {
+                            let _ = tx.send(ServerEvent::Error {
+                                code: "rewind_failed".into(),
+                                message: format!(
+                                    "Could not stop the chat before rewinding: {}",
+                                    result.err().map_or_else(
+                                        || "unexpected response".into(),
+                                        |e| e.to_string()
+                                    )
+                                ),
+                            });
+                            return;
+                        }
+                    }
+                    mgr.rewind_session(&tx, session_id, agent, source_path, plan)
+                        .await;
+                });
+            }
             ClientRequest::SearchHistory {
                 request_id,
                 session_id,

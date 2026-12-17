@@ -77,6 +77,9 @@ impl MultibotView {
                 } => {
                     self.handle_voice_turn_reply(&request_id, &reply, error.as_deref(), cx);
                 }
+                ev @ ServerEvent::SessionRewound { .. } => {
+                    self.on_session_rewound(&event_host, ev, cx);
+                }
                 ServerEvent::ProjectDirReady {
                     path,
                     created,
