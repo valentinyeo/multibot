@@ -956,7 +956,7 @@ fn waiting_message_edit_returns_full_text_to_composer_and_preserves_draft(
             .position(|action| *action == MessageMenuAction::EditWaiting)
             .expect("waiting messages expose Edit message");
         let edit_action = format!("message-action-{edit_index}");
-        assert!(window.find(edit_action.as_str()).visible());
+        assert!(window.find(edit_action.clone()).visible());
         assert!(
             gpui_kit::base::test_support::texts(window)
                 .iter()
