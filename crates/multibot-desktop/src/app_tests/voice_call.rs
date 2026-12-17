@@ -445,6 +445,7 @@ fn opening_drawer_and_new_turns_scroll_to_the_newest_message(cx: &mut TestAppCon
                 v.handle_voice_call_barge_in(cx);
             }
         });
+        drain_requests(&mut fixture.rx);
         window.render_frame(cx);
         assert!(window.try_find("voice-call-drawer").is_none());
 
@@ -488,12 +489,18 @@ fn opening_drawer_and_new_turns_scroll_to_the_newest_message(cx: &mut TestAppCon
         window.render_frame(cx);
         assert!(drawer.offset().y > -drawer.max_offset().y);
 
+        let turns_before = view.read(cx).voice_call.turns.len();
         view.update(cx, |v, cx| {
             v.handle_bridge_event(
                 reply(&request_id, "Every service is healthy and the release is live."),
                 cx,
             );
         });
+        assert_eq!(
+            view.read(cx).voice_call.turns.len(),
+            turns_before + 1,
+            "assistant reply must append a turn to the call drawer"
+        );
         window.render_frame(cx);
         assert_eq!(
             drawer.offset().y,
