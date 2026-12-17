@@ -79,6 +79,57 @@ fn summary(mgr: &ProcessManager) -> SessionSummary {
 }
 
 #[test]
+fn session_updated_preserves_cached_subworkers_and_board_pulse() {
+    let home = temp_home("telemetry-cache");
+    let (tx, _) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), tx);
+    let subworker = multibot_proto::SubworkerInfo {
+        pid: 42,
+        label: "HTPR-10559".into(),
+        ticket: Some("HTPR-10559".into()),
+        ..Default::default()
+    };
+    let pulse = multibot_proto::BoardPulse {
+        board: "board-1".into(),
+        open: 3,
+        ..Default::default()
+    };
+    let (reply, mut listed) = mpsc::unbounded_channel();
+    mgr.send_sessions_with_permissions(
+        &reply,
+        vec![SessionSummary {
+            id: "s".into(),
+            subworkers: vec![subworker.clone()],
+            board_pulse: Some(pulse.clone()),
+            ..Default::default()
+        }],
+    );
+    assert!(matches!(listed.try_recv().unwrap(), ServerEvent::Sessions { .. }));
+
+    let (reply, mut updated) = mpsc::unbounded_channel();
+    mgr.send_session_updated(
+        &reply,
+        SessionSummary {
+            id: "s".into(),
+            ..Default::default()
+        },
+    );
+    match updated.try_recv().unwrap() {
+        ServerEvent::SessionUpdated { session } => {
+            assert_eq!(session.subworkers, vec![subworker]);
+            assert_eq!(session.board_pulse, Some(pulse));
+        }
+        _ => panic!("expected session updated"),
+    }
+
+    // Pruning removed sessions keeps the telemetry cache bounded.
+    let (reply, _) = mpsc::unbounded_channel();
+    mgr.send_sessions_with_permissions(&reply, Vec::new());
+    assert!(mgr.state.lock().unwrap().cached_telemetry.is_empty());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn two_distinct_turn_failures_latch_and_success_clears_without_double_counting_exit() {
     let home = temp_home("watchdog");
     let (tx, mut rx) = mpsc::unbounded_channel();

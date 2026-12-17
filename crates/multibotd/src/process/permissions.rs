@@ -412,13 +412,29 @@ impl ProcessManager {
     ) {
         // Send discovery and replay under the same lock as responses, so a resolved
         // card cannot be resurrected by a slow disk discovery job.
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for session in &mut sessions {
             session.waiting_for_permission =
                 state.permissions.keys().any(|(sid, _)| sid == &session.id);
             session.needs_attention |= session.waiting_for_permission;
             self.apply_claude_permission_policy(&state, session);
             Self::apply_watchdog(&state, session);
+        }
+        let live_ids: HashSet<&str> = sessions
+            .iter()
+            .filter(|session| !session.archived)
+            .map(|session| session.id.as_str())
+            .collect();
+        state
+            .cached_telemetry
+            .retain(|id, _| live_ids.contains(id.as_str()));
+        for session in &sessions {
+            if !session.archived {
+                state.cached_telemetry.insert(
+                    session.id.clone(),
+                    (session.subworkers.clone(), session.board_pulse.clone()),
+                );
+            }
         }
         let listed: HashSet<_> = sessions.iter().map(|s| s.id.clone()).collect();
         let _ = reply.send(ServerEvent::Sessions { sessions });

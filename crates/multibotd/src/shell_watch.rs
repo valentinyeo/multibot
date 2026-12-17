@@ -39,7 +39,7 @@ fn refresh_live_telemetry(
     home: &Path,
     process: &ProcessManager,
     sessions: &mut [SessionSummary],
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let live_indices: Vec<usize> = sessions
         .iter()
         .enumerate()
@@ -55,10 +55,14 @@ fn refresh_live_telemetry(
     crate::board_pulse::populate(home, &mut live, &metadata);
     let mut subworkers_changed = false;
     let mut board_pulse_changed = false;
+    let mut had_workers_exited = false;
     for (index, updated) in live_indices.into_iter().zip(live) {
         let session = &mut sessions[index];
         if session.subworkers != updated.subworkers {
             subworkers_changed = true;
+            if !session.subworkers.is_empty() && updated.subworkers.is_empty() {
+                had_workers_exited = true;
+            }
         }
         if session.board_pulse != updated.board_pulse {
             board_pulse_changed = true;
@@ -66,7 +70,24 @@ fn refresh_live_telemetry(
         session.subworkers = updated.subworkers;
         session.board_pulse = updated.board_pulse;
     }
-    (subworkers_changed, board_pulse_changed)
+    (subworkers_changed, board_pulse_changed, had_workers_exited)
+}
+
+fn apply_telemetry_update(
+    out: &mpsc::UnboundedSender<ServerEvent>,
+    process: &ProcessManager,
+    previous: &mut Vec<SessionSummary>,
+    updated: Vec<SessionSummary>,
+    subworkers_changed: bool,
+    board_pulse_changed: bool,
+    had_workers_exited: bool,
+) -> bool {
+    if !subworkers_changed && !board_pulse_changed {
+        return false;
+    }
+    *previous = updated;
+    process.send_sessions_with_permissions(out, previous.clone());
+    subworkers_changed && had_workers_exited
 }
 
 fn socket_dir() -> PathBuf {
@@ -237,24 +258,37 @@ pub fn start(
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         if disk.send(Box::new(move || {
                             let mut updated = old;
-                            let (subworkers_changed, board_pulse_changed) =
+                            let (subworkers_changed, board_pulse_changed, had_workers_exited) =
                                 refresh_live_telemetry(&home, &process_for_disk, &mut updated);
-                            let _ = tx.send((updated, subworkers_changed, board_pulse_changed));
+                            let _ = tx.send((
+                                updated,
+                                subworkers_changed,
+                                board_pulse_changed,
+                                had_workers_exited,
+                            ));
                         })).is_err() {
                             return;
                         }
-                        let Ok((updated, subworkers_changed, board_pulse_changed)) = rx.await else { return };
-                        // Rediscover only on a worker change so working state is recomputed
-                        // from the transcript when the last background worker exits.
-                        if subworkers_changed {
-                            refresh = true;
-                        } else if board_pulse_changed {
-                            previous = updated;
-                            process.send_sessions_with_permissions(&out, previous.clone());
-                            refresh = false;
-                        } else {
-                            refresh = false;
-                        }
+                        let Ok((
+                            updated,
+                            subworkers_changed,
+                            board_pulse_changed,
+                            had_workers_exited,
+                        )) = rx.await
+                        else {
+                            return;
+                        };
+                        // Push telemetry immediately; rediscover only when the last worker exits
+                        // so working state can drop back to idle without a disk rescan on appearance.
+                        refresh = apply_telemetry_update(
+                            &out,
+                            &process,
+                            &mut previous,
+                            updated,
+                            subworkers_changed,
+                            board_pulse_changed,
+                            had_workers_exited,
+                        );
                     }
                     wake = wakes.recv() => {
                         if wake.is_none() { return; }
@@ -422,7 +456,7 @@ mod tests {
         }];
         assert_eq!(
             refresh_live_telemetry(&home, &process, &mut sessions),
-            (false, false)
+            (false, false, false)
         );
         assert_eq!(sessions[0].board_pulse, None);
 
@@ -439,14 +473,73 @@ mod tests {
         });
         assert_eq!(
             refresh_live_telemetry(&home, &process, &mut sessions),
-            (false, true)
+            (false, true, false)
         );
         assert!(sessions[1].board_pulse.is_some());
         assert_eq!(sessions[0].board_pulse, None);
         assert_eq!(
             refresh_live_telemetry(&home, &process, &mut sessions),
-            (false, false)
+            (false, false, false)
         );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn subworker_appearance_pushes_immediately_and_exit_triggers_rediscovery() {
+        let home = std::env::temp_dir().join(format!(
+            "shell-watch-subworkers-{}-{}",
+            std::process::id(),
+            crate::providers::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let (out, mut events) = mpsc::unbounded_channel();
+        let process = ProcessManager::new(home.clone(), out.clone());
+        let before = vec![SessionSummary {
+            id: "live-1".into(),
+            agent: AgentKind::Claude,
+            ..Default::default()
+        }];
+        let mut previous = before.clone();
+        let mut appeared = before;
+        appeared[0].subworkers.push(multibot_proto::SubworkerInfo {
+            pid: 42,
+            label: "HTPR-10559".into(),
+            ..Default::default()
+        });
+        assert!(!apply_telemetry_update(
+            &out, &process, &mut previous, appeared, true, false, false
+        ));
+        let ServerEvent::Sessions { sessions } = events.try_recv().unwrap() else {
+            panic!("expected immediate sessions push");
+        };
+        assert_eq!(sessions[0].subworkers.len(), 1);
+        assert_eq!(previous[0].subworkers.len(), 1);
+
+        // The cache updated in the same push, so a later transcript summary keeps the badge.
+        let (reply, mut replies) = mpsc::unbounded_channel();
+        process.send_session_updated(
+            &reply,
+            SessionSummary {
+                id: "live-1".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            replies.try_recv().unwrap(),
+            ServerEvent::SessionUpdated { session } if session.subworkers.len() == 1
+        ));
+
+        let mut empty = previous.clone();
+        empty[0].subworkers.clear();
+        assert!(apply_telemetry_update(
+            &out, &process, &mut previous, empty, true, false, true
+        ));
+        let ServerEvent::Sessions { sessions } = events.try_recv().unwrap() else {
+            panic!("expected immediate empty subworker push");
+        };
+        assert!(sessions[0].subworkers.is_empty());
         std::fs::remove_dir_all(home).unwrap();
     }
 }
