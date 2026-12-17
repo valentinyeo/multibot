@@ -633,3 +633,76 @@ async fn watch_directory_refreshes_a_session_when_its_claude_record_disappears()
     wm.unwatch_directory();
     let _ = fs::remove_dir_all(&home);
 }
+
+#[tokio::test]
+async fn directory_watch_ignores_non_jsonl_noise_but_keeps_new_jsonl_and_dirs() {
+    let home = temp_home("no-noise");
+    let project = home.join(".claude/projects/demo");
+    fs::create_dir_all(&project).unwrap();
+    let transcript = project.join("noisy.jsonl");
+    hold_session(&home, "noisy", AgentKind::Claude, &transcript);
+    let fresh = project.join("fresh-chat/fresh.jsonl");
+    hold_session(&home, "fresh", AgentKind::Claude, &fresh);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::new(home.clone(), tx, pm);
+    wm.watch_directory();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    fs::write(
+        &transcript,
+        r#"{"type":"user","uuid":"u1","message":{"content":"hello"}}"#.to_string()
+            + "\n",
+    )
+    .unwrap();
+    assert!(
+        recv_matching(&mut rx, Duration::from_secs(2), |e| matches!(
+            e,
+            ServerEvent::SessionUpdated { session } if session.id == "noisy"
+        ))
+        .await
+        .is_some(),
+        "baseline transcript write must emit SessionUpdated"
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Non-`.jsonl` files and ignored subdirectories must not produce SessionUpdated storms.
+    let tool_results = project.join("tool-results");
+    fs::create_dir_all(&tool_results).unwrap();
+    let subagents = project.join("subagents");
+    fs::create_dir_all(&subagents).unwrap();
+    fs::write(subagents.join("nested.jsonl"), "{}\n").unwrap();
+    for i in 0..20 {
+        fs::write(tool_results.join(format!("out-{i}.txt")), "noise").unwrap();
+        fs::write(project.join(format!(".tmp-{i}")), "noise").unwrap();
+    }
+    let noise = recv_matching(&mut rx, Duration::from_millis(250), |e| {
+        matches!(e, ServerEvent::SessionUpdated { .. })
+    })
+    .await;
+    assert!(
+        noise.is_none(),
+        "non-jsonl noise must not emit SessionUpdated: {noise:?}"
+    );
+
+    fs::create_dir_all(fresh.parent().unwrap()).unwrap();
+    fs::write(
+        &fresh,
+        r#"{"type":"user","uuid":"u2","cwd":"/demo","message":{"content":"fresh dir chat"}}"#
+            .to_string()
+            + "\n",
+    )
+    .unwrap();
+    assert!(
+        recv_matching(&mut rx, Duration::from_secs(2), |e| matches!(
+            e,
+            ServerEvent::SessionUpdated { session } if session.id == "fresh"
+        ))
+        .await
+        .is_some(),
+        "transcript in a newly created subdirectory must still emit"
+    );
+
+    wm.unwatch_directory();
+    let _ = fs::remove_dir_all(&home);
+}

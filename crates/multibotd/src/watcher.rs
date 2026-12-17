@@ -31,9 +31,42 @@ struct ActiveSessionWatch {
 
 enum DirEvent {
     FsPath(PathBuf),
+    /// A new directory appeared under a watched root (or on the path to one).
+    CreatedDir(PathBuf),
     /// A record under `~/.claude/sessions` was written or removed, so the live list changed.
     LiveClaudeSession(PathBuf),
     Rescan,
+}
+
+/// Directory names inside provider roots that never hold top-level transcripts and can
+/// contain thousands of entries (for example Antigravity step outputs and Claude tool results).
+const IGNORED_WATCH_DIRS: &[&str] = &[
+    "subagents",
+    "tool-results",
+    "steps",
+    "chunks",
+    "media",
+    "scratch",
+];
+
+fn is_ignored_watch_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if IGNORED_WATCH_DIRS.contains(&name) {
+        return true;
+    }
+    path.parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|parent| parent.to_str())
+        .is_some_and(|parent| parent == ".system_generated")
+        && name != "logs"
+}
+
+fn keep_watch_dir_entry(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() == 0
+        || !entry.file_type().is_dir()
+        || !is_ignored_watch_dir(entry.path())
 }
 
 struct ActiveDirWatch {
@@ -352,16 +385,24 @@ impl WatchManager {
             if is_ignored_read_event(&event.kind) {
                 return;
             }
+            let is_create = matches!(&event.kind, EventKind::Create(_));
             for p in event.paths {
                 if p.starts_with(&callback_live_dir) {
                     let _ = dir_tx.send(DirEvent::LiveClaudeSession(p));
                     continue;
                 }
                 let is_jsonl = p.extension().and_then(|e| e.to_str()) == Some("jsonl");
-                let relevant_dir = callback_roots
-                    .iter()
-                    .any(|r| r.starts_with(&p) || p.starts_with(r));
-                if is_jsonl || relevant_dir {
+                if is_jsonl {
+                    let _ = dir_tx.send(DirEvent::FsPath(p));
+                } else if is_create
+                    && p.is_dir()
+                    && callback_roots
+                        .iter()
+                        .any(|r| p.starts_with(r) || r.starts_with(&p))
+                {
+                    let _ = dir_tx.send(DirEvent::CreatedDir(p));
+                } else if callback_roots.iter().any(|r| r.starts_with(&p)) {
+                    // An ancestor of a desired root changed before the root could be watched.
                     let _ = dir_tx.send(DirEvent::FsPath(p));
                 }
             }
@@ -439,11 +480,16 @@ impl WatchManager {
                                 DirEvent::FsPath(p) => {
                                     if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
                                         dirty_jsonl.insert(p);
-                                    } else {
+                                    } else if watched_root_set.len() < desired_roots.len()
+                                        && desired_roots.iter().any(|(root, _)| root.starts_with(&p))
+                                    {
                                         should_sync = true;
-                                        if p.is_dir() {
-                                            dirty_dirs.insert(p);
-                                        }
+                                    }
+                                }
+                                DirEvent::CreatedDir(p) => {
+                                    if !is_ignored_watch_dir(&p) {
+                                        should_sync = true;
+                                        dirty_dirs.insert(p);
                                     }
                                 }
                             }
@@ -478,7 +524,12 @@ impl WatchManager {
 
                         for dir_path in dirty_dirs {
                             if let Some(agent) = classify_agent_for_path(&dir_path, &watched_roots) {
-                                for entry in WalkDir::new(&dir_path).max_depth(4).into_iter().flatten() {
+                                for entry in WalkDir::new(&dir_path)
+                                    .max_depth(4)
+                                    .into_iter()
+                                    .filter_entry(keep_watch_dir_entry)
+                                    .flatten()
+                                {
                                     let ep = entry.path();
                                     if ep.is_file()
                                         && ep.extension().and_then(|e| e.to_str()) == Some("jsonl")

@@ -1066,3 +1066,50 @@ fn native_stop_hook_block_forces_a_live_delta_resync() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn discover_paths_skips_system_generated_steps_chunks_and_media() {
+    let dir = std::env::temp_dir().join(format!(
+        "multibotd-agy-skip-steps-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let conversation = "4d5d5535-249c-4f10-90d9-7ec49c2eeb53";
+    let conv_root = dir
+        .join(".gemini/antigravity-cli/brain")
+        .join(conversation);
+    let logs = conv_root.join(".system_generated/logs");
+    let transcript = logs.join("transcript.jsonl");
+    append_history_record(
+        &transcript,
+        &json!({"type":"PLANNER_RESPONSE","content":"compact reply"}),
+    )
+    .unwrap();
+    let full = logs.join("transcript_full.jsonl");
+    append_history_record(
+        &full,
+        &json!({"type":"PLANNER_RESPONSE","content":"full reply"}),
+    )
+    .unwrap();
+
+    for i in 0..30 {
+        let step = conv_root.join(format!(".system_generated/steps/{i}"));
+        fs::create_dir_all(&step).unwrap();
+        fs::write(step.join("output.jsonl"), "{}\n").unwrap();
+    }
+    fs::write(
+        conv_root.join(".system_generated/steps/1/foo.jsonl"),
+        "{}\n",
+    )
+    .unwrap();
+    for dirname in ["chunks", "media", "scratch"] {
+        let heavy = conv_root.join(dirname);
+        fs::create_dir_all(&heavy).unwrap();
+        fs::write(heavy.join("nested.jsonl"), "{}\n").unwrap();
+    }
+
+    let paths = AntigravityProvider.discover_paths(&dir, 10, &|_, _| true);
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_eq!(paths[0].0, full);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -184,6 +184,7 @@ impl MultibotView {
         self.chat_state.busy_timer_key = None;
         self.chat_state.pending_harness_switch = None;
         self.voice.cancel();
+        self.set_watched_session(None, cx);
         self.selection.selected_session = None;
         self.selection.selected_session_host = None;
         self.sidebar_state.rename = None;
@@ -353,15 +354,24 @@ impl MultibotView {
         self.history.remote_search_hits.clear();
         self.history.remote_search_truncated = false;
 
+        let lifecycle = self.sidebar_state.workspace_store.session_lifecycle(
+            &self.session_key_for(&session),
+            &session,
+            now_unix_ms(),
+        );
+        let next_watched = (host.clone(), session.id.clone());
+        let watching = self.active_session_tx().is_some()
+            && lifecycle != multibot_core::workspaces::SessionLifecycle::Dissolved;
+        if watching {
+            self.set_watched_session(Some(next_watched.clone()), cx);
+        } else if self.selection.watched_session.as_ref() != Some(&next_watched) {
+            self.set_watched_session(None, cx);
+        }
+
         if let Some(tx) = self.active_session_tx() {
             // Watch first, read second: the watcher's cursor then starts no later than the read,
             // so a line written between the two requests still reaches the client as an append.
-            if self.sidebar_state.workspace_store.session_lifecycle(
-                &self.session_key_for(&session),
-                &session,
-                now_unix_ms(),
-            ) != multibot_core::workspaces::SessionLifecycle::Dissolved
-            {
+            if lifecycle != multibot_core::workspaces::SessionLifecycle::Dissolved {
                 let _ = tx.send(ClientRequest::WatchSession {
                     session_id: session.id.clone(),
                     source_path: session.source_path.clone(),
@@ -385,6 +395,55 @@ impl MultibotView {
             });
         }
         cx.notify();
+    }
+
+    /// Tracks the session this window watches and releases the previous one. The daemon is
+    /// told to stop watching only when no other window still watches that session.
+    fn set_watched_session(&mut self, next: Option<(String, String)>, cx: &mut Context<Self>) {
+        if self.selection.watched_session == next {
+            return;
+        }
+        if let Some(previous) = self.selection.watched_session.take() {
+            let release = if cx.has_global::<SharedAppStore>() {
+                cx.global_mut::<SharedAppStore>()
+                    .release_watched_session(&previous)
+            } else {
+                true
+            };
+            if release && let Some(tx) = self.tx_for_host(&previous.0) {
+                let _ = tx.send(ClientRequest::UnwatchSession {
+                    session_id: Some(previous.1),
+                });
+            }
+        }
+        if let Some(key) = next {
+            if cx.has_global::<SharedAppStore>() {
+                cx.global_mut::<SharedAppStore>()
+                    .hold_watched_session(key.clone());
+            }
+            self.selection.watched_session = Some(key);
+        }
+    }
+
+    pub(crate) fn release_watched_session_on_close(&mut self, cx: &mut App) {
+        let Some(previous) = self.selection.watched_session.take() else {
+            return;
+        };
+        if !cx.has_global::<SharedAppStore>() {
+            return;
+        }
+        let release = cx
+            .global_mut::<SharedAppStore>()
+            .release_watched_session(&previous);
+        // The last window tears down the shared connection, so only send while another remains.
+        if !release || cx.global::<SharedAppStore>().window_count <= 1 {
+            return;
+        }
+        if let Some(tx) = self.tx_for_host(&previous.0) {
+            let _ = tx.send(ClientRequest::UnwatchSession {
+                session_id: Some(previous.1),
+            });
+        }
     }
 
     pub(crate) fn open_blank_draft_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {

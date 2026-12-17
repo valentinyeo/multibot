@@ -309,6 +309,7 @@ fn lifecycle_dissolved_peek_keeps_workspace_and_reactivates_exact_history(cx: &m
         window.press("ctrl-shift-w", cx);
         window.render_frame(cx);
         assert!(matches!(rx.try_recv(), Ok(ClientRequest::ArchiveSession { ref session_id, kill_process: true, .. }) if session_id == "saved"));
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::UnwatchSession { session_id: Some(ref id) }) if id == "saved"));
         window.press("alt-shift-d", cx);
         window.render_frame(cx);
         assert!(window.find("inbox-row-0").visible());

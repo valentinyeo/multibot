@@ -656,3 +656,46 @@ fn app_scoped_daemon_connection_survives_window1_close_guards_stale_disconnect_a
         assert!(store.daemon_tx.is_none());
     });
 }
+
+#[gpui_kit::test]
+fn switching_sessions_unwatches_the_previous_session(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _window, cx| {
+        let (tx, mut rx) = mpsc::unbounded_channel::<ClientRequest>();
+        let sess_a = make_session("sess-a", AgentKind::Claude, "A", false);
+        let sess_b = make_session("sess-b", AgentKind::Codex, "B", false);
+        view.update(cx, |v, cx| {
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![sess_a.clone(), sess_b.clone()];
+            v.select_session(sess_a.clone(), cx);
+            while rx.try_recv().is_ok() {}
+
+            v.select_session(sess_b.clone(), cx);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ClientRequest::UnwatchSession { session_id: Some(ref id) }) if id == "sess-a"
+            ));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ClientRequest::WatchSession { ref session_id, .. }) if session_id == "sess-b"
+            ));
+            while rx.try_recv().is_ok() {}
+
+            // Re-selecting the same chat must not unwatch it.
+            v.select_session(sess_b.clone(), cx);
+            assert!(!matches!(
+                rx.try_recv(),
+                Ok(ClientRequest::UnwatchSession { .. })
+            ));
+            while rx.try_recv().is_ok() {}
+
+            // Clearing the active view unwatches the open chat.
+            v.clear_active_session_view(cx);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ClientRequest::UnwatchSession { session_id: Some(ref id) }) if id == "sess-b"
+            ));
+        });
+    })
+    .unwrap();
+}

@@ -514,7 +514,40 @@ impl AgentProvider for AntigravityProvider {
     ) -> Vec<(PathBuf, i64)> {
         let mut files = Vec::new();
         for (priority, root) in antigravity_discovery_roots(home).into_iter().enumerate() {
-            for entry in WalkDir::new(&root).max_depth(5).into_iter().flatten() {
+            let walker = WalkDir::new(&root).max_depth(5).into_iter().filter_entry(|entry| {
+                if entry.depth() == 0 || !entry.file_type().is_dir() {
+                    return true;
+                }
+                let name = entry.file_name().to_string_lossy();
+                if matches!(
+                    name.as_ref(),
+                    "steps"
+                        | "chunks"
+                        | "media"
+                        | "scratch"
+                        | "messages"
+                        | "node_modules"
+                        | ".git"
+                        | "tool-results"
+                        | "subagents"
+                        | "artifacts"
+                ) {
+                    return false;
+                }
+                // `.system_generated` also holds thousands of per-step folders; only `logs`
+                // carries transcripts.
+                if entry
+                    .path()
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|parent| parent.to_str())
+                    .is_some_and(|parent| parent == ".system_generated")
+                {
+                    return name.as_ref() == "logs";
+                }
+                true
+            });
+            for entry in walker.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("jsonl")
                     || full_transcript_sibling(path).is_some()
