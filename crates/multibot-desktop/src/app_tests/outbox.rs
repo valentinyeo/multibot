@@ -1192,6 +1192,65 @@ fn queued_status(session_id: &str, id: &str, preview: Option<&str>) -> ServerEve
 }
 
 #[gpui_kit::test]
+fn queue_preview_edit_cancels_server_prompt_and_loads_full_text(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut full = "Edit this queued prompt with enough detail to exceed the preview limit. "
+        .repeat(4);
+    full.push_str("with the final instructions intact");
+    let preview = multibot_proto::queued_prompt_preview(&full);
+    assert!(preview.ends_with('…'));
+    assert_ne!(preview, full);
+    let snapshot = ServerEvent::PromptQueueSnapshot {
+        session_id: "queue-edit".into(),
+        items: vec![multibot_proto::QueuedPromptSummary {
+            message_id: "q-edit".into(),
+            preview,
+            text: Some(full.clone()),
+        }],
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = make_session("queue-edit", AgentKind::Claude, "Queue edit", true);
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.select_session(session.clone(), cx);
+            v.handle_daemon_server_event(snapshot, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("queue-preview-edit-0").label(),
+            Some("Edit queued message")
+        );
+        while rx.try_recv().is_ok() {}
+        window.click("queue-preview-edit-0", cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::CancelQueuedPrompt { session_id, message_id })
+                if session_id == "queue-edit" && message_id == "q-edit"
+        ));
+        {
+            let v = view.read(cx);
+            assert_eq!(
+                v.inputs.prompt_input.read(cx).value().as_ref(),
+                full.as_str()
+            );
+            assert!(
+                v.inputs
+                    .prompt_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert!(v.chat_state.queued_prompts.is_empty());
+        }
+        window.render_frame(cx);
+        assert!(window.try_find("queued-messages-bar").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn local_and_server_queued_rows_share_one_layout_without_a_status_badge(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1264,6 +1323,7 @@ fn prompt_queue_snapshot_replaces_and_clears_stuck_server_rows(cx: &mut TestAppC
                     items: vec![multibot_proto::QueuedPromptSummary {
                         message_id: "q-1".into(),
                         preview: "Still waiting".into(),
+                        text: None,
                     }],
                 },
                 cx,
@@ -1352,7 +1412,11 @@ fn old_daemon_never_shows_an_answered_prompt_as_queued(cx: &mut TestAppContext) 
         window.render_frame(cx);
         assert_eq!(
             view.read(cx).chat_state.queued_prompts.values().flatten().cloned().collect::<Vec<_>>(),
-            vec![("q-3".to_string(), "Next task".to_string())],
+            vec![crate::chat_view::QueuedTrayRow {
+                message_id: "q-3".to_string(),
+                preview: "Next task".to_string(),
+                full_text: "Next task".to_string(),
+            }],
             "the idle session drops the answered row and keeps the real one"
         );
     })
@@ -1393,10 +1457,12 @@ fn force_sent_prompts_still_on_server_queue_never_duplicate_in_chat(cx: &mut Tes
                         multibot_proto::QueuedPromptSummary {
                             message_id: "q-first".into(),
                             preview: "First urgent prompt".into(),
+                            text: None,
                         },
                         multibot_proto::QueuedPromptSummary {
                             message_id: "q-second".into(),
                             preview: "Second urgent prompt".into(),
+                            text: None,
                         },
                     ],
                 },
@@ -1489,6 +1555,7 @@ fn server_queue_matches_pending_message_id_even_without_matching_preview(cx: &mu
                     items: vec![multibot_proto::QueuedPromptSummary {
                         message_id: "same-id".into(),
                         preview: "Different preview".into(),
+                        text: None,
                     }],
                 },
                 cx,
@@ -1587,7 +1654,7 @@ fn full_history_echo_removes_queued_row_before_showing_sent_bubble(cx: &mut Test
             v.record_pending_sent_message(&host, &session, "local".into(), "Urgent task".into());
             v.handle_daemon_server_event(ServerEvent::PromptQueueSnapshot {
                 session_id: session.id.clone(), items: vec![multibot_proto::QueuedPromptSummary {
-                    message_id: "q-urgent".into(), preview: "Urgent task".into(),
+                    message_id: "q-urgent".into(), preview: "Urgent task".into(), text: None,
                 }],
             }, cx);
             assert!(v.history.messages.is_empty());
@@ -1641,7 +1708,7 @@ fn empty_composer_force_send_promotes_server_row_instantly_and_ignores_late_queu
             }
             v.handle_daemon_server_event(ServerEvent::PromptQueueSnapshot {
                 session_id: session.id.clone(), items: vec![multibot_proto::QueuedPromptSummary {
-                    message_id: "urgent".into(), preview: "urgent queued text".into(),
+                    message_id: "urgent".into(), preview: "urgent queued text".into(), text: None,
                 }],
             }, cx);
             assert!(!v.chat_state.queued_prompts.contains_key(&key));
@@ -1815,6 +1882,7 @@ fn snapshot_hosts_reconcile_delivered_cross_session_history_and_cancel_once(
                         items: vec![multibot_proto::QueuedPromptSummary {
                             message_id: "q-1000-1".into(),
                             preview: "From AB Test Manager: hold on...".into(),
+                            text: None,
                         }],
                     };
                     let messages = vec![ChatMessage {
@@ -1903,6 +1971,7 @@ fn old_repeated_user_text_does_not_prune_a_new_snapshot_row(cx: &mut TestAppCont
                         items: vec![multibot_proto::QueuedPromptSummary {
                             message_id: "q-90000-1".into(),
                             preview: "yes".into(),
+                            text: None,
                         }],
                     },
                     cx,
@@ -1923,7 +1992,11 @@ fn old_repeated_user_text_does_not_prune_a_new_snapshot_row(cx: &mut TestAppCont
                 );
                 assert_eq!(
                     v.chat_state.queued_prompts[&v.session_key_for(&session)],
-                    vec![("q-90000-1".into(), "yes".into())]
+                    vec![crate::chat_view::QueuedTrayRow {
+                        message_id: "q-90000-1".into(),
+                        preview: "yes".into(),
+                        full_text: "yes".into(),
+                    }]
                 );
                 assert!(v.chat_state.pruned_queued_ids.is_empty());
             });
@@ -1983,7 +2056,7 @@ fn one_transcript_echo_never_cancels_two_identical_queued_turns(cx: &mut TestApp
             v.select_session(session.clone(), cx);
             let snapshot = ServerEvent::PromptQueueSnapshot {
                 session_id: session.id.clone(), items: ["q-1000-1", "q-1001-2"].into_iter().map(|id|
-                    multibot_proto::QueuedPromptSummary { message_id: id.into(), preview: "From Manager: go".into() }
+                    multibot_proto::QueuedPromptSummary { message_id: id.into(), preview: "From Manager: go".into(), text: None }
                 ).collect(),
             };
             v.handle_daemon_server_event(snapshot.clone(), cx);
@@ -1996,7 +2069,14 @@ fn one_transcript_echo_never_cancels_two_identical_queued_turns(cx: &mut TestApp
             };
             v.handle_daemon_server_event(echo("first", 1), cx);
             let key = v.session_key_for(&session);
-            assert_eq!(v.chat_state.queued_prompts[&key], vec![("q-1001-2".into(), "From Manager: go".into())]);
+            assert_eq!(
+                v.chat_state.queued_prompts[&key],
+                vec![crate::chat_view::QueuedTrayRow {
+                    message_id: "q-1001-2".into(),
+                    preview: "From Manager: go".into(),
+                    full_text: "From Manager: go".into(),
+                }]
+            );
             v.handle_daemon_server_event(snapshot, cx);
             v.handle_daemon_server_event(echo("first", 1), cx);
             assert_eq!(v.chat_state.queued_prompts[&key].len(), 1, "a repeated echo is not another delivery");

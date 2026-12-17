@@ -361,6 +361,7 @@ impl ProcessManager {
             .map(|prompt| QueuedPromptSummary {
                 message_id: prompt.message_id.clone(),
                 preview: multibot_proto::queued_prompt_preview(&prompt.text),
+                text: Some(prompt.text.clone()),
             })
             .collect();
         let _ = self.out_tx.send(ServerEvent::PromptQueueSnapshot {

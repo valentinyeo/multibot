@@ -742,11 +742,19 @@ fn daemon_queued_previews_clean_quotes_and_keep_plain_follow_ups(cx: &mut TestAp
                 agent: AgentKind::Claude,
                 ..Default::default()
             };
-            v.chat_state.queued_prompts.insert(v.session_key_for(&session), vec![
-                ("quoted".into(), "> Built **[MBRU-155](https://example.com)**\n>\n> - **Design...\n\nmy clean reply".into()),
-                ("plain".into(), "plain\n follow-up".into()),
-                ("incomplete".into(), "> **Missing**\n> `separator`\nreply".into()),
-            ]);
+            let row = |id: &str, text: &str| QueuedTrayRow {
+                message_id: id.into(),
+                preview: text.into(),
+                full_text: text.into(),
+            };
+            v.chat_state.queued_prompts.insert(
+                v.session_key_for(&session),
+                vec![
+                    row("quoted", "> Built **[MBRU-155](https://example.com)**\n>\n> - **Design...\n\nmy clean reply"),
+                    row("plain", "plain\n follow-up"),
+                    row("incomplete", "> **Missing**\n> `separator`\nreply"),
+                ],
+            );
             v.selection.selected_session = Some(session);
             cx.notify();
         });

@@ -282,7 +282,7 @@ impl MultibotView {
         let Some(key) = self.queued_prompt_session_key(session_id) else {
             return;
         };
-        let rows: Vec<(String, String)> = items
+        let rows: Vec<QueuedTrayRow> = items
             .into_iter()
             .filter(|item| {
                 !self
@@ -303,7 +303,15 @@ impl MultibotView {
                 } else {
                     preview.to_string()
                 };
-                (item.message_id, preview)
+                let full_text = item
+                    .text
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| preview.clone());
+                QueuedTrayRow {
+                    message_id: item.message_id,
+                    preview,
+                    full_text,
+                }
             })
             .collect();
         if rows.is_empty() {
@@ -318,11 +326,11 @@ impl MultibotView {
     pub(crate) fn is_server_queued_message(&self, key: &str, message: &ChatMessage) -> bool {
         self.chat_state.queued_prompts.get(key).is_some_and(|rows| {
             let preview = multibot_proto::queued_prompt_preview(&message.text);
-            rows.iter().any(|(id, row)| {
-                id == &message.id
+            rows.iter().any(|row| {
+                row.message_id == message.id
                     || (!preview.is_empty()
-                        && row != NEUTRAL_QUEUED_LABEL
-                        && multibot_proto::queued_prompt_preview(row) == preview)
+                        && row.preview.as_str() != NEUTRAL_QUEUED_LABEL
+                        && multibot_proto::queued_prompt_preview(&row.preview) == preview)
             })
         })
     }
@@ -415,8 +423,8 @@ impl MultibotView {
                         .queued_prompts
                         .get(&key)?
                         .iter()
-                        .find(|(id, _)| id == message_id)
-                        .map(|(_, row)| row.clone())
+                        .find(|row| row.message_id.as_str() == message_id)
+                        .map(|row| row.preview.clone())
                 })
                 .or_else(|| {
                     self.chat_state
@@ -431,7 +439,7 @@ impl MultibotView {
                 .entry(key.clone())
                 .or_default()
                 .insert(message_id.into(), preview);
-            self.remove_queued_prompt_rows(&key, |id, _| id == message_id);
+            self.remove_queued_prompt_rows(&key, |row| row.message_id == message_id);
             self.refresh_queued_message_visibility(&key);
             return;
         }
@@ -460,9 +468,15 @@ impl MultibotView {
                 .queued_prompts
                 .entry(key.clone())
                 .or_default();
-            if let Some((_, row)) = queue.iter_mut().find(|(id, _)| id == message_id) {
+            if let Some(row) = queue
+                .iter_mut()
+                .find(|row| row.message_id.as_str() == message_id)
+            {
                 if let Some(preview) = preview {
-                    *row = preview.to_string();
+                    if row.full_text == row.preview {
+                        row.full_text = preview.to_string();
+                    }
+                    row.preview = preview.to_string();
                 }
                 self.refresh_queued_message_visibility(&key);
                 return;
@@ -482,12 +496,16 @@ impl MultibotView {
                             .find(|text| {
                                 !text.is_empty()
                                     && !echoed.contains(text)
-                                    && !queue.iter().any(|(_, row)| row == text)
+                                    && !queue.iter().any(|row| &row.preview == text)
                             })
                     })
                     .unwrap_or_else(|| NEUTRAL_QUEUED_LABEL.to_string())
             });
-            queue.push((message_id.to_string(), preview));
+            queue.push(QueuedTrayRow {
+                message_id: message_id.to_string(),
+                preview: preview.clone(),
+                full_text: preview,
+            });
         } else if matches!(status, "sent" | "cancelled" | "failed" | "not_found") {
             self.chat_state
                 .pruned_queued_ids
@@ -553,8 +571,8 @@ impl MultibotView {
                     .chat_state
                     .queued_prompts
                     .get(&key)
-                    .and_then(|rows| rows.iter().find(|(id, _)| id == message_id))
-                    .map(|(_, row)| multibot_proto::queued_prompt_preview(row));
+                    .and_then(|rows| rows.iter().find(|row| row.message_id == message_id))
+                    .map(|row| multibot_proto::queued_prompt_preview(&row.preview));
                 let turn_id = self
                     .chat_state
                     .awaiting_reply_sessions
@@ -577,7 +595,7 @@ impl MultibotView {
                     self.finish_turn_without_reply(&key, "Cancelled prompt.");
                 }
             }
-            self.remove_queued_prompt_rows(&key, |id, _| id == message_id);
+            self.remove_queued_prompt_rows(&key, |row| row.message_id == message_id);
         }
         self.refresh_queued_message_visibility(&key);
     }
@@ -643,10 +661,11 @@ impl MultibotView {
             .rposition(|m| m.role == MessageRole::Assistant);
         let mut matched = HashSet::new();
         rows.iter()
-            .filter_map(|(id, text)| {
-                if text == NEUTRAL_QUEUED_LABEL {
+            .filter_map(|row| {
+                if row.preview.as_str() == NEUTRAL_QUEUED_LABEL {
                     return None;
                 }
+                let id = row.message_id.as_str();
                 messages
                     .iter()
                     .enumerate()
@@ -661,14 +680,14 @@ impl MultibotView {
                                 || last_reply.is_some_and(|reply| reply > *index))
                             && multibot_proto::queued_prompt_matches_message(
                                 id,
-                                text,
+                                &row.preview,
                                 message,
                                 Some(*index) == last_user,
                             )
                     })
                     .map(|(index, message)| {
                         matched.insert(index);
-                        (id.clone(), message.id.clone())
+                        (row.message_id.clone(), message.id.clone())
                     })
             })
             .collect()
@@ -683,7 +702,7 @@ impl MultibotView {
         if delivered.is_empty() {
             return false;
         }
-        self.remove_queued_prompt_rows(key, |id, _| delivered.contains_key(id));
+        self.remove_queued_prompt_rows(key, |row| delivered.contains_key(&row.message_id));
         for (message_id, transcript_id) in delivered {
             self.chat_state
                 .matched_queued_message_ids
@@ -703,9 +722,13 @@ impl MultibotView {
         true
     }
 
-    fn remove_queued_prompt_rows(&mut self, key: &str, mut remove: impl FnMut(&str, &str) -> bool) {
+    fn remove_queued_prompt_rows(
+        &mut self,
+        key: &str,
+        mut remove: impl FnMut(&QueuedTrayRow) -> bool,
+    ) {
         if let Some(queue) = self.chat_state.queued_prompts.get_mut(key) {
-            queue.retain(|(id, row)| !remove(id.as_str(), row.as_str()));
+            queue.retain(|row| !remove(row));
             if queue.is_empty() {
                 self.chat_state.queued_prompts.remove(key);
             }
@@ -722,8 +745,8 @@ impl MultibotView {
             .chat_state
             .queued_prompts
             .get(&key)
-            .and_then(|rows| rows.iter().find(|(id, _)| id == message_id))
-            .map(|(_, text)| text.clone())
+            .and_then(|rows| rows.iter().find(|row| row.message_id == message_id))
+            .map(|row| row.preview.clone())
         else {
             return;
         };
@@ -775,7 +798,7 @@ impl MultibotView {
                 message_id.into(),
                 multibot_proto::queued_prompt_preview(&text),
             );
-        self.remove_queued_prompt_rows(&key, |id, _| id == message_id);
+        self.remove_queued_prompt_rows(&key, |row| row.message_id == message_id);
         // A locally queued send may already have a hidden pending bubble under a local ID.
         if let Some((pending_id, _)) = pending {
             if let Some(pending) = self.history.pending_sent_messages.get_mut(&key) {
@@ -805,6 +828,120 @@ impl MultibotView {
         if !sent {
             self.notice = Some("Could not cancel the queued message: not connected".into());
         }
+    }
+
+    /// Cancels a prompt still in the daemon's queue and puts its full text back into the
+    /// composer so the user can edit and resend it.
+    pub(crate) fn edit_server_queued_prompt(
+        &mut self,
+        message_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.selection.selected_session.clone() else {
+            return;
+        };
+        let host = self.active_session_host().to_string();
+        let key = self.session_key_for(&session);
+        let Some(row) = self
+            .chat_state
+            .queued_prompts
+            .get(&key)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row.message_id.as_str() == message_id)
+            })
+            .cloned()
+        else {
+            return;
+        };
+        let sent = self.tx_for_host(&host).is_some_and(|tx| {
+            tx.send(ClientRequest::CancelQueuedPrompt {
+                session_id: session.id.clone(),
+                message_id: message_id.to_string(),
+            })
+            .is_ok()
+        });
+        if !sent {
+            self.notice = Some("Could not edit the queued message: not connected".into());
+            return;
+        }
+        let preview = if row.preview.as_str() == NEUTRAL_QUEUED_LABEL {
+            None
+        } else {
+            Some(row.preview.clone())
+        };
+        let matches_preview = |text: &str| {
+            preview.as_ref().is_some_and(|expected| {
+                multibot_proto::queued_prompt_preview(text).as_str() == expected.as_str()
+            })
+        };
+        let displayed_text = self
+            .history
+            .messages
+            .iter()
+            .find(|message| message.id == message_id)
+            .map(|message| message.text.clone());
+        let pending_text = self
+            .history
+            .pending_sent_messages
+            .get(&key)
+            .and_then(|pending| {
+                pending
+                    .iter()
+                    .find(|sent| {
+                        sent.message.id == message_id || matches_preview(&sent.message.text)
+                    })
+                    .map(|sent| sent.message.text.clone())
+            });
+        let full_text = if !row.full_text.trim().is_empty() && row.full_text != row.preview {
+            row.full_text
+        } else if let Some(text) = displayed_text.filter(|text| !text.trim().is_empty()) {
+            text
+        } else if let Some(text) = pending_text.filter(|text| !text.trim().is_empty()) {
+            text
+        } else if !row.full_text.trim().is_empty() {
+            row.full_text
+        } else {
+            row.preview
+        };
+        self.chat_state
+            .pruned_queued_ids
+            .insert((key.clone(), message_id.to_string()));
+        self.remove_queued_prompt_rows(&key, |row| row.message_id == message_id);
+        let mut removed_ids = HashSet::new();
+        if let Some(pending) = self.history.pending_sent_messages.get_mut(&key) {
+            pending.retain(|sent| {
+                let matched = sent.message.id == message_id
+                    || matches_preview(&sent.message.text);
+                if matched {
+                    removed_ids.insert(sent.message.id.clone());
+                }
+                !matched
+            });
+        }
+        if self
+            .history
+            .pending_sent_messages
+            .get(&key)
+            .is_some_and(Vec::is_empty)
+        {
+            self.history.pending_sent_messages.remove(&key);
+        }
+        self.history.messages.retain(|message| {
+            message.id != message_id && !removed_ids.contains(&message.id)
+        });
+        let draft = self.inputs.prompt_input.read(cx).value().to_string();
+        let next = if draft.is_empty() {
+            full_text
+        } else {
+            format!("{full_text}\n\n{draft}")
+        };
+        self.inputs.prompt_input.update(cx, |input, cx| {
+            input.set_value(next, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
     }
 
     pub(crate) fn send_current_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {

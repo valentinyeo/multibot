@@ -791,7 +791,11 @@ fn chat_column_and_bubbles_keep_their_approved_widths(cx: &mut TestAppContext) {
                 };
                 v.chat_state.queued_prompts.insert(
                     v.session_key_for(&session),
-                    vec![("queued".into(), "Queued message".into())],
+                    vec![QueuedTrayRow {
+                        message_id: "queued".into(),
+                        preview: "Queued message".into(),
+                        full_text: "Queued message".into(),
+                    }],
                 );
                 v.selection.selected_session = Some(session);
                 v.history.messages = [

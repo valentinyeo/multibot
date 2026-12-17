@@ -1134,6 +1134,9 @@ pub struct QueuedPromptSummary {
     /// One-line preview from [`queued_prompt_preview`].
     #[serde(default)]
     pub preview: String,
+    /// Full prompt text, absent on older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 /// Longest queued prompt preview, in characters, including the trailing ellipsis.
@@ -2793,6 +2796,7 @@ mod correlation_tests {
             items: vec![QueuedPromptSummary {
                 message_id: "q1".into(),
                 preview: "Fix the tray".into(),
+                text: None,
             }],
         };
         assert_eq!(
@@ -2811,6 +2815,41 @@ mod correlation_tests {
             decode_line::<ServerEvent>(r#"{"event":"from_the_future","session_id":"s1"}"#)
                 .unwrap(),
             ServerEvent::Unknown
+        );
+    }
+
+    #[test]
+    fn queued_prompt_summary_round_trips_with_and_without_full_text() {
+        let with_text = QueuedPromptSummary {
+            message_id: "q1".into(),
+            preview: "Fix the tray".into(),
+            text: Some("Fix the tray\nwith the full prompt".into()),
+        };
+        assert_eq!(
+            decode_line::<QueuedPromptSummary>(&encode_line(&with_text).unwrap()).unwrap(),
+            with_text
+        );
+        let without_text = QueuedPromptSummary {
+            message_id: "q2".into(),
+            preview: "Old daemon".into(),
+            text: None,
+        };
+        let encoded = encode_line(&without_text).unwrap();
+        assert!(!encoded.contains("\"text\""));
+        assert_eq!(
+            decode_line::<QueuedPromptSummary>(&encoded).unwrap(),
+            without_text
+        );
+        assert_eq!(
+            decode_line::<QueuedPromptSummary>(
+                r#"{"message_id":"q3","preview":"Older daemon"}"#
+            )
+            .unwrap(),
+            QueuedPromptSummary {
+                message_id: "q3".into(),
+                preview: "Older daemon".into(),
+                text: None,
+            }
         );
     }
 
