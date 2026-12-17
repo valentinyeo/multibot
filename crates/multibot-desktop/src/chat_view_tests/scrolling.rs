@@ -1124,3 +1124,268 @@ fn turn_start_and_end_preserves_scrolled_up_position(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+fn reload_anchor_messages(count: usize) -> Vec<ChatMessage> {
+    (0..count)
+        .map(|i| ChatMessage {
+            id: format!("anchor-{i}"),
+            role: if i % 2 == 0 {
+                MessageRole::User
+            } else {
+                MessageRole::Assistant
+            },
+            text: format!("Message {i}\nSecond line\nThird line"),
+            timestamp_ms: Some(i as i64 * 100),
+            source_byte_range: Some((i as u64 * 100, (i as u64 + 1) * 100)),
+            ..Default::default()
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn history_reload_keeps_scrolled_up_anchor_and_older_paged_messages(cx: &mut TestAppContext) {
+    use multibot_core::cache::{CacheKey, CachedSession};
+    use multibot_proto::ServerEvent;
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let source_path = "/tmp/anchor-reload.jsonl";
+        let session = SessionSummary {
+            id: "anchor-reload".into(),
+            agent: AgentKind::Claude,
+            source_path: source_path.into(),
+            ..Default::default()
+        };
+        let mut existing = reload_anchor_messages(61);
+        existing[60].id = "suppressed-draft".into();
+        existing[60].text = "Stop-hook rejected draft".into();
+        existing[60].source_byte_range = Some((6000, 6200));
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![session.clone()];
+            v.history.chat_cache.put(
+                CacheKey::new("local", session.agent, &session.id),
+                CachedSession {
+                    source_path: source_path.into(),
+                    file_size: 6200,
+                    file_mtime_ms: 1_699_999_000_000,
+                    oldest_offset: 0,
+                    consumed_offset: 6200,
+                    probe_sha256: Some("probe-before".into()),
+                    has_more: false,
+                    messages: existing,
+                    ..Default::default()
+                },
+            );
+            v.open_session_on_host("local".into(), session.clone(), false, cx);
+        });
+        window.render_frame(cx);
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        assert!(scroll.max_offset().y > px(400.0));
+        assert!(view.read(cx).chat_state.scroll.follow_bottom);
+
+        // Scroll up so anchor-20 sits at the top edge of the viewport.
+        let item = scroll.bounds_for_item(20).unwrap();
+        let y = (scroll.bounds().top() - item.top()).clamp(-scroll.max_offset().y, px(0.0));
+        view.update(cx, |_, cx| {
+            scroll.set_offset(gpui_kit::point(scroll.offset().x, y));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let reading_top = scroll.bounds_for_item(20).unwrap().top() + scroll.offset().y;
+        assert_eq!(reading_top, scroll.bounds().top());
+        assert!(!view.read(cx).chat_state.scroll.follow_bottom);
+        assert!(view.read(cx).chat_state.reload_scroll_anchor.is_none());
+
+        // Stop-hook reset re-reads the newest tail: oldest slides forward to 4000,
+        // the rejected draft is gone, and the file grew.
+        let reload_tail: Vec<ChatMessage> = reload_anchor_messages(60).into_iter().skip(40).collect();
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::History {
+                    session_id: session.id.clone(),
+                    messages: reload_tail,
+                    oldest_offset: Some(4000),
+                    latest_offset: Some(6400),
+                    has_more: true,
+                    file_size: Some(6400),
+                    file_mtime_ms: Some(1_700_000_100_000),
+                    probe_sha256: Some("probe-after".into()),
+                    todos: vec![],
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let ids: Vec<&str> = view
+            .read(cx)
+            .history
+            .messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 60);
+        assert_eq!(ids.first().copied(), Some("anchor-0"));
+        assert_eq!(ids.last().copied(), Some("anchor-59"));
+        assert!(!ids.contains(&"suppressed-draft"));
+        {
+            let key = CacheKey::new("local", AgentKind::Claude, "anchor-reload");
+            let read = view.read(cx);
+            let cached = read.history.chat_cache.get(&key).unwrap();
+            assert_eq!(cached.oldest_offset, 0);
+            assert!(!cached.has_more);
+        }
+
+        window.render_frame(cx);
+        let anchored = scroll.bounds_for_item(20).unwrap().top() + scroll.offset().y;
+        assert_eq!(anchored, reading_top);
+        assert!(!view.read(cx).chat_state.scroll.follow_bottom);
+        assert!(view.read(cx).chat_state.scroll.scrolled_up);
+        assert!(view.read(cx).chat_state.reload_scroll_anchor.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn history_reload_at_bottom_stays_pinned_to_bottom(cx: &mut TestAppContext) {
+    use multibot_core::cache::{CacheKey, CachedSession};
+    use multibot_proto::ServerEvent;
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let source_path = "/tmp/anchor-bottom.jsonl";
+        let session = SessionSummary {
+            id: "anchor-bottom".into(),
+            agent: AgentKind::Claude,
+            source_path: source_path.into(),
+            ..Default::default()
+        };
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![session.clone()];
+            v.history.chat_cache.put(
+                CacheKey::new("local", session.agent, &session.id),
+                CachedSession {
+                    source_path: source_path.into(),
+                    file_size: 4000,
+                    file_mtime_ms: 1_699_999_000_000,
+                    oldest_offset: 0,
+                    consumed_offset: 4000,
+                    probe_sha256: Some("probe-before".into()),
+                    has_more: false,
+                    messages: reload_anchor_messages(40),
+                    ..Default::default()
+                },
+            );
+            v.open_session_on_host("local".into(), session.clone(), false, cx);
+        });
+        window.render_frame(cx);
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        assert!(view.read(cx).chat_state.scroll.follow_bottom);
+
+        let reload_tail: Vec<ChatMessage> =
+            reload_anchor_messages(42).into_iter().skip(10).collect();
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::History {
+                    session_id: session.id.clone(),
+                    messages: reload_tail,
+                    oldest_offset: Some(1000),
+                    latest_offset: Some(4300),
+                    has_more: true,
+                    file_size: Some(4300),
+                    file_mtime_ms: Some(1_700_000_100_000),
+                    probe_sha256: Some("probe-after".into()),
+                    todos: vec![],
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(scroll.children_count(), 42);
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        assert!(view.read(cx).chat_state.scroll.follow_bottom);
+        assert!(view.read(cx).chat_state.reload_scroll_anchor.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn history_reload_restores_distance_from_bottom_when_anchored_message_is_removed(
+    cx: &mut TestAppContext,
+) {
+    use multibot_core::cache::{CacheKey, CachedSession};
+    use multibot_proto::ServerEvent;
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let source_path = "/tmp/anchor-removed.jsonl";
+        let session = SessionSummary {
+            id: "anchor-removed".into(),
+            agent: AgentKind::Claude,
+            source_path: source_path.into(),
+            ..Default::default()
+        };
+        let mut existing = reload_anchor_messages(30);
+        existing.push(ChatMessage {
+            id: "long-draft".into(),
+            role: MessageRole::Assistant,
+            text: "Stop-hook rejected draft\n\n".repeat(120),
+            source_byte_range: Some((3000, 3200)),
+            ..Default::default()
+        });
+        view.update(cx, |v, cx| {
+            v.connection.sessions = vec![session.clone()];
+            v.history.chat_cache.put(
+                CacheKey::new("local", session.agent, &session.id),
+                CachedSession {
+                    source_path: source_path.into(),
+                    file_size: 3200,
+                    file_mtime_ms: 1_699_999_000_000,
+                    oldest_offset: 0,
+                    consumed_offset: 3200,
+                    probe_sha256: Some("probe-before".into()),
+                    has_more: false,
+                    messages: existing,
+                    ..Default::default()
+                },
+            );
+            v.open_session_on_host("local".into(), session.clone(), false, cx);
+        });
+        window.render_frame(cx);
+        let scroll = view.read(cx).chat_state.scroll_handle.clone();
+        let draft = scroll.bounds_for_item(30).unwrap();
+        let y = (scroll.bounds().top() - draft.top()).clamp(-scroll.max_offset().y, px(0.0));
+        view.update(cx, |_, cx| {
+            scroll.set_offset(gpui_kit::point(scroll.offset().x, y));
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).chat_state.scroll.follow_bottom);
+        let fallback = scroll.max_offset().y + scroll.offset().y;
+        assert!(fallback > px(48.0));
+
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::History {
+                    session_id: session.id.clone(),
+                    messages: reload_anchor_messages(30),
+                    oldest_offset: Some(0),
+                    latest_offset: Some(3400),
+                    has_more: false,
+                    file_size: Some(3400),
+                    file_mtime_ms: Some(1_700_000_100_000),
+                    probe_sha256: Some("probe-after".into()),
+                    todos: vec![],
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let expected = (-scroll.max_offset().y + fallback).clamp(-scroll.max_offset().y, px(0.0));
+        assert_eq!(scroll.offset().y, expected);
+        assert!(!view.read(cx).chat_state.scroll.follow_bottom);
+        assert!(view.read(cx).chat_state.reload_scroll_anchor.is_none());
+    })
+    .unwrap();
+}

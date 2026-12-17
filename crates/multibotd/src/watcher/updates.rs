@@ -213,7 +213,7 @@ pub(super) fn process_file_update(
                     path,
                     None,
                     Some(DEFAULT_HISTORY_MAX_BYTES),
-                    None,
+                    Some(200),
                     None,
                 ) {
                     *consumed_offset = page

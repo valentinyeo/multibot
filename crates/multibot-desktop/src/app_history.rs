@@ -141,6 +141,7 @@ impl MultibotView {
             self.selection.selected_session.as_mut().unwrap().working = true;
             self.chat_state.scroll.sent_message();
             self.chat_state.prepend_scroll_anchor = None;
+            self.chat_state.reload_scroll_anchor = None;
             self.chat_state.scroll_handle.scroll_to_bottom();
         }
     }
@@ -362,6 +363,42 @@ impl MultibotView {
         }
     }
 
+    /// Remembers the message at the viewport's top edge before a live History reload
+    /// replaces the list, so `on_children_prepainted` can restore the reading spot.
+    fn capture_reload_scroll_anchor(&mut self) {
+        if self.history.messages.is_empty()
+            || self.chat_state.scroll.follow_bottom
+            || self.chat_state.scroll.is_scroll_settling()
+            || self.chat_state.prepend_scroll_anchor.is_some()
+            || self.chat_state.reload_scroll_anchor.is_some()
+        {
+            return;
+        }
+        let handle = &self.chat_state.scroll_handle;
+        if handle.children_count() == 0 {
+            return;
+        }
+        let visible = crate::chat_view::project_visible_messages_with_overrides(
+            &self.history.messages,
+            &self.chat_state.local_reactions,
+            &self.chat_state.local_reaction_removals,
+            self.show_tool_calls(),
+        );
+        let top = handle.top_item();
+        let anchor_msg_id = visible.get(top).map(|vis| vis.message.id.clone());
+        let item_top_offset = handle
+            .bounds_for_item(top)
+            .map(|item| item.top() + handle.offset().y - handle.bounds().top())
+            .unwrap_or_else(|| px(0.0));
+        let fallback_distance_from_bottom =
+            px(f32::from(handle.max_offset().y + handle.offset().y).max(0.0));
+        self.chat_state.reload_scroll_anchor = Some(crate::chat_view::ReloadScrollAnchor {
+            anchor_msg_id,
+            item_top_offset,
+            fallback_distance_from_bottom,
+        });
+    }
+
     pub(super) fn apply_history_event(
         &mut self,
         ev: ServerEvent,
@@ -497,6 +534,7 @@ impl MultibotView {
                         let handle = &self.chat_state.scroll_handle;
                         self.chat_state.prepend_scroll_anchor =
                             Some((handle.max_offset().y, handle.offset()));
+                        self.chat_state.reload_scroll_anchor = None;
                     }
                     self.chat_state.scroll.prepended(added_count);
                     if self.chat_state.scroll.follow_bottom {
@@ -556,6 +594,7 @@ impl MultibotView {
                 .reconcile_server_event(&token, source_path, &ev)
             {
                 Some(ReconcileOutcome::AppliedToActive) => {
+                    self.capture_reload_scroll_anchor();
                     if let Some(cached) = self.history.chat_cache.get(&token.key) {
                         self.history.messages = self.preserve_local_messages(
                             &canonical_session_key(
@@ -600,6 +639,7 @@ impl MultibotView {
             .is_some_and(|s| s.id == *session_id)
         {
             let key = self.session_key_for(self.selection.selected_session.as_ref().unwrap());
+            self.capture_reload_scroll_anchor();
             self.history.messages = self.preserve_local_messages(&key, messages.clone());
             self.chat_state
                 .scroll

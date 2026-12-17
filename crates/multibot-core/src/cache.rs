@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow};
 use multibot_proto::{AgentKind, ChatMessage, MessageBlock, ServerEvent, TodoItem};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -213,6 +213,63 @@ impl CachedSession {
 
 /// Backward-compatible alias for the M1 cache stub name.
 pub type CachedSessionSnapshot = CachedSession;
+
+/// Keeps older messages already loaded for the same, untruncated transcript when a live
+/// tail page slides forward (for example a Stop-hook reset re-reading the newest 200).
+/// Truncated or rotated transcripts are replaced wholesale by the caller.
+fn merge_sliding_tail_prefix(existing: &CachedSession, incoming: &mut CachedSession) {
+    if existing.source_path.is_empty()
+        || existing.source_path != incoming.source_path
+        || existing.messages.is_empty()
+        || existing.oldest_offset >= incoming.oldest_offset
+        || incoming.file_size < existing.file_size
+    {
+        return;
+    }
+    // Never splice a gap: the newest cached byte range must reach the new tail window.
+    if let Some(max_existing_end) = existing
+        .messages
+        .iter()
+        .filter_map(|msg| msg.source_byte_range.map(|(_, end)| end))
+        .max()
+        && max_existing_end < incoming.oldest_offset
+    {
+        return;
+    }
+    let incoming_ids: HashSet<&str> = incoming
+        .messages
+        .iter()
+        .filter(|msg| !msg.id.is_empty())
+        .map(|msg| msg.id.as_str())
+        .collect();
+    let first_overlap = existing
+        .messages
+        .iter()
+        .position(|msg| !msg.id.is_empty() && incoming_ids.contains(msg.id.as_str()));
+    let mut prefix_len = 0;
+    for (idx, msg) in existing.messages.iter().enumerate() {
+        if !msg.id.is_empty() && incoming_ids.contains(msg.id.as_str()) {
+            break;
+        }
+        let precedes_tail = match msg.source_byte_range {
+            Some((_, end)) => end <= incoming.oldest_offset,
+            None => first_overlap.is_some_and(|overlap| idx < overlap),
+        };
+        if !precedes_tail {
+            break;
+        }
+        prefix_len = idx + 1;
+    }
+    if prefix_len == 0 {
+        return;
+    }
+    let mut merged = Vec::with_capacity(prefix_len + incoming.messages.len());
+    merged.extend(existing.messages[..prefix_len].iter().cloned());
+    merged.append(&mut incoming.messages);
+    incoming.messages = merged;
+    incoming.oldest_offset = existing.oldest_offset;
+    incoming.has_more = existing.has_more;
+}
 
 /// Request-scoped token issued when switching sessions to prevent late async
 /// remote responses from overwriting the currently active session view.
@@ -468,7 +525,7 @@ impl ChatCache {
     pub fn reconcile_history(
         &mut self,
         token: &SwitchToken,
-        session: CachedSession,
+        mut session: CachedSession,
     ) -> ReconcileOutcome {
         if self.is_stale_for_key(token) {
             return ReconcileOutcome::UpdatedBackgroundOnly;
@@ -486,6 +543,9 @@ impl ChatCache {
                 && !probe_changed
             {
                 return ReconcileOutcome::UpdatedBackgroundOnly;
+            }
+            if !is_truncated {
+                merge_sliding_tail_prefix(existing, &mut session);
             }
         }
         let _ = self.persist_best_effort(&token.key, &session);
@@ -2233,5 +2293,75 @@ mod tests {
             assert!(cache.save_to_disk(&key, &sess).is_err());
             assert!(!key.disk_path(tmp.path()).exists());
         }
+    }
+
+    #[test]
+    fn cache_sliding_tail_keeps_older_prefix_and_truncation_replaces() {
+        let tmp = TempDir::new("cache-sliding-tail");
+        let mut cache = ChatCache::new(tmp.path().to_path_buf());
+        let key = CacheKey::new("h", AgentKind::Claude, "slide");
+        let token = cache.begin_switch(key.clone());
+        let message = |i: u64| ChatMessage {
+            id: format!("m-{i}"),
+            role: MessageRole::Assistant,
+            text: format!("message {i}"),
+            source_byte_range: Some((i * 100, (i + 1) * 100)),
+            ..Default::default()
+        };
+        let initial = CachedSession {
+            source_path: "/history/slide.jsonl".into(),
+            file_size: 6000,
+            oldest_offset: 0,
+            consumed_offset: 6000,
+            probe_sha256: Some("probe-1".into()),
+            has_more: false,
+            messages: (0..60).map(message).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cache.reconcile_history(&token, initial),
+            ReconcileOutcome::AppliedToActive
+        );
+
+        // A Stop-hook reset re-reads the newest tail with a later oldest_offset.
+        let reload = CachedSession {
+            source_path: "/history/slide.jsonl".into(),
+            file_size: 6400,
+            oldest_offset: 4000,
+            consumed_offset: 6400,
+            probe_sha256: Some("probe-2".into()),
+            has_more: true,
+            messages: (40..64).map(message).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cache.reconcile_history(&token, reload),
+            ReconcileOutcome::AppliedToActive
+        );
+        let merged = cache.get(&key).unwrap();
+        assert_eq!(merged.messages.len(), 64);
+        assert_eq!(merged.messages.first().unwrap().id, "m-0");
+        assert_eq!(merged.messages.last().unwrap().id, "m-63");
+        assert_eq!(merged.oldest_offset, 0);
+        assert!(!merged.has_more);
+
+        // A truncated/rotated transcript replaces the cache wholesale.
+        let truncated = CachedSession {
+            source_path: "/history/slide.jsonl".into(),
+            file_size: 1000,
+            oldest_offset: 0,
+            consumed_offset: 1000,
+            probe_sha256: Some("probe-3".into()),
+            has_more: false,
+            messages: (0..10).map(message).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cache.reconcile_history(&token, truncated),
+            ReconcileOutcome::AppliedToActive
+        );
+        let replaced = cache.get(&key).unwrap();
+        assert_eq!(replaced.messages.len(), 10);
+        assert_eq!(replaced.file_size, 1000);
     }
 }
