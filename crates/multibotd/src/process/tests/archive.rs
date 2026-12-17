@@ -107,12 +107,21 @@ async fn handover_archives_source_and_clears_stale_queue_only_after_target_is_cr
         let original_queue = fs::read(&queue_file).unwrap();
         #[cfg(target_os = "linux")]
         let mut source_process = {
-            let child = Command::new("bash")
-                .args(["-c", "exec -a claude sleep 30"])
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30").kill_on_drop(true);
+            std::os::unix::process::CommandExt::arg0(cmd.as_std_mut(), "claude");
+            let child = cmd.spawn().unwrap();
             let pid = child.id().unwrap();
+            let cmdline_path = format!("/proc/{pid}/cmdline");
+            for _ in 0..200 {
+                if fs::read(&cmdline_path)
+                    .ok()
+                    .is_some_and(|raw| raw.windows(b"claude".len()).any(|w| w == b"claude"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             let sessions = home.join(".claude/sessions");
             fs::create_dir_all(&sessions).unwrap();
             fs::write(
