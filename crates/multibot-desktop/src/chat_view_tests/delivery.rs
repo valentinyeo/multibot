@@ -1030,3 +1030,77 @@ fn skipped_send_clears_when_its_echo_lands_late(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// MBRU-481: a quoted reply whose slash command was hoisted above the quote
+/// echoes back quote-first. The pending send must reconcile without a duplicate
+/// bubble or a false "Not delivered" badge.
+#[gpui_kit::test]
+fn hoisted_slash_quoted_reply_echo_consumes_pending_without_failed_send(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "slash-quote".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            };
+            v.selection.selected_session = Some(session.clone());
+            let host = v.active_session_host().to_string();
+            let key = v.session_key_for(&session);
+            let mut transcript = vec![delivery_user("u0", "start"), delivery_reply("r0", "ok")];
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript.clone()),
+                false,
+                cx,
+            );
+            let quoted = "The ticket is INBO-509 | All ads: pick ads and compare them side by side.";
+            let sent = compose_quoted_reply(
+                Some(quoted),
+                "/pstack:poteto-mode\nshow me a wireframe for this",
+            );
+            assert_eq!(
+                sent,
+                "/pstack:poteto-mode\n> The ticket is INBO-509 | All ads: pick ads and compare them side by side.\n\nshow me a wireframe for this"
+            );
+            v.record_pending_sent_message(&host, &session, "local-quote".into(), sent);
+            assert_eq!(v.history.pending_sent_messages[&key].len(), 1);
+
+            let echo = "> The ticket is INBO-509 | All ads: pick ads and compare them side by side.\n\n/pstack:poteto-mode show me a wireframe for this";
+            transcript.push(delivery_user("echo", echo));
+            transcript.push(delivery_reply("reply", "Here is the wireframe."));
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript.clone()),
+                false,
+                cx,
+            );
+            assert!(!v.history.pending_sent_messages.contains_key(&key));
+            assert!(v.chat_state.failed_sends.is_empty());
+            assert_eq!(
+                v.history
+                    .messages
+                    .iter()
+                    .filter(|m| m.text.contains("show me a wireframe for this"))
+                    .count(),
+                1,
+                "echo must replace the optimistic bubble with no duplicate"
+            );
+            assert_eq!(message_ids(v), ["u0", "r0", "echo", "reply"]);
+
+            transcript.push(delivery_user("next", "newer message"));
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript),
+                false,
+                cx,
+            );
+            assert!(v.chat_state.failed_sends.is_empty());
+            assert!(!v.history.pending_sent_messages.contains_key(&key));
+            assert_eq!(message_ids(v), ["u0", "r0", "echo", "reply", "next"]);
+        });
+    })
+    .unwrap();
+}
