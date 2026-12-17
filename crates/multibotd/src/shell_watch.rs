@@ -5,13 +5,58 @@ use crate::providers::{
     discover_lifecycle_sessions_with_ctx,
 };
 use crate::watcher::DiskJob;
-use multibot_proto::ServerEvent;
+use multibot_proto::{ServerEvent, SessionSummary};
 use notify::{RecursiveMode, Watcher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
+
+fn has_tmux_socket(dir: &Path) -> bool {
+    if let Ok(tmux) = std::env::var("TMUX")
+        && let Some(socket) = tmux.split(',').next().filter(|s| !s.is_empty())
+    {
+        return Path::new(socket).exists();
+    }
+    std::fs::read_dir(dir)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+}
+
+fn refresh_live_telemetry(
+    home: &Path,
+    process: &ProcessManager,
+    sessions: &mut [SessionSummary],
+) -> (bool, bool) {
+    let live_indices: Vec<usize> = sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, session)| !session.archived)
+        .map(|(index, _)| index)
+        .collect();
+    let mut live: Vec<SessionSummary> = live_indices
+        .iter()
+        .map(|&index| sessions[index].clone())
+        .collect();
+    let metadata = MetadataStore::load(home);
+    crate::subworkers::populate(&mut live, &metadata, &process.active_session_pids());
+    crate::board_pulse::populate(home, &mut live, &metadata);
+    let mut subworkers_changed = false;
+    let mut board_pulse_changed = false;
+    for (index, updated) in live_indices.into_iter().zip(live) {
+        let session = &mut sessions[index];
+        if session.subworkers != updated.subworkers {
+            subworkers_changed = true;
+        }
+        if session.board_pulse != updated.board_pulse {
+            board_pulse_changed = true;
+        }
+        session.subworkers = updated.subworkers;
+        session.board_pulse = updated.board_pulse;
+    }
+    (subworkers_changed, board_pulse_changed)
+}
 
 fn socket_dir() -> PathBuf {
     if let Ok(tmux) = std::env::var("TMUX")
@@ -47,15 +92,24 @@ pub fn start(
         let watch_dir = dir.clone();
         let lease_dir = home.join(".local/state/fleet/leases");
         let watch_leases = lease_dir.clone();
+        let lease_watch_parent = lease_dir
+            .ancestors()
+            .skip(1)
+            .find(|p| p.is_dir())
+            .map(Path::to_path_buf);
+        let lease_watch_parent_filter = lease_watch_parent.clone();
         let Ok(mut watcher) =
             notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
                 if let Ok(ev) = ev
                     && !matches!(ev.kind, notify::EventKind::Access(_))
                     && ev.paths.iter().any(|p| {
-                        p == &watch_dir
-                            || p.parent() == Some(watch_dir.as_path())
+                        let is_remove = matches!(ev.kind, notify::EventKind::Remove(_));
+                        (!is_remove
+                            && (p == &watch_dir || p.parent() == Some(watch_dir.as_path())))
                             || p.starts_with(&watch_leases)
-                            || watch_leases.starts_with(p)
+                            || (matches!(ev.kind, notify::EventKind::Create(_))
+                                && watch_leases.starts_with(p)
+                                && Some(p.as_path()) != lease_watch_parent_filter.as_deref())
                     })
                 {
                     let _ = wake.send(());
@@ -67,8 +121,8 @@ pub fn start(
         if let Some(parent) = dir.parent() {
             let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
         }
-        if let Some(parent) = lease_dir.ancestors().skip(1).find(|p| p.is_dir()) {
-            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+        if let Some(parent) = lease_watch_parent {
+            let _ = watcher.watch(&parent, RecursiveMode::NonRecursive);
         }
         let mut watched_leases = false;
         let mut watched_dir = false;
@@ -78,21 +132,25 @@ pub fn start(
         worker_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             // No output subscription, terminal size influence, or mutations to legacy hooks.
-            let mut command = tokio::process::Command::new("tmux");
-            if let Ok(tmux) = std::env::var("TMUX")
-                && let Some(socket) = tmux.split(',').next().filter(|s| !s.is_empty())
-            {
-                command.args(["-S", socket]);
-            }
-            let child = command
-                .env_remove("TMUX")
-                .args(["-C", "attach-session", "-f", "no-output,ignore-size"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn();
-            let mut child = child.ok();
+            let mut child = if has_tmux_socket(&dir) {
+                let mut command = tokio::process::Command::new("tmux");
+                if let Ok(tmux) = std::env::var("TMUX")
+                    && let Some(socket) = tmux.split(',').next().filter(|s| !s.is_empty())
+                {
+                    command.args(["-S", socket]);
+                }
+                command
+                    .env_remove("TMUX")
+                    .args(["-C", "attach-session", "-f", "no-output,ignore-size"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .ok()
+            } else {
+                None
+            };
             let mut lines = child
                 .as_mut()
                 .and_then(|c| c.stdout.take())
@@ -151,7 +209,7 @@ pub fn start(
                         && (previous
                             .iter()
                             .any(|s| s.agent == multibot_proto::AgentKind::Shell && !s.archived)
-                            || (dir.is_dir() && attach_retries < 5))
+                            || (has_tmux_socket(&dir) && attach_retries < 5))
                     {
                         tokio::time::sleep(std::time::Duration::from_millis(25 << attach_retries))
                             .await;
@@ -162,28 +220,30 @@ pub fn start(
                 tokio::select! {
                     _ = worker_tick.tick(), if !previous.is_empty() => {
                         let home = home.clone();
-                        let process = Arc::clone(&process);
+                        let out = out.clone();
                         let old = previous.clone();
+                        let process_for_disk = Arc::clone(&process);
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         if disk.send(Box::new(move || {
-                            let mut sessions = old.clone();
-                            let metadata = MetadataStore::load(&home);
-                            crate::subworkers::populate(
-                                &mut sessions,
-                                &metadata,
-                                &process.active_session_pids(),
-                            );
-                            crate::board_pulse::populate(&home, &mut sessions, &metadata);
-                            let changed = sessions.iter().zip(&old)
-                                .any(|(new, old)| new.subworkers != old.subworkers || new.board_pulse != old.board_pulse);
-                            let _ = tx.send(changed);
+                            let mut updated = old;
+                            let (subworkers_changed, board_pulse_changed) =
+                                refresh_live_telemetry(&home, &process_for_disk, &mut updated);
+                            let _ = tx.send((updated, subworkers_changed, board_pulse_changed));
                         })).is_err() {
                             return;
                         }
+                        let Ok((updated, subworkers_changed, board_pulse_changed)) = rx.await else { return };
                         // Rediscover only on a worker change so working state is recomputed
                         // from the transcript when the last background worker exits.
-                        let Ok(changed) = rx.await else { return };
-                        refresh = changed;
+                        if subworkers_changed {
+                            refresh = true;
+                        } else if board_pulse_changed {
+                            previous = updated;
+                            process.send_sessions_with_permissions(&out, previous.clone());
+                            refresh = false;
+                        } else {
+                            refresh = false;
+                        }
                     }
                     wake = wakes.recv() => {
                         if wake.is_none() { return; }
@@ -286,6 +346,76 @@ mod tests {
                 .expect("watch must retain dissolved sessions");
             assert!(session.archived && session.archive_kill_process);
         }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn has_tmux_socket_requires_existing_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "shell-watch-socket-{}-{}",
+            std::process::id(),
+            crate::providers::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!has_tmux_socket(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!has_tmux_socket(&dir));
+        std::fs::write(dir.join("default"), b"").unwrap();
+        assert!(has_tmux_socket(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_tick_ignores_archived_board_pulse_and_avoids_rediscovery_on_pulse_only_change() {
+        let home = std::env::temp_dir().join(format!(
+            "shell-watch-pulse-{}-{}",
+            std::process::id(),
+            crate::providers::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let pulse_dir = home.join(".local/state/board-pulse");
+        std::fs::create_dir_all(&pulse_dir).unwrap();
+        let (out, _events) = mpsc::unbounded_channel();
+        let process = ProcessManager::new(home.clone(), out);
+        std::fs::write(
+            pulse_dir.join("session-archived-1.json"),
+            r#"{"board":"board-1","updated_at":1,"open":1}"#,
+        )
+        .unwrap();
+        let mut sessions = vec![SessionSummary {
+            id: "archived-1".into(),
+            agent: AgentKind::Claude,
+            archived: true,
+            ..Default::default()
+        }];
+        assert_eq!(
+            refresh_live_telemetry(&home, &process, &mut sessions),
+            (false, false)
+        );
+        assert_eq!(sessions[0].board_pulse, None);
+
+        std::fs::write(
+            pulse_dir.join("session-live-1.json"),
+            r#"{"board":"board-1","updated_at":1,"open":2}"#,
+        )
+        .unwrap();
+        sessions.push(SessionSummary {
+            id: "live-1".into(),
+            agent: AgentKind::Claude,
+            archived: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            refresh_live_telemetry(&home, &process, &mut sessions),
+            (false, true)
+        );
+        assert!(sessions[1].board_pulse.is_some());
+        assert_eq!(sessions[0].board_pulse, None);
+        assert_eq!(
+            refresh_live_telemetry(&home, &process, &mut sessions),
+            (false, false)
+        );
         std::fs::remove_dir_all(home).unwrap();
     }
 }
