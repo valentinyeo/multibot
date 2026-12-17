@@ -2,18 +2,22 @@ use crate::voice::VoiceSettings;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::io::Read;
 
 pub const DEEPGRAM_TTS_MODEL: &str = "aura-2-thalia-en";
 pub const DEEPGRAM_TTS_SAMPLE_RATE: u32 = 24_000;
 pub const TTS_ECHO_LEARN_FRAMES: u32 = 20;
 pub const PRE_ROLL_SAMPLES: usize = 9600;
-pub const CALL_SILENCE_END_MS: u32 = 900;
+/// Silence that ends a spoken turn: 28 frames of 20 ms, well above the 150-300 ms pauses
+/// between words.
+pub const CALL_SILENCE_END_MS: u32 = 560;
 pub const CALL_MIN_SPEECH_MS: u32 = 240;
 pub const CALL_MAX_UTTERANCE_MS: u32 = 30_000;
 
 const SPEECH_MAX_CHARS: usize = 600;
 const MAX_TTS_BYTES: u64 = 4 * 1024 * 1024;
+/// Speech audio is handed to the speaker in reads of at most this many bytes (85 ms at 24 kHz).
+const TTS_STREAM_CHUNK_BYTES: usize = 4096;
 const TOOL_NAMES: [&str; 16] = [
     "Bash",
     "Read",
@@ -867,20 +871,41 @@ pub fn synthesize_speech(config: &VoiceSettings, text: &str) -> Result<Vec<u8>> 
 }
 
 pub fn synthesize_speech_at(config: &VoiceSettings, text: &str, url: &str) -> Result<Vec<u8>> {
+    let mut pcm = Vec::new();
+    synthesize_speech_streaming_at(config, text, url, |chunk| {
+        pcm.extend_from_slice(&chunk);
+        true
+    })?;
+    Ok(pcm)
+}
+
+/// Speaks `text` through Deepgram and hands each piece of 16-bit PCM to `on_chunk` as soon as it
+/// arrives, so playback can start on the first syllable. Every chunk holds whole samples.
+/// Returning `false` from `on_chunk` stops the download at once.
+pub fn synthesize_speech_streaming<F>(config: &VoiceSettings, text: &str, on_chunk: F) -> Result<()>
+where
+    F: FnMut(Vec<u8>) -> bool,
+{
+    let url = speak_url(config)?;
+    synthesize_speech_streaming_at(config, text, &url, on_chunk)
+}
+
+pub fn synthesize_speech_streaming_at<F>(
+    config: &VoiceSettings,
+    text: &str,
+    url: &str,
+    mut on_chunk: F,
+) -> Result<()>
+where
+    F: FnMut(Vec<u8>) -> bool,
+{
     config.validate_deepgram_key()?;
     let cleaned = prepare_for_speech(text);
     if cleaned.is_empty() {
         bail!("No speakable text to send to Deepgram.");
     }
     let payload = serde_json::json!({ "text": cleaned }).to_string();
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build(),
-    );
-    let mut response = agent
+    let mut response = crate::voice::shared_voice_http_agent()
         .post(url)
         .header("Authorization", format!("Token {}", config.api_key.trim()))
         .header("Content-Type", "application/json")
@@ -895,29 +920,51 @@ pub fn synthesize_speech_at(config: &VoiceSettings, text: &str, url: &str) -> Re
         429 => bail!("Deepgram is rate limited. Try speaking again shortly."),
         _ => bail!("Deepgram speech request failed (HTTP {status})."),
     }
-    let mut pcm = response
+    let mut body = response
         .body_mut()
         .with_config()
         .limit(MAX_TTS_BYTES)
-        .read_to_vec()
-        .map_err(|_| anyhow::anyhow!("Could not read the Deepgram speech audio."))?;
-    if pcm.is_empty() {
+        .reader();
+    let mut buf = [0u8; TTS_STREAM_CHUNK_BYTES];
+    // A read can end in the middle of a sample; its first byte waits for the next read.
+    let mut carry: Option<u8> = None;
+    let mut sent_any = false;
+    loop {
+        let read = match body.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => bail!("Could not read the Deepgram speech audio."),
+        };
+        let mut chunk = Vec::with_capacity(read + 1);
+        chunk.extend(carry.take());
+        chunk.extend_from_slice(&buf[..read]);
+        if !chunk.len().is_multiple_of(2) {
+            carry = chunk.pop();
+        }
+        if chunk.is_empty() {
+            continue;
+        }
+        sent_any = true;
+        if !on_chunk(chunk) {
+            return Ok(());
+        }
+    }
+    if !sent_any {
+        if carry.is_some() {
+            bail!("Deepgram returned no valid speech audio.");
+        }
         bail!("Deepgram returned no speech audio.");
     }
-    if !pcm.len().is_multiple_of(2) {
-        pcm.pop();
-    }
-    if pcm.is_empty() {
-        bail!("Deepgram returned no valid speech audio.");
-    }
-    Ok(pcm)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::voice::{VoiceProvider, VoiceSpeed};
-    use std::io::{Read, Write};
+    use std::io::Write;
+    use std::time::Duration;
 
     #[test]
     fn call_phase_transitions_are_explicit_and_guarded() {
@@ -1077,19 +1124,21 @@ mod tests {
         tracker.open();
         assert!(tracker.is_open());
         assert_eq!(tracker.step(2000.0, 500.0, 120), None);
-        assert_eq!(tracker.step(0.0, 500.0, 899), None);
+        assert_eq!(tracker.step(0.0, 500.0, 559), None);
         assert_eq!(tracker.step(0.0, 500.0, 1), Some(false));
         assert!(!tracker.is_open());
         assert_eq!(tracker.step(2000.0, 500.0, 100), None);
 
+        // A 500 ms pause mid-sentence keeps the turn open; 560 ms of silence ends it.
         tracker.open();
         assert_eq!(tracker.step(2000.0, 500.0, 120), None);
         assert_eq!(tracker.step(0.0, 500.0, 500), None);
         assert_eq!(tracker.step(2000.0, 500.0, 120), None);
-        assert_eq!(tracker.step(0.0, 500.0, 900), Some(true));
+        assert_eq!(tracker.step(0.0, 500.0, 540), None);
+        assert_eq!(tracker.step(0.0, 500.0, 20), Some(true));
 
         tracker.open();
-        assert_eq!(tracker.step(0.0, 500.0, 900), Some(false));
+        assert_eq!(tracker.step(0.0, 500.0, CALL_SILENCE_END_MS), Some(false));
 
         tracker.open();
         assert_eq!(tracker.step(2000.0, 500.0, CALL_MAX_UTTERANCE_MS), Some(true));
@@ -1421,6 +1470,119 @@ mod tests {
         };
         let pcm = synthesize_speech_at(&config, "**Hello** there `code`", &url).unwrap();
         assert_eq!(pcm, vec![1, 0, 2, 0]);
+        worker.join().unwrap();
+    }
+
+    /// Serves one TTS response whose body arrives in `parts`. Before each part after the first,
+    /// the server waits for the client to report the previous chunk, proving audio is handed
+    /// over while the body is still downloading.
+    fn serve_tts_in_parts(
+        parts: Vec<Vec<u8>>,
+        delivered: std::sync::mpsc::Receiver<()>,
+    ) -> (String, std::thread::JoinHandle<Vec<bool>>) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/speak?model=test", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut header_bytes = Vec::new();
+            let mut byte = [0u8; 1];
+            while !header_bytes.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                header_bytes.push(byte[0]);
+            }
+            let lower = String::from_utf8(header_bytes).unwrap().to_ascii_lowercase();
+            let length: usize = lower
+                .split("content-length: ")
+                .nth(1)
+                .and_then(|rest| rest.split("\r\n").next())
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut body = vec![0u8; length];
+            stream.read_exact(&mut body).unwrap();
+            let total: usize = parts.iter().map(Vec::len).sum();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            );
+            let mut handed_over = Vec::new();
+            let _ = stream.write_all(head.as_bytes());
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    let got = delivered.recv_timeout(Duration::from_secs(2)).is_ok();
+                    handed_over.push(got);
+                    if !got {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(part);
+                let _ = stream.flush();
+            }
+            handed_over
+        });
+        (url, worker)
+    }
+
+    #[test]
+    fn streaming_synthesis_hands_over_whole_samples_before_the_body_ends() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (url, worker) =
+            serve_tts_in_parts(vec![vec![1, 0, 2], vec![0, 3, 0], vec![4, 0, 5]], rx);
+        let config = VoiceSettings {
+            api_key: "test-key".into(),
+            ..Default::default()
+        };
+        let mut chunks = Vec::new();
+        synthesize_speech_streaming_at(&config, "Hello there.", &url, |chunk| {
+            chunks.push(chunk);
+            let _ = tx.send(());
+            true
+        })
+        .unwrap();
+        assert_eq!(chunks, vec![vec![1, 0], vec![2, 0, 3, 0], vec![4, 0]]);
+        assert!(chunks.iter().all(|chunk| chunk.len() % 2 == 0));
+        assert_eq!(worker.join().unwrap(), vec![true, true]);
+    }
+
+    #[test]
+    fn streaming_synthesis_stops_reading_when_the_listener_cancels() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (url, worker) = serve_tts_in_parts(vec![vec![1, 0, 2, 0], vec![3, 0, 4, 0]], rx);
+        let config = VoiceSettings {
+            api_key: "test-key".into(),
+            ..Default::default()
+        };
+        let mut calls = 0;
+        // Returning `false` must end the call without reading on: had it kept reading, the
+        // server would time out waiting for `tx` and cut the body short, failing the unwrap.
+        synthesize_speech_streaming_at(&config, "Hello there.", &url, |chunk| {
+            calls += 1;
+            assert_eq!(chunk, vec![1, 0, 2, 0]);
+            false
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        drop(tx);
+        assert_eq!(worker.join().unwrap(), vec![false]);
+    }
+
+    #[test]
+    fn streaming_synthesis_rejects_empty_and_single_byte_audio() {
+        let config = VoiceSettings {
+            api_key: "test-key".into(),
+            ..Default::default()
+        };
+        let (url, worker) = serve_tts_once("200 OK", Vec::new(), "Hello.");
+        let error = synthesize_speech_streaming_at(&config, "Hello.", &url, |_| true).unwrap_err();
+        assert!(error.to_string().contains("no speech audio"), "{error}");
+        worker.join().unwrap();
+
+        let (url, worker) = serve_tts_once("200 OK", vec![7], "Hello.");
+        let error = synthesize_speech_streaming_at(&config, "Hello.", &url, |_| true).unwrap_err();
+        assert!(error.to_string().contains("no valid speech audio"), "{error}");
         worker.join().unwrap();
     }
 

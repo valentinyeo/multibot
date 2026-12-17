@@ -1,15 +1,16 @@
 use crate::app::MultibotView;
 use crate::voice_audio::{CallAudioCommand, CallAudioEvent, VoiceCallAudio};
-use gpui_kit::{Context, Task};
+use gpui_kit::{Context, ScrollHandle, Task};
 use multibot_core::cache::CacheKey;
 use multibot_core::voice_call::{
     VoiceCallAction, VoiceCallPhase, VoiceCallTurn, VoiceSessionContext, VoiceTurnRole,
     build_voice_agent_prompt, format_call_handoff, parse_voice_agent_reply, speak_url,
-    strip_echo_prefix, synthesize_speech, transcript_echoes_spoken_text,
+    strip_echo_prefix, synthesize_speech_streaming, transcript_echoes_spoken_text,
 };
 use multibot_core::workspaces::canonical_session_key;
 use multibot_proto::{AgentKind, ClientRequest, MessageRole, SessionSummary};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub(crate) const CALL_LEVEL_DOTS: usize = 8;
 const RECENT_MESSAGES: usize = 6;
@@ -22,7 +23,6 @@ static NEXT_VOICE_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 /// One live voice call per window. It follows no session switch on its own: the call keeps
 /// talking to its pinned target until the user or the voice agent moves it.
-#[derive(Default)]
 pub(crate) struct VoiceCallState {
     pub phase: VoiceCallPhase,
     pub muted: bool,
@@ -32,6 +32,8 @@ pub(crate) struct VoiceCallState {
     pub target_session_title: String,
     pub target_host: Option<String>,
     pub turns: Vec<VoiceCallTurn>,
+    pub drawer_scroll: ScrollHandle,
+    pub drawer_scroll_to_bottom: bool,
     pub last_spoken: String,
     pub pending_request_id: Option<String>,
     pub request_seq: u64,
@@ -41,9 +43,49 @@ pub(crate) struct VoiceCallState {
     audio: Option<VoiceCallAudio>,
     audio_task: Option<Task<()>>,
     tts_task: Option<Task<()>>,
+    /// Set to stop the speech download of the reply in flight at its next chunk.
+    tts_cancel: Option<Arc<AtomicBool>>,
+}
+
+/// What the speech download hands the call, one message per chunk.
+enum SpeechStream {
+    Chunk(Vec<u8>),
+    Done(anyhow::Result<()>),
+}
+
+impl Default for VoiceCallState {
+    fn default() -> Self {
+        Self {
+            phase: VoiceCallPhase::Off,
+            muted: false,
+            drawer_open: false,
+            settings_open: false,
+            target_session_id: None,
+            target_session_title: String::new(),
+            target_host: None,
+            turns: Vec::new(),
+            drawer_scroll: ScrollHandle::new(),
+            drawer_scroll_to_bottom: false,
+            last_spoken: String::new(),
+            pending_request_id: None,
+            request_seq: 0,
+            levels: [0.0; CALL_LEVEL_DOTS],
+            error: None,
+            summary_posted: false,
+            audio: None,
+            audio_task: None,
+            tts_task: None,
+            tts_cancel: None,
+        }
+    }
 }
 
 impl VoiceCallState {
+    fn request_drawer_scroll_to_bottom(&mut self) {
+        self.drawer_scroll_to_bottom = true;
+        self.drawer_scroll.scroll_to_bottom();
+    }
+
     fn send_audio(&self, command: CallAudioCommand) {
         if let Some(audio) = &self.audio {
             audio.send(command);
@@ -71,9 +113,16 @@ impl VoiceCallState {
         }
     }
 
+    fn cancel_speech_download(&mut self) {
+        if let Some(cancel) = self.tts_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
     /// Drops any reply still on its way and silences playback.
     fn cancel_reply(&mut self) {
         self.pending_request_id = None;
+        self.cancel_speech_download();
         if self.tts_task.take().is_some() || self.phase == VoiceCallPhase::Speaking {
             self.send_audio(CallAudioCommand::StopSpeaking);
         }
@@ -89,6 +138,7 @@ impl VoiceCallState {
             text,
             session_title,
         });
+        self.request_drawer_scroll_to_bottom();
     }
 
     pub fn has_user_turns(&self) -> bool {
@@ -98,6 +148,7 @@ impl VoiceCallState {
     }
 
     pub fn hang_up(&mut self) {
+        self.cancel_speech_download();
         self.send_audio(CallAudioCommand::Stop);
         self.audio = None;
         self.audio_task = None;
@@ -107,6 +158,7 @@ impl VoiceCallState {
         self.muted = false;
         self.drawer_open = false;
         self.settings_open = false;
+        self.drawer_scroll_to_bottom = false;
         self.phase.end();
     }
 
@@ -199,6 +251,15 @@ impl MultibotView {
         self.pin_voice_call_target(host, target);
         self.voice_call.phase.start();
         self.notice = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_voice_call_drawer(&mut self, cx: &mut Context<Self>) {
+        let call = &mut self.voice_call;
+        call.drawer_open = !call.drawer_open;
+        if call.drawer_open {
+            call.request_drawer_scroll_to_bottom();
+        }
         cx.notify();
     }
 
@@ -461,38 +522,73 @@ impl MultibotView {
             return;
         }
         let seq = self.voice_call.request_seq;
-        let synthesis = cx
-            .background_executor()
-            .spawn(async move { synthesize_speech(&config, &spoken) });
-        self.voice_call.tts_task = Some(cx.spawn(async move |this, cx| {
-            let result = synthesis.await;
-            let _ = this.update(cx, |view, cx| {
-                view.finish_voice_call_speech(seq, result, cx);
+        self.voice_call.cancel_speech_download();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.voice_call.tts_cancel = Some(Arc::clone(&cancel));
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Chunks go to the speaker the moment they download, so the reply starts playing
+        // after the first syllable instead of after the whole paragraph.
+        let download = cx.background_executor().spawn(async move {
+            let result = synthesize_speech_streaming(&config, &spoken, |chunk| {
+                !cancel.load(Ordering::Acquire) && chunk_tx.send(SpeechStream::Chunk(chunk)).is_ok()
             });
+            let _ = chunk_tx.send(SpeechStream::Done(result));
+        });
+        self.voice_call.tts_task = Some(cx.spawn(async move |this, cx| {
+            let _download = download;
+            while let Some(message) = chunk_rx.recv().await {
+                let more = this
+                    .update(cx, |view, cx| view.play_voice_call_speech(seq, message, cx))
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
+            }
         }));
     }
 
-    fn finish_voice_call_speech(
+    /// Routes one piece of the reply's speech to the speaker. Returns `false` once the reply
+    /// is over or no longer current.
+    fn play_voice_call_speech(
         &mut self,
         seq: u64,
-        result: anyhow::Result<Vec<u8>>,
+        message: SpeechStream,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let call = &mut self.voice_call;
-        if call.request_seq != seq || call.phase != VoiceCallPhase::Thinking {
-            return;
+        if call.request_seq != seq
+            || !matches!(
+                call.phase,
+                VoiceCallPhase::Thinking | VoiceCallPhase::Speaking
+            )
+        {
+            return false;
         }
-        match result {
-            Ok(pcm) => {
-                call.phase.start_speaking();
-                call.send_audio(CallAudioCommand::SpeakPcm(pcm));
+        match message {
+            SpeechStream::Chunk(pcm) => {
+                if call.phase == VoiceCallPhase::Thinking {
+                    call.phase.start_speaking();
+                    call.send_audio(CallAudioCommand::StartStreamPlayback);
+                    cx.notify();
+                }
+                call.send_audio(CallAudioCommand::StreamPcmChunk(pcm));
+                true
             }
-            Err(err) => {
-                call.error = Some(err.to_string());
-                call.phase = VoiceCallPhase::Listening;
+            SpeechStream::Done(result) => {
+                // Whatever already arrived plays out; the speaker reports when it is done.
+                if call.phase == VoiceCallPhase::Speaking {
+                    call.send_audio(CallAudioCommand::FinishStreamPlayback);
+                } else {
+                    call.phase = VoiceCallPhase::Listening;
+                }
+                if let Err(err) = result {
+                    call.error = Some(err.to_string());
+                }
+                call.tts_cancel = None;
+                cx.notify();
+                false
             }
         }
-        cx.notify();
     }
 
     fn voice_session_context(&self, host: &str, session: &SessionSummary) -> VoiceSessionContext {

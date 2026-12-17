@@ -1,14 +1,22 @@
-//! One-shot text turn for the secondary voice call conversation.
+//! Text turns for the secondary voice call conversation.
 //!
 //! Runs an isolated, read-only agent turn on the host's existing authenticated CLI
 //! subscription. It never touches `ProcessManager`, session queues, or `ActiveSlot`, so a
 //! live chat keeps working at full speed while a voice turn is answered.
+//!
+//! Claude turns go through one warm `stream-json` worker kept alive during a call, so only the
+//! first turn pays Claude's boot time. Codex and `MULTIBOT_VOICE_TURN_CMD` stay one-shot.
 
+use serde_json::Value;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 /// Hard ceiling on one voice turn. Voice answers must feel instant, and the child is killed
 /// when the deadline passes.
@@ -22,6 +30,15 @@ const VOICE_TURN_MAX_STDERR_BYTES: usize = 4 * 1024;
 /// User-facing error when no supported voice agent exists on the host.
 pub(crate) const NO_VOICE_TURN_AGENT: &str =
     "No supported voice turn agent (claude or codex) is installed on this host.";
+/// A warm voice worker idle this long is killed, so an idle daemon holds no agent process.
+pub(crate) const VOICE_WARM_IDLE_TTL: Duration = Duration::from_secs(90);
+/// Turns one warm worker answers before it is replaced. A `stream-json` Claude process keeps the
+/// whole conversation, and every voice prompt already carries its own history, so an old worker
+/// would re-read every earlier prompt on each turn.
+const VOICE_WARM_MAX_TURNS: u32 = 6;
+/// Longest warm worker stdout line held in memory. Claude's init line is about 3 KB; longer lines
+/// are skipped through their newline.
+const VOICE_WARM_MAX_LINE_BYTES: usize = 256 * 1024;
 
 /// Which agent answers the voice turn. The variant decides the argument list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +79,8 @@ impl VoiceTurnCmd {
     }
 }
 
-/// Full argv for one Claude voice turn: print-only, Haiku, no saved session, no tools.
+/// Full argv for one Claude voice turn: print-only, Haiku, no saved session, no tools, and no
+/// CLAUDE.md, hooks, or MCP servers to load, which halves a cold turn.
 pub(crate) fn build_claude_voice_args(prompt: &str) -> Vec<String> {
     vec![
         "--print".into(),
@@ -71,8 +89,32 @@ pub(crate) fn build_claude_voice_args(prompt: &str) -> Vec<String> {
         "--no-session-persistence".into(),
         "--tools".into(),
         String::new(),
+        "--setting-sources".into(),
+        String::new(),
+        "--strict-mcp-config".into(),
         "--".into(),
         prompt.into(),
+    ]
+}
+
+/// Argv for the warm Claude worker: the same stripped turn, reading one JSON user message per
+/// stdin line and answering with JSON lines on stdout.
+pub(crate) fn build_claude_warm_voice_args() -> Vec<String> {
+    vec![
+        "--print".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--input-format".into(),
+        "stream-json".into(),
+        "--model".into(),
+        "haiku".into(),
+        "--no-session-persistence".into(),
+        "--tools".into(),
+        String::new(),
+        "--setting-sources".into(),
+        String::new(),
+        "--strict-mcp-config".into(),
     ]
 }
 
@@ -178,11 +220,388 @@ fn sanitize_output(raw: &[u8], max_bytes: usize) -> String {
         .to_string()
 }
 
-/// Runs one isolated voice turn and returns its plain spoken reply.
-pub(crate) async fn run_voice_turn(home: &Path, prompt: &str) -> Result<String, String> {
-    validate_prompt(prompt)?;
-    let cmd = select_voice_turn_command(home).ok_or_else(|| NO_VOICE_TURN_AGENT.to_string())?;
-    run_voice_turn_with_command(&cmd, prompt, VOICE_TURN_TIMEOUT).await
+/// One line of Claude's `stream-json` output, reduced to what a voice turn needs.
+#[derive(Debug, PartialEq, Eq)]
+enum StreamLine {
+    Result { text: String, is_error: bool },
+    AssistantText(String),
+    Other,
+}
+
+fn parse_claude_stream_json_line(line: &str) -> StreamLine {
+    let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+        return StreamLine::Other;
+    };
+    match value.get("type").and_then(Value::as_str) {
+        Some("result") => {
+            let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
+            StreamLine::Result {
+                text: value
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                is_error: value
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || subtype.starts_with("error"),
+            }
+        }
+        Some("assistant") => {
+            let text: String = value
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect();
+            if text.is_empty() {
+                StreamLine::Other
+            } else {
+                StreamLine::AssistantText(text)
+            }
+        }
+        _ => StreamLine::Other,
+    }
+}
+
+/// Turns a finished `result` line into the spoken reply, falling back to the assistant text
+/// when Claude leaves `result` empty.
+fn finish_stream_reply(result: &str, assistant: &str, is_error: bool) -> Result<String, String> {
+    if is_error {
+        let detail = sanitize_output(result.as_bytes(), VOICE_TURN_MAX_STDERR_BYTES);
+        if detail.is_empty() {
+            return Err("Voice turn agent reported an error.".into());
+        }
+        return Err(format!("Voice turn agent reported an error: {detail}"));
+    }
+    let source = if result.trim().is_empty() {
+        assistant
+    } else {
+        result
+    };
+    let reply = sanitize_output(source.as_bytes(), VOICE_TURN_MAX_OUTPUT_BYTES);
+    if reply.is_empty() {
+        return Err("Voice turn agent returned an empty reply.".into());
+    }
+    Ok(reply)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LineRead {
+    Line,
+    TooLong,
+    Eof,
+}
+
+/// Reads one newline-terminated line into `buf`, holding at most `cap` bytes. A longer line is
+/// consumed through its newline and reported as `TooLong` so the stream stays in sync.
+async fn read_capped_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<LineRead> {
+    buf.clear();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if too_long {
+                LineRead::TooLong
+            } else if buf.is_empty() {
+                LineRead::Eof
+            } else {
+                LineRead::Line
+            });
+        }
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if !too_long {
+            if buf.len() + take > cap {
+                too_long = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&available[..take]);
+            }
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(if too_long {
+                LineRead::TooLong
+            } else {
+                LineRead::Line
+            });
+        }
+    }
+}
+
+/// The program and argv a warm worker was started with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WarmSpec {
+    program: PathBuf,
+    args: Vec<String>,
+}
+
+enum TurnFailure {
+    /// The worker closed its pipes before answering. It is dead and must be replaced.
+    Exited,
+    /// The worker answered with an error. It is still usable.
+    Reply(String),
+}
+
+/// One live `stream-json` agent process answering voice turns for one call target.
+struct WarmWorker {
+    spec: WarmSpec,
+    target: String,
+    turns: u32,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl WarmWorker {
+    /// Starts a worker. `None` sends the turn down the one-shot path, which reports why the
+    /// agent could not start.
+    fn spawn(spec: &WarmSpec, target: &str) -> Option<Self> {
+        let mut child = tokio::process::Command::new(&spec.program)
+            .args(&spec.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // Never piped: an unread stderr pipe would fill and hang the worker.
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        Some(Self {
+            spec: spec.clone(),
+            target: target.to_string(),
+            turns: 0,
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    /// Sends one user message and reads JSON lines until its `result` line arrives.
+    async fn exchange(&mut self, prompt: &str) -> Result<String, TurnFailure> {
+        let mut message = serde_json::json!({
+            "type": "user",
+            "message": { "role": "user", "content": prompt },
+        })
+        .to_string();
+        message.push('\n');
+        if self.stdin.write_all(message.as_bytes()).await.is_err()
+            || self.stdin.flush().await.is_err()
+        {
+            return Err(TurnFailure::Exited);
+        }
+        let mut assistant = String::new();
+        let mut line = Vec::new();
+        loop {
+            match read_capped_line(&mut self.stdout, &mut line, VOICE_WARM_MAX_LINE_BYTES).await {
+                Ok(LineRead::Line) => {}
+                Ok(LineRead::TooLong) => continue,
+                Ok(LineRead::Eof) | Err(_) => return Err(TurnFailure::Exited),
+            }
+            match parse_claude_stream_json_line(&String::from_utf8_lossy(&line)) {
+                StreamLine::Result { text, is_error } => {
+                    self.turns += 1;
+                    return finish_stream_reply(&text, &assistant, is_error)
+                        .map_err(TurnFailure::Reply);
+                }
+                StreamLine::AssistantText(text) => {
+                    if assistant.len() < VOICE_TURN_MAX_OUTPUT_BYTES {
+                        assistant.push_str(&text);
+                    }
+                }
+                StreamLine::Other => {}
+            }
+        }
+    }
+
+    async fn kill(mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+#[derive(Debug)]
+enum WarmFailure {
+    /// Another voice turn is using the warm worker right now.
+    Busy,
+    /// A fresh worker could not start or closed before answering.
+    Unavailable,
+    /// The turn ran and failed. The message is user-facing.
+    Turn(String),
+}
+
+#[derive(Default)]
+struct PoolState {
+    worker: Option<WarmWorker>,
+    /// Bumped on every finished turn, so only the newest idle timer may reap the worker.
+    generation: u64,
+}
+
+/// Keeps one warm Claude voice worker for the call in progress.
+///
+/// The worker starts on the first voice turn, never at daemon startup, and is killed after
+/// `VOICE_WARM_IDLE_TTL` without a turn and on daemon shutdown.
+#[derive(Clone)]
+pub(crate) struct VoiceTurnPool {
+    state: Arc<Mutex<PoolState>>,
+    idle_ttl: Duration,
+}
+
+impl Default for VoiceTurnPool {
+    fn default() -> Self {
+        Self {
+            state: Arc::default(),
+            idle_ttl: VOICE_WARM_IDLE_TTL,
+        }
+    }
+}
+
+impl VoiceTurnPool {
+    /// Runs one isolated voice turn for the call pinned to `target` and returns its plain
+    /// spoken reply.
+    pub(crate) async fn run_voice_turn(
+        &self,
+        home: &Path,
+        target: &str,
+        prompt: &str,
+    ) -> Result<String, String> {
+        validate_prompt(prompt)?;
+        let cmd =
+            select_voice_turn_command(home).ok_or_else(|| NO_VOICE_TURN_AGENT.to_string())?;
+        if cmd.harness != VoiceTurnHarness::Claude {
+            return run_voice_turn_with_command(&cmd, prompt, VOICE_TURN_TIMEOUT).await;
+        }
+        let spec = WarmSpec {
+            program: cmd.program.clone(),
+            args: build_claude_warm_voice_args(),
+        };
+        let started = Instant::now();
+        match self
+            .run_warm(&spec, target, prompt, VOICE_TURN_TIMEOUT)
+            .await
+        {
+            Ok(reply) => Ok(reply),
+            Err(WarmFailure::Turn(message)) => Err(message),
+            // A busy or broken warm worker never blocks the call: answer one-shot instead.
+            Err(WarmFailure::Busy | WarmFailure::Unavailable) => {
+                let remaining = VOICE_TURN_TIMEOUT.saturating_sub(started.elapsed());
+                run_voice_turn_with_command(&cmd, prompt, remaining).await
+            }
+        }
+    }
+
+    async fn run_warm(
+        &self,
+        spec: &WarmSpec,
+        target: &str,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<String, WarmFailure> {
+        let Ok(mut state) = self.state.try_lock() else {
+            return Err(WarmFailure::Busy);
+        };
+        let deadline = Instant::now() + timeout;
+        // The worker leaves the pool for the turn and returns only after a complete answer, so
+        // a timed-out or cancelled turn can never leave a half-read stream behind.
+        let mut worker = match state.worker.take() {
+            Some(worker) if worker.spec == *spec && worker.target == target => Some(worker),
+            Some(stale) => {
+                stale.kill().await;
+                None
+            }
+            None => None,
+        };
+        loop {
+            let reused = worker.is_some();
+            let mut current = match worker.take() {
+                Some(current) => current,
+                None => WarmWorker::spawn(spec, target).ok_or(WarmFailure::Unavailable)?,
+            };
+            match tokio::time::timeout_at(deadline, current.exchange(prompt)).await {
+                Ok(Ok(reply)) => {
+                    self.keep(&mut state, current).await;
+                    return Ok(reply);
+                }
+                Ok(Err(TurnFailure::Reply(message))) => {
+                    self.keep(&mut state, current).await;
+                    return Err(WarmFailure::Turn(message));
+                }
+                Ok(Err(TurnFailure::Exited)) => {
+                    current.kill().await;
+                    if !reused {
+                        return Err(WarmFailure::Unavailable);
+                    }
+                }
+                Err(_) => {
+                    current.kill().await;
+                    return Err(WarmFailure::Turn(format!(
+                        "Voice turn timed out after {} seconds.",
+                        timeout.as_secs()
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Returns the worker to the pool, replacing it once it has answered
+    /// `VOICE_WARM_MAX_TURNS`, and arms the idle timer.
+    async fn keep(&self, state: &mut PoolState, worker: WarmWorker) {
+        state.worker = if worker.turns >= VOICE_WARM_MAX_TURNS {
+            let (spec, target) = (worker.spec.clone(), worker.target.clone());
+            worker.kill().await;
+            // Booting the replacement now keeps the next turn warm.
+            WarmWorker::spawn(&spec, &target)
+        } else {
+            Some(worker)
+        };
+        state.generation = state.generation.wrapping_add(1);
+        let generation = state.generation;
+        let pool = Arc::clone(&self.state);
+        let idle_ttl = self.idle_ttl;
+        tokio::spawn(async move {
+            tokio::time::sleep(idle_ttl).await;
+            let mut state = pool.lock().await;
+            if state.generation == generation
+                && let Some(worker) = state.worker.take()
+            {
+                worker.kill().await;
+            }
+        });
+    }
+
+    /// Kills the idle warm worker. A turn still running owns its worker, which is killed when
+    /// the runtime drops that task.
+    pub(crate) async fn shutdown(&self) {
+        if let Ok(mut state) = self.state.try_lock() {
+            state.generation = state.generation.wrapping_add(1);
+            if let Some(worker) = state.worker.take() {
+                worker.kill().await;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn with_idle_ttl(idle_ttl: Duration) -> Self {
+        Self {
+            state: Arc::default(),
+            idle_ttl,
+        }
+    }
+
+    #[cfg(test)]
+    async fn warm_pid(&self) -> Option<u32> {
+        let state = self.state.lock().await;
+        state.worker.as_ref().and_then(|worker| worker.child.id())
+    }
 }
 
 async fn run_voice_turn_with_command(
@@ -296,14 +715,129 @@ mod tests {
         assert!(has_pair("--model", "haiku"));
         assert!(args.contains(&"--no-session-persistence".to_string()));
         assert!(has_pair("--tools", ""));
+        assert!(has_pair("--setting-sources", ""));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("hello there"));
         let separator = args
             .iter()
             .position(|arg| arg == "--")
             .expect("-- separator present");
         assert_eq!(
-            args[separator - 2..=separator + 1],
-            ["--tools", "", "--", "hello there"]
+            args[separator - 3..=separator + 1],
+            ["--setting-sources", "", "--strict-mcp-config", "--", "hello there"]
+        );
+    }
+
+    #[test]
+    fn warm_claude_args_stream_json_both_ways_without_settings_tools_or_mcp() {
+        let args = build_claude_warm_voice_args();
+        let has_pair = |flag: &str, value: &str| {
+            args.windows(2)
+                .any(|pair| pair[0] == flag && pair[1] == value)
+        };
+        assert!(args.contains(&"--print".to_string()));
+        assert!(has_pair("--input-format", "stream-json"));
+        assert!(has_pair("--output-format", "stream-json"));
+        assert!(args.contains(&"--verbose".to_string()));
+        assert!(has_pair("--model", "haiku"));
+        assert!(args.contains(&"--no-session-persistence".to_string()));
+        assert!(has_pair("--tools", ""));
+        assert!(has_pair("--setting-sources", ""));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+        assert!(!args.contains(&"--".to_string()));
+    }
+
+    #[test]
+    fn stream_json_lines_yield_result_assistant_text_and_errors() {
+        assert_eq!(
+            parse_claude_stream_json_line(
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"All set."}"#
+            ),
+            StreamLine::Result {
+                text: "All set.".into(),
+                is_error: false
+            }
+        );
+        assert_eq!(
+            parse_claude_stream_json_line(
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello "},{"type":"tool_use","name":"x"},{"type":"text","text":"there"}]}}"#
+            ),
+            StreamLine::AssistantText("Hello there".into())
+        );
+        assert_eq!(
+            parse_claude_stream_json_line(
+                r#"{"type":"result","subtype":"success","is_error":true,"result":"API overloaded"}"#
+            ),
+            StreamLine::Result {
+                text: "API overloaded".into(),
+                is_error: true
+            }
+        );
+        assert_eq!(
+            parse_claude_stream_json_line(r#"{"type":"result","subtype":"error_during_execution"}"#),
+            StreamLine::Result {
+                text: String::new(),
+                is_error: true
+            }
+        );
+        for ignored in [
+            r#"{"type":"system","subtype":"init","tools":[]}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta"}}"#,
+            r#"{"type":"rate_limit_event"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm"}]}}"#,
+            "not json at all",
+            "",
+        ] {
+            assert_eq!(parse_claude_stream_json_line(ignored), StreamLine::Other);
+        }
+    }
+
+    #[test]
+    fn stream_reply_prefers_result_then_assistant_text_and_reports_errors() {
+        assert_eq!(
+            finish_stream_reply("  Done.  ", "ignored", false).unwrap(),
+            "Done."
+        );
+        assert_eq!(
+            finish_stream_reply("", " From blocks. ", false).unwrap(),
+            "From blocks."
+        );
+        let err = finish_stream_reply("", "  ", false).unwrap_err();
+        assert!(err.contains("empty reply"), "{err}");
+        let err = finish_stream_reply("API overloaded", "partial", true).unwrap_err();
+        assert!(err.contains("API overloaded"), "{err}");
+        let err = finish_stream_reply("", "", true).unwrap_err();
+        assert!(err.contains("reported an error"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn capped_line_reader_skips_overlong_lines_and_keeps_sync() {
+        let input = format!("short\n{}\nnext\ntail", "x".repeat(64));
+        let mut reader = BufReader::with_capacity(8, input.as_bytes());
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_capped_line(&mut reader, &mut buf, 16).await.unwrap(),
+            LineRead::Line
+        );
+        assert_eq!(buf, b"short\n");
+        assert_eq!(
+            read_capped_line(&mut reader, &mut buf, 16).await.unwrap(),
+            LineRead::TooLong
+        );
+        assert!(buf.is_empty());
+        assert_eq!(
+            read_capped_line(&mut reader, &mut buf, 16).await.unwrap(),
+            LineRead::Line
+        );
+        assert_eq!(buf, b"next\n");
+        assert_eq!(
+            read_capped_line(&mut reader, &mut buf, 16).await.unwrap(),
+            LineRead::Line
+        );
+        assert_eq!(buf, b"tail");
+        assert_eq!(
+            read_capped_line(&mut reader, &mut buf, 16).await.unwrap(),
+            LineRead::Eof
         );
     }
 
@@ -316,8 +850,8 @@ mod tests {
                 .position(|arg| arg == "--")
                 .expect("-- separator present");
             assert_eq!(
-                args[separator - 2..=separator + 1][..3],
-                ["--tools", "", "--"]
+                args[separator - 3..=separator],
+                ["--setting-sources", "", "--strict-mcp-config", "--"]
             );
             assert_eq!(args[separator + 1], prompt);
             assert_eq!(args.len(), separator + 2);
@@ -471,5 +1005,178 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("Failed to start voice turn agent"), "{err}");
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// A fake `stream-json` agent: answers every stdin line with an init line, an assistant
+    /// line, and a result line naming its own PID. `$1` is the number of turns it answers
+    /// before exiting (0 = forever).
+    #[cfg(unix)]
+    fn mock_warm_spec(turns_before_exit: u32) -> WarmSpec {
+        const SCRIPT: &str = r#"answered=0
+while IFS= read -r line; do
+  printf '%s\n' '{"type":"system","subtype":"init","tools":[]}'
+  printf '{"type":"assistant","message":{"content":[{"type":"text","text":"pid %s"}]}}\n' "$$"
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"pid %s"}\n' "$$"
+  answered=$((answered + 1))
+  if [ "$1" -gt 0 ] && [ "$answered" -ge "$1" ]; then exit 0; fi
+done"#;
+        WarmSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                SCRIPT.into(),
+                "mock-claude".into(),
+                turns_before_exit.to_string(),
+            ],
+        }
+    }
+
+    #[cfg(unix)]
+    async fn warm_turn(pool: &VoiceTurnPool, spec: &WarmSpec, prompt: &str) -> String {
+        match pool
+            .run_warm(spec, "s1", prompt, Duration::from_secs(5))
+            .await
+        {
+            Ok(reply) => reply,
+            Err(WarmFailure::Turn(message)) => panic!("turn failed: {message}"),
+            Err(WarmFailure::Busy) => panic!("pool was busy"),
+            Err(WarmFailure::Unavailable) => panic!("worker unavailable"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_pool_reuses_one_child_across_turns() {
+        let pool = VoiceTurnPool::default();
+        let spec = mock_warm_spec(0);
+        assert_eq!(pool.warm_pid().await, None, "nothing spawns before a turn");
+        let first = warm_turn(&pool, &spec, "Is option two ready?").await;
+        let pid = pool.warm_pid().await.expect("warm worker kept after a turn");
+        assert_eq!(first, format!("pid {pid}"));
+        let second = warm_turn(&pool, &spec, "And option three?").await;
+        assert_eq!(second, first, "second turn must reuse the same child");
+        assert_eq!(pool.warm_pid().await, Some(pid));
+        pool.shutdown().await;
+        assert_eq!(pool.warm_pid().await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_pool_respawns_when_the_child_exits_unexpectedly() {
+        let pool = VoiceTurnPool::default();
+        let spec = mock_warm_spec(1);
+        let first = warm_turn(&pool, &spec, "first").await;
+        // The child answered once and exited; the pool still holds its dead handle.
+        let second = warm_turn(&pool, &spec, "second").await;
+        assert!(second.starts_with("pid "), "{second}");
+        assert_ne!(second, first, "a dead child must be replaced by a fresh one");
+        pool.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_pool_replaces_the_child_for_a_new_target_and_after_max_turns() {
+        let pool = VoiceTurnPool::default();
+        let spec = mock_warm_spec(0);
+        let first = warm_turn(&pool, &spec, "hello").await;
+        let other = pool
+            .run_warm(&spec, "s2", "hello", Duration::from_secs(5))
+            .await
+            .expect("turn for a new target");
+        assert_ne!(other, first, "a new call target gets a fresh conversation");
+
+        let pid = pool.warm_pid().await.expect("worker for s2");
+        for _ in 1..VOICE_WARM_MAX_TURNS {
+            let _ = pool
+                .run_warm(&spec, "s2", "again", Duration::from_secs(5))
+                .await
+                .expect("turn");
+        }
+        let replacement = pool.warm_pid().await.expect("replacement booted right away");
+        assert_ne!(replacement, pid);
+        pool.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_pool_reaps_the_child_after_idle_ttl() {
+        let pool = VoiceTurnPool::with_idle_ttl(Duration::from_millis(100));
+        let spec = mock_warm_spec(0);
+        let _ = warm_turn(&pool, &spec, "hello").await;
+        assert!(pool.warm_pid().await.is_some());
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(pool.warm_pid().await, None, "idle worker must be reaped");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_pool_times_out_and_drops_a_silent_child() {
+        let pool = VoiceTurnPool::default();
+        let spec = WarmSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "while IFS= read -r line; do :; done".into()],
+        };
+        let started = std::time::Instant::now();
+        let Err(WarmFailure::Turn(err)) = pool
+            .run_warm(&spec, "s1", "hello", Duration::from_millis(200))
+            .await
+        else {
+            panic!("a silent worker must time out");
+        };
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(pool.warm_pid().await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_pool_reports_agent_errors_and_keeps_the_child() {
+        let pool = VoiceTurnPool::default();
+        let spec = WarmSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                r#"while IFS= read -r line; do printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"result":"API overloaded"}'; done"#.into(),
+            ],
+        };
+        let Err(WarmFailure::Turn(err)) = pool
+            .run_warm(&spec, "s1", "hello", Duration::from_secs(5))
+            .await
+        else {
+            panic!("is_error must surface as a turn error");
+        };
+        assert!(err.contains("API overloaded"), "{err}");
+        assert!(pool.warm_pid().await.is_some());
+        pool.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn warm_pool_is_unavailable_when_the_agent_cannot_start_or_is_busy() {
+        let pool = VoiceTurnPool::default();
+        let missing = WarmSpec {
+            program: PathBuf::from("/nonexistent/multibot-voice-agent"),
+            args: Vec::new(),
+        };
+        assert!(matches!(
+            pool.run_warm(&missing, "s1", "hello", Duration::from_secs(1))
+                .await,
+            Err(WarmFailure::Unavailable)
+        ));
+        let quits = WarmSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "exit 0".into()],
+        };
+        assert!(matches!(
+            pool.run_warm(&quits, "s1", "hello", Duration::from_secs(1))
+                .await,
+            Err(WarmFailure::Unavailable)
+        ));
+        let _held = pool.state.lock().await;
+        assert!(matches!(
+            pool.run_warm(&quits, "s1", "hello", Duration::from_secs(1))
+                .await,
+            Err(WarmFailure::Busy)
+        ));
     }
 }

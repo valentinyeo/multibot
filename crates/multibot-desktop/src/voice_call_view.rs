@@ -2,7 +2,7 @@ use crate::app::MultibotView;
 use crate::icons::{self, lucide_icon};
 use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_MODAL, RADIUS_ROW};
 use gpui_kit::{
-    AnyElement, App, Context, Hsla, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, Context, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt,
     component::{
         Disableable, Sizable,
@@ -24,9 +24,18 @@ const EMPTY_DRAWER_HINT: &str = "Speak naturally. Say any session's name to chec
 impl MultibotView {
     /// The floating call pill and its drawers. Returns nothing while no call is live, so an
     /// idle window pays no layout cost and runs no timers.
-    pub(crate) fn render_voice_call_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_voice_call_overlay(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.voice_call.phase.is_active() {
             return None;
+        }
+        // ScrollHandle scrolls to the bottom when the tracked element lays out, so the request
+        // lands against the new turn's height instead of the previous frame's scroll max.
+        if self.voice_call.drawer_open && self.voice_call.drawer_scroll_to_bottom {
+            self.voice_call.drawer_scroll.scroll_to_bottom();
+            self.voice_call.drawer_scroll_to_bottom = false;
         }
         let call = &self.voice_call;
         Some(
@@ -68,6 +77,10 @@ impl MultibotView {
         h_flex()
             .id("voice-call-pill")
             .test_support()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .h(px(44.0))
             .px(px(6.0))
             .gap(px(6.0))
@@ -145,8 +158,7 @@ impl MultibotView {
                     .accessibility_label("Call transcript")
                     .tooltip("Show call transcript")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.voice_call.drawer_open = !this.voice_call.drawer_open;
-                        cx.notify();
+                        this.toggle_voice_call_drawer(cx);
                     })),
             )
             .child(
@@ -199,6 +211,10 @@ impl MultibotView {
         v_flex()
             .id("voice-call-settings")
             .test_support()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .w(px(260.0))
             .p_3()
             .gap_2()
@@ -245,6 +261,11 @@ impl MultibotView {
         v_flex()
             .id("voice-call-drawer")
             .test_support()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
             .w(px(380.0))
             .max_h(px(420.0))
             .rounded(RADIUS_MODAL)
@@ -313,6 +334,7 @@ impl MultibotView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&call.drawer_scroll)
                     .px_3()
                     .py_3()
                     .gap_2()

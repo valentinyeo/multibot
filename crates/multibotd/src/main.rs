@@ -204,6 +204,7 @@ struct Daemon {
     rooms: rooms::Rooms,
     watch_mgr: WatchManager,
     disk_tx: std::sync::mpsc::Sender<DiskJob>,
+    voice_pool: voice_turn::VoiceTurnPool,
     #[cfg(unix)]
     browser_bridge: browser_bridge::BrowserBridge,
     #[cfg(unix)]
@@ -266,6 +267,7 @@ impl Daemon {
             rooms,
             watch_mgr,
             disk_tx,
+            voice_pool: voice_turn::VoiceTurnPool::default(),
             #[cfg(unix)]
             browser_bridge,
             #[cfg(unix)]
@@ -284,6 +286,7 @@ impl Daemon {
             sessions,
             watch_mgr,
             disk_tx,
+            voice_pool,
             ..
         } = self;
         #[cfg(unix)]
@@ -1000,15 +1003,19 @@ impl Daemon {
             }
             ClientRequest::VoiceTurn {
                 request_id,
+                target_session_id,
                 prompt,
-                ..
             } => {
                 // Detached so a 25-second agent turn never blocks the request loop for other
                 // clients of the shared hub or the stdio bridge.
                 let home_c = home.clone();
                 let tx = out_tx.clone();
+                let pool = voice_pool.clone();
                 tokio::spawn(async move {
-                    let (reply, error) = match voice_turn::run_voice_turn(&home_c, &prompt).await {
+                    let result = pool
+                        .run_voice_turn(&home_c, &target_session_id, &prompt)
+                        .await;
+                    let (reply, error) = match result {
                         Ok(reply) => (reply, None),
                         Err(message) => (String::new(), Some(message)),
                     };
@@ -1023,6 +1030,7 @@ impl Daemon {
     }
 
     async fn shutdown(&mut self) {
+        self.voice_pool.shutdown().await;
         self.watch_mgr.shutdown().await;
         self.process_mgr.shutdown().await;
     }
