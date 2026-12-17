@@ -153,6 +153,16 @@ impl ProcessManager {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.apply_claude_permission_policy(&state, &mut session);
         Self::apply_watchdog(&state, &mut session);
+        if !session.archived
+            && let Some((subworkers, board_pulse)) = state.cached_telemetry.get(&session.id)
+        {
+            if session.subworkers.is_empty() && !subworkers.is_empty() {
+                session.subworkers = subworkers.clone();
+            }
+            if session.board_pulse.is_none() && board_pulse.is_some() {
+                session.board_pulse = board_pulse.clone();
+            }
+        }
         let _ = reply.send(ServerEvent::SessionUpdated { session });
     }
 

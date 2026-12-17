@@ -554,6 +554,68 @@ fn nul_arguments_keep_prompt_flags_out_of_worker_metadata() {
     assert_eq!(session.subworkers[0].model.as_deref(), Some("gpt-6.1-sol"));
 }
 
+#[test]
+fn lowercase_worktree_slug_yields_ticket_and_label() {
+    let worktree = "/home/valentin/projects/hypertask/.worktrees/htpr-10559-mytasks-view-actions-hook";
+    let snapshot = vec![
+        process(10, 1, "agy --conversation native-id", "/repo"),
+        systemd_detached(20, "plan-pick --run", worktree, DETACHED_CHAT),
+        process(21, 20, "pi -p work", &format!("{worktree}/crates/app")),
+    ];
+    let session = discover(
+        &snapshot,
+        DETACHED_CHAT,
+        AgentKind::Antigravity,
+        HashMap::new(),
+        HashMap::new(),
+    );
+    assert_eq!(session.subworkers.len(), 1, "{:?}", session.subworkers);
+    let worker = &session.subworkers[0];
+    assert_eq!(worker.ticket.as_deref(), Some("HTPR-10559"));
+    assert_eq!(worker.label, "HTPR-10559");
+}
+
+#[test]
+fn worktree_ticket_rejects_non_ticket_paths() {
+    for path in [
+        "/home/valentin/projects/utf-8",
+        "/usr/local/node-20/bin",
+        "/repo/wt-once",
+        "/repo/v2-42",
+    ] {
+        assert_eq!(super::worktree_ticket(path), None, "{path}");
+    }
+}
+
+#[test]
+fn token_ladder_bash_wrapper_supplies_worker_model_and_provider() {
+    let script = "{ export PLAN_PICK_AUTHOR_MODEL=deepseek/deepseek-v4.1-flash; pi --provider commandcode --model deepseek-v4.1-flash -p work; } 2>&1";
+    let snapshot = vec![
+        process(10, 1, "agy --conversation native-id", "/repo"),
+        systemd_detached(20, "token-ladder", "/repo/wt", DETACHED_CHAT),
+        process(
+            21,
+            20,
+            &format!("timeout --kill-after=30 2700 bash -c \"{script}\""),
+            "/repo/wt",
+        ),
+        process(22, 21, &format!("bash -c \"{script}\""), "/repo/wt"),
+        process(23, 22, "pi -p work", "/repo/wt"),
+    ];
+    let session = discover(
+        &snapshot,
+        DETACHED_CHAT,
+        AgentKind::Antigravity,
+        HashMap::new(),
+        HashMap::new(),
+    );
+    assert_eq!(session.subworkers.len(), 1, "{:?}", session.subworkers);
+    let worker = &session.subworkers[0];
+    assert_eq!(worker.pid, 20);
+    assert_eq!(worker.runtime.as_deref(), Some("commandcode"));
+    assert_eq!(worker.model.as_deref(), Some("deepseek-v4.1-flash"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn stat_handles_parentheses_and_clock_ticks() {

@@ -177,6 +177,13 @@ struct ProcessState {
     deferred_steers: HashMap<String, interrupt::DeferredSteer>,
     room_turns: HashMap<String, rooms::RoomCapture>,
     watchdogs: HashMap<String, watchdog::AuthQuotaWatchdog>,
+    pub(crate) cached_telemetry: HashMap<
+        String,
+        (
+            Vec<multibot_proto::SubworkerInfo>,
+            Option<multibot_proto::BoardPulse>,
+        ),
+    >,
 }
 
 pub struct ProcessManager {
@@ -220,6 +227,7 @@ impl ProcessManager {
                 deferred_steers: HashMap::new(),
                 room_turns: HashMap::new(),
                 watchdogs: HashMap::new(),
+                cached_telemetry: HashMap::new(),
             })),
             // Tests opt in with a stub; existing session tests must never run real Claude.
             remote_control: remote_control::RemoteControl::new(

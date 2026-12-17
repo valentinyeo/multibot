@@ -281,6 +281,106 @@ fn ticket(text: &str) -> Option<String> {
     None
 }
 
+fn telemetry_value_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | ':' | '+' | '-' | '_')
+}
+
+/// Lowercase worktree directory names such as `htpr-10559-mytasks-view-actions-hook`.
+fn worktree_ticket(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if !bytes[cursor].is_ascii_alphabetic() {
+            cursor += 1;
+            continue;
+        }
+        let start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_alphabetic() {
+            cursor += 1;
+        }
+        let prefix = &path[start..cursor];
+        let bounded_start = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let excluded = ["utf", "sha", "x86", "arm", "node", "http", "https", "v"]
+            .into_iter()
+            .any(|name| prefix.eq_ignore_ascii_case(name));
+        if !bounded_start
+            || !(2..=12).contains(&prefix.len())
+            || excluded
+            || bytes.get(cursor) != Some(&b'-')
+        {
+            continue;
+        }
+        let digits_start = cursor + 1;
+        let mut digits_end = digits_start;
+        while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+            digits_end += 1;
+        }
+        if digits_end == digits_start {
+            continue;
+        }
+        if digits_end < bytes.len() && bytes[digits_end].is_ascii_alphanumeric() {
+            cursor = digits_end;
+            continue;
+        }
+        return Some(format!(
+            "{}-{}",
+            prefix.to_ascii_uppercase(),
+            &path[digits_start..digits_end]
+        ));
+    }
+    None
+}
+
+fn flag_in_text(text: &str, name: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(index) = rest.find(name) {
+        let tail = &rest[index + name.len()..];
+        let before = rest[..index].chars().next_back();
+        let at_token_boundary = before.is_none_or(|c| {
+            c == '\0' || c.is_whitespace() || matches!(c, ';' | '{' | '"' | '\'' | '(')
+        });
+        if at_token_boundary {
+            let after = if let Some(after) = tail.strip_prefix('=') {
+                Some(after)
+            } else if tail.starts_with(char::is_whitespace) {
+                Some(tail)
+            } else {
+                None
+            };
+            if let Some(after) = after {
+                let candidate = after.trim_start().trim_start_matches(['"', '\'']);
+                let end = candidate
+                    .find(|c: char| !telemetry_value_char(c))
+                    .unwrap_or(candidate.len());
+                if end > 0 {
+                    return Some(candidate[..end].to_string());
+                }
+            }
+        }
+        rest = tail;
+    }
+    None
+}
+
+fn author_model_in_text(text: &str) -> Option<String> {
+    const MARKER: &str = "PLAN_PICK_AUTHOR_MODEL=";
+    let mut rest = text;
+    while let Some(index) = rest.find(MARKER) {
+        let tail = &rest[index + MARKER.len()..];
+        let before = rest[..index].chars().next_back();
+        if before.is_none_or(|c| !word_char(c)) {
+            let end = tail
+                .find(|c: char| !telemetry_value_char(c))
+                .unwrap_or(tail.len());
+            if end > 0 {
+                return Some(tail[..end].to_string());
+            }
+        }
+        rest = tail;
+    }
+    None
+}
+
 struct ProcessTree<'a> {
     processes: HashMap<u32, &'a ProcInfo>,
     children: HashMap<u32, Vec<u32>>,
@@ -449,7 +549,8 @@ impl<'a> ProcessTree<'a> {
                 if info.ticket.is_none() {
                     info.ticket = lease_ticket
                         .or_else(|| ticket(&p.cmdline))
-                        .or_else(|| p.cwd.as_deref().and_then(ticket));
+                        .or_else(|| p.cwd.as_deref().and_then(ticket))
+                        .or_else(|| p.cwd.as_deref().and_then(worktree_ticket));
                 }
                 if let Some(value) = flag(&argv, "--provider") {
                     *provider = Some(value.into());
@@ -469,6 +570,33 @@ impl<'a> ProcessTree<'a> {
                     }
                 }
                 has_agent |= agent.is_some();
+            }
+            if let Some(index) = chain
+                && shell_wrapper(exe)
+            {
+                let (info, provider, _) = &mut workers[index];
+                if info.ticket.is_none() {
+                    info.ticket = ticket(&p.cmdline)
+                        .or_else(|| p.cwd.as_deref().and_then(worktree_ticket));
+                }
+                if provider.is_none() {
+                    *provider = flag_in_text(&p.cmdline, "--provider");
+                }
+                if info.model.is_none() {
+                    info.model = flag_in_text(&p.cmdline, "--model");
+                }
+                if let Some(value) = author_model_in_text(&p.cmdline) {
+                    if let Some((provider_value, model)) = value.split_once('/') {
+                        if provider.is_none() && !provider_value.is_empty() {
+                            *provider = Some(provider_value.to_string());
+                        }
+                        if info.model.is_none() && !model.is_empty() {
+                            info.model = Some(model.to_string());
+                        }
+                    } else if info.model.is_none() {
+                        info.model = Some(value);
+                    }
+                }
             }
             for child in self.children.get(&pid).into_iter().flatten().rev() {
                 stack.push((*child, chain, depth + 1, has_agent));
