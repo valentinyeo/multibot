@@ -427,6 +427,152 @@ fn long_system_notice_stays_within_drawer_bounds(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn opening_drawer_and_new_turns_scroll_to_the_newest_message(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let mut fixture = start_call_with_sessions(&view, cx);
+        drain_requests(&mut fixture.rx);
+
+        view.update(cx, |v, cx| {
+            for i in 0..12 {
+                v.handle_voice_call_utterance(
+                    &format!(
+                        "Message {i}: check the deployment status of every service and report back when all of them are healthy again."
+                    ),
+                    cx,
+                );
+                v.handle_voice_call_barge_in(cx);
+            }
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("voice-call-drawer").is_none());
+
+        // Opening the drawer lands on the newest turn already in the call.
+        window.click("voice-call-drawer-btn", cx);
+        window.render_frame(cx);
+        let drawer = view.read(cx).voice_call.drawer_scroll.clone();
+        assert!(
+            drawer.max_offset().y > px(0.0),
+            "turns must overflow the drawer to prove scrolling"
+        );
+        assert_eq!(
+            drawer.offset().y,
+            -drawer.max_offset().y,
+            "opening the drawer scrolls to the newest turn"
+        );
+
+        // Manual scroll away from the bottom, then a new assistant turn arrives.
+        window.scroll(
+            "voice-call-turns",
+            ScrollDelta::Pixels(point(px(0.0), px(1000.0))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            drawer.offset().y > -drawer.max_offset().y,
+            "manual scroll must move the drawer up"
+        );
+
+        view.update(cx, |v, cx| {
+            v.handle_voice_call_utterance("What is the current status", cx);
+        });
+        let (request_id, _, _) =
+            voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
+        window.render_frame(cx);
+        window.scroll(
+            "voice-call-turns",
+            ScrollDelta::Pixels(point(px(0.0), px(1000.0))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(drawer.offset().y > -drawer.max_offset().y);
+
+        view.update(cx, |v, cx| {
+            v.handle_bridge_event(
+                reply(&request_id, "Every service is healthy and the release is live."),
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            drawer.offset().y,
+            -drawer.max_offset().y,
+            "a new assistant turn scrolls the drawer to the bottom"
+        );
+        let last = view.read(cx).voice_call.turns.len() - 1;
+        assert!(window.find(format!("voice-call-turn-{last}")).visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn drawer_scroll_wheel_is_isolated_from_the_background_chat(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let mut fixture = start_call_with_sessions(&view, cx);
+        drain_requests(&mut fixture.rx);
+        view.update(cx, |v, cx| {
+            v.main_surface = crate::state::MainSurface::Chat;
+            v.history.messages = (0..40)
+                .map(|index| ChatMessage {
+                    id: format!("voice-wheel-{index}"),
+                    role: MessageRole::User,
+                    text: format!("Message {index}\nSecond line\nThird line"),
+                    ..Default::default()
+                })
+                .collect();
+            v.voice_call.drawer_open = true;
+            for i in 0..12 {
+                v.handle_voice_call_utterance(
+                    &format!(
+                        "Message {i}: check the deployment status of every service and report back when all of them are healthy again."
+                    ),
+                    cx,
+                );
+                v.handle_voice_call_barge_in(cx);
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let chat = view.read(cx).chat_state.scroll_handle.clone();
+        let drawer = view.read(cx).voice_call.drawer_scroll.clone();
+        assert!(
+            chat.max_offset().y > px(0.0),
+            "the background chat must overflow for this test to prove anything"
+        );
+        assert!(
+            drawer.max_offset().y > px(0.0),
+            "the drawer turns must overflow for this test to prove anything"
+        );
+        chat.scroll_to_bottom();
+        window.render_frame(cx);
+        let chat_before = chat.offset();
+        let drawer_before = drawer.offset();
+
+        window.scroll(
+            "voice-call-turns",
+            ScrollDelta::Pixels(point(px(0.0), px(400.0))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_ne!(
+            drawer.offset().y,
+            drawer_before.y,
+            "a wheel over the drawer scrolls the drawer itself"
+        );
+        assert_eq!(
+            chat.offset().y,
+            chat_before.y,
+            "a wheel over the drawer must not scroll the background chat"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn call_pill_and_drawer_render_in_day_and_night(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     cx.update_window(handle, |_, window, cx| {

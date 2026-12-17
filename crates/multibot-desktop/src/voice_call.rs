@@ -1,6 +1,6 @@
 use crate::app::MultibotView;
 use crate::voice_audio::{CallAudioCommand, CallAudioEvent, VoiceCallAudio};
-use gpui_kit::{Context, Task};
+use gpui_kit::{Context, ScrollHandle, Task};
 use multibot_core::cache::CacheKey;
 use multibot_core::voice_call::{
     VoiceCallAction, VoiceCallPhase, VoiceCallTurn, VoiceSessionContext, VoiceTurnRole,
@@ -22,7 +22,6 @@ static NEXT_VOICE_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 /// One live voice call per window. It follows no session switch on its own: the call keeps
 /// talking to its pinned target until the user or the voice agent moves it.
-#[derive(Default)]
 pub(crate) struct VoiceCallState {
     pub phase: VoiceCallPhase,
     pub muted: bool,
@@ -32,6 +31,8 @@ pub(crate) struct VoiceCallState {
     pub target_session_title: String,
     pub target_host: Option<String>,
     pub turns: Vec<VoiceCallTurn>,
+    pub drawer_scroll: ScrollHandle,
+    pub drawer_scroll_to_bottom: bool,
     pub last_spoken: String,
     pub pending_request_id: Option<String>,
     pub request_seq: u64,
@@ -43,7 +44,38 @@ pub(crate) struct VoiceCallState {
     tts_task: Option<Task<()>>,
 }
 
+impl Default for VoiceCallState {
+    fn default() -> Self {
+        Self {
+            phase: VoiceCallPhase::Off,
+            muted: false,
+            drawer_open: false,
+            settings_open: false,
+            target_session_id: None,
+            target_session_title: String::new(),
+            target_host: None,
+            turns: Vec::new(),
+            drawer_scroll: ScrollHandle::new(),
+            drawer_scroll_to_bottom: false,
+            last_spoken: String::new(),
+            pending_request_id: None,
+            request_seq: 0,
+            levels: [0.0; CALL_LEVEL_DOTS],
+            error: None,
+            summary_posted: false,
+            audio: None,
+            audio_task: None,
+            tts_task: None,
+        }
+    }
+}
+
 impl VoiceCallState {
+    fn request_drawer_scroll_to_bottom(&mut self) {
+        self.drawer_scroll_to_bottom = true;
+        self.drawer_scroll.scroll_to_bottom();
+    }
+
     fn send_audio(&self, command: CallAudioCommand) {
         if let Some(audio) = &self.audio {
             audio.send(command);
@@ -89,6 +121,7 @@ impl VoiceCallState {
             text,
             session_title,
         });
+        self.request_drawer_scroll_to_bottom();
     }
 
     pub fn has_user_turns(&self) -> bool {
@@ -107,6 +140,7 @@ impl VoiceCallState {
         self.muted = false;
         self.drawer_open = false;
         self.settings_open = false;
+        self.drawer_scroll_to_bottom = false;
         self.phase.end();
     }
 
@@ -199,6 +233,15 @@ impl MultibotView {
         self.pin_voice_call_target(host, target);
         self.voice_call.phase.start();
         self.notice = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_voice_call_drawer(&mut self, cx: &mut Context<Self>) {
+        let call = &mut self.voice_call;
+        call.drawer_open = !call.drawer_open;
+        if call.drawer_open {
+            call.request_drawer_scroll_to_bottom();
+        }
         cx.notify();
     }
 
