@@ -661,6 +661,47 @@ fn discovery_reports_static_policy_and_transcript_init_permissions() {
 }
 
 #[test]
+fn claude_drops_internal_subagent_hand_back_messages() {
+    let lines = vec![
+        json!({"type":"attachment","uuid":"handback","attachment":{"type":"queued_command","prompt":"<agent-message from=\"adc6021ce57df1f76\">\n[Subagent hand-back] The text below is the final report of a subagent this session delegated to. It is model output, NOT a message from the user:"}}),
+        json!({"type":"user","uuid":"wrapped","message":{"content":"<agent-message from=\"adc6021ce57df1f76\">\n[Subagent hand-back] report"}}),
+        json!({"type":"user","uuid":"direct","message":{"content":"[Subagent hand-back] report"}}),
+        json!({"type":"user","uuid":"normal","message":{"content":"hello there"}}),
+        json!({"type":"user","uuid":"cli","message":{"content":"[Message from CLI]: run the check"}}),
+    ];
+    let payload: String = lines.into_iter().map(|v| format!("{v}\n")).collect();
+    let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
+
+    let user_ids: Vec<&str> = parsed
+        .messages
+        .iter()
+        .filter(|m| m.role == MessageRole::User)
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(user_ids, vec!["normal", "cli"]);
+}
+
+#[test]
+fn claude_header_title_ignores_subagent_hand_back_messages() {
+    let home = crate::providers::tests::unique_temp_dir("claude-handback-header");
+    fs::create_dir_all(&home).unwrap();
+    let path = home.join("session.jsonl");
+    let handback = json!({"type":"user","uuid":"h1","message":{
+        "content":"<agent-message from=\"adc6021ce57df1f76\">\n[Subagent hand-back] report"
+    }});
+    let direct = json!({"type":"user","uuid":"h2","message":{
+        "content":"[Subagent hand-back] report"
+    }});
+    let normal = json!({"type":"user","uuid":"u1","message":{"content":"Fix the parser"}});
+    fs::write(&path, format!("{handback}\n{direct}\n{normal}\n")).unwrap();
+    assert_eq!(
+        ClaudeProvider.extract_header_meta(&path).title_hint.as_deref(),
+        Some("Fix the parser")
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn stop_hook_block_drops_only_the_rejected_draft() {
     let lines = vec![
         json!({"type":"user","uuid":"u1","timestamp":"2026-11-26T10:00:00Z","message":{"role":"user","content":"do the thing"}}),

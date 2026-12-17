@@ -113,7 +113,11 @@ fn clean_claude_user_text(raw: &str) -> UserCleanOutcome {
     {
         return UserCleanOutcome::Drop { interrupted: true };
     }
-    if text.trim_start().starts_with("<task-notification>") {
+    let trimmed_start = text.trim_start();
+    if trimmed_start.starts_with("<task-notification>")
+        || trimmed_start.starts_with("<agent-message")
+        || trimmed_start.starts_with("[Subagent hand-back]")
+    {
         return UserCleanOutcome::Drop { interrupted: false };
     }
 
