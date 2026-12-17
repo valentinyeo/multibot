@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const COHERE_TRANSCRIBE_URL: &str = "https://api.cohere.com/v2/audio/transcriptions";
@@ -470,6 +471,22 @@ pub fn append_transcript(current: &str, transcript: &str) -> String {
     format!("{current}{separator}{transcript}")
 }
 
+/// One HTTP client for every Deepgram and Cohere voice request. Reusing it keeps TLS sessions
+/// and keep-alive sockets warm across dictation and call turns, so only the first request pays
+/// the TCP and TLS handshake.
+pub(crate) fn shared_voice_http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(30)))
+                .build(),
+        )
+    })
+}
+
 pub fn transcribe_pcm(config: &VoiceSettings, pcm: &[u8]) -> Result<String> {
     match config.provider {
         VoiceProvider::Deepgram => transcribe_at(config, pcm, &config.listen_url()?),
@@ -482,14 +499,7 @@ fn transcribe_at(config: &VoiceSettings, pcm: &[u8], url: &str) -> Result<String
     if pcm.is_empty() || !pcm.len().is_multiple_of(2) {
         bail!("Microphone returned no valid 16-bit audio.");
     }
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build(),
-    );
-    let mut response = agent
+    let mut response = shared_voice_http_agent()
         .post(url)
         .header("Authorization", format!("Token {}", config.api_key.trim()))
         .header("Content-Type", "audio/raw")
@@ -590,14 +600,7 @@ fn transcribe_cohere_at(config: &VoiceSettings, pcm: &[u8], url: &str) -> Result
         language,
         &wav,
     );
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build(),
-    );
-    let mut response = agent
+    let mut response = shared_voice_http_agent()
         .post(url)
         .header(
             "Authorization",
