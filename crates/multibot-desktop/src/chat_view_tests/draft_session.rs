@@ -24,12 +24,16 @@ fn seed_draft_sessions(v: &mut MultibotView, agent: AgentKind) {
     v.selection.selected_session = Some(v.connection.sessions[0].clone());
 }
 
-/// Next request other than the slash-command refresh a draft sends on open or harness switch.
+/// Next request other than the slash-command refresh or unwatch a draft sends on open or harness switch.
 fn next_non_command_request(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientRequest>,
 ) -> Option<ClientRequest> {
-    std::iter::from_fn(|| rx.try_recv().ok())
-        .find(|request| !matches!(request, ClientRequest::ListCommands { .. }))
+    std::iter::from_fn(|| rx.try_recv().ok()).find(|request| {
+        !matches!(
+            request,
+            ClientRequest::ListCommands { .. } | ClientRequest::UnwatchSession { .. }
+        )
+    })
 }
 
 fn assert_no_spawn(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientRequest>) {
