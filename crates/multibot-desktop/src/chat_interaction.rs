@@ -1218,6 +1218,7 @@ impl MultibotView {
                         .hover(|style| style.bg(theme::bg_hover()))
                         .child(lucide_icon(icon, 14.0))
                         .child(label)
+                        .test_text(label)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
