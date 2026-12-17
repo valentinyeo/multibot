@@ -41,6 +41,7 @@ mod interrupt;
 mod permissions;
 mod queue_store;
 mod remote_control;
+mod rewind;
 mod rooms;
 mod rpc;
 use permissions::PendingPermission;

@@ -931,20 +931,22 @@ impl MultibotView {
                     message_visible_text(v.message),
                     tool_only,
                     waiting,
+                    self.can_rewind_message(v.message, waiting),
                 )
             });
-        let (is_tool_only, is_waiting) = focused_meta
+        let (is_tool_only, is_waiting, can_rewind) = focused_meta
             .as_ref()
-            .map(|(_, _, _, t, w)| (*t, *w))
-            .unwrap_or((false, false));
+            .map(|(_, _, _, t, w, r)| (*t, *w, *r))
+            .unwrap_or((false, false, false));
 
         let selected = self.chat_state.context_menu_selected_text.clone();
-        let outcome = self.chat_state.handle_empty_composer_nav_key(
+        let outcome = self.chat_state.handle_message_nav_key(
             key,
             composer_empty,
             visible.len(),
             is_tool_only,
             is_waiting,
+            can_rewind,
         );
         match outcome {
             MessageNavOutcome::Ignored => false,
@@ -972,7 +974,7 @@ impl MultibotView {
                 true
             }
             MessageNavOutcome::CancelWaiting(_) => {
-                if let Some((orig_idx, msg_id, _, _, _)) = focused_meta {
+                if let Some((orig_idx, msg_id, _, _, _, _)) = focused_meta {
                     self.chat_state.failed_sends.remove(&msg_id);
                     self.cancel_outbox_message(&msg_id);
                     if orig_idx < self.history.messages.len() {
@@ -983,7 +985,7 @@ impl MultibotView {
                 true
             }
             MessageNavOutcome::ExecuteAction { action, .. } => {
-                if let Some((orig_idx, msg_id, msg_text, _, _)) = focused_meta {
+                if let Some((orig_idx, msg_id, msg_text, _, _, _)) = focused_meta {
                     self.chat_state.context_menu_selected_text = selected;
                     self.execute_message_action(orig_idx, msg_id, msg_text, action, window, cx);
                 }
@@ -1078,7 +1080,50 @@ impl MultibotView {
                 }
                 cx.notify();
             }
+            MessageMenuAction::Rewind => {
+                let Some(session) = self
+                    .selection
+                    .selected_session
+                    .as_ref()
+                    .filter(|session| session.agent.supports_rewind())
+                else {
+                    return;
+                };
+                let request = ClientRequest::RewindSession {
+                    session_id: session.id.clone(),
+                    agent: session.agent,
+                    source_path: session.source_path.clone(),
+                    message_id: msg_id,
+                };
+                let Some(tx) = self.active_session_tx() else {
+                    self.notice = Some("Not connected, so the chat was not rewound.".into());
+                    cx.notify();
+                    return;
+                };
+                let _ = tx.send(request);
+                self.chat_state.focused_message_idx = None;
+                self.notice = Some("Rewinding chat…".into());
+                cx.notify();
+            }
         }
+    }
+
+    /// `Rewind here` applies to a sent message the transcript already holds, in a chat whose
+    /// harness can roll back to before it.
+    fn can_rewind_message(&self, message: &ChatMessage, waiting: bool) -> bool {
+        !waiting
+            && message.role == MessageRole::User
+            && self
+                .selection
+                .selected_session
+                .as_ref()
+                .is_some_and(|session| session.agent.supports_rewind())
+            && !self
+                .history
+                .pending_sent_messages
+                .values()
+                .flatten()
+                .any(|sent| sent.message.id == message.id)
     }
 
     pub(crate) fn execute_focused_message_action(
@@ -1128,6 +1173,7 @@ impl MultibotView {
             .failed_sends
             .contains_key(&message.message.id)
             || self.outbox.outbox_msg_map.contains_key(&message.message.id);
+        let can_rewind = self.can_rewind_message(message.message, waiting);
         let mut reactions = h_flex().gap_2().p_1();
         for (index, emoji) in ReactionEmoji::all().into_iter().enumerate() {
             reactions = reactions.child(
@@ -1187,18 +1233,15 @@ impl MultibotView {
                 (MessageMenuAction::Quote, "Quote", icons::CORNER_DOWN_LEFT),
                 (MessageMenuAction::EditWaiting, "Edit message", icons::PENCIL),
                 (MessageMenuAction::CancelWaiting, "Cancel waiting", icons::X),
+                (MessageMenuAction::Rewind, "Rewind here", icons::ROTATE_CCW),
             ] {
-                if matches!(
-                    action,
-                    MessageMenuAction::EditWaiting | MessageMenuAction::CancelWaiting
-                ) && !waiting
-                {
+                let Some(index) =
+                    ChatViewState::menu_actions_for_message(false, waiting, can_rewind)
+                        .iter()
+                        .position(|candidate| *candidate == action)
+                else {
                     continue;
-                }
-                let index = ChatViewState::menu_actions_for(false, waiting)
-                    .iter()
-                    .position(|candidate| *candidate == action)
-                    .unwrap();
+                };
                 menu = menu.child(
                     h_flex()
                         .id(format!("message-action-{index}"))

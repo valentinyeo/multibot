@@ -367,6 +367,7 @@ pub(crate) enum MessageMenuAction {
     React(ReactionEmoji),
     EditWaiting,
     CancelWaiting,
+    Rewind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,6 +421,8 @@ pub(crate) struct ChatViewState {
     pub image_viewer: Option<ImageViewerState>,
     pub session_drafts: HashMap<String, SessionDraft>,
     pub pending_draft_content: Option<InputContent>,
+    /// A rewound message's text, put back in the composer and focused on the next render.
+    pub pending_composer_restore: Option<String>,
     pub failed_sends: HashMap<String, FailedSend>,
     pub expanded_tools: HashSet<String>,
     pub show_all_tools: HashSet<String>,
@@ -517,6 +520,7 @@ impl Default for ChatViewState {
             image_viewer: None,
             session_drafts: HashMap::new(),
             pending_draft_content: None,
+            pending_composer_restore: None,
             failed_sends: HashMap::new(),
             expanded_tools: HashSet::new(),
             show_all_tools: HashSet::new(),
@@ -652,6 +656,7 @@ impl ChatViewState {
         &self,
         is_tool_only: bool,
         is_waiting: bool,
+        can_rewind: bool,
     ) -> Vec<MessageMenuAction> {
         if self.reaction_picker_open {
             ReactionEmoji::all()
@@ -659,7 +664,7 @@ impl ChatViewState {
                 .map(MessageMenuAction::React)
                 .collect()
         } else {
-            Self::menu_actions_for(is_tool_only, is_waiting)
+            Self::menu_actions_for_message(is_tool_only, is_waiting, can_rewind)
         }
     }
 
@@ -738,9 +743,20 @@ impl ChatViewState {
         self.find_matches.get(self.find_current).copied()
     }
 
+    #[cfg(test)]
     pub(crate) fn menu_actions_for(
+        is_tool_only: bool,
+        is_waiting: bool,
+    ) -> Vec<MessageMenuAction> {
+        Self::menu_actions_for_message(is_tool_only, is_waiting, false)
+    }
+
+    /// The right-click actions in menu order. `can_rewind` marks a sent message of a chat
+    /// whose harness can roll back to before it.
+    pub(crate) fn menu_actions_for_message(
         _is_tool_only: bool,
         is_waiting: bool,
+        can_rewind: bool,
     ) -> Vec<MessageMenuAction> {
         let mut actions = vec![
             MessageMenuAction::Copy,
@@ -753,11 +769,14 @@ impl ChatViewState {
         if is_waiting {
             actions.push(MessageMenuAction::EditWaiting);
             actions.push(MessageMenuAction::CancelWaiting);
+        } else if can_rewind {
+            actions.push(MessageMenuAction::Rewind);
         }
         actions
     }
 
-    /// Pure state machine for empty-composer keyboard message navigation (`Up`/`Down`/`Enter`/`Delete`/`Esc`).
+    /// `handle_message_nav_key` for a message without `Rewind here`.
+    #[cfg(test)]
     pub(crate) fn handle_empty_composer_nav_key(
         &mut self,
         key: &str,
@@ -765,6 +784,27 @@ impl ChatViewState {
         visible_count: usize,
         is_tool_only: bool,
         is_waiting: bool,
+    ) -> MessageNavOutcome {
+        self.handle_message_nav_key(
+            key,
+            composer_empty,
+            visible_count,
+            is_tool_only,
+            is_waiting,
+            false,
+        )
+    }
+
+    /// Pure state machine for empty-composer keyboard message navigation (`Up`/`Down`/`Enter`/`Delete`/`Esc`).
+    /// `can_rewind` adds `Rewind here` to the focused message's menu.
+    pub(crate) fn handle_message_nav_key(
+        &mut self,
+        key: &str,
+        composer_empty: bool,
+        visible_count: usize,
+        is_tool_only: bool,
+        is_waiting: bool,
+        can_rewind: bool,
     ) -> MessageNavOutcome {
         let key_l = key.to_ascii_lowercase();
         match key_l.as_str() {
@@ -785,7 +825,7 @@ impl ChatViewState {
             }
             "up" => {
                 if self.message_action_menu_open {
-                    let actions = self.active_menu_actions(is_tool_only, is_waiting);
+                    let actions = self.active_menu_actions(is_tool_only, is_waiting, can_rewind);
                     if actions.is_empty() {
                         return MessageNavOutcome::Ignored;
                     }
@@ -813,7 +853,7 @@ impl ChatViewState {
             }
             "down" => {
                 if self.message_action_menu_open {
-                    let actions = self.active_menu_actions(is_tool_only, is_waiting);
+                    let actions = self.active_menu_actions(is_tool_only, is_waiting, can_rewind);
                     if actions.is_empty() {
                         return MessageNavOutcome::Ignored;
                     }
@@ -841,7 +881,7 @@ impl ChatViewState {
                         action: MessageMenuAction::Reply,
                     };
                 }
-                let actions = self.active_menu_actions(is_tool_only, is_waiting);
+                let actions = self.active_menu_actions(is_tool_only, is_waiting, can_rewind);
                 let action = actions
                     .get(self.message_action_index)
                     .copied()

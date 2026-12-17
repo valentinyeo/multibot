@@ -737,6 +737,12 @@ impl ProcessManager {
         if !path.is_file() {
             return;
         }
+        let session = self.summarize_now(agent, path);
+        self.send_session_updated(reply, session);
+    }
+
+    /// The sidebar row for one transcript as discovery would build it right now.
+    pub(super) fn summarize_now(&self, agent: AgentKind, path: &Path) -> SessionSummary {
         let meta = MetadataStore::load(&self.home);
         let archive = ArchiveStore::load(&self.home);
         let live = LiveActivity::load(&self.home);
@@ -763,7 +769,7 @@ impl ProcessManager {
             .unwrap_or_else(now_ms);
         let mut session = summarize_session_by_agent(agent, path, mtime_ms, &ctx);
         crate::providers::repo_favicon::populate(&self.home, std::slice::from_mut(&mut session));
-        self.send_session_updated(reply, session);
+        session
     }
 
     pub async fn archive_session(

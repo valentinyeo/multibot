@@ -165,6 +165,11 @@ impl AgentKind {
         (carried, dropped)
     }
 
+    /// Harnesses whose transcripts Multibot can roll back to before a sent message.
+    pub fn supports_rewind(self) -> bool {
+        matches!(self, Self::Claude | Self::Antigravity | Self::Codex)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
@@ -914,6 +919,14 @@ pub enum ClientRequest {
     UnarchiveSession {
         session_id: String,
     },
+    /// Drops `message_id` (a sent user message) and every later turn, so the chat continues
+    /// from just before it. The daemon answers with `ServerEvent::SessionRewound`.
+    RewindSession {
+        session_id: String,
+        agent: AgentKind,
+        source_path: String,
+        message_id: String,
+    },
     SearchHistory {
         request_id: String,
         session_id: String,
@@ -1117,6 +1130,19 @@ pub enum ServerEvent {
         reply: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// A chat was rolled back to just before one of its user messages. `restored_text` is that
+    /// message, for the composer. `new_session_id` and `new_source_path` name the chat and
+    /// transcript to read from now on when the rewind moved it.
+    SessionRewound {
+        session_id: String,
+        agent: AgentKind,
+        source_path: String,
+        restored_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_source_path: Option<String>,
     },
     Error {
         code: String,
@@ -2226,6 +2252,12 @@ mod tests {
             ClientRequest::UnarchiveSession {
                 session_id: "s1".into(),
             },
+            ClientRequest::RewindSession {
+                session_id: "s1".into(),
+                agent: AgentKind::Claude,
+                source_path: "/p.jsonl".into(),
+                message_id: "m-user-2".into(),
+            },
             ClientRequest::SearchHistory {
                 request_id: "req-1".into(),
                 session_id: "s1".into(),
@@ -2348,6 +2380,22 @@ mod tests {
                 reply: String::new(),
                 error: Some("No supported voice turn agent (claude or codex) is installed on this host.".into()),
             },
+            ServerEvent::SessionRewound {
+                session_id: "s1".into(),
+                agent: AgentKind::Claude,
+                source_path: "/p.jsonl".into(),
+                restored_text: "try again".into(),
+                new_session_id: None,
+                new_source_path: None,
+            },
+            ServerEvent::SessionRewound {
+                session_id: "s1".into(),
+                agent: AgentKind::Antigravity,
+                source_path: "/h.jsonl".into(),
+                restored_text: "try again".into(),
+                new_session_id: Some("s2".into()),
+                new_source_path: Some("/h-r1.jsonl".into()),
+            },
         ];
         for ev in events {
             let line = encode_line(&ev).unwrap();
@@ -2368,6 +2416,53 @@ mod tests {
                 ..SlashCommandItem::default()
             }
         );
+    }
+
+    #[test]
+    fn rewind_wire_messages_roundtrip() {
+        let request = ClientRequest::RewindSession {
+            session_id: "s1".into(),
+            agent: AgentKind::Codex,
+            source_path: "/r.jsonl".into(),
+            message_id: "codex-120".into(),
+        };
+        let line = encode_line(&request).unwrap();
+        assert!(line.contains(r#""op":"rewind_session""#));
+        assert_eq!(decode_line::<ClientRequest>(&line).unwrap(), request);
+
+        let in_place = ServerEvent::SessionRewound {
+            session_id: "s1".into(),
+            agent: AgentKind::Claude,
+            source_path: "/p.jsonl".into(),
+            restored_text: "second prompt".into(),
+            new_session_id: None,
+            new_source_path: None,
+        };
+        let json = encode_line(&in_place).unwrap();
+        assert!(json.contains(r#""event":"session_rewound""#));
+        assert!(!json.contains("new_session_id") && !json.contains("new_source_path"));
+        assert_eq!(decode_line::<ServerEvent>(&json).unwrap(), in_place);
+
+        let moved = ServerEvent::SessionRewound {
+            session_id: "s1".into(),
+            agent: AgentKind::Antigravity,
+            source_path: "/h.jsonl".into(),
+            restored_text: "second prompt".into(),
+            new_session_id: Some("s2".into()),
+            new_source_path: Some("/h-r1.jsonl".into()),
+        };
+        let json = encode_line(&moved).unwrap();
+        assert_eq!(decode_line::<ServerEvent>(&json).unwrap(), moved);
+    }
+
+    #[test]
+    fn only_transcript_harnesses_support_rewind() {
+        assert!(AgentKind::Claude.supports_rewind());
+        assert!(AgentKind::Antigravity.supports_rewind());
+        assert!(AgentKind::Codex.supports_rewind());
+        assert!(!AgentKind::Shell.supports_rewind());
+        assert!(!AgentKind::Pi.supports_rewind());
+        assert!(!AgentKind::Cursor.supports_rewind());
     }
 
     #[test]

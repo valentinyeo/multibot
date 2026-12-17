@@ -25,7 +25,7 @@ pub(super) fn is_safe_session_id(id: &str) -> bool {
 
 /// A Claude, Pi or Codex transcript we are willing to append to: a real file, `jsonl`,
 /// and inside the Multibot home.
-fn transcript_under(path: &Path, roots: &[PathBuf]) -> bool {
+pub(super) fn transcript_under(path: &Path, roots: &[PathBuf]) -> bool {
     if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
         return false;
     }
