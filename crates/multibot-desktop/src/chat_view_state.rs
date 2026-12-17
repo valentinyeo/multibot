@@ -46,6 +46,13 @@ pub(crate) struct ReplyQuote {
     pub full_text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueuedTrayRow {
+    pub message_id: String,
+    pub preview: String,
+    pub full_text: String,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ImageViewerState {
     pub local_path: Option<PathBuf>,
@@ -358,6 +365,7 @@ pub(crate) enum MessageMenuAction {
     Copy,
     Quote,
     React(ReactionEmoji),
+    EditWaiting,
     CancelWaiting,
 }
 
@@ -470,7 +478,7 @@ pub(crate) struct ChatViewState {
     pub last_draft_agent: Option<AgentKind>,
     pub draft_options: SessionOptions,
     pub pending_spawn_options: Option<SessionOptions>,
-    pub queued_prompts: HashMap<String, Vec<(String, String)>>,
+    pub queued_prompts: HashMap<String, Vec<QueuedTrayRow>>,
     pub forcing_prompts: HashMap<String, HashMap<String, String>>,
     pub pruned_queued_ids: HashSet<(String, String)>,
     pub matched_queued_message_ids: HashSet<(String, String)>,
@@ -743,6 +751,7 @@ impl ChatViewState {
         actions.push(MessageMenuAction::React(ReactionEmoji::Dislike));
         actions.push(MessageMenuAction::React(ReactionEmoji::Heart));
         if is_waiting {
+            actions.push(MessageMenuAction::EditWaiting);
             actions.push(MessageMenuAction::CancelWaiting);
         }
         actions

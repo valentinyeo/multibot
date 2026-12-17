@@ -759,10 +759,11 @@ fn composer_menu_floats_over_queue_without_moving_it(cx: &mut TestAppContext) {
                 v.set_sidebar_mode_synced(multibot_core::SidebarMode::Hidden, cx);
                 v.chat_state.queued_prompts.insert(
                     v.session_key_for(&session),
-                    vec![(
-                        "queued".into(),
-                        "> Built **[MBRU-155](https://example.com)**\n\nmy clean reply".into(),
-                    )],
+                    vec![QueuedTrayRow {
+                        message_id: "queued".into(),
+                        preview: "> Built **[MBRU-155](https://example.com)**\n\nmy clean reply".into(),
+                        full_text: "> Built **[MBRU-155](https://example.com)**\n\nmy clean reply".into(),
+                    }],
                 );
                 v.selection.selected_session = Some(session);
                 v.chat_state.composer_menu_open = false;

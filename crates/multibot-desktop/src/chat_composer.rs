@@ -838,8 +838,8 @@ impl MultibotView {
                 queued_previews.extend(
                     queue
                         .iter()
-                        .filter(|(_, preview)| {
-                            !local.contains(&multibot_proto::queued_prompt_preview(preview))
+                        .filter(|row| {
+                            !local.contains(&multibot_proto::queued_prompt_preview(&row.preview))
                         })
                         .cloned(),
                 );
@@ -869,12 +869,13 @@ impl MultibotView {
                 ),
             );
         // Server-queued and local rows share one layout: the preview, then muted icon actions.
-        for (index, (message_id, preview)) in queued_previews.iter().enumerate() {
-            let force_id = message_id.clone();
-            let cancel_id = message_id.clone();
+        for (index, row) in queued_previews.iter().enumerate() {
+            let force_id = row.message_id.clone();
+            let edit_id = row.message_id.clone();
+            let cancel_id = row.message_id.clone();
             queue_bar = queue_bar.child(render_queued_row(
                 format!("queue-preview-row-{index}"),
-                &format_queued_message_display(preview),
+                &format_queued_message_display(&row.preview),
                 &format!("queue-preview-{index}"),
                 vec![
                     queued_row_action(
@@ -886,6 +887,15 @@ impl MultibotView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.force_send_server_queued_prompt(&force_id);
                         cx.notify();
+                    })),
+                    queued_row_action(
+                        format!("queue-preview-edit-{index}"),
+                        icons::PENCIL,
+                        "Edit queued message",
+                        "Edit queued message".into(),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.edit_server_queued_prompt(&edit_id, window, cx);
                     })),
                     queued_row_action(
                         format!("queue-preview-cancel-{index}"),

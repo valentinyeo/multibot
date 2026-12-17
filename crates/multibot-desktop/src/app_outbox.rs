@@ -426,7 +426,7 @@ impl MultibotView {
             .queued_prompts
             .get(&self.session_key_for(session))
             .and_then(|rows| rows.first())
-            .map(|(id, _)| id.clone())
+            .map(|row| row.message_id.clone())
         {
             self.force_send_server_queued_prompt(&id);
             cx.notify();

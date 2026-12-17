@@ -525,6 +525,7 @@ fn force_sent_cross_session_preview_is_replaced_by_delivered_history(cx: &mut Te
                     items: vec![multibot_proto::QueuedPromptSummary {
                         message_id: "q-1000-1".into(),
                         preview: preview.into(),
+                        text: None,
                     }],
                 },
                 cx,

@@ -1029,6 +1029,47 @@ impl MultibotView {
             MessageMenuAction::React(emoji) => {
                 self.toggle_local_reaction(&msg_id, &msg_text, emoji, cx);
             }
+            MessageMenuAction::EditWaiting => {
+                let outbox_text = self.outbox.outbox_msg_map.get(&msg_id).and_then(|entry_id| {
+                    let shared = self.outbox.shared_chat_outbox.lock().ok();
+                    let outbox = shared
+                        .as_ref()
+                        .map(|shared| &shared.outbox)
+                        .unwrap_or(&self.outbox.chat_outbox);
+                    outbox
+                        .entries
+                        .iter()
+                        .find(|entry| &entry.id == entry_id)
+                        .map(|entry| entry.text.clone())
+                });
+                let text = [
+                    self.chat_state
+                        .failed_sends
+                        .get(&msg_id)
+                        .map(|failed| failed.text.clone()),
+                    outbox_text,
+                ]
+                .into_iter()
+                .flatten()
+                .find(|text| !text.trim().is_empty())
+                .unwrap_or(msg_text);
+                self.chat_state.failed_sends.remove(&msg_id);
+                self.cancel_outbox_message(&msg_id);
+                if orig_idx < self.history.messages.len() {
+                    self.history.messages.remove(orig_idx);
+                }
+                let draft = self.inputs.prompt_input.read(cx).value().to_string();
+                let next = if draft.is_empty() {
+                    text
+                } else {
+                    format!("{text}\n\n{draft}")
+                };
+                self.inputs.prompt_input.update(cx, |input, cx| {
+                    input.set_value(next, window, cx);
+                    input.focus(window, cx);
+                });
+                cx.notify();
+            }
             MessageMenuAction::CancelWaiting => {
                 self.chat_state.failed_sends.remove(&msg_id);
                 self.cancel_outbox_message(&msg_id);
@@ -1144,9 +1185,14 @@ impl MultibotView {
                 (MessageMenuAction::Reply, "Reply", icons::CORNER_DOWN_LEFT),
                 (MessageMenuAction::Copy, "Copy", icons::COPY),
                 (MessageMenuAction::Quote, "Quote", icons::CORNER_DOWN_LEFT),
+                (MessageMenuAction::EditWaiting, "Edit message", icons::PENCIL),
                 (MessageMenuAction::CancelWaiting, "Cancel waiting", icons::X),
             ] {
-                if action == MessageMenuAction::CancelWaiting && !waiting {
+                if matches!(
+                    action,
+                    MessageMenuAction::EditWaiting | MessageMenuAction::CancelWaiting
+                ) && !waiting
+                {
                     continue;
                 }
                 let index = ChatViewState::menu_actions_for(false, waiting)
@@ -1172,6 +1218,7 @@ impl MultibotView {
                         .hover(|style| style.bg(theme::bg_hover()))
                         .child(lucide_icon(icon, 14.0))
                         .child(label)
+                        .test_text(label)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {

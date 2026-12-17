@@ -898,7 +898,11 @@ fn message_context_menu_reactions_copy_reply_quote_and_outside_dismiss(cx: &mut 
             cx.notify();
         });
         window.right_click("msg-bubble-1", cx);
-        window.click("message-action-6", cx);
+        let cancel_index = ChatViewState::menu_actions_for(false, true)
+            .iter()
+            .position(|action| *action == MessageMenuAction::CancelWaiting)
+            .unwrap();
+        window.click(format!("message-action-{cancel_index}"), cx);
         assert!(
             !view
                 .read(cx)
@@ -912,6 +916,79 @@ fn message_context_menu_reactions_copy_reply_quote_and_outside_dismiss(cx: &mut 
                 .messages
                 .iter()
                 .all(|message| message.id != "waiting-message")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn waiting_message_edit_returns_full_text_to_composer_and_preserves_draft(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.history.messages = vec![ChatMessage {
+                id: "waiting-edit".into(),
+                role: MessageRole::User,
+                text: "waiting bubble".into(),
+                ..Default::default()
+            }];
+            v.chat_state.failed_sends.insert(
+                "waiting-edit".into(),
+                FailedSend {
+                    message_id: "waiting-edit".into(),
+                    text: "Full waiting prompt".into(),
+                    reason: "Offline".into(),
+                    skipped: None,
+                },
+            );
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("existing draft", window, cx);
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.right_click("msg-bubble-0", cx);
+        window.render_frame(cx);
+        let edit_index = ChatViewState::menu_actions_for(false, true)
+            .iter()
+            .position(|action| *action == MessageMenuAction::EditWaiting)
+            .expect("waiting messages expose Edit message");
+        let edit_action = format!("message-action-{edit_index}");
+        assert!(window.find(edit_action.clone()).visible());
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Edit message"),
+            "waiting message menu shows the Edit message action"
+        );
+        window.click(edit_action, cx);
+        assert!(
+            !view
+                .read(cx)
+                .chat_state
+                .failed_sends
+                .contains_key("waiting-edit")
+        );
+        assert!(
+            view.read(cx)
+                .history
+                .messages
+                .iter()
+                .all(|message| message.id != "waiting-edit")
+        );
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            "Full waiting prompt\n\nexisting draft"
+        );
+        assert!(
+            view.read(cx)
+                .inputs
+                .prompt_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         );
     })
     .unwrap();
