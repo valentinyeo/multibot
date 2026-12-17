@@ -531,7 +531,7 @@ mod tests {
             ServerEvent::SessionUpdated { session } if session.subworkers.len() == 1
         ));
 
-        let mut empty = previous;
+        let mut empty = previous.clone();
         empty[0].subworkers.clear();
         assert!(apply_telemetry_update(
             &out, &process, &mut previous, empty, true, false, true
