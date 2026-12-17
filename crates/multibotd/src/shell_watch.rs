@@ -101,13 +101,11 @@ pub fn start(
         let Ok(mut watcher) =
             notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
                 if let Ok(ev) = ev
-                    && !matches!(
-                        ev.kind,
-                        notify::EventKind::Access(_) | notify::EventKind::Remove(_)
-                    )
+                    && !matches!(ev.kind, notify::EventKind::Access(_))
                     && ev.paths.iter().any(|p| {
-                        p == &watch_dir
-                            || p.parent() == Some(watch_dir.as_path())
+                        let is_remove = matches!(ev.kind, notify::EventKind::Remove(_));
+                        (!is_remove
+                            && (p == &watch_dir || p.parent() == Some(watch_dir.as_path())))
                             || p.starts_with(&watch_leases)
                             || (matches!(ev.kind, notify::EventKind::Create(_))
                                 && watch_leases.starts_with(p)
@@ -124,7 +122,7 @@ pub fn start(
             let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
         }
         if let Some(parent) = lease_watch_parent {
-            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+            let _ = watcher.watch(&parent, RecursiveMode::NonRecursive);
         }
         let mut watched_leases = false;
         let mut watched_dir = false;
