@@ -895,6 +895,15 @@ pub enum ClientRequest {
         source_path: String,
         title: String,
     },
+    /// Persists model and effort picks before the next turn, so cross-session sends, wakeups
+    /// and daemon restarts keep using the chosen model.
+    SetSessionOptions {
+        session_id: String,
+        agent: AgentKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_path: Option<String>,
+        options: SessionOptions,
+    },
     ArchiveSession {
         session_id: String,
         agent: AgentKind,
@@ -2194,6 +2203,16 @@ mod tests {
                 agent: AgentKind::Claude,
                 source_path: "/p.jsonl".into(),
                 title: "Renamed".into(),
+            },
+            ClientRequest::SetSessionOptions {
+                session_id: "s1".into(),
+                agent: AgentKind::Claude,
+                source_path: Some("/p.jsonl".into()),
+                options: SessionOptions {
+                    model: Some("opus".into()),
+                    effort: Some(EffortLevel::High),
+                    permission: None,
+                },
             },
             ClientRequest::ArchiveSession {
                 session_id: "s1".into(),

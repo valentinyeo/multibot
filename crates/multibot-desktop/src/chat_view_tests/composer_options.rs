@@ -245,6 +245,15 @@ fn composer_options_codex_uses_host_default_and_clicking_first_model_sends_overr
                 Some("gpt-6.3-astra".into())
             );
         });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetSessionOptions {
+                ref session_id,
+                ref options,
+                ..
+            }) if session_id == "codex-host-default"
+                && options.model.as_deref() == Some("gpt-6.3-astra")
+        ));
         window.click("attach-file-btn", cx);
         window.click("send-prompt", cx);
         assert!(matches!(
@@ -351,6 +360,17 @@ fn composer_options_clicks_preserve_draft_and_forward_send_queue_and_spawn(
             assert_eq!(window.find(default_id).checked(), Some(false));
         }
         assert!(window.try_find("composer-options-summary").is_some());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetSessionOptions { ref options, .. })
+                if options.model.as_deref() == Some("opus") && options.effort.is_none()
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetSessionOptions { ref options, .. })
+                if options.model.as_deref() == Some("opus")
+                    && options.effort == Some(EffortLevel::Max)
+        ));
         view.update(cx, |v, cx| {
             assert_eq!(v.active_composer_options(), expected);
             assert_eq!(v.inputs.prompt_input.read(cx).value().as_ref(), "my draft");
@@ -408,6 +428,27 @@ fn composer_options_codex_and_antigravity_clicks_forward_exact_overrides(cx: &mu
             let expected = SessionOptions {
                 model: Some(target.into()), effort: Some(EffortLevel::Low), permission: None
             };
+            let expected_session_id = format!("forward-{model_id}");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ClientRequest::SetSessionOptions {
+                    ref session_id,
+                    ref options,
+                    ..
+                }) if session_id.as_str() == expected_session_id.as_str()
+                    && options.model.as_deref() == Some(target)
+                    && options.effort.is_none()
+            ));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ClientRequest::SetSessionOptions {
+                    ref session_id,
+                    ref options,
+                    ..
+                }) if session_id.as_str() == expected_session_id.as_str()
+                    && options.model.as_deref() == Some(target)
+                    && options.effort == Some(EffortLevel::Low)
+            ));
             window.click("attach-file-btn", cx);
             window.click("send-prompt", cx);
             assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendPrompt { options: Some(ref o), .. }) if o == &expected));
@@ -583,6 +624,17 @@ fn antigravity_composer_chips_and_palette_forward_options(cx: &mut TestAppContex
             window.render_frame(cx);
             assert_eq!(window.find(id).checked(), Some(true));
         }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetSessionOptions { ref options, .. })
+                if options.model.as_deref() == Some("gemini-4-neon") && options.effort.is_none()
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetSessionOptions { ref options, .. })
+                if options.model.as_deref() == Some("gemini-4-neon")
+                    && options.effort == Some(EffortLevel::Max)
+        ));
         view.update(cx, |v, _| {
             assert_eq!(v.active_composer_options(), expected);
             assert_eq!(v.spawn_composer_options(AgentKind::Antigravity), Some(expected.clone()));
@@ -655,6 +707,17 @@ fn composer_options_pi_chips_and_palette_forward_options(cx: &mut TestAppContext
             window.render_frame(cx);
             assert_eq!(window.find(id).checked(), Some(true));
         }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetSessionOptions { ref options, .. })
+                if options.model.as_deref() == Some("custom/fast") && options.effort.is_none()
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetSessionOptions { ref options, .. })
+                if options.model.as_deref() == Some("custom/fast")
+                    && options.effort == Some(EffortLevel::Max)
+        ));
         view.update(cx, |v, _| {
             assert_eq!(v.active_composer_options(), expected);
             assert_eq!(v.spawn_composer_options(AgentKind::Pi), Some(expected.clone()));
@@ -1021,6 +1084,44 @@ fn composer_shows_all_server_discovered_codex_and_claude_models_and_matches_exac
         assert_eq!(window.find("composer-model-1").label(), Some("Haiku 5.5"));
         assert_eq!(window.find("composer-model-0").checked(), Some(true));
         assert!(window.try_find("composer-model-2").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn composer_clicking_opus_sends_session_options_immediately(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let session = SessionSummary {
+        id: "fable-to-opus".into(),
+        agent: AgentKind::Claude,
+        model: Some("Fable 5.2".into()),
+        source_path: "/home/u/.claude/projects/repo/fable-to-opus.jsonl".into(),
+        ..Default::default()
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.daemon_tx = Some(tx);
+            v.connection.sessions = vec![session.clone()];
+            v.selection.selected_session = Some(session.clone());
+            v.chat_state.composer_menu_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find("composer-model-2").checked(), Some(true));
+        window.click("composer-model-0", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::SetSessionOptions {
+                session_id,
+                agent: AgentKind::Claude,
+                source_path: Some(ref path),
+                options,
+            }) if session_id == "fable-to-opus"
+                && path.as_str() == "/home/u/.claude/projects/repo/fable-to-opus.jsonl"
+                && options.model.as_deref() == Some("opus")
+        ));
     })
     .unwrap();
 }

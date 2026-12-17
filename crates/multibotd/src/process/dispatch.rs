@@ -45,14 +45,42 @@ impl ProcessManager {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .claude_full_access_disabled;
-                let native_id = MetadataStore::load(&self.home)
-                    .get(session_id)
-                    .and_then(|entry| entry.native_session_id.clone());
+                let metadata = MetadataStore::load(&self.home);
+                let stored = metadata.get(session_id);
+                let native_id = stored.and_then(|entry| entry.native_session_id.clone());
                 let claude_session_id = native_id.as_deref().unwrap_or(session_id);
+                // A model or effort picked earlier has to survive an app restart and a turn
+                // sent from another device, so fall back to what this chat last persisted.
+                let mut effective_options = options.cloned().unwrap_or_default();
+                if effective_options.model.is_none() {
+                    effective_options.model = stored.and_then(|m| m.model.clone());
+                }
+                if effective_options.effort.is_none() {
+                    effective_options.effort = stored.and_then(|m| m.effort);
+                }
+                let picked_model = options.and_then(|o| o.model.clone()).filter(|model| {
+                    stored.and_then(|m| m.model.as_deref()) != Some(model.as_str())
+                });
+                let picked_effort = options
+                    .and_then(|o| o.effort)
+                    .filter(|effort| stored.and_then(|m| m.effort) != Some(*effort));
+                if picked_model.is_some() || picked_effort.is_some() {
+                    let _ = MetadataStore::update(&self.home, |meta| {
+                        let entry = meta.sessions.entry(session_id.to_string()).or_default();
+                        if picked_model.is_some() {
+                            entry.model = picked_model;
+                        }
+                        if picked_effort.is_some() {
+                            entry.effort = picked_effort;
+                        }
+                    });
+                }
+                let explicit =
+                    (!effective_options.is_default()).then_some(&effective_options);
                 let args = build_claude_args(
                     claude_session_id,
                     is_new_session || !has_transcript,
-                    options,
+                    explicit,
                     disabled,
                 )?;
                 let requested_bypass = args
@@ -84,7 +112,7 @@ impl ProcessManager {
                     session_id,
                     token,
                     ActiveProcess {
-                        options: options.cloned().unwrap_or_default(),
+                        options: effective_options,
                         pid,
                         cwd: cwd.map(String::from),
                         source_path,

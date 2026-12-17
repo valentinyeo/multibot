@@ -385,6 +385,22 @@ impl MultibotView {
         cx.notify();
     }
 
+    pub(crate) fn send_selected_session_options(&self) {
+        let Some(session) = &self.selection.selected_session else {
+            return;
+        };
+        let Some(tx) = self.active_session_tx() else {
+            return;
+        };
+        let options = self.composer_options_for(session).unwrap_or_default();
+        let _ = tx.send(ClientRequest::SetSessionOptions {
+            session_id: session.id.clone(),
+            agent: session.agent,
+            source_path: Some(session.source_path.clone()),
+            options,
+        });
+    }
+
     pub(super) fn render_composer_options(&self, cx: &mut Context<Self>) -> AnyElement {
         let agent = self.active_composer_agent();
         let options = self.active_composer_options();
@@ -467,6 +483,7 @@ impl MultibotView {
                                 },
                                 cx,
                             );
+                            this.send_selected_session_options();
                         }
                     })),
             );
@@ -525,6 +542,7 @@ impl MultibotView {
                             || (selected && explicit_effort.is_none() && has_reported_effort);
                         if !skip_noop {
                             this.update_composer_options(|o| o.effort = Some(effort), cx);
+                            this.send_selected_session_options();
                         }
                     })),
             );
