@@ -1179,9 +1179,77 @@ pub fn queued_prompt_preview(text: &str) -> String {
     out
 }
 
+/// Re-orders a hoisted slash-command prompt (command line above a `>` quote
+/// block, later followed by an optional body) into the quote-first form echoed
+/// by `command_reply` in `multibotd`. Non-matching text is returned unchanged.
+pub fn canonicalize_hoisted_slash_quote(text: &str) -> std::borrow::Cow<'_, str> {
+    let normalized;
+    let source = if text.contains("\r\n") {
+        normalized = text.replace("\r\n", "\n");
+        normalized.as_str()
+    } else {
+        text
+    };
+    if !source.starts_with('/') || !source.contains("\n>") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let Some((cmd_line, rest)) = source.split_once('\n') else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let cmd_trimmed = cmd_line.trim();
+    let Some(token) = cmd_trimmed.split_whitespace().next() else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let Some(name) = token.strip_prefix('/') else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    if name.is_empty()
+        || name.contains('/')
+        || !name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b':' | b'_' | b'-'))
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+
+    let lines: Vec<&str> = rest.split('\n').collect();
+    let mut quote_end = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].starts_with('>') {
+            quote_end = i + 1;
+            i += 1;
+        } else if lines[i].trim().is_empty()
+            && quote_end > 0
+            && lines[i + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .is_some_and(|l| l.starts_with('>'))
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if quote_end == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+
+    let quote_part = lines[..quote_end].join("\n");
+    let quote_part = quote_part.trim_end();
+    let body_part = lines[quote_end..].join("\n").trim().to_string();
+    let canonical = if body_part.is_empty() {
+        format!("{quote_part}\n\n{cmd_trimmed}")
+    } else {
+        format!("{quote_part}\n\n{cmd_trimmed} {body_part}")
+    };
+    std::borrow::Cow::Owned(canonical)
+}
+
 /// Body key shared by queue previews and transcript messages.
 pub fn normalize_queued_match_key(text: &str) -> String {
-    let mut body = strip_reply_quote(text.trim()).trim();
+    let canonical = canonicalize_hoisted_slash_quote(text);
+    let mut body = strip_reply_quote(canonical.as_ref().trim()).trim();
     let lower = body.to_ascii_lowercase();
     if lower.starts_with("[message from ")
         && let Some(end) = body.find("]:")
@@ -1234,8 +1302,17 @@ pub fn prompt_text_matches_delivered(sent_text: &str, delivered_text: &str) -> b
     if sent_text.trim() == delivered_text.trim() {
         return true;
     }
-    let sent_norm = normalize_queued_match_key(sent_text);
-    let delivered_norm = normalize_queued_match_key(delivered_text);
+    let sent_canon = canonicalize_hoisted_slash_quote(sent_text);
+    let delivered_canon = canonicalize_hoisted_slash_quote(delivered_text);
+    if let (Some(sent_quote), Some(delivered_quote)) = (
+        extract_leading_quote_key(sent_canon.as_ref()),
+        extract_leading_quote_key(delivered_canon.as_ref()),
+    ) && sent_quote != delivered_quote
+    {
+        return false;
+    }
+    let sent_norm = normalize_queued_match_key(sent_canon.as_ref());
+    let delivered_norm = normalize_queued_match_key(delivered_canon.as_ref());
     if sent_norm.is_empty() {
         return false;
     }
@@ -1272,6 +1349,25 @@ pub fn queued_prompt_matches_message(
         _ => {}
     }
     prompt_text_matches_delivered(text, &message.text)
+}
+
+fn extract_leading_quote_key(text: &str) -> Option<String> {
+    let mut rest = text.trim_start();
+    if !rest.starts_with('>') {
+        return None;
+    }
+    let mut key = String::new();
+    while rest.starts_with('>') {
+        let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
+        for word in line[1..].split_whitespace() {
+            if !key.is_empty() {
+                key.push(' ');
+            }
+            key.push_str(word);
+        }
+        rest = tail;
+    }
+    Some(key)
 }
 
 fn strip_reply_quote(text: &str) -> &str {
@@ -2733,6 +2829,67 @@ mod correlation_tests {
         assert!(!prompt_text_matches_delivered(
             &format!("{common}accept..."),
             &format!("{common}reject"),
+        ));
+    }
+
+    #[test]
+    fn prompt_text_matches_delivered_hoisted_slash_quote_replies() {
+        // MBRU-481: mkHe4.png reproduction.
+        let sent = "/pstack:poteto-mode\n> The ticket is INBO-509 | All ads: pick ads and compare them side by side.\n\nshow me a wireframe for this";
+        let delivered = "> The ticket is INBO-509 | All ads: pick ads and compare them side by side.\n\n/pstack:poteto-mode show me a wireframe for this";
+        assert!(prompt_text_matches_delivered(sent, delivered));
+
+        // Multi-line quote with no trailing body.
+        assert!(prompt_text_matches_delivered(
+            "/plan\n> line 1\n> line 2",
+            "> line 1\n> line 2\n\n/plan",
+        ));
+
+        // Inline command args on line 1 plus body after the quote.
+        assert!(prompt_text_matches_delivered(
+            "/pstack:poteto-help why?\n> error here\n\nmore details",
+            "> error here\n\n/pstack:poteto-help why? more details",
+        ));
+
+        // Trailing body on the command line normalizes the same on both sides.
+        assert!(prompt_text_matches_delivered(
+            "/pstack:poteto-mode show me a wireframe for this\n> quoted",
+            "> quoted\n\n/pstack:poteto-mode show me a wireframe for this",
+        ));
+        assert!(prompt_text_matches_delivered(
+            "> quoted\n\n/pstack:poteto-mode show me a wireframe for this",
+            "/pstack:poteto-mode show me a wireframe for this\n> quoted",
+        ));
+
+        // Blank lines between consecutive quote lines are accepted.
+        assert!(prompt_text_matches_delivered(
+            "/plan\n> line 1\n\n> line 2\n\nbody",
+            "> line 1\n\n> line 2\n\n/plan body",
+        ));
+
+        // File paths are not slash commands and stay untouched.
+        assert!(!prompt_text_matches_delivered(
+            "/tmp/foo\n> quoted\n\nbody",
+            "> quoted\n\n/tmp/foo body",
+        ));
+    }
+
+    #[test]
+    fn prompt_text_matches_delivered_rejects_mismatched_hoisted_slash_quotes() {
+        // Different body text.
+        assert!(!prompt_text_matches_delivered(
+            "/pstack:poteto-mode\n> quoted\n\nshow me a wireframe",
+            "> quoted\n\n/pstack:poteto-mode delete everything",
+        ));
+        // Different command.
+        assert!(!prompt_text_matches_delivered(
+            "/plan\n> quoted\n\nbody",
+            "> quoted\n\n/review body",
+        ));
+        // Different quoted text.
+        assert!(!prompt_text_matches_delivered(
+            "/plan\n> quoted one\n\nbody",
+            "> quoted two\n\n/plan body",
         ));
     }
 
