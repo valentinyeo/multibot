@@ -135,17 +135,20 @@ impl MultibotView {
             && self.chat_state.scroll.unread_visit == multibot_core::chat_scroll::UnreadVisit::Read
             && self.chat_state.scroll.new_messages_while_scrolled_up == 0
             && self.chat_state.prepend_scroll_anchor.is_none()
+            && self.chat_state.reload_scroll_anchor.is_none()
         {
             return;
         }
         self.chat_state.scroll.sent_message();
         self.chat_state.prepend_scroll_anchor = None;
+        self.chat_state.reload_scroll_anchor = None;
         self.chat_state.scroll_handle.scroll_to_bottom();
         cx.notify();
     }
 
     pub(crate) fn jump_to_newest(&mut self, cx: &mut Context<Self>) {
         self.chat_state.scroll.jump_to_bottom();
+        self.chat_state.reload_scroll_anchor = None;
         self.chat_state.focused_message_idx = None;
         self.chat_state.close_message_menu();
         cx.notify();
@@ -273,6 +276,7 @@ impl MultibotView {
                     self.chat_state.scroll.divider_scroll_target = Some(idx);
                 } else {
                     self.chat_state.scroll.jump_to_bottom();
+                    self.chat_state.reload_scroll_anchor = None;
                     self.chat_state.scroll.pending_scroll = PendingScrollTarget::None;
                     self.chat_state.scroll.bottom_scroll_pending = true;
                     self.chat_state.scroll_handle.scroll_to_bottom();
@@ -339,6 +343,32 @@ impl MultibotView {
                         let mut offset = old_offset;
                         offset.y -= handle.max_offset().y - old_max;
                         handle.set_offset(offset);
+                        cx.notify();
+                    } else if let Some(anchor) = this.chat_state.reload_scroll_anchor.take() {
+                        let handle = &this.chat_state.scroll_handle;
+                        let max = handle.max_offset().y;
+                        let new_idx = anchor.anchor_msg_id.as_deref().and_then(|id| {
+                            let visible = project_visible_messages_with_overrides(
+                                &this.history.messages,
+                                &this.chat_state.local_reactions,
+                                &this.chat_state.local_reaction_removals,
+                                this.show_tool_calls(),
+                            );
+                            visible
+                                .iter()
+                                .position(|vis| vis.message.id.as_str() == id)
+                        });
+                        let y = match new_idx.and_then(|idx| handle.bounds_for_item(idx)) {
+                            Some(item) => (handle.bounds().top() - item.top()
+                                + anchor.item_top_offset)
+                                .clamp(-max, px(0.0)),
+                            None => (-max + anchor.fallback_distance_from_bottom)
+                                .clamp(-max, px(0.0)),
+                        };
+                        handle.set_offset(Point {
+                            x: handle.offset().x,
+                            y,
+                        });
                         cx.notify();
                     } else if !applied_bottom
                         && this.chat_state.scroll.divider_scroll_target.is_none()

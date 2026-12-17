@@ -376,6 +376,13 @@ pub(crate) enum MessageNavOutcome {
     ReturnedToComposer,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ReloadScrollAnchor {
+    pub anchor_msg_id: Option<String>,
+    pub item_top_offset: Pixels,
+    pub fallback_distance_from_bottom: Pixels,
+}
+
 #[derive(Debug)]
 pub(crate) struct ChatViewState {
     pub pending_permissions: HashMap<String, Vec<PermissionPrompt>>,
@@ -385,6 +392,7 @@ pub(crate) struct ChatViewState {
     pub scroll_content_height: Pixels,
     pub scroll: ChatScrollTracker,
     pub prepend_scroll_anchor: Option<(Pixels, Point<Pixels>)>,
+    pub reload_scroll_anchor: Option<ReloadScrollAnchor>,
     pub live_activity_expanded: bool,
     pub busy_dots: Option<gpui_kit::Entity<BusyDotsView>>,
     pub busy_timer_key: Option<String>,
@@ -481,6 +489,7 @@ impl Default for ChatViewState {
             scroll_content_height: px(0.0),
             scroll: ChatScrollTracker::default(),
             prepend_scroll_anchor: None,
+            reload_scroll_anchor: None,
             live_activity_expanded: false,
             busy_dots: None,
             busy_timer_key: None,
