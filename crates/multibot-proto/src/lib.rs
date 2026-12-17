@@ -1302,8 +1302,17 @@ pub fn prompt_text_matches_delivered(sent_text: &str, delivered_text: &str) -> b
     if sent_text.trim() == delivered_text.trim() {
         return true;
     }
-    let sent_norm = normalize_queued_match_key(sent_text);
-    let delivered_norm = normalize_queued_match_key(delivered_text);
+    let sent_canon = canonicalize_hoisted_slash_quote(sent_text);
+    let delivered_canon = canonicalize_hoisted_slash_quote(delivered_text);
+    if let (Some(sent_quote), Some(delivered_quote)) = (
+        extract_leading_quote_key(sent_canon.as_ref()),
+        extract_leading_quote_key(delivered_canon.as_ref()),
+    ) && sent_quote != delivered_quote
+    {
+        return false;
+    }
+    let sent_norm = normalize_queued_match_key(sent_canon.as_ref());
+    let delivered_norm = normalize_queued_match_key(delivered_canon.as_ref());
     if sent_norm.is_empty() {
         return false;
     }
@@ -1340,6 +1349,25 @@ pub fn queued_prompt_matches_message(
         _ => {}
     }
     prompt_text_matches_delivered(text, &message.text)
+}
+
+fn extract_leading_quote_key(text: &str) -> Option<String> {
+    let mut rest = text.trim_start();
+    if !rest.starts_with('>') {
+        return None;
+    }
+    let mut key = String::new();
+    while rest.starts_with('>') {
+        let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
+        for word in line[1..].split_whitespace() {
+            if !key.is_empty() {
+                key.push(' ');
+            }
+            key.push_str(word);
+        }
+        rest = tail;
+    }
+    Some(key)
 }
 
 fn strip_reply_quote(text: &str) -> &str {
