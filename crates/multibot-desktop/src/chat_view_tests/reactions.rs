@@ -1206,12 +1206,13 @@ fn rewind_here_is_offered_only_on_sent_messages_of_rewindable_chats(cx: &mut Tes
     );
     let (handle, view) = open_test_chat_window(cx);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    // A Shell chat renders its terminal, not message bubbles, so it has nothing to rewind.
     for agent in [
         AgentKind::Claude,
         AgentKind::Antigravity,
         AgentKind::Codex,
-        AgentKind::Shell,
         AgentKind::Pi,
+        AgentKind::Cursor,
     ] {
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |v, cx| {
