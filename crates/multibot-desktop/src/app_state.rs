@@ -25,6 +25,8 @@ pub(crate) struct ViewConnectionState {
 pub(crate) struct SessionSelectionState {
     pub(crate) selected_session_host: Option<String>,
     pub(crate) pending_spawn_host: Option<String>,
+    /// Directory picker asked `host` to create or clone a folder; its reply spawns `agent` there.
+    pub(crate) pending_spawn_dir: Option<crate::palette::PendingSpawnDir>,
     pub(crate) pending_spawn_workspace_id: Option<String>,
     pub(crate) selected_session: Option<SessionSummary>,
     /// The `(host, session_id)` this window last asked its daemon to watch.

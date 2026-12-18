@@ -640,6 +640,7 @@ impl MultibotView {
             selection: SessionSelectionState {
                 selected_session_host: None,
                 pending_spawn_host: None,
+                pending_spawn_dir: None,
                 pending_spawn_workspace_id: None,
                 selected_session: None,
                 watched_session: None,

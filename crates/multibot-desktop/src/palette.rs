@@ -103,6 +103,13 @@ fn palette_left_dock_layout(available_right_edge: Option<f32>) -> (f32, f32) {
     }
 }
 
+/// Agent a directory-picker create or clone spawns once the folder exists on `host`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingSpawnDir {
+    pub(crate) host: String,
+    pub(crate) agent: AgentKind,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionDirectoryPicker {
     agent: AgentKind,
@@ -1080,7 +1087,8 @@ impl MultibotView {
                     .collect();
             }
             PaletteMode::DirectoryPicker(picker) => {
-                let query = query.trim().to_lowercase();
+                let raw = query.trim();
+                let query = raw.to_lowercase();
                 return picker
                     .directories
                     .iter()
@@ -1095,6 +1103,7 @@ impl MultibotView {
                         match_rank: 0,
                         frecency: 0,
                     })
+                    .chain(self.directory_picker_create_rows(raw, &picker.host, &picker.directories))
                     .collect();
             }
             PaletteMode::Reminder {
