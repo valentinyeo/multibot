@@ -12,6 +12,32 @@ pub(crate) fn is_valid_new_project_name(name: &str) -> bool {
         && !name.contains("..")
 }
 
+/// Turns a typed folder name into a valid one, normalizing spaces to hyphens.
+pub(crate) fn normalize_new_project_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(['-', '.'])
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    if is_valid_new_project_name(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    if !trimmed.chars().any(|c| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let slug = trimmed
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase();
+    let slug = slug.trim_matches(|c| c == '-' || c == '.').to_string();
+    is_valid_new_project_name(&slug).then_some(slug)
+}
+
 /// The clone URL and inferred folder for a pasted git URL or GitHub `owner/repo`.
 pub(crate) fn parse_clone_query(raw: &str) -> Option<(String, String)> {
     let raw = raw.trim();
@@ -168,17 +194,17 @@ impl MultibotView {
                     }
                 }
             }
-        }
-        if is_valid_new_project_name(raw) {
-            for host in hosts.iter().filter(|host| !has_folder(host.as_str(), raw)) {
-                rows.push(project_row(
-                    format!(
-                        "pal-draft-create-project:{}",
-                        serde_json::to_string(&(host, raw)).unwrap()
-                    ),
-                    format!("Create folder “{raw}” on {host}"),
-                    format!("{host} · ~/projects/{raw}"),
-                ));
+            if let Some(name) = normalize_new_project_name(raw) {
+                for host in hosts.iter().filter(|host| !has_folder(host.as_str(), &name)) {
+                    rows.push(project_row(
+                        format!(
+                            "pal-draft-create-project:{}",
+                            serde_json::to_string(&(host, name.as_str())).unwrap()
+                        ),
+                        format!("Create folder “{name}” on {host}"),
+                        format!("{host} · ~/projects/{name}"),
+                    ));
+                }
             }
         }
         rows
