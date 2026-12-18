@@ -62,7 +62,7 @@ impl MultibotView {
                 host,
                 directories,
             }),
-            "Choose directory…",
+            "Choose, create, or paste repo to clone…",
             window,
             cx,
         );
@@ -612,10 +612,12 @@ impl MultibotView {
             }
             PaletteMode::DirectoryPicker(picker) => {
                 self.close_palette();
-                if let PaletteRow::Command { id, .. } = row
-                    && let Some(idx) = id
-                        .strip_prefix("pal-spawn-directory-")
-                        .and_then(|s| s.parse::<usize>().ok())
+                let PaletteRow::Command { id, .. } = row else {
+                    return;
+                };
+                if let Some(idx) = id
+                    .strip_prefix("pal-spawn-directory-")
+                    .and_then(|s| s.parse::<usize>().ok())
                     && let Some(cwd) = picker.directories.get(idx)
                 {
                     self.spawn_new_session_on_host(
@@ -625,6 +627,23 @@ impl MultibotView {
                         None,
                         None,
                         cx,
+                    );
+                } else if let Some((host, name)) = id
+                    .strip_prefix("pal-dir-create-project:")
+                    .and_then(|choice| serde_json::from_str::<(String, String)>(choice).ok())
+                {
+                    self.request_directory_project_dir(picker.agent, host, name, None);
+                } else if let Some((host, name, clone_url)) = id
+                    .strip_prefix("pal-dir-clone-project:")
+                    .and_then(|choice| {
+                        serde_json::from_str::<(String, String, String)>(choice).ok()
+                    })
+                {
+                    self.request_directory_project_dir(
+                        picker.agent,
+                        host,
+                        name,
+                        Some(clone_url),
                     );
                 }
                 return;

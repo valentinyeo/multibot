@@ -85,7 +85,7 @@ impl MultibotView {
                     created,
                     cloned,
                 } => {
-                    if self.on_project_dir_ready(&event_host, path, created, cloned) {
+                    if self.on_project_dir_ready(&event_host, path, created, cloned, cx) {
                         cx.notify();
                     }
                 }

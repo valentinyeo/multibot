@@ -1123,6 +1123,153 @@ fn single_live_server_spawns_without_asking(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+fn open_antigravity_directory_picker(
+    cx: &mut TestAppContext,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    Entity<MultibotView>,
+    ProjectRequests,
+) {
+    let (handle, view) = open_view(cx);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.connection.connected_host = Some("host-a".into());
+            v.connection.daemon_tx = Some(tx);
+            v.connection.host_sessions.clear();
+            v.connection.sessions = ["/repo/a", "/repo/b"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, cwd)| SessionSummary {
+                    id: format!("s{i}"),
+                    cwd: Some(cwd.into()),
+                    ..Default::default()
+                })
+                .collect();
+            v.selection.selected_session = Some(v.connection.sessions[0].clone());
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        view.update(cx, |v, cx| {
+            v.inputs.palette_input.update(cx, |input, cx| {
+                input.set_value("new antigravity", window, cx)
+            });
+        });
+        window.render_frame(cx);
+        window.click("pal-cmd-spawn-antigravity", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    (handle, view, rx)
+}
+
+#[gpui_kit::test]
+fn directory_picker_creates_new_folder_and_spawns_antigravity(cx: &mut TestAppContext) {
+    let (handle, view, mut rx) = open_antigravity_directory_picker(cx);
+    cx.update_window(handle, |_, window, cx| {
+        assert!(matches!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::DirectoryPicker(_)
+        ));
+        assert_eq!(
+            window.find("palette-search").placeholder(),
+            Some("Choose, create, or paste repo to clone…")
+        );
+        for query in ["las-ruinas", "las ruinas"] {
+            let rows = draft_picker_rows(view.read(cx), query);
+            assert!(
+                rows.iter().any(|(id, label, chord)| {
+                    id.starts_with("pal-dir-create-project:")
+                        && label == "Create folder “las-ruinas” on host-a"
+                        && chord == "host-a · ~/projects/las-ruinas"
+                }),
+                "{query}: {rows:?}"
+            );
+        }
+        view.update(cx, |v, cx| {
+            v.inputs
+                .palette_input
+                .update(cx, |input, cx| input.set_value("las ruinas", window, cx));
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            take_create_project_request(&mut rx),
+            Some(("las-ruinas".into(), None))
+        );
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event_with_hint(
+                "host-a",
+                project_dir_ready("/home/valentin/projects/las-ruinas", false),
+                false,
+                cx,
+            );
+        });
+        assert_eq!(
+            spawns(&mut rx),
+            vec![(
+                AgentKind::Antigravity,
+                "/home/valentin/projects/las-ruinas".to_string()
+            )]
+        );
+        assert_eq!(
+            view.read(cx).selection.pending_spawn_host.as_deref(),
+            Some("host-a")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn directory_picker_clones_a_pasted_repo(cx: &mut TestAppContext) {
+    let (handle, view, mut rx) = open_antigravity_directory_picker(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let rows = draft_picker_rows(view.read(cx), "valentinyeo/demo");
+        assert!(
+            rows.iter().any(|(id, label, chord)| {
+                id.starts_with("pal-dir-clone-project:")
+                    && label == "Clone valentinyeo/demo onto host-a"
+                    && chord == "host-a · ~/projects/demo"
+            }),
+            "{rows:?}"
+        );
+        view.update(cx, |v, cx| {
+            v.inputs.palette_input.update(cx, |input, cx| {
+                input.set_value("valentinyeo/demo", window, cx)
+            });
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            take_create_project_request(&mut rx),
+            Some((
+                "demo".into(),
+                Some("https://github.com/valentinyeo/demo.git".into())
+            ))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn directory_picker_does_not_offer_create_for_existing_folder(cx: &mut TestAppContext) {
+    let (handle, view, _rx) = open_antigravity_directory_picker(cx);
+    cx.update_window(handle, |_, _, cx| {
+        let rows = draft_picker_rows(view.read(cx), "b");
+        assert!(rows.iter().any(|(id, _, _)| id == "pal-spawn-directory-1"));
+        assert!(
+            !rows.iter().any(|(id, label, _)| {
+                id.starts_with("pal-dir-create-project:")
+                    || label == "Create folder “b” on host-a"
+            }),
+            "{rows:?}"
+        );
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn directory_picker_cancels_without_spawning_and_ctrl_t_opens_draft(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);

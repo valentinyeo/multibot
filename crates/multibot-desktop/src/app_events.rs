@@ -132,7 +132,7 @@ impl MultibotView {
                 created,
                 cloned,
             } => {
-                changed |= self.on_project_dir_ready(host_label, path, created, cloned);
+                changed |= self.on_project_dir_ready(host_label, path, created, cloned, cx);
             }
             ev @ (ServerEvent::Rooms { .. }
             | ServerEvent::RoomCreated { .. }

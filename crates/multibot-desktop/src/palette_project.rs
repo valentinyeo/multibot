@@ -210,6 +210,82 @@ impl MultibotView {
         rows
     }
 
+    /// Create or clone rows shown below the matching folders in the directory picker.
+    pub(super) fn directory_picker_create_rows(
+        &self,
+        raw: &str,
+        host: &str,
+        directories: &[String],
+    ) -> Vec<PaletteRow> {
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        let has_folder = |folder: &str| {
+            directories.iter().any(|path| folder_leaf(path) == folder)
+                || self
+                    .connection
+                    .host_project_dirs
+                    .get(host)
+                    .into_iter()
+                    .flatten()
+                    .any(|path| folder_leaf(path) == folder)
+        };
+        if let Some((url, folder)) = parse_clone_query(raw) {
+            if has_folder(&folder) {
+                return Vec::new();
+            }
+            return vec![project_row(
+                format!(
+                    "pal-dir-clone-project:{}",
+                    serde_json::to_string(&(host, folder.as_str(), url.as_str())).unwrap()
+                ),
+                format!("Clone {raw} onto {host}"),
+                format!("{host} · ~/projects/{folder}"),
+            )];
+        }
+        if let Some(name) = normalize_new_project_name(raw)
+            && !has_folder(&name)
+        {
+            return vec![project_row(
+                format!(
+                    "pal-dir-create-project:{}",
+                    serde_json::to_string(&(host, name.as_str())).unwrap()
+                ),
+                format!("Create folder “{name}” on {host}"),
+                format!("{host} · ~/projects/{name}"),
+            )];
+        }
+        Vec::new()
+    }
+
+    /// Asks `host` to create (or clone into) `~/projects/<name>` for a directory-picker spawn.
+    pub(super) fn request_directory_project_dir(
+        &mut self,
+        agent: AgentKind,
+        host: String,
+        name: String,
+        clone_url: Option<String>,
+    ) {
+        let progress = if clone_url.is_some() {
+            format!("Cloning {name} onto {host}…")
+        } else {
+            format!("Creating {name} on {host}…")
+        };
+        let sent = self.tx_for_host(&host).is_some_and(|tx| {
+            tx.send(ClientRequest::CreateProjectDir { name, clone_url })
+                .is_ok()
+        });
+        self.selection.pending_spawn_dir = sent.then(|| PendingSpawnDir {
+            host: host.clone(),
+            agent,
+        });
+        self.notice = Some(if sent {
+            progress
+        } else {
+            format!("Not connected to {host}.")
+        });
+    }
+
     /// Asks `host` to create (or clone into) `~/projects/<name>`; the reply binds the draft.
     pub(super) fn request_project_dir(
         &mut self,
@@ -247,7 +323,15 @@ impl MultibotView {
         path: String,
         created: bool,
         cloned: bool,
+        cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(pending) = self.selection.pending_spawn_dir.clone()
+            && pending.host.as_str() == host
+        {
+            self.selection.pending_spawn_dir = None;
+            self.spawn_new_session_on_host(host, pending.agent, path, None, None, cx);
+            return true;
+        }
         let Some(draft) = self
             .chat_state
             .draft_session
@@ -275,13 +359,23 @@ impl MultibotView {
 
     /// Clears the draft's pending create when `host` reports it failed.
     pub(crate) fn on_create_project_failed(&mut self, host: &str) -> bool {
-        match self.chat_state.draft_session.as_mut() {
-            Some(draft) if draft.pending_project_dir_host.as_deref() == Some(host) => {
-                draft.pending_project_dir_host = None;
-                true
-            }
-            _ => false,
+        let mut handled = false;
+        if let Some(draft) = self.chat_state.draft_session.as_mut()
+            && draft.pending_project_dir_host.as_deref() == Some(host)
+        {
+            draft.pending_project_dir_host = None;
+            handled = true;
         }
+        if self
+            .selection
+            .pending_spawn_dir
+            .as_ref()
+            .is_some_and(|pending| pending.host.as_str() == host)
+        {
+            self.selection.pending_spawn_dir = None;
+            handled = true;
+        }
+        handled
     }
 }
 
