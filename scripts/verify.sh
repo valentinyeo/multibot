@@ -167,6 +167,12 @@ while IFS= read -r secret_name; do
     fi
 done <<< "${account_secret_names}"
 
+# Check F: shortcut claims guard self-test (reads crates/multibot-keys/src/lib.rs).
+if ! python3 scripts/check-shortcut-claims.py --self-test; then
+    echo "FAIL: scripts/check-shortcut-claims.py --self-test failed. Keep the shortcut guard in sync with crates/multibot-keys/src/lib.rs." >&2
+    static_fail=1
+fi
+
 if (( static_fail != 0 )); then
     exit 1
 fi
