@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 scripts/check-shortcut-claims.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
