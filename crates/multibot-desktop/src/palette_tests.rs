@@ -4441,11 +4441,57 @@ fn draft_project_picker_clones_a_repo_from_another_server(cx: &mut TestAppContex
     .unwrap();
 }
 
+#[test]
+fn new_project_names_normalize_whitespace() {
+    use super::project::normalize_new_project_name;
+    assert_eq!(
+        normalize_new_project_name("my new app").as_deref(),
+        Some("my-new-app")
+    );
+    assert_eq!(
+        normalize_new_project_name("  Alpha   Beta ").as_deref(),
+        Some("alpha-beta")
+    );
+    assert_eq!(normalize_new_project_name("foo/bar"), None);
+    assert_eq!(normalize_new_project_name("-flag"), None);
+    assert_eq!(normalize_new_project_name(".."), None);
+    assert_eq!(
+        normalize_new_project_name("existing-name").as_deref(),
+        Some("existing-name")
+    );
+}
+
+#[gpui_kit::test]
+fn draft_project_picker_normalizes_spaces_in_new_folder_names(cx: &mut TestAppContext) {
+    let (handle, view, mut rx_a, _rx_b) =
+        open_draft_project_picker(cx, &[("host-a", "/home/valentin/projects/existing", None)]);
+    cx.update_window(handle, |_, window, cx| {
+        let rows = draft_picker_rows(view.read(cx), "my new app");
+        assert!(
+            rows.iter().any(|(id, label, chord)| {
+                id.starts_with("pal-draft-create-project:")
+                    && label == "Create folder “my-new-app” on host-a"
+                    && chord == "host-a · ~/projects/my-new-app"
+            }),
+            "{rows:?}"
+        );
+        window.input("my new app", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            take_create_project_request(&mut rx_a),
+            Some(("my-new-app".into(), None))
+        );
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn draft_project_picker_offers_nothing_for_invalid_names(cx: &mut TestAppContext) {
     let (handle, view, _rx_a, _rx_b) = open_draft_project_picker(cx, &[]);
     cx.update_window(handle, |_, _, cx| {
-        for query in ["../evil", "-flag", "two words", "owner/../evil", ".hidden"] {
+        for query in ["../evil", "-flag", "owner/../evil", ".hidden"] {
             let rows = draft_picker_rows(view.read(cx), query);
             assert!(
                 !rows.iter().any(|(id, _, _)| id.starts_with("pal-draft-create-project:")
