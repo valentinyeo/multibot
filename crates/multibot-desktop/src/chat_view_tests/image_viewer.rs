@@ -1,5 +1,5 @@
 use super::*;
-use crate::chat_view::image_viewer::image_viewer_bounds;
+use crate::chat_view::image_viewer::{image_viewer_bounds, suggested_download_filename};
 use gpui_kit::{App, Bounds, Entity, ScrollDelta, point};
 
 const BOUNDS: ImageViewBounds = ImageViewBounds {
@@ -698,4 +698,281 @@ fn gallery_file_preview_and_size_are_read_once_not_every_frame(cx: &mut TestAppC
         );
     })
     .unwrap();
+}
+
+fn test_png_bytes(label: &str) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(160u32.to_be_bytes());
+    png.extend(90u32.to_be_bytes());
+    png.extend(label.as_bytes());
+    png
+}
+
+#[test]
+fn suggested_download_filename_prefers_remote_url_and_sanitized_names() {
+    let screencast = GalleryItem::Image {
+        key: "https://screencast2.com/5cdrw.png".into(),
+        local_path: None,
+        remote_file: None,
+        url: Some("https://screencast2.com/5cdrw.png".into()),
+        alt: String::new(),
+    };
+    assert_eq!(suggested_download_filename(&screencast), "5cdrw.png");
+
+    let with_query = GalleryItem::Image {
+        key: "https://cdn.example.com/a/shot.webp?v=2#hash".into(),
+        local_path: None,
+        remote_file: None,
+        url: Some("https://cdn.example.com/a/shot.webp?v=2#hash".into()),
+        alt: String::new(),
+    };
+    assert_eq!(suggested_download_filename(&with_query), "shot.webp");
+
+    let with_fragment_before_query = GalleryItem::Image {
+        key: "https://cdn.example.com/a/shot.jpg#hash?ignored=1".into(),
+        local_path: None,
+        remote_file: None,
+        url: Some("https://cdn.example.com/a/shot.jpg#hash?ignored=1".into()),
+        alt: String::new(),
+    };
+    assert_eq!(
+        suggested_download_filename(&with_fragment_before_query),
+        "shot.jpg"
+    );
+
+    let uploaded_image = GalleryItem::Image {
+        key: "/home/valentin/.multibot/uploads/sess/uploaded.jpg".into(),
+        local_path: Some(PathBuf::from("/tmp/cache/hash.jpg")),
+        remote_file: Some(UploadedRemoteFile {
+            raw_path: "/home/valentin/.multibot/uploads/sess/uploaded.jpg".into(),
+            session_dir: "sess".into(),
+            file_name: "uploaded.jpg".into(),
+            is_image: true,
+        }),
+        url: Some("https://screencast2.com/ignored.png".into()),
+        alt: "ignored".into(),
+    };
+    assert_eq!(suggested_download_filename(&uploaded_image), "uploaded.jpg");
+
+    let file = GalleryItem::File {
+        key: "/home/valentin/.multibot/uploads/sess/Invoice-123.pdf".into(),
+        remote_file: None,
+        file_name: "Invoice-123.pdf".into(),
+        local_path: None,
+        extension: "PDF".into(),
+    };
+    assert_eq!(suggested_download_filename(&file), "Invoice-123.pdf");
+
+    let alt_named = GalleryItem::Image {
+        key: "alt".into(),
+        local_path: Some(PathBuf::from("/tmp/cache/hash.png")),
+        remote_file: None,
+        url: None,
+        alt: "My screenshot.PNG".into(),
+    };
+    assert_eq!(suggested_download_filename(&alt_named), "My screenshot.PNG");
+
+    let fallback_webp = GalleryItem::Image {
+        key: "https://screencast2.com/".into(),
+        local_path: Some(PathBuf::from("/tmp/cache/hash.webp")),
+        remote_file: None,
+        url: Some("https://screencast2.com/".into()),
+        alt: "Screenshot".into(),
+    };
+    assert_eq!(suggested_download_filename(&fallback_webp), "image.webp");
+
+    let fallback_png = GalleryItem::Image {
+        key: "fallback".into(),
+        local_path: None,
+        remote_file: None,
+        url: None,
+        alt: String::new(),
+    };
+    assert_eq!(suggested_download_filename(&fallback_png), "image.png");
+}
+
+#[test]
+fn suggested_download_filename_strips_forbidden_characters_and_bounds_length() {
+    let weird_file = GalleryItem::Image {
+        key: "weird".into(),
+        local_path: Some(PathBuf::from("/tmp/cache/hash.png")),
+        remote_file: Some(UploadedRemoteFile {
+            raw_path: "/home/valentin/.multibot/uploads/sess/weird.png".into(),
+            session_dir: "sess".into(),
+            file_name: " ..bad<>:\"|?*name\0... ".into(),
+            is_image: true,
+        }),
+        url: None,
+        alt: String::new(),
+    };
+    let sanitized = suggested_download_filename(&weird_file);
+    assert!(sanitized.starts_with("bad"), "{sanitized:?}");
+    assert!(!sanitized.contains('\0'), "{sanitized:?}");
+    assert_eq!(
+        sanitized.matches('_').count(),
+        8,
+        "seven forbidden chars plus NUL: {sanitized:?}"
+    );
+    assert!(!sanitized.starts_with('.'), "{sanitized:?}");
+    assert!(!sanitized.starts_with(' '), "{sanitized:?}");
+    assert!(!sanitized.ends_with('.'), "{sanitized:?}");
+    assert!(!sanitized.ends_with(' '), "{sanitized:?}");
+
+    let dotted_fallback = GalleryItem::File {
+        key: "dotted".into(),
+        remote_file: None,
+        file_name: "...".into(),
+        local_path: None,
+        extension: "FILE".into(),
+    };
+    assert_eq!(suggested_download_filename(&dotted_fallback), "attachment");
+
+    let dotted_image_fallback = GalleryItem::Image {
+        key: "dotted-image".into(),
+        local_path: Some(PathBuf::from("/tmp/cache/hash.png")),
+        remote_file: None,
+        url: None,
+        alt: "  .  ".into(),
+    };
+    assert_eq!(suggested_download_filename(&dotted_image_fallback), "image.png");
+
+    let path_file = GalleryItem::File {
+        key: "/home/valentin/projects/report.pdf".into(),
+        remote_file: None,
+        file_name: "/home/valentin/projects/report.pdf".into(),
+        local_path: None,
+        extension: "PDF".into(),
+    };
+    assert_eq!(suggested_download_filename(&path_file), "report.pdf");
+
+    let long_file = GalleryItem::File {
+        key: "long".into(),
+        remote_file: None,
+        file_name: format!("{}.png", "a".repeat(300)),
+        local_path: None,
+        extension: "PNG".into(),
+    };
+    let capped = suggested_download_filename(&long_file);
+    assert_eq!(capped.chars().count(), 120, "{capped:?}");
+    assert!(capped.ends_with(".png"), "{capped:?}");
+}
+
+#[gpui_kit::test]
+fn image_viewer_download_saves_embedded_image_to_chosen_path(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let url = "https://screencast2.com/5cdrw.png";
+    let cached = image_cache_path(url, image_ext_from_url(url));
+    let bytes = test_png_bytes("mbru-510-image");
+    write_image_cache_atomically(&cached, &bytes).unwrap();
+    let dest = std::env::temp_dir().join(format!(
+        "multibot-download-image-{}-{}.png",
+        std::process::id(),
+        now_unix_ms()
+    ));
+    let _ = std::fs::remove_file(&dest);
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "viewer-download".into(),
+                ..Default::default()
+            });
+            v.history.messages = vec![ChatMessage {
+                id: "image".into(),
+                role: MessageRole::Assistant,
+                blocks: vec![MessageBlock::Image {
+                    url: Some(url.into()),
+                    local_path: None,
+                    alt: "5cdrw.png".into(),
+                }],
+                ..Default::default()
+            }];
+            v.notice = None;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("chat-image-0-block-0", cx);
+        window.render_frame(cx);
+        assert!(window.find("image-viewer-download").visible());
+        window.click("image-viewer-download", cx);
+    })
+    .unwrap();
+
+    let expected_dir = multibot_core::settings::MultibotSettings::default_download_dir();
+    cx.simulate_new_path_selection(|directory| {
+        assert_eq!(directory, expected_dir.as_path());
+        Some(dest.clone())
+    });
+    cx.run_until_parked();
+
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    let notice = cx.update(|cx| view.read(cx).notice.clone());
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Saved ") && n.contains("multibot-download-image-")),
+        "{notice:?}"
+    );
+
+    let _ = std::fs::remove_file(cached);
+    let _ = std::fs::remove_file(dest);
+}
+
+#[gpui_kit::test]
+fn gallery_download_saves_cached_pdf_to_chosen_path(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let sess = format!("download-pdf-{}-{}", std::process::id(), now_unix_ms());
+    let raw_path = format!("/home/valentin/.multibot/uploads/{sess}/Invoice-CZY2KIUO-0006.pdf");
+    let cached_pdf = uploaded_file_cache_path(&raw_path, "Invoice-CZY2KIUO-0006.pdf");
+    let bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n".to_vec();
+    write_image_cache_atomically(&cached_pdf, &bytes).unwrap();
+    let dest = std::env::temp_dir().join(format!(
+        "multibot-download-pdf-{}-{}.pdf",
+        std::process::id(),
+        now_unix_ms()
+    ));
+    let _ = std::fs::remove_file(&dest);
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: sess.clone(),
+                ..Default::default()
+            });
+            v.history.messages = vec![ChatMessage {
+                id: "pdf-download".into(),
+                role: MessageRole::User,
+                text: raw_path.clone(),
+                ..Default::default()
+            }];
+            v.notice = None;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("chat-file-0-0", cx);
+        window.render_frame(cx);
+        assert!(window.find("gallery-download-file").visible());
+        assert_ne!(window.find("gallery-download-file").disabled(), Some(true));
+        window.click("gallery-download-file", cx);
+    })
+    .unwrap();
+
+    let expected_dir = multibot_core::settings::MultibotSettings::default_download_dir();
+    cx.simulate_new_path_selection(|directory| {
+        assert_eq!(directory, expected_dir.as_path());
+        Some(dest.clone())
+    });
+    cx.run_until_parked();
+
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    let notice = cx.update(|cx| view.read(cx).notice.clone());
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Saved ") && n.contains("multibot-download-pdf-")),
+        "{notice:?}"
+    );
+
+    let _ = std::fs::remove_file(cached_pdf);
+    let _ = std::fs::remove_file(dest);
 }

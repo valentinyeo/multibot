@@ -245,6 +245,13 @@ impl MultibotSettings {
         Self::data_dir().join("updates")
     }
 
+    /// Default folder for the chat gallery's Save As dialog.
+    pub fn default_download_dir() -> PathBuf {
+        dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
     pub fn load() -> Self {
         Self::load_from(&Self::settings_path()).unwrap_or_default()
     }

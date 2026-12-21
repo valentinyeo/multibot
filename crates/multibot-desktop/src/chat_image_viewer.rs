@@ -23,6 +23,107 @@ const IMAGE_WHEEL_LINE_PX: f32 = 20.0;
 /// Pointer travel before a press on the image counts as a pan instead of a click.
 const IMAGE_PAN_SLOP_PX: f32 = 3.0;
 
+/// Replaces characters Windows forbids in file names and caps the length while keeping
+/// a short extension when one is present.
+fn sanitize_download_filename(raw: &str, fallback: &str) -> String {
+    const MAX_FILENAME_CHARS: usize = 120;
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_control()
+                || matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return fallback.to_string();
+    }
+    if trimmed.chars().count() <= MAX_FILENAME_CHARS {
+        return trimmed.to_string();
+    }
+
+    let keep_ext = trimmed
+        .rsplit_once('.')
+        .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.chars().count() <= 16)
+        .map(|(_, ext)| format!(".{ext}"));
+    let ext_chars = keep_ext.as_ref().map_or(0, |ext| ext.chars().count());
+    let stem_limit = MAX_FILENAME_CHARS.saturating_sub(ext_chars).max(1);
+    let stem: String = trimmed.chars().take(stem_limit).collect();
+    let stem = stem.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    let capped = match keep_ext {
+        Some(ext) if !stem.is_empty() => format!("{stem}{ext}"),
+        _ => trimmed.chars().take(MAX_FILENAME_CHARS).collect(),
+    };
+    let capped = capped.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    if capped.is_empty() {
+        fallback.to_string()
+    } else {
+        capped.to_string()
+    }
+}
+
+/// File name proposed in the Save As dialog for a gallery attachment.
+pub(crate) fn suggested_download_filename(item: &GalleryItem) -> String {
+    match item {
+        GalleryItem::File { file_name, .. } => {
+            sanitize_download_filename(extract_basename(file_name), "attachment")
+        }
+        GalleryItem::Image {
+            remote_file,
+            url,
+            local_path,
+            alt,
+            ..
+        } => {
+            let ext = local_path
+                .as_ref()
+                .and_then(|path| path.extension())
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.trim_start_matches('.').to_ascii_lowercase())
+                .filter(|ext| {
+                    !ext.is_empty()
+                        && ext.len() <= 10
+                        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+                .unwrap_or_else(|| "png".to_string());
+            let fallback = format!("image.{ext}");
+
+            let candidate = remote_file
+                .as_ref()
+                .map(|file| file.file_name.trim())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    url.as_deref().and_then(|url| {
+                        let without_fragment = url.split('#').next().unwrap_or(url);
+                        let without_query = without_fragment
+                            .split('?')
+                            .next()
+                            .unwrap_or(without_fragment);
+                        let base = extract_basename(without_query).trim();
+                        (!base.is_empty()).then(|| base.to_string())
+                    })
+                })
+                .or_else(|| {
+                    let alt = alt.trim();
+                    (!alt.is_empty() && is_supported_image_ext(alt))
+                        .then(|| extract_basename(alt).trim().to_string())
+                });
+
+            match candidate {
+                Some(name) => sanitize_download_filename(&name, &fallback),
+                None => fallback,
+            }
+        }
+    }
+}
+
 impl MultibotView {
     /// Applies a zoom change to an open image; false when no image is shown.
     fn update_image_zoom(
@@ -45,6 +146,46 @@ impl MultibotView {
         update(&mut viewer.zoom, bounds);
         cx.notify();
         true
+    }
+
+    /// Opens the native Save As dialog and copies a gallery attachment to the chosen path.
+    pub(crate) fn prompt_download_gallery_item(
+        &mut self,
+        source_path: PathBuf,
+        suggested_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_dir = MultibotSettings::default_download_dir();
+        let receiver = cx.prompt_for_new_path(&initial_dir, Some(&suggested_name));
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(dest))) => {
+                let dest_for_copy = dest.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { std::fs::copy(&source_path, &dest_for_copy) })
+                    .await;
+                let dest_name = dest
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| suggested_name.clone());
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(match result {
+                        Ok(_) => format!("Saved {dest_name}."),
+                        Err(err) => format!("Could not save file: {err}"),
+                    });
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |view, cx| {
+                    view.notice = Some(format!("Could not open save dialog: {err}"));
+                    cx.notify();
+                });
+            }
+            Err(_) => {}
+        })
+        .detach();
     }
 
     /// `Left`/`Right` step across the chat gallery; `+`/`=` zoom in, `-` zooms out and `0` fits.
@@ -154,6 +295,8 @@ impl MultibotView {
             .unwrap_or_else(|| file_name.clone());
         let open_path = local_path.clone();
         let open_path_primary = local_path.clone();
+        let download_path: Option<PathBuf> = local_path.clone();
+        let download_name = suggested_download_filename(item);
         let ext_badge = extension.clone();
         let name_label = file_name.clone();
 
@@ -223,6 +366,24 @@ impl MultibotView {
                                 {
                                     this.notice = Some(err.to_string());
                                     cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("gallery-download-file")
+                            .small()
+                            .icon(lucide_icon(icons::DOWNLOAD, 14.0))
+                            .label("Download")
+                            .rounded(RADIUS_CHIP)
+                            .tooltip("Save file to computer")
+                            .disabled(download_path.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(path) = download_path.clone() {
+                                    this.prompt_download_gallery_item(
+                                        path,
+                                        download_name.clone(),
+                                        cx,
+                                    );
                                 }
                             })),
                     )
@@ -520,6 +681,14 @@ impl MultibotView {
         } else {
             None
         };
+        let image_download = if is_image {
+            viewer
+                .local_path
+                .clone()
+                .map(|path| (path, suggested_download_filename(current_item)))
+        } else {
+            None
+        };
 
         let pills = h_flex()
             .id("image-viewer-controls")
@@ -593,6 +762,23 @@ impl MultibotView {
                                 this.notice = Some(err.to_string());
                                 cx.notify();
                             }
+                        })),
+                )
+            })
+            .when_some(image_download, |el, (download_path, download_name)| {
+                el.child(
+                    Button::new("image-viewer-download")
+                        .small()
+                        .icon(lucide_icon(icons::DOWNLOAD, 14.0))
+                        .label("Download")
+                        .rounded(RADIUS_CHIP)
+                        .tooltip("Save image to computer")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.prompt_download_gallery_item(
+                                download_path.clone(),
+                                download_name.clone(),
+                                cx,
+                            );
                         })),
                 )
             })
