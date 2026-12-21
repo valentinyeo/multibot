@@ -129,6 +129,7 @@ impl MultibotView {
     fn render_gallery_file_card(
         &self,
         item: &GalleryItem,
+        info: &GalleryFileInfo,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -145,11 +146,7 @@ impl MultibotView {
         let viewport = window.viewport_size();
         let card_w = (f32::from(viewport.width) * 0.82).clamp(320.0, 720.0);
         let card_max_h = (f32::from(viewport.height) * 0.78).clamp(240.0, 580.0);
-        let file_size = local_path
-            .as_ref()
-            .and_then(|path| std::fs::metadata(path).ok())
-            .filter(|meta| meta.is_file())
-            .map(|meta| format_file_size(meta.len()));
+        let file_size = info.size_bytes.map(format_file_size);
         let copy_target = remote_file
             .as_ref()
             .map(|r| r.raw_path.clone())
@@ -244,8 +241,8 @@ impl MultibotView {
                     ),
             );
 
-        let body: AnyElement = if let Some(path) = local_path.as_ref() {
-            if let Some(preview_text) = read_inline_text_preview(path) {
+        let body: AnyElement = if local_path.is_some() {
+            if let Some(preview_text) = info.text_preview.clone() {
                 div()
                     .id("gallery-text-preview")
                     .test_support()
@@ -500,7 +497,9 @@ impl MultibotView {
                 }
                 content.into_any_element()
             }
-            GalleryItem::File { .. } => self.render_gallery_file_card(current_item, window, cx),
+            GalleryItem::File { .. } => {
+                self.render_gallery_file_card(current_item, &viewer.file_info, window, cx)
+            }
         };
 
         let multi_item = viewer.items.len() > 1;

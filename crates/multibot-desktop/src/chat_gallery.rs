@@ -53,6 +53,10 @@ fn parse_uploaded_remote_file(raw_path: &str) -> Option<UploadedRemoteFile> {
 }
 
 pub(crate) fn extract_uploaded_file_paths(text: &str) -> Vec<UploadedRemoteFile> {
+    // Every accepted upload prefix contains this, so most messages skip tokenizing.
+    if !text.contains(".multibot/uploads/") {
+        return Vec::new();
+    }
     let mut seen = HashSet::new();
     let mut files = Vec::new();
     for token in text.split_whitespace() {
@@ -243,6 +247,29 @@ pub(crate) fn uploaded_file_cache_path_in(
 
 pub(crate) fn uploaded_file_cache_path(key: &str, file_name: &str) -> PathBuf {
     uploaded_file_cache_path_in(&MultibotSettings::file_cache_dir(), key, file_name)
+}
+
+/// A local copy of an uploaded attachment and its size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedUploadedFile {
+    pub local_path: PathBuf,
+    pub size_bytes: u64,
+}
+
+/// Finds the downloaded copy of an upload, or the upload itself when it lives on this machine.
+pub(crate) fn resolve_uploaded_local_file(
+    raw_path: &str,
+    file_name: &str,
+) -> Option<CachedUploadedFile> {
+    [uploaded_file_cache_path(raw_path, file_name), PathBuf::from(raw_path)]
+        .into_iter()
+        .find_map(|local_path| {
+            let meta = std::fs::metadata(&local_path).ok()?;
+            meta.is_file().then(|| CachedUploadedFile {
+                local_path,
+                size_bytes: meta.len(),
+            })
+        })
 }
 
 pub(crate) fn file_extension_badge(file_name: &str) -> String {
@@ -437,12 +464,23 @@ impl MultibotView {
         raw_path: &str,
         file_name: &str,
     ) -> Option<PathBuf> {
-        let cached = uploaded_file_cache_path(raw_path, file_name);
-        if cached.is_file() {
-            return Some(cached);
+        resolve_uploaded_local_file(raw_path, file_name).map(|file| file.local_path)
+    }
+
+    /// Render-time lookup: the disk is checked once per upload until the history changes.
+    pub(crate) fn cached_uploaded_file(
+        &self,
+        file: &UploadedRemoteFile,
+    ) -> Option<CachedUploadedFile> {
+        if let Some(hit) = self.chat_state.cached_uploaded_files.borrow().get(&file.raw_path) {
+            return hit.clone();
         }
-        let direct = PathBuf::from(raw_path);
-        direct.is_file().then_some(direct)
+        let resolved = resolve_uploaded_local_file(&file.raw_path, &file.file_name);
+        self.chat_state
+            .cached_uploaded_files
+            .borrow_mut()
+            .insert(file.raw_path.clone(), resolved.clone());
+        resolved
     }
 
     pub(crate) fn sync_remote_uploaded_image_fetches(&mut self, cx: &mut Context<Self>) {
@@ -465,13 +503,17 @@ impl MultibotView {
         force_retry: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(local) = self.resolve_uploaded_local_path(&file.raw_path, &file.file_name) {
+        if let Some(local) = resolve_uploaded_local_file(&file.raw_path, &file.file_name) {
             self.chat_state
                 .file_fetch_state
                 .insert(file.raw_path.clone(), ImageFetchState::Cached);
             if let Some(viewer) = self.chat_state.image_viewer.as_mut() {
-                viewer.update_item_local_path(&file.raw_path, local);
+                viewer.update_item_local_path(&file.raw_path, local.local_path.clone());
             }
+            self.chat_state
+                .cached_uploaded_files
+                .get_mut()
+                .insert(file.raw_path.clone(), Some(local));
             return;
         }
         if !force_retry
@@ -538,6 +580,10 @@ impl MultibotView {
             };
 
             let _ = this.update(cx, |view, cx| {
+                view.chat_state
+                    .cached_uploaded_files
+                    .get_mut()
+                    .remove(&raw_path);
                 if let Some(current) = view.chat_state.file_fetch_state.get_mut(&raw_path) {
                     if let Some(path) = resolved {
                         *current = ImageFetchState::Cached;
@@ -714,6 +760,67 @@ impl MultibotView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_and_image_url_scans_skip_plain_text_without_markers() {
+        assert!(extract_uploaded_file_paths("plain words /home/valentin/notes.pdf").is_empty());
+        assert_eq!(
+            extract_uploaded_file_paths("see ~/.multibot/uploads/s1/a.pdf").len(),
+            1
+        );
+        let plain = ChatMessage {
+            text: "no links here, just shot.png".into(),
+            ..Default::default()
+        };
+        assert!(message_image_urls(&plain).is_empty());
+        let linked = ChatMessage {
+            text: "see https://screencast2.com/shot.png".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            message_image_urls(&linked),
+            vec!["https://screencast2.com/shot.png".to_string()]
+        );
+    }
+
+    #[test]
+    fn attachment_history_sig_tracks_every_attachment_input() {
+        let base = vec![
+            ChatMessage {
+                id: "a".into(),
+                text: "hello".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "b".into(),
+                blocks: vec![MessageBlock::Image {
+                    url: None,
+                    local_path: Some("/tmp/a.png".into()),
+                    alt: String::new(),
+                }],
+                ..Default::default()
+            },
+        ];
+        let sig = attachment_history_sig(&base);
+        assert_eq!(attachment_history_sig(&base), sig);
+
+        let mut appended = base.clone();
+        appended[0].text.push_str(" ~/.multibot/uploads/s1/a.pdf");
+        assert_ne!(attachment_history_sig(&appended), sig);
+
+        let mut repointed = base.clone();
+        repointed[1].blocks[0] = MessageBlock::Image {
+            url: None,
+            local_path: Some("/tmp/b.png".into()),
+            alt: String::new(),
+        };
+        assert_ne!(attachment_history_sig(&repointed), sig);
+
+        let mut replaced = base.clone();
+        replaced[0].id = "c".into();
+        assert_ne!(attachment_history_sig(&replaced), sig);
+        assert_ne!(attachment_history_sig(&base[..1]), sig);
+    }
 
     #[test]
     fn extract_uploaded_file_paths_handles_all_prefixes_and_rejects_traversal() {

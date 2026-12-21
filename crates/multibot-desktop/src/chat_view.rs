@@ -247,8 +247,7 @@ impl MultibotView {
     }
 
     fn render_chat_messages(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_remote_image_fetches(cx);
-        self.sync_remote_uploaded_image_fetches(cx);
+        self.sync_attachments_if_history_changed(cx);
         let visible_messages = project_visible_messages_with_overrides(
             &self.history.messages,
             &self.chat_state.local_reactions,
@@ -458,7 +457,7 @@ impl MultibotView {
                         .filter(|url| {
                             let failed_without_cache = self.chat_state.image_fetch_state.get(url)
                                 == Some(&ImageFetchState::Failed)
-                                && !image_cache_path(url, image_ext_from_url(url)).is_file();
+                                && self.cached_remote_image_path(url).is_none();
                             !(failed_without_cache && !msg_visible_text.trim().is_empty())
                         })
                         .collect()

@@ -449,6 +449,28 @@ impl ProcessManager {
         }
     }
 
+    /// Pushes one session whose subworkers or board pulse changed, refreshing the telemetry
+    /// cache first so later transcript summaries never restore a stale badge.
+    pub(crate) fn send_session_telemetry(
+        &self,
+        reply: &mpsc::UnboundedSender<ServerEvent>,
+        mut session: SessionSummary,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        session.waiting_for_permission =
+            state.permissions.keys().any(|(sid, _)| sid == &session.id);
+        session.needs_attention |= session.waiting_for_permission;
+        self.apply_claude_permission_policy(&state, &mut session);
+        Self::apply_watchdog(&state, &mut session);
+        if !session.archived {
+            state.cached_telemetry.insert(
+                session.id.clone(),
+                (session.subworkers.clone(), session.board_pulse.clone()),
+            );
+        }
+        let _ = reply.send(ServerEvent::SessionUpdated { session });
+    }
+
     pub(super) async fn read_claude_output(
         &self,
         session_id: &str,

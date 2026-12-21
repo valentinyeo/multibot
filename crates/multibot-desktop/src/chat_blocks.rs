@@ -708,15 +708,8 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let resolved_local = local_path
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                url.map(|u| {
-                    let ext = image_ext_from_url(u);
-                    image_cache_path(u, ext)
-                })
-                .filter(|p| p.is_file())
-            });
+            .and_then(|p| self.cached_explicit_image_path(p))
+            .or_else(|| url.and_then(|u| self.cached_remote_image_path(u)));
 
         let gallery_key = url
             .map(str::to_string)
@@ -779,7 +772,7 @@ impl MultibotView {
         id: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let resolved_local = self.resolve_uploaded_local_path(&file.raw_path, &file.file_name);
+        let resolved_local = self.cached_uploaded_file(file).map(|f| f.local_path);
         let gallery_key = file.raw_path.clone();
         let fallback = GalleryItem::Image {
             key: gallery_key.clone(),
@@ -885,12 +878,10 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let extension = file_extension_badge(&file.file_name);
-        let resolved_local = self.resolve_uploaded_local_path(&file.raw_path, &file.file_name);
-        let subtitle = resolved_local
+        let cached = self.cached_uploaded_file(file);
+        let subtitle = cached
             .as_ref()
-            .and_then(|path| std::fs::metadata(path).ok())
-            .filter(|meta| meta.is_file())
-            .map(|meta| format_file_size(meta.len()))
+            .map(|f| format_file_size(f.size_bytes))
             .unwrap_or_else(|| {
                 if extension == "FILE" {
                     "Attachment".to_string()
@@ -903,7 +894,7 @@ impl MultibotView {
             key: gallery_key.clone(),
             remote_file: Some(file.clone()),
             file_name: file.file_name.clone(),
-            local_path: resolved_local,
+            local_path: cached.map(|f| f.local_path),
             extension: extension.clone(),
         };
 
