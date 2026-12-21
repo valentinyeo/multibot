@@ -1082,3 +1082,71 @@ fn cached_remote_image_still_renders_preview_card(cx: &mut TestAppContext) {
     .unwrap();
     std::fs::remove_file(path).unwrap();
 }
+
+#[gpui_kit::test]
+fn composer_attach_button_opens_native_picker_and_stages_pdf_and_png(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "multibot-composer-attach-picker-{}",
+        now_unix_ms()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let pdf_path = tmp_dir.join("report.pdf");
+    let png_path = tmp_dir.join("diagram.png");
+    std::fs::write(&pdf_path, b"%PDF-1.4\n%multibot-test\n").unwrap();
+    std::fs::write(&png_path, include_bytes!("../test_fixtures/favicon-red.png")).unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "picker-attach".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("attach-file-btn", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("composer-options").is_some());
+        window.click("composer-attach", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).chat_state.composer_menu_open);
+        assert!(window.try_find("composer-options").is_none());
+    })
+    .unwrap();
+
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files);
+        assert!(!options.directories);
+        assert!(options.multiple);
+        assert_eq!(options.prompt.as_deref(), Some("Attach files"));
+        Some(vec![pdf_path.clone(), png_path.clone()])
+    });
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        {
+            let view = view.read(cx);
+            let attachments = &view.chat_state.pending_attachments;
+            assert_eq!(attachments.len(), 2);
+            assert!(
+                attachments
+                    .iter()
+                    .any(|a| a.path == pdf_path && !a.is_image),
+                "picked PDF must stage as a non-image file"
+            );
+            assert!(
+                attachments.iter().any(|a| a.path == png_path && a.is_image),
+                "picked PNG must stage as an image"
+            );
+        }
+        let strip = window.find("composer-attachments-strip");
+        assert!(strip.visible());
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
