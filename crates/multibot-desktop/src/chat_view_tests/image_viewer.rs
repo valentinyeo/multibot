@@ -976,3 +976,87 @@ fn gallery_download_saves_cached_pdf_to_chosen_path(cx: &mut TestAppContext) {
     let _ = std::fs::remove_file(cached_pdf);
     let _ = std::fs::remove_file(dest);
 }
+
+#[gpui_kit::test]
+fn right_click_embedded_image_shows_download_and_saves_file(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let url = "https://screencast2.com/5cdrw.png";
+    let cached = image_cache_path(url, image_ext_from_url(url));
+    let bytes = test_png_bytes("mbru-511-right-click");
+    write_image_cache_atomically(&cached, &bytes).unwrap();
+    let dest = std::env::temp_dir().join(format!(
+        "multibot-right-click-download-{}-{}.png",
+        std::process::id(),
+        now_unix_ms()
+    ));
+    let _ = std::fs::remove_file(&dest);
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "right-click-download".into(),
+                ..Default::default()
+            });
+            v.history.messages = vec![ChatMessage {
+                id: "image-with-text".into(),
+                role: MessageRole::Assistant,
+                text: format!("See {url}"),
+                ..Default::default()
+            }];
+            v.chat_state
+                .image_fetch_state
+                .insert(url.into(), ImageFetchState::Cached);
+            v.notice = None;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("chat-image-0-url-0").visible());
+
+        // Right-clicking the message text opens the menu without Download image.
+        window.click_with_options(
+            "msg-bubble-0",
+            gpui_kit::test::ClickOptions::new()
+                .with_offset(gpui_kit::point(px(24.0), px(20.0)))
+                .with_button(MouseButton::Right),
+            cx,
+        );
+        assert!(window.find("message-context-menu").visible());
+        assert!(window.try_find("message-action-download-image").is_none());
+        assert!(view.read(cx).chat_state.context_menu_download.is_none());
+        window.press("escape", cx);
+        assert!(!view.read(cx).chat_state.message_action_menu_open);
+        assert!(window.try_find("message-context-menu").is_none());
+
+        // Right-clicking the image shows Download image and never opens the gallery.
+        window.right_click("chat-image-0-url-0", cx);
+        assert!(window.find("message-context-menu").visible());
+        assert!(window.find("message-action-download-image").visible());
+        let menu = window.find("message-context-menu").bounds();
+        let panel = view.read(cx).chat_state.panel_bounds;
+        assert!(panel.contains(&menu.origin));
+        assert!(menu.right() <= panel.right());
+        assert!(menu.bottom() <= panel.bottom());
+        assert!(view.read(cx).chat_state.image_viewer.is_none());
+        window.click("message-action-download-image", cx);
+        assert!(!view.read(cx).chat_state.message_action_menu_open);
+    })
+    .unwrap();
+
+    let expected_dir = multibot_core::settings::MultibotSettings::default_download_dir();
+    cx.simulate_new_path_selection(|directory| {
+        assert_eq!(directory, expected_dir.as_path());
+        Some(dest.clone())
+    });
+    cx.run_until_parked();
+
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    let notice = cx.update(|cx| view.read(cx).notice.clone());
+    assert!(
+        notice.as_deref().is_some_and(|n| n.starts_with("Saved ")
+            && n.contains("multibot-right-click-download-")),
+        "{notice:?}"
+    );
+
+    let _ = std::fs::remove_file(cached);
+    let _ = std::fs::remove_file(dest);
+}

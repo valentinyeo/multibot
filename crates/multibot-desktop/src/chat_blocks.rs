@@ -723,6 +723,12 @@ impl MultibotView {
             url: url.map(str::to_string),
             alt: alt.to_string(),
         };
+        let download_target = resolved_local.as_ref().map(|path| {
+            (
+                path.clone(),
+                super::image_viewer::suggested_download_filename(&fallback),
+            )
+        });
         let mut card = div()
             .id(SharedString::from(format!("chat-image-{id}")))
             .test_support()
@@ -731,7 +737,20 @@ impl MultibotView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.open_chat_gallery_at_key(&gallery_key, fallback.clone(), cx);
-            }))
+            }));
+        if let Some((path, name)) = download_target {
+            card = card.capture_any_mouse_down(cx.listener(
+                move |this, ev: &MouseDownEvent, _, cx| {
+                    if ev.button == MouseButton::Right {
+                        this.chat_state.context_menu_download =
+                            Some((path.clone(), name.clone()));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        card = card
             .max_w(px(320.0))
             .rounded(RADIUS_ROW)
             .bg(theme::bg_canvas())
@@ -781,12 +800,18 @@ impl MultibotView {
             url: None,
             alt: file.file_name.clone(),
         };
+        let download_target = resolved_local.as_ref().map(|path| {
+            (
+                path.clone(),
+                super::image_viewer::suggested_download_filename(&fallback),
+            )
+        });
 
         if let Some(path) = resolved_local {
             let (width, height) = read_image_dimensions(&path)
                 .map(|(w, h)| fit_image_size(w, h, 320.0, 480.0))
                 .unwrap_or((320.0, 180.0));
-            return div()
+            let mut card = div()
                 .id(SharedString::from(format!("chat-image-{id}")))
                 .test_support()
                 .cursor_pointer()
@@ -794,7 +819,20 @@ impl MultibotView {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.open_chat_gallery_at_key(&gallery_key, fallback.clone(), cx);
-                }))
+                }));
+            if let Some((download_path, download_name)) = download_target {
+                card = card.capture_any_mouse_down(cx.listener(
+                    move |this, ev: &MouseDownEvent, _, cx| {
+                        if ev.button == MouseButton::Right {
+                            this.chat_state.context_menu_download =
+                                Some((download_path.clone(), download_name.clone()));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    },
+                ));
+            }
+            return card
                 .max_w(px(320.0))
                 .w(px(width))
                 .h(px(height))

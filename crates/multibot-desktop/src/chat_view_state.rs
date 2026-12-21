@@ -643,6 +643,7 @@ pub(crate) struct ChatViewState {
     pub header_height: f32,
     pub panel_bounds: gpui_kit::Bounds<Pixels>,
     pub context_menu_selected_text: Option<String>,
+    pub context_menu_download: Option<(PathBuf, String)>,
     pub message_context_position: Option<Point<Pixels>>,
     pub reaction_picker_open: bool,
     pub focused_message_idx: Option<usize>,
@@ -743,6 +744,7 @@ impl Default for ChatViewState {
             header_height: 72.0,
             panel_bounds: gpui_kit::Bounds::default(),
             context_menu_selected_text: None,
+            context_menu_download: None,
             message_context_position: None,
             reaction_picker_open: false,
             focused_message_idx: None,
@@ -847,6 +849,7 @@ impl ChatViewState {
 
     pub(crate) fn close_message_menu(&mut self) {
         self.context_menu_selected_text = None;
+        self.context_menu_download = None;
         self.message_action_menu_open = false;
         self.message_action_index = 0;
         self.message_context_position = None;

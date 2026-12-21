@@ -881,32 +881,36 @@ impl MultibotView {
                         .child(body_col)
                 };
 
-                let bubble = bubble.capture_any_mouse_down(cx.listener(
-                    move |this, ev: &MouseDownEvent, window, cx| {
-                        if ev.button != MouseButton::Right {
-                            return;
-                        }
-                        cx.stop_propagation();
-                        let selected = TextSelection::selected_text(window, cx);
-                        this.chat_state.context_menu_selected_text =
-                            (!selected.trim().is_empty()).then_some(selected);
-                        this.chat_state.selection_quote_popover = None;
-                        this.chat_state.focused_message_idx = Some(vis_idx);
-                        this.chat_state.message_action_menu_open = true;
-                        this.chat_state.reaction_picker_open = false;
-                        this.chat_state.message_action_index = 1;
-                        let menu_height = if has_timestamp { 264.0 } else { 232.0 };
-                        this.chat_state.message_context_position =
-                            Some(interaction::clamp_chat_popover(
-                                ev.position,
-                                this.chat_state.panel_bounds,
-                                224.0,
-                                menu_height,
-                            ));
-                        this.focus_chat_panel(window, cx);
-                        cx.notify();
-                    },
-                ));
+                let bubble = bubble
+                    .capture_any_mouse_down(cx.listener(
+                        move |this, ev: &MouseDownEvent, window, cx| {
+                            if ev.button != MouseButton::Right {
+                                return;
+                            }
+                            let selected = TextSelection::selected_text(window, cx);
+                            this.chat_state.context_menu_selected_text =
+                                (!selected.trim().is_empty()).then_some(selected);
+                            this.chat_state.context_menu_download = None;
+                            this.chat_state.selection_quote_popover = None;
+                            this.chat_state.focused_message_idx = Some(vis_idx);
+                            this.chat_state.message_action_menu_open = true;
+                            this.chat_state.reaction_picker_open = false;
+                            this.chat_state.message_action_index = 1;
+                            // Reserve room for the optional Download image row.
+                            let menu_height = if has_timestamp { 308.0 } else { 276.0 };
+                            this.chat_state.message_context_position =
+                                Some(interaction::clamp_chat_popover(
+                                    ev.position,
+                                    this.chat_state.panel_bounds,
+                                    224.0,
+                                    menu_height,
+                                ));
+                            this.focus_chat_panel(window, cx);
+                            cx.notify();
+                        },
+                    ))
+                    // Capture opens the menu without stopping so image cards can add their row.
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
                 let mut msg_wrapper = v_flex()
                     .w_full()
                     .when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0)))

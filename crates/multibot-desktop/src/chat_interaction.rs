@@ -1226,6 +1226,41 @@ impl MultibotView {
                 cx.notify();
             }))
             .child(reactions);
+        if !self.chat_state.reaction_picker_open
+            && let Some((download_path, download_name)) =
+                self.chat_state.context_menu_download.clone()
+        {
+            menu = menu.child(
+                h_flex()
+                    .id("message-action-download-image")
+                    .role(Role::Button)
+                    .test_support()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(RADIUS_ROW)
+                    .cursor_pointer()
+                    .bg(theme::bg_surface())
+                    .hover(|style| style.bg(theme::bg_hover()))
+                    .child(lucide_icon(icons::DOWNLOAD, 14.0))
+                    .child("Download image")
+                    .test_text("Download image")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.chat_state.close_message_menu();
+                            this.prompt_download_gallery_item(
+                                download_path.clone(),
+                                download_name.clone(),
+                                cx,
+                            );
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
         if !self.chat_state.reaction_picker_open {
             for (action, label, icon) in [
                 (MessageMenuAction::Reply, "Reply", icons::CORNER_DOWN_LEFT),
