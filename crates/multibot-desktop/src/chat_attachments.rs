@@ -746,7 +746,8 @@ pub(crate) fn message_image_urls(message: &ChatMessage) -> Vec<String> {
             .collect()
     };
     let mut urls = Vec::new();
-    for text in texts {
+    // Only http(s) URLs qualify, so text without a scheme separator needs no URL scan.
+    for text in texts.into_iter().filter(|text| text.contains("://")) {
         for range in crate::external_url::url_ranges(text) {
             let value = &text[range];
             if remote_image_url_allowed(value)
@@ -858,7 +859,76 @@ pub(crate) fn fetch_remote_image(url: &str, cache_path: &Path) -> anyhow::Result
     write_image_cache_atomically(cache_path, &bytes)
 }
 
+/// Cheap fingerprint of every transcript field attachment rendering reads: ids, text lengths
+/// and image block targets. Hashing lengths instead of text keeps it O(messages + blocks).
+pub(crate) fn attachment_history_sig(messages: &[ChatMessage]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    messages.len().hash(&mut hasher);
+    for message in messages {
+        message.id.hash(&mut hasher);
+        message.text.len().hash(&mut hasher);
+        message.blocks.len().hash(&mut hasher);
+        for block in &message.blocks {
+            match block {
+                MessageBlock::Text { text } => text.len().hash(&mut hasher),
+                MessageBlock::Image {
+                    url, local_path, ..
+                } => {
+                    url.hash(&mut hasher);
+                    local_path.hash(&mut hasher);
+                }
+                _ => {}
+            }
+        }
+    }
+    hasher.finish()
+}
+
 impl MultibotView {
+    /// Starts attachment downloads and re-checks missing local copies only when the transcript
+    /// changed, so hover, scroll and typing frames never hash paths or stat files.
+    pub(crate) fn sync_attachments_if_history_changed(&mut self, cx: &mut Context<Self>) {
+        let sig = attachment_history_sig(&self.history.messages);
+        if self.chat_state.attachment_history_sig == Some(sig) {
+            return;
+        }
+        self.chat_state.attachment_history_sig = Some(sig);
+        // Found copies stay found; misses get one fresh look per history change.
+        self.chat_state
+            .cached_image_paths
+            .get_mut()
+            .retain(|_, path| path.is_some());
+        self.chat_state
+            .cached_uploaded_files
+            .get_mut()
+            .retain(|_, file| file.is_some());
+        self.sync_remote_image_fetches(cx);
+        self.sync_remote_uploaded_image_fetches(cx);
+    }
+
+    fn memo_image_path(&self, key: &str, resolve: impl FnOnce() -> PathBuf) -> Option<PathBuf> {
+        if let Some(hit) = self.chat_state.cached_image_paths.borrow().get(key) {
+            return hit.clone();
+        }
+        let resolved = Some(resolve()).filter(|path| path.is_file());
+        self.chat_state
+            .cached_image_paths
+            .borrow_mut()
+            .insert(key.to_string(), resolved.clone());
+        resolved
+    }
+
+    /// The downloaded copy of a remote image, checked on disk once per history change.
+    pub(crate) fn cached_remote_image_path(&self, url: &str) -> Option<PathBuf> {
+        self.memo_image_path(url, || image_cache_path(url, image_ext_from_url(url)))
+    }
+
+    /// An image block's own local file, checked on disk once per history change.
+    pub(crate) fn cached_explicit_image_path(&self, local_path: &str) -> Option<PathBuf> {
+        self.memo_image_path(local_path, || PathBuf::from(local_path))
+    }
+
     pub(crate) fn sync_remote_image_fetches(&mut self, cx: &mut Context<Self>) {
         let urls: HashSet<_> = self
             .history
@@ -871,7 +941,11 @@ impl MultibotView {
                         url: Some(url),
                         local_path,
                         ..
-                    } if !local_path.as_ref().is_some_and(|p| Path::new(p).is_file()) => {
+                    } if local_path
+                        .as_deref()
+                        .and_then(|p| self.cached_explicit_image_path(p))
+                        .is_none() =>
+                    {
                         Some(url.clone())
                     }
                     _ => None,
@@ -885,13 +959,13 @@ impl MultibotView {
     }
 
     pub(crate) fn ensure_remote_image_fetch(&mut self, url: &str, cx: &mut Context<Self>) {
-        let path = image_cache_path(url, image_ext_from_url(url));
-        if path.is_file()
+        if self.cached_remote_image_path(url).is_some()
             || !remote_image_url_allowed(url)
             || self.chat_state.image_fetch_state.contains_key(url)
         {
             return;
         }
+        let path = image_cache_path(url, image_ext_from_url(url));
         self.chat_state
             .image_fetch_state
             .insert(url.into(), ImageFetchState::Loading);
@@ -907,6 +981,7 @@ impl MultibotView {
                 ImageFetchState::Failed
             };
             let _ = this.update(cx, |view, cx| {
+                view.chat_state.cached_image_paths.get_mut().remove(&url);
                 if let Some(current) = view.chat_state.image_fetch_state.get_mut(&url) {
                     *current = state;
                     cx.notify();

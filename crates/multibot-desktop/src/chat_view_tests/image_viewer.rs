@@ -573,3 +573,129 @@ fn chat_gallery_navigates_across_images_and_files_with_keys_and_buttons(cx: &mut
     let _ = std::fs::remove_file(cached_txt);
     let _ = std::fs::remove_file(cached_pdf);
 }
+
+fn memo_image_path(view: &Entity<MultibotView>, key: &str, cx: &App) -> Option<Option<PathBuf>> {
+    view.read(cx)
+        .chat_state
+        .cached_image_paths
+        .borrow()
+        .get(key)
+        .cloned()
+}
+
+#[gpui_kit::test]
+fn attachment_paths_are_checked_once_per_history_change(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let path = std::env::temp_dir().join(format!("multibot-late-image-{}.png", now_unix_ms()));
+    let _ = std::fs::remove_file(&path);
+    let key = path.to_string_lossy().to_string();
+    cx.update_window(handle, |_, window, cx| {
+        show_image_message(&view, &path, cx);
+        window.render_frame(cx);
+        assert_eq!(memo_image_path(&view, &key, cx), Some(None));
+        let sig = view.read(cx).chat_state.attachment_history_sig;
+        assert!(sig.is_some());
+
+        // The file appears, but redraws of an unchanged transcript never stat it again.
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(1920u32.to_be_bytes());
+        png.extend(1080u32.to_be_bytes());
+        std::fs::write(&path, png).unwrap();
+        for _ in 0..3 {
+            view.update(cx, |_, cx| cx.notify());
+            window.render_frame(cx);
+        }
+        assert_eq!(memo_image_path(&view, &key, cx), Some(None));
+        assert_eq!(view.read(cx).chat_state.attachment_history_sig, sig);
+
+        // A transcript change re-checks misses on the very next frame.
+        view.update(cx, |v, cx| {
+            v.history.messages.push(ChatMessage {
+                id: "next".into(),
+                role: MessageRole::Assistant,
+                text: "done".into(),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_ne!(view.read(cx).chat_state.attachment_history_sig, sig);
+        assert_eq!(
+            memo_image_path(&view, &key, cx),
+            Some(Some(PathBuf::from(&key)))
+        );
+        let card = window.find("chat-image-0-block-0").bounds();
+        assert_eq!(
+            (f32::from(card.size.width), f32::from(card.size.height)),
+            (320.0, 180.0)
+        );
+    })
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui_kit::test]
+fn gallery_file_preview_and_size_are_read_once_not_every_frame(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let sess = format!("preview-{}-{}", std::process::id(), now_unix_ms());
+    let raw_path = format!("/home/valentin/.multibot/uploads/{sess}/notes.txt");
+    let cached_txt = uploaded_file_cache_path(&raw_path, "notes.txt");
+    let body = "First line\nSecond line";
+    write_image_cache_atomically(&cached_txt, body.as_bytes()).unwrap();
+    let size_label = format_file_size(body.len() as u64);
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: sess.clone(),
+                ..Default::default()
+            });
+            v.history.messages = vec![ChatMessage {
+                id: "txt-msg".into(),
+                role: MessageRole::User,
+                text: raw_path.clone(),
+                ..Default::default()
+            }];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let texts = gpui_kit::base::test_support::texts(window);
+        assert!(texts.iter().any(|t| t.text() == size_label), "{texts:?}");
+
+        window.click("chat-file-0-0", cx);
+        window.render_frame(cx);
+        assert!(window.find("gallery-text-preview").visible());
+        assert_eq!(
+            view.read(cx)
+                .chat_state
+                .image_viewer
+                .as_ref()
+                .map(|viewer| viewer.file_info.clone()),
+            Some(GalleryFileInfo {
+                size_bytes: Some(body.len() as u64),
+                text_preview: Some(body.into()),
+            })
+        );
+
+        // With the file gone, open-modal and chat frames still draw from memory.
+        std::fs::remove_file(&cached_txt).unwrap();
+        for _ in 0..3 {
+            view.update(cx, |_, cx| cx.notify());
+            window.render_frame(cx);
+        }
+        assert!(window.find("gallery-text-preview").visible());
+        let texts = gpui_kit::base::test_support::texts(window);
+        assert!(texts.iter().any(|t| t.text() == body), "{texts:?}");
+        assert!(
+            view.read(cx)
+                .chat_state
+                .cached_uploaded_files
+                .borrow()
+                .get(&raw_path)
+                .is_some_and(|file| file
+                    .as_ref()
+                    .is_some_and(|f| f.size_bytes == body.len() as u64))
+        );
+    })
+    .unwrap();
+}

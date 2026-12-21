@@ -134,11 +134,32 @@ impl GalleryItem {
     }
 }
 
+/// Disk facts about the current gallery file, read when the item or its local copy changes
+/// so the open modal never touches the disk while it repaints.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GalleryFileInfo {
+    pub size_bytes: Option<u64>,
+    pub text_preview: Option<String>,
+}
+
+impl GalleryFileInfo {
+    pub(crate) fn read(path: &Path) -> Self {
+        Self {
+            size_bytes: std::fs::metadata(path)
+                .ok()
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len()),
+            text_preview: read_inline_text_preview(path),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ImageViewerState {
     pub items: Vec<GalleryItem>,
     pub current_index: usize,
     pub local_path: Option<PathBuf>,
+    pub file_info: GalleryFileInfo,
     pub url: Option<String>,
     pub alt: String,
     pub zoom: ImageZoom,
@@ -176,6 +197,7 @@ impl ImageViewerState {
             items,
             current_index,
             local_path: None,
+            file_info: GalleryFileInfo::default(),
             url: None,
             alt: String::new(),
             zoom: ImageZoom::default(),
@@ -191,10 +213,15 @@ impl ImageViewerState {
             self.local_path = item.local_path().cloned();
             self.url = item.url().map(str::to_string);
             self.alt = item.alt().to_string();
+            self.file_info = match (item.is_image(), self.local_path.as_deref()) {
+                (false, Some(path)) => GalleryFileInfo::read(path),
+                _ => GalleryFileInfo::default(),
+            };
         } else {
             self.local_path = None;
             self.url = None;
             self.alt.clear();
+            self.file_info = GalleryFileInfo::default();
         }
     }
 
@@ -575,6 +602,12 @@ pub(crate) struct ChatViewState {
     pub turn_notices: HashMap<String, String>,
     pub image_fetch_state: HashMap<String, ImageFetchState>,
     pub file_fetch_state: HashMap<String, ImageFetchState>,
+    /// Fingerprint of `history.messages` at the last attachment sync; `None` forces a resync.
+    pub attachment_history_sig: Option<u64>,
+    /// Local copy behind each image URL or explicit image path, so frames skip the disk.
+    pub cached_image_paths: std::cell::RefCell<HashMap<String, Option<PathBuf>>>,
+    /// Local copy and size behind each uploaded file path, so frames skip the disk.
+    pub cached_uploaded_files: std::cell::RefCell<HashMap<String, Option<CachedUploadedFile>>>,
     pub image_viewer: Option<ImageViewerState>,
     pub session_drafts: HashMap<String, SessionDraft>,
     pub pending_draft_content: Option<InputContent>,
@@ -675,6 +708,9 @@ impl Default for ChatViewState {
             turn_notices: HashMap::new(),
             image_fetch_state: HashMap::new(),
             file_fetch_state: HashMap::new(),
+            attachment_history_sig: None,
+            cached_image_paths: Default::default(),
+            cached_uploaded_files: Default::default(),
             image_viewer: None,
             session_drafts: HashMap::new(),
             pending_draft_content: None,
@@ -746,6 +782,13 @@ impl Default for ChatViewState {
 }
 
 impl ChatViewState {
+    /// Forgets every resolved attachment path, for a chat switch.
+    pub(crate) fn reset_attachment_memo(&mut self) {
+        self.attachment_history_sig = None;
+        self.cached_image_paths.get_mut().clear();
+        self.cached_uploaded_files.get_mut().clear();
+    }
+
     pub(crate) fn stop_drag_selection(&mut self) {
         self.drag_selecting = false;
         self.drag_pointer = None;

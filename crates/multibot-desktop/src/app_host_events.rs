@@ -33,6 +33,20 @@ pub(crate) fn build_sync_peers_request(
     })
 }
 
+/// The workspace fields a single `SessionUpdated` can write for one session.
+pub(crate) fn session_workspace_state(
+    store: &multibot_core::workspaces::WorkspaceStore,
+    key: &str,
+) -> (
+    Option<multibot_core::workspaces::SessionMeta>,
+    Option<multibot_core::workspaces::WaitingEntry>,
+) {
+    (
+        store.session_meta.get(key).cloned(),
+        store.waiting_sessions.get(key).cloned(),
+    )
+}
+
 impl MultibotView {
     pub(crate) fn workspace_folders_changed(&mut self, cx: &mut Context<Self>) {
         let sessions = if cx.has_global::<SharedAppStore>()
@@ -444,9 +458,13 @@ impl MultibotView {
                                 .insert(0, session.clone());
                         }
                         let key = canonical_session_key(host_label, session.agent, &session.id);
-                        if store
+                        // Telemetry ticks rarely touch workspace state; skip the disk write
+                        // unless this session's meta or waiting entry actually changed.
+                        let workspace_before = session_workspace_state(&store.workspace_store, &key);
+                        let woke = store
                             .workspace_store
-                            .auto_unarchive_waiting_if_active(&key, session)
+                            .auto_unarchive_waiting_if_active(&key, session);
+                        if woke
                             && session.archived
                             && let Some(tx) = store
                                 .host_connections
@@ -458,14 +476,18 @@ impl MultibotView {
                                 session_id: session.id.clone(),
                             });
                         }
-                        if store
+                        let rerouted = store
                             .workspace_store
                             .reconcile_session(host_label, session)
-                            > 0
-                        {
+                            > 0;
+                        if rerouted {
                             store.reconcile_room_workspaces();
                         }
-                        if store.persist_to_disk {
+                        let workspace_changed = woke
+                            || rerouted
+                            || session_workspace_state(&store.workspace_store, &key)
+                                != workspace_before;
+                        if store.persist_to_disk && workspace_changed {
                             let _ = crate::workspace_persistence::save(&store.workspace_store);
                         }
                         store.bump_revision();

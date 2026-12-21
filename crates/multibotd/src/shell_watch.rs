@@ -35,11 +35,20 @@ fn has_tmux_socket(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// What one telemetry pass changed across live sessions.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TelemetryChanges {
+    /// Indices of sessions whose subworkers or board pulse changed.
+    changed: Vec<usize>,
+    subworkers_changed: bool,
+    had_workers_exited: bool,
+}
+
 fn refresh_live_telemetry(
     home: &Path,
     process: &ProcessManager,
     sessions: &mut [SessionSummary],
-) -> (bool, bool, bool) {
+) -> TelemetryChanges {
     let live_indices: Vec<usize> = sessions
         .iter()
         .enumerate()
@@ -53,41 +62,53 @@ fn refresh_live_telemetry(
     let metadata = MetadataStore::load(home);
     crate::subworkers::populate(&mut live, &metadata, &process.active_session_pids());
     crate::board_pulse::populate(home, &mut live, &metadata);
-    let mut subworkers_changed = false;
-    let mut board_pulse_changed = false;
-    let mut had_workers_exited = false;
+    let mut changes = TelemetryChanges::default();
     for (index, updated) in live_indices.into_iter().zip(live) {
         let session = &mut sessions[index];
-        if session.subworkers != updated.subworkers {
-            subworkers_changed = true;
+        let subworkers_changed = session.subworkers != updated.subworkers;
+        let board_pulse_changed = session.board_pulse != updated.board_pulse;
+        if subworkers_changed {
+            changes.subworkers_changed = true;
             if !session.subworkers.is_empty() && updated.subworkers.is_empty() {
-                had_workers_exited = true;
+                changes.had_workers_exited = true;
             }
         }
-        if session.board_pulse != updated.board_pulse {
-            board_pulse_changed = true;
+        if subworkers_changed || board_pulse_changed {
+            changes.changed.push(index);
         }
         session.subworkers = updated.subworkers;
         session.board_pulse = updated.board_pulse;
     }
-    (subworkers_changed, board_pulse_changed, had_workers_exited)
+    changes
 }
 
+/// Pushes only the sessions whose telemetry changed; returns true when a worker exited so
+/// the caller rediscovers and working state can drop back to idle.
 fn apply_telemetry_update(
     out: &mpsc::UnboundedSender<ServerEvent>,
     process: &ProcessManager,
     previous: &mut Vec<SessionSummary>,
     updated: Vec<SessionSummary>,
-    subworkers_changed: bool,
-    board_pulse_changed: bool,
-    had_workers_exited: bool,
+    changes: &TelemetryChanges,
 ) -> bool {
-    if !subworkers_changed && !board_pulse_changed {
+    if changes.changed.is_empty() {
         return false;
     }
     *previous = updated;
-    process.send_sessions_with_permissions(out, previous.clone());
-    subworkers_changed && had_workers_exited
+    for &index in &changes.changed {
+        if let Some(session) = previous.get(index) {
+            process.send_session_telemetry(out, session.clone());
+        }
+    }
+    changes.subworkers_changed && changes.had_workers_exited
+}
+
+/// Telemetry cadence: fast while any live session has subworkers, slower when idle.
+fn worker_tick_period(sessions: &[SessionSummary]) -> std::time::Duration {
+    let busy = sessions
+        .iter()
+        .any(|session| !session.archived && !session.subworkers.is_empty());
+    std::time::Duration::from_secs(if busy { 3 } else { 6 })
 }
 
 fn socket_dir() -> PathBuf {
@@ -258,24 +279,13 @@ pub fn start(
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         if disk.send(Box::new(move || {
                             let mut updated = old;
-                            let (subworkers_changed, board_pulse_changed, had_workers_exited) =
+                            let changes =
                                 refresh_live_telemetry(&home, &process_for_disk, &mut updated);
-                            let _ = tx.send((
-                                updated,
-                                subworkers_changed,
-                                board_pulse_changed,
-                                had_workers_exited,
-                            ));
+                            let _ = tx.send((updated, changes));
                         })).is_err() {
                             return;
                         }
-                        let Ok((
-                            updated,
-                            subworkers_changed,
-                            board_pulse_changed,
-                            had_workers_exited,
-                        )) = rx.await
-                        else {
+                        let Ok((updated, changes)) = rx.await else {
                             return;
                         };
                         // Push telemetry immediately; rediscover only when the last worker exits
@@ -285,10 +295,9 @@ pub fn start(
                             &process,
                             &mut previous,
                             updated,
-                            subworkers_changed,
-                            board_pulse_changed,
-                            had_workers_exited,
+                            &changes,
                         );
+                        worker_tick.reset_after(worker_tick_period(&previous));
                     }
                     wake = wakes.recv() => {
                         if wake.is_none() { return; }
@@ -456,7 +465,7 @@ mod tests {
         }];
         assert_eq!(
             refresh_live_telemetry(&home, &process, &mut sessions),
-            (false, false, false)
+            TelemetryChanges::default()
         );
         assert_eq!(sessions[0].board_pulse, None);
 
@@ -473,26 +482,42 @@ mod tests {
         });
         assert_eq!(
             refresh_live_telemetry(&home, &process, &mut sessions),
-            (false, true, false)
+            TelemetryChanges {
+                changed: vec![1],
+                ..Default::default()
+            }
         );
         assert!(sessions[1].board_pulse.is_some());
         assert_eq!(sessions[0].board_pulse, None);
         assert_eq!(
             refresh_live_telemetry(&home, &process, &mut sessions),
-            (false, false, false)
+            TelemetryChanges::default()
         );
         std::fs::remove_dir_all(home).unwrap();
     }
 
-    #[test]
-    fn subworker_appearance_pushes_immediately_and_exit_triggers_rediscovery() {
+    fn worker(pid: u32) -> multibot_proto::SubworkerInfo {
+        multibot_proto::SubworkerInfo {
+            pid,
+            label: "HTPR-10559".into(),
+            ..Default::default()
+        }
+    }
+
+    fn telemetry_home(tag: &str) -> PathBuf {
         let home = std::env::temp_dir().join(format!(
-            "shell-watch-subworkers-{}-{}",
+            "shell-watch-{tag}-{}-{}",
             std::process::id(),
             crate::providers::now_ms()
         ));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    #[test]
+    fn subworker_appearance_pushes_immediately_and_exit_triggers_rediscovery() {
+        let home = telemetry_home("subworkers");
         let (out, mut events) = mpsc::unbounded_channel();
         let process = ProcessManager::new(home.clone(), out.clone());
         let before = vec![SessionSummary {
@@ -502,19 +527,20 @@ mod tests {
         }];
         let mut previous = before.clone();
         let mut appeared = before;
-        appeared[0].subworkers.push(multibot_proto::SubworkerInfo {
-            pid: 42,
-            label: "HTPR-10559".into(),
+        appeared[0].subworkers.push(worker(42));
+        let changes = TelemetryChanges {
+            changed: vec![0],
+            subworkers_changed: true,
             ..Default::default()
-        });
-        assert!(!apply_telemetry_update(
-            &out, &process, &mut previous, appeared, true, false, false
-        ));
-        let ServerEvent::Sessions { sessions } = events.try_recv().unwrap() else {
-            panic!("expected immediate sessions push");
         };
-        assert_eq!(sessions[0].subworkers.len(), 1);
+        assert!(!apply_telemetry_update(&out, &process, &mut previous, appeared, &changes));
+        let ServerEvent::SessionUpdated { session } = events.try_recv().unwrap() else {
+            panic!("expected a single-session push");
+        };
+        assert_eq!(session.id, "live-1");
+        assert_eq!(session.subworkers.len(), 1);
         assert_eq!(previous[0].subworkers.len(), 1);
+        assert!(events.try_recv().is_err());
 
         // The cache updated in the same push, so a later transcript summary keeps the badge.
         let (reply, mut replies) = mpsc::unbounded_channel();
@@ -533,13 +559,104 @@ mod tests {
 
         let mut empty = previous.clone();
         empty[0].subworkers.clear();
-        assert!(apply_telemetry_update(
-            &out, &process, &mut previous, empty, true, false, true
-        ));
-        let ServerEvent::Sessions { sessions } = events.try_recv().unwrap() else {
+        let exited = TelemetryChanges {
+            changed: vec![0],
+            subworkers_changed: true,
+            had_workers_exited: true,
+        };
+        assert!(apply_telemetry_update(&out, &process, &mut previous, empty, &exited));
+        let ServerEvent::SessionUpdated { session } = events.try_recv().unwrap() else {
             panic!("expected immediate empty subworker push");
         };
-        assert!(sessions[0].subworkers.is_empty());
+        assert!(session.subworkers.is_empty());
+        assert!(events.try_recv().is_err());
+
+        // The exit cleared the cache too, so no stale badge comes back.
+        process.send_session_updated(
+            &reply,
+            SessionSummary {
+                id: "live-1".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            replies.try_recv().unwrap(),
+            ServerEvent::SessionUpdated { session } if session.subworkers.is_empty()
+        ));
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn telemetry_change_pushes_only_the_changed_session() {
+        let home = telemetry_home("targeted");
+        let (out, mut events) = mpsc::unbounded_channel();
+        let process = ProcessManager::new(home.clone(), out.clone());
+        let before: Vec<SessionSummary> = ["live-a", "live-b", "live-c"]
+            .into_iter()
+            .map(|id| SessionSummary {
+                id: id.into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            })
+            .collect();
+        let mut previous = before.clone();
+
+        let unchanged = before.clone();
+        let none = TelemetryChanges::default();
+        assert!(!apply_telemetry_update(&out, &process, &mut previous, unchanged, &none));
+        assert!(events.try_recv().is_err(), "no change must emit nothing");
+
+        let mut updated = before;
+        updated[1].subworkers.push(worker(7));
+        updated[1].board_pulse = Some(multibot_proto::BoardPulse {
+            board: "board-1".into(),
+            ..Default::default()
+        });
+        let changes = TelemetryChanges {
+            changed: vec![1],
+            subworkers_changed: true,
+            ..Default::default()
+        };
+        assert!(!apply_telemetry_update(&out, &process, &mut previous, updated, &changes));
+        let ServerEvent::SessionUpdated { session } = events.try_recv().unwrap() else {
+            panic!("expected one SessionUpdated, not a full Sessions list");
+        };
+        assert_eq!(session.id, "live-b");
+        assert_eq!(session.subworkers, vec![worker(7)]);
+        assert_eq!(
+            session.board_pulse.as_ref().map(|p| p.board.as_str()),
+            Some("board-1")
+        );
+        assert!(events.try_recv().is_err(), "unchanged sessions stay quiet");
+        assert_eq!(previous[1].subworkers.len(), 1);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn worker_tick_slows_down_when_no_live_session_has_subworkers() {
+        let mut sessions = vec![SessionSummary {
+            id: "live-1".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            worker_tick_period(&sessions),
+            std::time::Duration::from_secs(6)
+        );
+        sessions.push(SessionSummary {
+            id: "archived-1".into(),
+            archived: true,
+            subworkers: vec![worker(1)],
+            ..Default::default()
+        });
+        assert_eq!(
+            worker_tick_period(&sessions),
+            std::time::Duration::from_secs(6)
+        );
+        sessions[0].subworkers.push(worker(2));
+        assert_eq!(
+            worker_tick_period(&sessions),
+            std::time::Duration::from_secs(3)
+        );
     }
 }
