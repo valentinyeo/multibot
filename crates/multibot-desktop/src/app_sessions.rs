@@ -124,6 +124,7 @@ impl MultibotView {
         self.chat_state.markdown_cache.borrow_mut().clear();
         self.clear_chat_images = true;
         self.chat_state.image_fetch_state = HashMap::new();
+        self.chat_state.file_fetch_state = HashMap::new();
         if let Some(key) = outgoing {
             // A second switch may arrive before render has applied the first restore.
             let mut draft = SessionDraft {

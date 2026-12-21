@@ -1,5 +1,5 @@
 use crate::app::MultibotView;
-use crate::chat_view::ImageViewerState;
+use crate::chat_view::{GalleryItem, ImageViewerState};
 use crate::icons::{self, lucide_icon};
 use crate::theme::{self, RADIUS_CHIP};
 use gpui_kit::{
@@ -81,6 +81,7 @@ impl MultibotView {
                 } else {
                     format!("{} B", att.size_bytes)
                 };
+                let att_path = att.path.clone();
                 tile.max_w(px(190.0)).child(
                     h_flex()
                         .size_full()
@@ -92,6 +93,19 @@ impl MultibotView {
                         .bg(theme::bg_canvas())
                         .border_1()
                         .border_color(theme::attachment_border())
+                        .hover(|s| s.border_color(theme::attachment_border_hover()))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.chat_state.image_viewer = Some(ImageViewerState::from_gallery(
+                                    vec![GalleryItem::from_local_file(att_path.clone())],
+                                    0,
+                                ));
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .size(px(26.0))

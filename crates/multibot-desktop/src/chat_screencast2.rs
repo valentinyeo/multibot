@@ -331,8 +331,18 @@ pub(crate) async fn resolve_staged_attachments(
         let replacement = match ssh_host {
             Some(host) => {
                 let command = prepare_attachment_upload_command(upload_dir, att).await?;
-                multibot_core::daemon_deploy::upload_file_over_ssh(host, &att.path, &command)
-                    .await?
+                let remote_path =
+                    multibot_core::daemon_deploy::upload_file_over_ssh(host, &att.path, &command)
+                        .await?;
+                if att.size_bytes <= crate::chat_view::gallery::MAX_GALLERY_DOWNLOAD_BYTES {
+                    let remote_for_cache = remote_path.clone();
+                    let local_source = att.path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = seed_uploaded_file_cache(&remote_for_cache, &local_source);
+                    })
+                    .await;
+                }
+                remote_path
             }
             None => att.path.display().to_string(),
         };

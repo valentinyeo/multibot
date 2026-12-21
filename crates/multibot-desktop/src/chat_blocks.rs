@@ -718,11 +718,18 @@ impl MultibotView {
                 .filter(|p| p.is_file())
             });
 
-        let viewer = ImageViewerState::new(
-            resolved_local.clone(),
-            url.map(str::to_string),
-            alt.to_string(),
-        );
+        let gallery_key = url
+            .map(str::to_string)
+            .or_else(|| local_path.map(str::to_string))
+            .or_else(|| resolved_local.as_ref().map(|p| p.display().to_string()))
+            .unwrap_or_else(|| id.to_string());
+        let fallback = GalleryItem::Image {
+            key: gallery_key.clone(),
+            local_path: resolved_local.clone(),
+            remote_file: None,
+            url: url.map(str::to_string),
+            alt: alt.to_string(),
+        };
         let mut card = div()
             .id(SharedString::from(format!("chat-image-{id}")))
             .test_support()
@@ -730,8 +737,7 @@ impl MultibotView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.chat_state.image_viewer = Some(viewer.clone());
-                cx.notify();
+                this.open_chat_gallery_at_key(&gallery_key, fallback.clone(), cx);
             }))
             .max_w(px(320.0))
             .rounded(RADIUS_ROW)
@@ -765,6 +771,199 @@ impl MultibotView {
         }
 
         card.into_any_element()
+    }
+
+    pub(super) fn render_uploaded_image_block(
+        &self,
+        file: &UploadedRemoteFile,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let resolved_local = self.resolve_uploaded_local_path(&file.raw_path, &file.file_name);
+        let gallery_key = file.raw_path.clone();
+        let fallback = GalleryItem::Image {
+            key: gallery_key.clone(),
+            local_path: resolved_local.clone(),
+            remote_file: Some(file.clone()),
+            url: None,
+            alt: file.file_name.clone(),
+        };
+
+        if let Some(path) = resolved_local {
+            let (width, height) = read_image_dimensions(&path)
+                .map(|(w, h)| fit_image_size(w, h, 320.0, 480.0))
+                .unwrap_or((320.0, 180.0));
+            return div()
+                .id(SharedString::from(format!("chat-image-{id}")))
+                .test_support()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.open_chat_gallery_at_key(&gallery_key, fallback.clone(), cx);
+                }))
+                .max_w(px(320.0))
+                .w(px(width))
+                .h(px(height))
+                .rounded(RADIUS_ROW)
+                .bg(theme::bg_canvas())
+                .overflow_hidden()
+                .child(visible_chat_image(path, width, height))
+                .into_any_element();
+        }
+
+        let extension = file_extension_badge(&file.file_name);
+        let subtitle =
+            if self.chat_state.file_fetch_state.get(&file.raw_path) == Some(&ImageFetchState::Loading) {
+                "Loading image…".to_string()
+            } else {
+                "Click to preview".to_string()
+            };
+        h_flex()
+            .id(SharedString::from(format!("chat-image-{id}")))
+            .role(Role::Button)
+            .aria_label(file.file_name.clone())
+            .test_support()
+            .h(px(48.0))
+            .max_w(px(280.0))
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .pl_2p5()
+            .pr_3()
+            .rounded(px(10.0))
+            .bg(theme::bg_canvas())
+            .border_1()
+            .border_color(theme::attachment_border())
+            .hover(|s| s.border_color(theme::attachment_border_hover()))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_chat_gallery_at_key(&gallery_key, fallback.clone(), cx);
+            }))
+            .child(
+                div()
+                    .size(px(26.0))
+                    .flex_shrink_0()
+                    .rounded(px(7.0))
+                    .bg(theme::file_badge_bg())
+                    .text_color(theme::file_badge_fg())
+                    .text_xs()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(extension.clone())
+                    .test_text(extension),
+            )
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_primary())
+                            .truncate()
+                            .child(file.file_name.clone())
+                            .test_text(file.file_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(subtitle.clone())
+                            .test_text(subtitle),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_file_attachment_card(
+        &self,
+        file: &UploadedRemoteFile,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let extension = file_extension_badge(&file.file_name);
+        let resolved_local = self.resolve_uploaded_local_path(&file.raw_path, &file.file_name);
+        let subtitle = resolved_local
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .filter(|meta| meta.is_file())
+            .map(|meta| format_file_size(meta.len()))
+            .unwrap_or_else(|| {
+                if extension == "FILE" {
+                    "Attachment".to_string()
+                } else {
+                    format!("{extension} file")
+                }
+            });
+        let gallery_key = file.raw_path.clone();
+        let fallback = GalleryItem::File {
+            key: gallery_key.clone(),
+            remote_file: Some(file.clone()),
+            file_name: file.file_name.clone(),
+            local_path: resolved_local,
+            extension: extension.clone(),
+        };
+
+        h_flex()
+            .id(SharedString::from(format!("chat-file-{id}")))
+            .role(Role::Button)
+            .aria_label(file.file_name.clone())
+            .test_support()
+            .h(px(48.0))
+            .max_w(px(280.0))
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .pl_2p5()
+            .pr_3()
+            .rounded(px(10.0))
+            .bg(theme::bg_canvas())
+            .border_1()
+            .border_color(theme::attachment_border())
+            .hover(|s| s.border_color(theme::attachment_border_hover()))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_chat_gallery_at_key(&gallery_key, fallback.clone(), cx);
+            }))
+            .child(
+                div()
+                    .size(px(26.0))
+                    .flex_shrink_0()
+                    .rounded(px(7.0))
+                    .bg(theme::file_badge_bg())
+                    .text_color(theme::file_badge_fg())
+                    .text_xs()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(extension.clone())
+                    .test_text(extension),
+            )
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_primary())
+                            .truncate()
+                            .child(file.file_name.clone())
+                            .test_text(file.file_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(subtitle.clone())
+                            .test_text(subtitle),
+                    ),
+            )
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]

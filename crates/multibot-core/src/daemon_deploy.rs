@@ -13,6 +13,7 @@ pub const REMOTE_DAEMON_SYMLINK: &str = "~/.multibot/multibotd";
 pub const BUNDLED_DAEMON_FILENAME: &str = "multibotd-linux-x86_64";
 
 const MAX_VERSION_LEN: usize = 64;
+const MAX_UPLOAD_SEGMENT_LEN: usize = 128;
 const MAX_SSH_HOSTNAME_LEN: usize = 253;
 const MAX_SSH_USER_LEN: usize = 64;
 const MAX_CAPTURED_PIPE_BYTES: usize = 64 * 1024;
@@ -457,6 +458,115 @@ pub async fn upload_file_over_ssh(
     upload_file_to_command(&mut cmd, local_path)
         .await
         .with_context(|| format!("SSH attachment upload to {}", host.ssh_target()))
+}
+
+/// Validates a single upload directory or filename segment for safe POSIX shell interpolation
+/// under `$HOME/.multibot/uploads/<session_dir>/<file_name>`.
+pub fn is_safe_upload_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= MAX_UPLOAD_SEGMENT_LEN
+        && !segment.starts_with('.')
+        && !segment.contains("..")
+        && segment
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+}
+
+/// Builds a Windows-argv-safe (zero `"`) POSIX command that verifies
+/// `$HOME/.multibot/uploads/<session_dir>/<file_name>` is a regular file within `max_bytes`
+/// and streams its bytes on stdout.
+pub fn build_ssh_download_command(
+    session_dir: &str,
+    file_name: &str,
+    max_bytes: u64,
+) -> Result<String> {
+    if !is_safe_upload_segment(session_dir) {
+        bail!("invalid upload session directory: {session_dir:?}");
+    }
+    if !is_safe_upload_segment(file_name) {
+        bail!("invalid upload file name: {file_name:?}");
+    }
+    Ok(format!(
+        "sh -c 'set -ef; f=$HOME/.multibot/uploads/{session_dir}/{file_name}; [ -f $f ] || exit 2; s=$(wc -c < $f); [ $s -le {max_bytes} ] || exit 3; cat $f'"
+    ))
+}
+
+/// Downloads a validated file from `$HOME/.multibot/uploads/<session_dir>/<file_name>` over SSH,
+/// enforcing `max_bytes` on both the remote host and the local stdout reader.
+pub async fn download_uploaded_file_over_ssh(
+    host: &SshHostConfig,
+    session_dir: &str,
+    file_name: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    let remote_cmd = build_ssh_download_command(session_dir, file_name, max_bytes)?;
+    let mut child = configure_ssh_command(host, &remote_cmd)?
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed spawning ssh download from {}", host.ssh_target()))?;
+
+    let stdout_opt = child.stdout.take();
+    let stderr_opt = child.stderr.take();
+
+    let stdout_fut = async move {
+        use tokio::io::AsyncReadExt as _;
+        let Some(stdout) = stdout_opt else {
+            return Ok(Vec::new());
+        };
+        let mut limited = stdout.take(max_bytes.saturating_add(1));
+        let mut bytes = Vec::new();
+        limited.read_to_end(&mut bytes).await?;
+        drop(limited);
+        Ok::<Vec<u8>, std::io::Error>(bytes)
+    };
+    let stderr_fut = async move {
+        match stderr_opt {
+            Some(stderr) => read_bounded_tail_to_eof(stderr, MAX_CAPTURED_PIPE_BYTES).await,
+            None => Ok(Vec::new()),
+        }
+    };
+
+    let (stdout_res, stderr_res) = tokio::join!(stdout_fut, stderr_fut);
+    let bytes = stdout_res
+        .with_context(|| format!("failed reading ssh download from {}", host.ssh_target()))?;
+    let stderr_bytes = stderr_res.unwrap_or_default();
+
+    if bytes.len() as u64 > max_bytes {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        bail!(
+            "remote attachment {file_name} exceeds {max_bytes} byte limit on {}",
+            host.ssh_target()
+        );
+    }
+
+    let status = child
+        .wait()
+        .await
+        .with_context(|| format!("failed waiting for ssh download from {}", host.ssh_target()))?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        match status.code() {
+            Some(2) => bail!(
+                "remote attachment {file_name} not found on {}",
+                host.ssh_target()
+            ),
+            Some(3) => bail!(
+                "remote attachment {file_name} exceeds {max_bytes} byte limit on {}",
+                host.ssh_target()
+            ),
+            code => bail!(
+                "remote attachment download from {} failed with status {:?}: {}",
+                host.ssh_target(),
+                code,
+                stderr.trim()
+            ),
+        }
+    }
+
+    Ok(bytes)
 }
 
 /// Ensures `~/.multibot/multibotd-<version>-<sha12>` is atomically deployed and symlinked at
@@ -1293,5 +1403,50 @@ mod tests {
             err_msg.contains("DISK_FULL_TAIL_MARKER"),
             "expected remote stderr tail preserved across BrokenPipe, got: {err_msg}"
         );
+    }
+
+    #[test]
+    fn ssh_download_command_validates_segments_and_has_no_double_quotes() {
+        let session = "99d08fac-53b3-4a0a-8d42-e3c1f5c15e36";
+        let file = "Invoice-CZY2KIUO-0006.pdf";
+        assert!(is_safe_upload_segment(session));
+        assert!(is_safe_upload_segment(file));
+        let cmd = build_ssh_download_command(session, file, 25 * 1024 * 1024).unwrap();
+        assert!(!cmd.contains('"'), "must stay Windows-argv-safe: {cmd}");
+        assert_eq!(
+            cmd,
+            format!(
+                "sh -c 'set -ef; f=$HOME/.multibot/uploads/{session}/{file}; [ -f $f ] || exit 2; s=$(wc -c < $f); [ $s -le 26214400 ] || exit 3; cat $f'"
+            )
+        );
+
+        let overlong = "a".repeat(MAX_UPLOAD_SEGMENT_LEN + 1);
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".env",
+            "foo..bar",
+            "../etc",
+            "a/b",
+            r"a\b",
+            "has space.pdf",
+            "quote'name.pdf",
+            "dquote\"name.pdf",
+            "semi;id.pdf",
+            "sub$(id).pdf",
+            "tick`id`.pdf",
+            "pipe|cat.pdf",
+            "amp&id.pdf",
+            "line\nbreak.pdf",
+            overlong.as_str(),
+        ] {
+            assert!(
+                !is_safe_upload_segment(bad),
+                "expected invalid upload segment to be rejected: {bad:?}"
+            );
+            assert!(build_ssh_download_command(bad, file, 1024).is_err());
+            assert!(build_ssh_download_command(session, bad, 1024).is_err());
+        }
     }
 }
