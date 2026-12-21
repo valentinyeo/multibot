@@ -527,7 +527,7 @@ fn browser_open_sessions_picker_lists_sessions_and_jumps_to_chosen_session(
     use multibot_core::workspaces::PaletteRow;
     let (handle, view) = crate::app::tests::open_test_view_with_entity(cx);
     cx.update_window(handle, |_, window, cx| {
-        let (k1, k2) = view.update(cx, |v, cx| seed_two_open_browser_sessions(v, cx));
+        let (k1, k2) = view.update(cx, seed_two_open_browser_sessions);
         window.render_frame(cx);
         window.press("ctrl-k", cx);
         window.input("Browser: Open browser sessions", cx);
@@ -634,12 +634,7 @@ fn browser_close_all_closes_local_and_sibling_window_panes_and_syncs_seq(
         assert_eq!(v.active_modal, crate::state::ActiveModal::None);
         let store = cx.global::<SharedAppStore>();
         assert_eq!(store.browser_close_all_seq, seq_before + 1);
-        assert!(
-            store
-                .open_browser_sessions
-                .get(&v.sync.view_id)
-                .is_none()
-        );
+        assert!(!store.open_browser_sessions.contains_key(&v.sync.view_id));
     })
     .unwrap();
     cx.run_until_parked();
@@ -652,10 +647,9 @@ fn browser_close_all_closes_local_and_sibling_window_panes_and_syncs_seq(
             cx.global::<SharedAppStore>().browser_close_all_seq
         );
         assert!(
-            cx.global::<SharedAppStore>()
+            !cx.global::<SharedAppStore>()
                 .open_browser_sessions
-                .get(&v.sync.view_id)
-                .is_none()
+                .contains_key(&v.sync.view_id)
         );
     })
     .unwrap();

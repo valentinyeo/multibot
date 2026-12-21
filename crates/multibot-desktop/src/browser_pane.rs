@@ -48,7 +48,7 @@ impl MultibotView {
                     .map(str::to_owned)
                     .collect();
                 for key in self.browser.tabs.keys() {
-                    if !keys.iter().any(|existing| existing == key) {
+                    if !keys.contains(key) {
                         keys.push(key.clone());
                     }
                 }
