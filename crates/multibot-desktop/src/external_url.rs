@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::path::Path;
 
 pub(crate) fn is_http_url(value: &str) -> bool {
     let Some((scheme, _)) = value.split_once("://") else {
@@ -68,9 +69,15 @@ pub(crate) fn open_external_url(url: &str) -> anyhow::Result<()> {
     open_browser(url)
 }
 
+pub(crate) fn open_local_file(path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(path.is_file(), "Attachment file is not available locally.");
+    open_local_file_os(path)
+}
+
 #[cfg(test)]
 thread_local! {
     static OPENED_URLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static OPENED_FILES: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -79,8 +86,77 @@ pub(crate) fn take_opened_urls() -> Vec<String> {
 }
 
 #[cfg(test)]
+pub(crate) fn take_opened_files() -> Vec<std::path::PathBuf> {
+    OPENED_FILES.with(|files| std::mem::take(&mut *files.borrow_mut()))
+}
+
+#[cfg(test)]
 fn open_browser(url: &str) -> anyhow::Result<()> {
     OPENED_URLS.with(|urls| urls.borrow_mut().push(url.to_string()));
+    Ok(())
+}
+
+#[cfg(test)]
+fn open_local_file_os(path: &Path) -> anyhow::Result<()> {
+    OPENED_FILES.with(|files| files.borrow_mut().push(path.to_path_buf()));
+    Ok(())
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+fn open_local_file_os(path: &Path) -> anyhow::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt as _;
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            window: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> *mut c_void;
+    }
+    let path = path.to_path_buf();
+    std::thread::Builder::new()
+        .name("open-file".into())
+        .spawn(move || {
+            let operation: Vec<u16> = "open\0".encode_utf16().collect();
+            let target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    operation.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                )
+            };
+            if result as usize <= 32 {
+                eprintln!(
+                    "Could not open file {} (ShellExecuteW {}).",
+                    path.display(),
+                    result as usize
+                );
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(all(not(test), not(target_os = "windows")))]
+fn open_local_file_os(path: &Path) -> anyhow::Result<()> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let status = std::process::Command::new(program)
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    anyhow::ensure!(status.success(), "Could not open file.");
     Ok(())
 }
 
@@ -203,5 +279,22 @@ mod tests {
         );
         assert_eq!(url_at_byte(text, text.len() - 2), None);
         assert_eq!(url_at_byte(text, 0), None);
+    }
+
+    #[test]
+    fn open_local_file_checks_regular_file_and_records_path() {
+        take_opened_files();
+        let dir = std::env::temp_dir().join(format!("multibot-open-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.pdf");
+        assert!(open_local_file(&missing).is_err());
+        assert!(open_local_file(&dir).is_err());
+        assert!(take_opened_files().is_empty());
+
+        let file = dir.join("invoice.pdf");
+        std::fs::write(&file, b"%PDF-1.4").unwrap();
+        open_local_file(&file).unwrap();
+        assert_eq!(take_opened_files(), vec![file.clone()]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

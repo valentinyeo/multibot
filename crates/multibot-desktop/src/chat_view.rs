@@ -9,6 +9,8 @@ mod attachments;
 mod blocks;
 #[path = "chat_composer.rs"]
 mod composer;
+#[path = "chat_gallery.rs"]
+pub(crate) mod gallery;
 #[path = "chat_image_viewer.rs"]
 mod image_viewer;
 #[path = "chat_incoming.rs"]
@@ -35,6 +37,7 @@ mod text;
 #[path = "chat_view_state.rs"]
 mod view_state;
 pub(crate) use attachments::*;
+pub(crate) use gallery::*;
 use incoming::classify_incoming;
 pub(crate) use markdown::*;
 pub(crate) use reactions::*;
@@ -47,7 +50,7 @@ use crate::icons::{self, lucide_icon};
 use crate::slash_picker::SlashKeyOutcome;
 use crate::state::{ActiveModal, MainSurface, SharedAppStore};
 use crate::table_modal::{TableSource, extract_tables_from_markdown};
-use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_ROW};
+use crate::theme::{self, RADIUS_BUBBLE, RADIUS_CHIP, RADIUS_MODAL, RADIUS_ROW};
 use gpui_kit::{
     AnyElement, ClipboardEntry, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
@@ -245,6 +248,7 @@ impl MultibotView {
 
     fn render_chat_messages(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_remote_image_fetches(cx);
+        self.sync_remote_uploaded_image_fetches(cx);
         let visible_messages = project_visible_messages_with_overrides(
             &self.history.messages,
             &self.chat_state.local_reactions,
@@ -443,7 +447,33 @@ impl MultibotView {
                 let user_bubble = is_user && incoming.is_none();
 
                 let mut body_col = v_flex().w_full().min_w_0().gap_2();
-                let mut has_rendered_text = false;
+                let uploaded_files = if incoming.is_none() {
+                    message_uploaded_files(msg)
+                } else {
+                    Vec::new()
+                };
+                let rendered_image_urls: Vec<String> = if incoming.is_none() {
+                    message_image_urls(msg)
+                        .into_iter()
+                        .filter(|url| {
+                            let failed_without_cache = self.chat_state.image_fetch_state.get(url)
+                                == Some(&ImageFetchState::Failed)
+                                && !image_cache_path(url, image_ext_from_url(url)).is_file();
+                            !(failed_without_cache && !msg_visible_text.trim().is_empty())
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let user_strip_tokens: Vec<String> = if is_user && incoming.is_none() {
+                    uploaded_files
+                        .iter()
+                        .map(|f| f.raw_path.clone())
+                        .chain(rendered_image_urls.iter().cloned())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
 
                 // Compact 1-line clickable quote header when message quotes an earlier turn.
                 let parsed_quote = parse_quoted_message(&msg_visible_text)
@@ -510,7 +540,7 @@ impl MultibotView {
                     for (block_idx, block) in msg.blocks.iter().enumerate() {
                         match block {
                             MessageBlock::Text { text } => {
-                                let display_text = if !stripped_quote_prefix
+                                let mut display_text = if !stripped_quote_prefix
                                     && parsed_quote.is_some()
                                     && !text.is_empty()
                                 {
@@ -519,9 +549,13 @@ impl MultibotView {
                                 } else {
                                     text.clone()
                                 };
-                                if !display_text.is_empty() {
-                                    has_rendered_text =
-                                        has_rendered_text || !display_text.trim().is_empty();
+                                if is_user && !user_strip_tokens.is_empty() {
+                                    display_text = strip_rendered_attachment_tokens(
+                                        &display_text,
+                                        &user_strip_tokens,
+                                    );
+                                }
+                                if !display_text.trim().is_empty() {
                                     if is_user {
                                         body_col = body_col.child(
                                             div()
@@ -636,41 +670,40 @@ impl MultibotView {
                         }
                     }
                 } else if incoming.is_none() {
-                    let display_text = parsed_quote
+                    let mut display_text = parsed_quote
                         .as_ref()
                         .map(|pq| pq.body.clone())
                         .unwrap_or_else(|| msg.text.clone());
-                    has_rendered_text = has_rendered_text || !display_text.trim().is_empty();
-                    if is_user {
-                        body_col = body_col.child(
-                            div()
-                                .text_size(px(self.effective_font_size_pt() as f32))
-                                .text_color(theme::text_primary())
-                                .child(self.render_user_text(
-                                    SharedString::from(format!("msg-user-md-{orig_idx}")),
-                                    display_text,
-                                    orig_idx,
-                                    cx,
-                                )),
-                        );
-                    } else {
-                        body_col = body_col.child(self.render_markdown_with_actions(
-                            SharedString::from(format!("msg-md-{orig_idx}")),
-                            display_text,
-                            orig_idx,
-                            cx,
-                        ));
+                    if is_user && !user_strip_tokens.is_empty() {
+                        display_text =
+                            strip_rendered_attachment_tokens(&display_text, &user_strip_tokens);
+                    }
+                    if !display_text.trim().is_empty() {
+                        if is_user {
+                            body_col = body_col.child(
+                                div()
+                                    .text_size(px(self.effective_font_size_pt() as f32))
+                                    .text_color(theme::text_primary())
+                                    .child(self.render_user_text(
+                                        SharedString::from(format!("msg-user-md-{orig_idx}")),
+                                        display_text,
+                                        orig_idx,
+                                        cx,
+                                    )),
+                            );
+                        } else {
+                            body_col = body_col.child(self.render_markdown_with_actions(
+                                SharedString::from(format!("msg-md-{orig_idx}")),
+                                display_text,
+                                orig_idx,
+                                cx,
+                            ));
+                        }
                     }
                 }
 
                 if incoming.is_none() {
-                    for (image_idx, url) in message_image_urls(msg).iter().enumerate() {
-                        let failed_without_cache = self.chat_state.image_fetch_state.get(url)
-                            == Some(&ImageFetchState::Failed)
-                            && !image_cache_path(url, image_ext_from_url(url)).is_file();
-                        if failed_without_cache && has_rendered_text {
-                            continue;
-                        }
+                    for (image_idx, url) in rendered_image_urls.iter().enumerate() {
                         body_col = body_col.child(self.render_image_block(
                             Some(url),
                             None,
@@ -678,6 +711,25 @@ impl MultibotView {
                             &format!("{orig_idx}-url-{image_idx}"),
                             cx,
                         ));
+                    }
+                    if !uploaded_files.is_empty() {
+                        let mut att_row = h_flex().w_full().flex_wrap().items_center().gap_2();
+                        for (file_idx, file) in uploaded_files.iter().enumerate() {
+                            if file.is_image {
+                                att_row = att_row.child(self.render_uploaded_image_block(
+                                    file,
+                                    &format!("{orig_idx}-upload-{file_idx}"),
+                                    cx,
+                                ));
+                            } else {
+                                att_row = att_row.child(self.render_file_attachment_card(
+                                    file,
+                                    &format!("{orig_idx}-{file_idx}"),
+                                    cx,
+                                ));
+                            }
+                        }
+                        body_col = body_col.child(att_row);
                     }
                 }
 

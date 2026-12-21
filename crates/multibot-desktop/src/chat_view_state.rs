@@ -53,8 +53,91 @@ pub(crate) struct QueuedTrayRow {
     pub full_text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GalleryItem {
+    Image {
+        key: String,
+        local_path: Option<PathBuf>,
+        remote_file: Option<UploadedRemoteFile>,
+        url: Option<String>,
+        alt: String,
+    },
+    File {
+        key: String,
+        remote_file: Option<UploadedRemoteFile>,
+        file_name: String,
+        local_path: Option<PathBuf>,
+        extension: String,
+    },
+}
+
+impl GalleryItem {
+    pub(crate) fn from_local_file(path: PathBuf) -> Self {
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment".to_string());
+        let extension = file_extension_badge(&file_name);
+        Self::File {
+            key: path.display().to_string(),
+            remote_file: None,
+            file_name,
+            local_path: Some(path),
+            extension,
+        }
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        match self {
+            Self::Image { key, .. } | Self::File { key, .. } => key,
+        }
+    }
+
+    pub(crate) fn local_path(&self) -> Option<&PathBuf> {
+        match self {
+            Self::Image { local_path, .. } | Self::File { local_path, .. } => local_path.as_ref(),
+        }
+    }
+
+    pub(crate) fn remote_file(&self) -> Option<&UploadedRemoteFile> {
+        match self {
+            Self::Image { remote_file, .. } | Self::File { remote_file, .. } => {
+                remote_file.as_ref()
+            }
+        }
+    }
+
+    pub(crate) fn url(&self) -> Option<&str> {
+        match self {
+            Self::Image { url, .. } => url.as_deref(),
+            Self::File { .. } => None,
+        }
+    }
+
+    pub(crate) fn alt(&self) -> &str {
+        match self {
+            Self::Image { alt, .. } => alt,
+            Self::File { file_name, .. } => file_name,
+        }
+    }
+
+    pub(crate) fn is_image(&self) -> bool {
+        matches!(self, Self::Image { .. })
+    }
+
+    pub(crate) fn set_local_path(&mut self, path: PathBuf) {
+        match self {
+            Self::Image { local_path, .. } | Self::File { local_path, .. } => {
+                *local_path = Some(path);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ImageViewerState {
+    pub items: Vec<GalleryItem>,
+    pub current_index: usize,
     pub local_path: Option<PathBuf>,
     pub url: Option<String>,
     pub alt: String,
@@ -67,14 +150,87 @@ pub(crate) struct ImageViewerState {
 
 impl ImageViewerState {
     pub(crate) fn new(local_path: Option<PathBuf>, url: Option<String>, alt: String) -> Self {
-        Self {
-            local_path,
-            url,
-            alt,
+        let key = url
+            .clone()
+            .or_else(|| local_path.as_ref().map(|p| p.display().to_string()))
+            .unwrap_or_else(|| alt.clone());
+        Self::from_gallery(
+            vec![GalleryItem::Image {
+                key,
+                local_path,
+                remote_file: None,
+                url,
+                alt,
+            }],
+            0,
+        )
+    }
+
+    pub(crate) fn from_gallery(items: Vec<GalleryItem>, index: usize) -> Self {
+        let current_index = if items.is_empty() {
+            0
+        } else {
+            index.min(items.len() - 1)
+        };
+        let mut state = Self {
+            items,
+            current_index,
+            local_path: None,
+            url: None,
+            alt: String::new(),
             zoom: ImageZoom::default(),
             pan_drag: None,
             panned: false,
+        };
+        state.sync_current_fields();
+        state
+    }
+
+    pub(crate) fn sync_current_fields(&mut self) {
+        if let Some(item) = self.items.get(self.current_index) {
+            self.local_path = item.local_path().cloned();
+            self.url = item.url().map(str::to_string);
+            self.alt = item.alt().to_string();
+        } else {
+            self.local_path = None;
+            self.url = None;
+            self.alt.clear();
         }
+    }
+
+    pub(crate) fn current_item(&self) -> Option<&GalleryItem> {
+        self.items.get(self.current_index)
+    }
+
+    pub(crate) fn step(&mut self, delta: isize) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let next = (self.current_index as isize + delta)
+            .clamp(0, self.items.len() as isize - 1) as usize;
+        if next == self.current_index {
+            return false;
+        }
+        self.current_index = next;
+        self.zoom = ImageZoom::default();
+        self.pan_drag = None;
+        self.panned = false;
+        self.sync_current_fields();
+        true
+    }
+
+    pub(crate) fn counter_label(&self) -> Option<String> {
+        (self.items.len() > 1)
+            .then(|| format!("{} / {}", self.current_index + 1, self.items.len()))
+    }
+
+    pub(crate) fn update_item_local_path(&mut self, target_key: &str, path: PathBuf) {
+        for item in &mut self.items {
+            if item.key() == target_key {
+                item.set_local_path(path.clone());
+            }
+        }
+        self.sync_current_fields();
     }
 }
 
@@ -418,6 +574,7 @@ pub(crate) struct ChatViewState {
     pub awaiting_reply_sessions: HashMap<String, AwaitingReply>,
     pub turn_notices: HashMap<String, String>,
     pub image_fetch_state: HashMap<String, ImageFetchState>,
+    pub file_fetch_state: HashMap<String, ImageFetchState>,
     pub image_viewer: Option<ImageViewerState>,
     pub session_drafts: HashMap<String, SessionDraft>,
     pub pending_draft_content: Option<InputContent>,
@@ -517,6 +674,7 @@ impl Default for ChatViewState {
             awaiting_reply_sessions: HashMap::new(),
             turn_notices: HashMap::new(),
             image_fetch_state: HashMap::new(),
+            file_fetch_state: HashMap::new(),
             image_viewer: None,
             session_drafts: HashMap::new(),
             pending_draft_content: None,

@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::base::TestTextExt;
 use gpui_kit::{ClickEvent, MouseMoveEvent, ScrollEvent};
 
 /// Fit size for the viewer, which leaves a 7.5% margin around the image on every side.
@@ -34,6 +35,9 @@ impl MultibotView {
         let Some(viewer) = self.chat_state.image_viewer.as_mut() else {
             return false;
         };
+        if !viewer.current_item().is_some_and(GalleryItem::is_image) {
+            return false;
+        }
         let Some(path) = viewer.local_path.as_ref() else {
             return false;
         };
@@ -43,7 +47,7 @@ impl MultibotView {
         true
     }
 
-    /// `+`/`=` zoom in, `-` zooms out and `0` fits while the viewer is open.
+    /// `Left`/`Right` step across the chat gallery; `+`/`=` zoom in, `-` zooms out and `0` fits.
     /// Chords with Ctrl, Alt or Win keep their global meaning (Ctrl+=/-/0 font zoom).
     pub(crate) fn handle_image_viewer_key(
         &mut self,
@@ -57,6 +61,21 @@ impl MultibotView {
         let ks = &ev.keystroke;
         if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
             return false;
+        }
+        match ks.key.as_str() {
+            "left" => {
+                self.step_chat_gallery(-1, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+                return true;
+            }
+            "right" => {
+                self.step_chat_gallery(1, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+                return true;
+            }
+            _ => {}
         }
         let key = ks.key_char.as_deref().unwrap_or(ks.key.as_str());
         let Some(command) = ImageZoomCommand::from_key(key) else {
@@ -107,92 +126,452 @@ impl MultibotView {
         ]
     }
 
+    fn render_gallery_file_card(
+        &self,
+        item: &GalleryItem,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let GalleryItem::File {
+            key,
+            remote_file,
+            file_name,
+            local_path,
+            extension,
+        } = item
+        else {
+            return div().into_any_element();
+        };
+        let viewport = window.viewport_size();
+        let card_w = (f32::from(viewport.width) * 0.82).clamp(320.0, 720.0);
+        let card_max_h = (f32::from(viewport.height) * 0.78).clamp(240.0, 580.0);
+        let file_size = local_path
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .filter(|meta| meta.is_file())
+            .map(|meta| format_file_size(meta.len()));
+        let copy_target = remote_file
+            .as_ref()
+            .map(|r| r.raw_path.clone())
+            .or_else(|| local_path.as_ref().map(|p| p.display().to_string()))
+            .unwrap_or_else(|| file_name.clone());
+        let open_path = local_path.clone();
+        let open_path_primary = local_path.clone();
+        let ext_badge = extension.clone();
+        let name_label = file_name.clone();
+
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(theme::border_subtle())
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .flex_shrink_0()
+                            .rounded(px(7.0))
+                            .bg(theme::file_badge_bg())
+                            .text_color(theme::file_badge_fg())
+                            .text_xs()
+                            .child(ext_badge.clone())
+                            .test_text(ext_badge.clone()),
+                    )
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(name_label.clone())
+                                    .test_text(name_label.clone()),
+                            )
+                            .when_some(file_size.clone(), |el, size| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(size.clone())
+                                        .test_text(size),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("gallery-open-file")
+                            .small()
+                            .label("Open file")
+                            .rounded(RADIUS_CHIP)
+                            .disabled(open_path.is_none())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ref path) = open_path
+                                    && let Err(err) = crate::external_url::open_local_file(path)
+                                {
+                                    this.notice = Some(err.to_string());
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("gallery-copy-path")
+                            .small()
+                            .label("Copy path")
+                            .rounded(RADIUS_CHIP)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_target.clone(),
+                                ));
+                                this.notice = Some("Copied attachment path.".into());
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let body: AnyElement = if let Some(path) = local_path.as_ref() {
+            if let Some(preview_text) = read_inline_text_preview(path) {
+                div()
+                    .id("gallery-text-preview")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .max_h(px((card_max_h - 68.0).max(160.0)))
+                    .overflow_y_scroll()
+                    .px_4()
+                    .py_3()
+                    .bg(theme::code_block_bg())
+                    .font_family("monospace")
+                    .text_xs()
+                    .text_color(theme::code_block_text())
+                    .child(div().child(preview_text.clone()).test_text(preview_text))
+                    .into_any_element()
+            } else {
+                let subtitle = match file_size {
+                    Some(size) => format!("{ext_badge} document · {size}"),
+                    None => format!("{ext_badge} document"),
+                };
+                v_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .px_6()
+                    .py_8()
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(RADIUS_ROW)
+                            .bg(theme::file_badge_bg())
+                            .text_color(theme::file_badge_fg())
+                            .text_sm()
+                            .child(ext_badge),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_primary())
+                            .child(name_label),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(subtitle),
+                    )
+                    .child(
+                        Button::new("gallery-open-file-primary")
+                            .primary()
+                            .label("Open file")
+                            .rounded(RADIUS_CHIP)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ref path) = open_path_primary
+                                    && let Err(err) = crate::external_url::open_local_file(path)
+                                {
+                                    this.notice = Some(err.to_string());
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .into_any_element()
+            }
+        } else if self.chat_state.file_fetch_state.get(key) == Some(&ImageFetchState::Loading) {
+            v_flex()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .px_6()
+                .py_8()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::text_secondary())
+                        .child("Loading attachment…")
+                        .test_text("Loading attachment…"),
+                )
+                .into_any_element()
+        } else {
+            let retry_remote = remote_file.clone();
+            v_flex()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .px_6()
+                .py_8()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::text_secondary())
+                        .child("Could not download attachment")
+                        .test_text("Could not download attachment"),
+                )
+                .when_some(retry_remote, |el, remote| {
+                    el.child(
+                        Button::new("gallery-retry-fetch")
+                            .small()
+                            .label("Retry")
+                            .rounded(RADIUS_CHIP)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ensure_remote_file_fetch(&remote, true, cx);
+                            })),
+                    )
+                })
+                .into_any_element()
+        };
+
+        v_flex()
+            .id("gallery-file-preview")
+            .test_support()
+            .w(px(card_w))
+            .max_h(px(card_max_h))
+            .rounded(RADIUS_MODAL)
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
     pub(crate) fn render_image_viewer(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let viewer = self.chat_state.image_viewer.as_ref()?;
+        let current_item = viewer.current_item()?;
         let zoom = viewer.zoom;
-        let bounds = viewer
-            .local_path
-            .as_ref()
+        let is_image = current_item.is_image();
+        let bounds = is_image
+            .then(|| viewer.local_path.as_ref())
+            .flatten()
             .map(|path| image_viewer_bounds(path, window.viewport_size()));
-        let mut content = v_flex()
-            .image_cache(self.chat_image_cache.clone())
-            .id("image-viewer-content")
-            .test_support()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    let Some(viewer) = this.chat_state.image_viewer.as_mut() else {
-                        return;
-                    };
-                    viewer.panned = false;
-                    if viewer.zoom.is_zoomed() {
-                        let start = (f32::from(ev.position.x), f32::from(ev.position.y));
-                        viewer.pan_drag = Some((start, viewer.zoom.pan));
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                let panned = this
-                    .chat_state
-                    .image_viewer
-                    .as_ref()
-                    .is_some_and(|viewer| viewer.panned);
-                if ev.click_count() == 2 && !panned {
-                    this.update_image_zoom(window, cx, |zoom, bounds| {
-                        zoom.apply(ImageZoomCommand::Toggle, bounds)
-                    });
+
+        let main_content: AnyElement = match current_item {
+            GalleryItem::Image {
+                key,
+                local_path,
+                remote_file,
+                alt,
+                ..
+            } => {
+                let mut content = v_flex()
+                    .image_cache(self.chat_image_cache.clone())
+                    .id("image-viewer-content")
+                    .test_support()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let Some(viewer) = this.chat_state.image_viewer.as_mut() else {
+                                return;
+                            };
+                            viewer.panned = false;
+                            if viewer.zoom.is_zoomed() {
+                                let start = (f32::from(ev.position.x), f32::from(ev.position.y));
+                                viewer.pan_drag = Some((start, viewer.zoom.pan));
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        let panned = this
+                            .chat_state
+                            .image_viewer
+                            .as_ref()
+                            .is_some_and(|viewer| viewer.panned);
+                        if ev.click_count() == 2 && !panned {
+                            this.update_image_zoom(window, cx, |zoom, bounds| {
+                                zoom.apply(ImageZoomCommand::Toggle, bounds)
+                            });
+                        }
+                    }));
+                if let (Some(path), Some(bounds)) = (local_path.as_ref(), bounds) {
+                    let (frame_w, frame_h) = zoom.frame_size(bounds);
+                    let (image_w, image_h) = zoom.image_size(bounds);
+                    let (left, top) = zoom.image_offset(bounds);
+                    let dragging = viewer.pan_drag.is_some();
+                    content = content
+                        .relative()
+                        .w(px(frame_w))
+                        .h(px(frame_h))
+                        .overflow_hidden()
+                        .when(zoom.is_zoomed() && dragging, |el| el.cursor_grabbing())
+                        .when(zoom.is_zoomed() && !dragging, |el| el.cursor_grab())
+                        .child(
+                            div()
+                                .id("image-viewer-image")
+                                .test_support()
+                                .absolute()
+                                .left(px(left))
+                                .top(px(top))
+                                .w(px(image_w))
+                                .h(px(image_h))
+                                .child(img(path.clone()).w(px(image_w)).h(px(image_h))),
+                        );
+                } else if let Some(remote) = remote_file {
+                    let failed =
+                        self.chat_state.file_fetch_state.get(key) == Some(&ImageFetchState::Failed);
+                    let retry_remote = remote.clone();
+                    content = content
+                        .px_6()
+                        .py_5()
+                        .gap_3()
+                        .rounded(RADIUS_MODAL)
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::border_subtle())
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_primary())
+                                .child(remote.file_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child(if failed {
+                                    "Could not load image"
+                                } else {
+                                    "Loading image…"
+                                }),
+                        )
+                        .when(failed, |el| {
+                            el.child(
+                                Button::new("gallery-retry-fetch")
+                                    .small()
+                                    .label("Retry")
+                                    .rounded(RADIUS_CHIP)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.ensure_remote_file_fetch(&retry_remote, true, cx);
+                                    })),
+                            )
+                        });
+                } else {
+                    content = content
+                        .text_color(theme::text_secondary())
+                        .child(alt.clone());
                 }
-            }));
-        if let (Some(path), Some(bounds)) = (viewer.local_path.as_ref(), bounds) {
-            let (frame_w, frame_h) = zoom.frame_size(bounds);
-            let (image_w, image_h) = zoom.image_size(bounds);
-            let (left, top) = zoom.image_offset(bounds);
-            let dragging = viewer.pan_drag.is_some();
-            content = content
-                .relative()
-                .w(px(frame_w))
-                .h(px(frame_h))
-                .overflow_hidden()
-                .when(zoom.is_zoomed() && dragging, |el| el.cursor_grabbing())
-                .when(zoom.is_zoomed() && !dragging, |el| el.cursor_grab())
-                .child(
-                    div()
-                        .id("image-viewer-image")
-                        .test_support()
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .w(px(image_w))
-                        .h(px(image_h))
-                        .child(img(path.clone()).w(px(image_w)).h(px(image_h))),
-                );
+                content.into_any_element()
+            }
+            GalleryItem::File { .. } => self.render_gallery_file_card(current_item, window, cx),
+        };
+
+        let multi_item = viewer.items.len() > 1;
+        let can_prev = viewer.current_index > 0;
+        let can_next = viewer.current_index + 1 < viewer.items.len();
+        let counter_label = viewer.counter_label();
+        let open_browser_url = if is_image {
+            viewer
+                .url
+                .as_ref()
+                .filter(|url| crate::external_url::is_http_url(url))
+                .cloned()
         } else {
-            content = content
-                .text_color(theme::text_secondary())
-                .child(viewer.alt.clone());
-        }
+            None
+        };
+        let open_local_image = if is_image && viewer.url.is_none() {
+            viewer.local_path.clone()
+        } else {
+            None
+        };
+
         let pills = h_flex()
             .id("image-viewer-controls")
             .absolute()
             .top_4()
             .right_4()
+            .items_center()
             .gap_2()
-            .when_some(
-                viewer
-                    .url
-                    .as_ref()
-                    .filter(|url| crate::external_url::is_http_url(url))
-                    .cloned(),
-                |el, url| {
+            .when(multi_item, |el| {
+                el.child(
+                    Button::new("gallery-prev")
+                        .small()
+                        .icon(lucide_icon(icons::CHEVRON_LEFT, 16.0))
+                        .rounded(RADIUS_CHIP)
+                        .accessibility_label("Previous attachment")
+                        .tooltip("Previous · Left")
+                        .disabled(!can_prev)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.step_chat_gallery(-1, cx);
+                        })),
+                )
+                .when_some(counter_label.clone(), |el, label| {
+                    el.child(
+                        div()
+                            .id("gallery-counter")
+                            .test_support()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(RADIUS_CHIP)
+                            .bg(theme::bg_surface())
+                            .border_1()
+                            .border_color(theme::border_subtle())
+                            .text_xs()
+                            .text_color(theme::text_primary())
+                            .child(div().child(label.clone()).test_text(label)),
+                    )
+                })
+                .child(
+                    Button::new("gallery-next")
+                        .small()
+                        .icon(lucide_icon(icons::CHEVRON_RIGHT, 16.0))
+                        .rounded(RADIUS_CHIP)
+                        .accessibility_label("Next attachment")
+                        .tooltip("Next · Right")
+                        .disabled(!can_next)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.step_chat_gallery(1, cx);
+                        })),
+                )
+            })
+            .when_some(open_browser_url, |el, url| {
                     el.child(
                         Button::new("image-viewer-open-browser")
                             .small()
@@ -204,6 +583,20 @@ impl MultibotView {
                     )
                 },
             )
+            .when_some(open_local_image, |el, path| {
+                el.child(
+                    Button::new("gallery-open-file")
+                        .small()
+                        .label("Open file")
+                        .rounded(RADIUS_CHIP)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(err) = crate::external_url::open_local_file(&path) {
+                                this.notice = Some(err.to_string());
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .when(bounds.is_some(), |el| {
                 el.children(self.render_image_zoom_controls(zoom, cx))
             })
@@ -219,6 +612,7 @@ impl MultibotView {
                         cx.notify();
                     })),
             );
+
         Some(
             div()
                 .id("image-viewer-modal")
@@ -252,6 +646,9 @@ impl MultibotView {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         viewer.pan_drag = None;
                         cx.notify();
+                        return;
+                    }
+                    if !viewer.current_item().is_some_and(GalleryItem::is_image) {
                         return;
                     }
                     let Some(path) = viewer.local_path.as_ref() else {
@@ -297,7 +694,7 @@ impl MultibotView {
                     this.chat_state.image_viewer = None;
                     cx.notify();
                 }))
-                .child(content)
+                .child(main_content)
                 .child(pills.on_click(|_, _, cx| cx.stop_propagation()))
                 .into_any_element(),
         )

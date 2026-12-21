@@ -388,3 +388,188 @@ fn image_viewer_dismissals_reset_zoom_and_pan(cx: &mut TestAppContext) {
     .unwrap();
     std::fs::remove_file(path).unwrap();
 }
+
+#[gpui_kit::test]
+fn uploaded_pdf_renders_clickable_card_without_raw_path_text(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let raw_path =
+        "/home/valentin/.multibot/uploads/99d08fac-53b3-4a0a-8d42-e3c1f5c15e36/Invoice-CZY2KIUO-0006.pdf";
+    let cached_pdf = uploaded_file_cache_path(raw_path, "Invoice-CZY2KIUO-0006.pdf");
+    write_image_cache_atomically(&cached_pdf, b"%PDF-1.4\n%invoice\n").unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "uploaded-pdf".into(),
+                ..Default::default()
+            });
+            v.history.messages = vec![ChatMessage {
+                id: "pdf-msg".into(),
+                role: MessageRole::User,
+                text: raw_path.into(),
+                ..Default::default()
+            }];
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        assert!(window.find("chat-file-0-0").visible());
+        let texts = gpui_kit::base::test_support::texts(window);
+        assert!(texts.iter().any(|t| t.text() == "PDF"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.text() == "Invoice-CZY2KIUO-0006.pdf"),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.text().contains(raw_path)),
+            "raw VPS upload path should not render in bubble: {texts:?}"
+        );
+        assert_eq!(view.read(cx).history.messages[0].text, raw_path);
+
+        window.click("chat-file-0-0", cx);
+        window.render_frame(cx);
+        assert!(window.find("image-viewer-modal").visible());
+        assert!(window.find("gallery-file-preview").visible());
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_file(cached_pdf);
+}
+
+fn assert_gallery_counter(window: &Window, expected: &str) {
+    let counter = window.find("gallery-counter");
+    assert!(counter.visible());
+    let texts = gpui_kit::base::test_support::texts(window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.visible() && t.path().starts_with(counter.path()) && t.text() == expected),
+        "expected gallery counter {expected:?}, got: {texts:?}"
+    );
+}
+
+fn small_png(tag: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("multibot-gallery-{tag}-{}.png", now_unix_ms()));
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(160u32.to_be_bytes());
+    png.extend(90u32.to_be_bytes());
+    std::fs::write(&path, png).unwrap();
+    path
+}
+
+#[gpui_kit::test]
+fn chat_gallery_navigates_across_images_and_files_with_keys_and_buttons(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let img1 = small_png("gallery-1");
+    let img2 = small_png("gallery-2");
+    let sess = format!("gallery-{}-{}", std::process::id(), now_unix_ms());
+    let txt_remote = format!("/home/valentin/.multibot/uploads/{sess}/notes.txt");
+    let pdf_remote = format!("/home/valentin/.multibot/uploads/{sess}/Invoice-CZY2KIUO-0006.pdf");
+    let cached_txt = uploaded_file_cache_path(&txt_remote, "notes.txt");
+    let cached_pdf = uploaded_file_cache_path(&pdf_remote, "Invoice-CZY2KIUO-0006.pdf");
+    let txt_body = "Line one\nLine two\nTotal: 42";
+    write_image_cache_atomically(&cached_txt, txt_body.as_bytes()).unwrap();
+    write_image_cache_atomically(&cached_pdf, b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n").unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: sess.clone(),
+                ..Default::default()
+            });
+            v.history.messages = vec![
+                ChatMessage {
+                    id: "m0".into(),
+                    role: MessageRole::Assistant,
+                    blocks: vec![MessageBlock::Image {
+                        url: None,
+                        local_path: Some(img1.to_string_lossy().into()),
+                        alt: "Shot 1".into(),
+                    }],
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "m1".into(),
+                    role: MessageRole::Assistant,
+                    blocks: vec![MessageBlock::Image {
+                        url: None,
+                        local_path: Some(img2.to_string_lossy().into()),
+                        alt: "Shot 2".into(),
+                    }],
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "m2".into(),
+                    role: MessageRole::User,
+                    text: txt_remote.clone(),
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "m3".into(),
+                    role: MessageRole::User,
+                    text: pdf_remote.clone(),
+                    ..Default::default()
+                },
+            ];
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        window.click("chat-image-0-block-0", cx);
+        window.render_frame(cx);
+        assert_gallery_counter(window, "1 / 4");
+        assert_eq!(window.find("gallery-prev").disabled(), Some(true));
+        assert_ne!(window.find("gallery-next").disabled(), Some(true));
+
+        window.click("image-viewer-zoom-in", cx);
+        window.render_frame(cx);
+        assert_eq!(viewer_zoom(&view, cx).unwrap().scale, 1.25);
+
+        // Right key moves to item 2 and resets zoom.
+        window.press("right", cx);
+        window.render_frame(cx);
+        assert_gallery_counter(window, "2 / 4");
+        assert_eq!(viewer_zoom(&view, cx), Some(ImageZoom::default()));
+
+        // Next button moves to item 3 (cached text file with inline preview).
+        window.click("gallery-next", cx);
+        window.render_frame(cx);
+        assert_gallery_counter(window, "3 / 4");
+        assert!(window.find("gallery-file-preview").visible());
+        assert!(window.find("gallery-text-preview").visible());
+        let texts = gpui_kit::base::test_support::texts(window);
+        assert!(texts.iter().any(|t| t.text() == txt_body), "{texts:?}");
+
+        // Right key moves to item 4 (cached PDF document card).
+        window.press("right", cx);
+        window.render_frame(cx);
+        assert_gallery_counter(window, "4 / 4");
+        assert_eq!(window.find("gallery-next").disabled(), Some(true));
+        assert!(window.find("gallery-file-preview").visible());
+        assert!(window.try_find("gallery-text-preview").is_none());
+
+        let _ = crate::external_url::take_opened_files();
+        window.click("gallery-open-file-primary", cx);
+        assert_eq!(
+            crate::external_url::take_opened_files(),
+            vec![cached_pdf.clone()]
+        );
+
+        // Navigate back using Left key and Prev button.
+        window.press("left", cx);
+        window.render_frame(cx);
+        assert_gallery_counter(window, "3 / 4");
+        window.click("gallery-prev", cx);
+        window.render_frame(cx);
+        assert_gallery_counter(window, "2 / 4");
+        window.press("left", cx);
+        window.render_frame(cx);
+        assert_gallery_counter(window, "1 / 4");
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_file(img1);
+    let _ = std::fs::remove_file(img2);
+    let _ = std::fs::remove_file(cached_txt);
+    let _ = std::fs::remove_file(cached_pdf);
+}

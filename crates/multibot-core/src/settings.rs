@@ -237,6 +237,10 @@ impl MultibotSettings {
         Self::data_dir().join("imgcache")
     }
 
+    pub fn file_cache_dir() -> PathBuf {
+        Self::config_dir().join("cache").join("files")
+    }
+
     pub fn updates_dir() -> PathBuf {
         Self::data_dir().join("updates")
     }

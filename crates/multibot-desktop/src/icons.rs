@@ -25,6 +25,7 @@ lucide_icons! {
     MIC => r#"<path d="M12 19v3" /><path d="M19 10v2a7 7 0 0 1-14 0v-2" /><rect x="9" y="2" width="6" height="13" rx="3" />"#,
     CHEVRON_DOWN => r#"<path d="m6 9 6 6 6-6" />"#,
     CHEVRON_UP => r#"<path d="m18 15-6-6-6 6" />"#,
+    CHEVRON_LEFT => r#"<path d="m15 18-6-6 6-6" />"#,
     CHEVRON_RIGHT => r#"<path d="m9 18 6-6-6-6" />"#,
     X => r#"<path d="M18 6 6 18" /><path d="m6 6 12 12" />"#,
     BOOKMARK => r#"<path d="M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />"#,
