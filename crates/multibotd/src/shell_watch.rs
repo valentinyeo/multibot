@@ -563,7 +563,6 @@ mod tests {
             changed: vec![0],
             subworkers_changed: true,
             had_workers_exited: true,
-            ..Default::default()
         };
         assert!(apply_telemetry_update(&out, &process, &mut previous, empty, &exited));
         let ServerEvent::SessionUpdated { session } = events.try_recv().unwrap() else {
