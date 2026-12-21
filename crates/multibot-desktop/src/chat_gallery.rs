@@ -28,17 +28,15 @@ fn parse_uploaded_remote_file(raw_path: &str) -> Option<UploadedRemoteFile> {
         rest
     } else if let Some(rest) = raw_path.strip_prefix("/root/.multibot/uploads/") {
         rest
-    } else if let Some(after_prefix) = raw_path
-        .strip_prefix("/home/")
-        .or_else(|| raw_path.strip_prefix("/Users/"))
-    {
+    } else {
+        let after_prefix = raw_path
+            .strip_prefix("/home/")
+            .or_else(|| raw_path.strip_prefix("/Users/"))?;
         let (user, rest) = after_prefix.split_once("/.multibot/uploads/")?;
         if !is_safe_user_segment(user) {
             return None;
         }
         rest
-    } else {
-        return None;
     };
 
     let (session_dir, file_name) = rest.split_once('/')?;
@@ -59,8 +57,8 @@ pub(crate) fn extract_uploaded_file_paths(text: &str) -> Vec<UploadedRemoteFile>
     let mut files = Vec::new();
     for token in text.split_whitespace() {
         let candidate = token
-            .trim_matches(|c| matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\''))
-            .trim_end_matches(|c| matches!(c, ',' | ';' | ':'));
+            .trim_matches(['<', '>', '(', ')', '[', ']', '"', '\''])
+            .trim_end_matches([',', ';', ':']);
         if let Some(file) = parse_uploaded_remote_file(candidate)
             && seen.insert(file.raw_path.clone())
         {
@@ -146,7 +144,7 @@ fn find_removable_token_span(line: &str, token: &str) -> Option<(usize, usize)> 
         // Do not strip the URL out of a Markdown `[label](url)` link.
         let inside_markdown_link = prev_char == Some('(')
             && pos >= 2
-            && line[..pos - 1].chars().next_back() == Some(']');
+            && line[..pos - 1].ends_with(']');
         if left_ok && right_ok && !inside_markdown_link {
             return Some((pos, end));
         }

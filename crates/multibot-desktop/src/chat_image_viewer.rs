@@ -385,7 +385,7 @@ impl MultibotView {
         let zoom = viewer.zoom;
         let is_image = current_item.is_image();
         let bounds = is_image
-            .then(|| viewer.local_path.as_ref())
+            .then_some(viewer.local_path.as_ref())
             .flatten()
             .map(|path| image_viewer_bounds(path, window.viewport_size()));
 
