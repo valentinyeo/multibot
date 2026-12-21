@@ -265,7 +265,7 @@ pub(crate) fn resolve_uploaded_local_file(
         .into_iter()
         .find_map(|local_path| {
             let meta = std::fs::metadata(&local_path).ok()?;
-            meta.is_file().then(|| CachedUploadedFile {
+            meta.is_file().then_some(CachedUploadedFile {
                 local_path,
                 size_bytes: meta.len(),
             })
