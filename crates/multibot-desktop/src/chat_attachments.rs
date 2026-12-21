@@ -571,6 +571,31 @@ impl MultibotView {
             .any(|attachment| attachment.path == path)
     }
 
+    pub(crate) fn prompt_attach_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| match paths.await {
+            Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.stage_dropped_paths(&paths, window, cx);
+                });
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.notice = Some(format!("Could not open file picker: {err}"));
+                    cx.notify();
+                });
+            }
+            Err(_) => {}
+        })
+        .detach();
+    }
+
     pub(crate) fn stage_dropped_paths(
         &mut self,
         paths: &[PathBuf],

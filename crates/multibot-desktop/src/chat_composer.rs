@@ -613,13 +613,10 @@ impl MultibotView {
             .child(
                 Button::new("composer-attach")
                     .small()
-                    .label("Attach from clipboard")
+                    .label("Attach files…")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.chat_state.composer_menu_open = false;
-                        if !this.handle_paste_from_clipboard(window, cx) {
-                            this.notice =
-                                Some("Drop files or paste images/files with Ctrl+V.".into());
-                        }
+                        this.prompt_attach_files(window, cx);
                         cx.notify();
                     })),
             )
