@@ -5,7 +5,9 @@ use gpui_kit::{
     div, point, px, size, test::TestWindowExt,
 };
 use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
-use multibot_core::{browser_pane::DEFAULT_SPLIT_RATIO, settings::MultibotSettings};
+use multibot_core::{
+    browser_pane::DEFAULT_SPLIT_RATIO, settings::MultibotSettings, workspaces::now_unix_ms,
+};
 
 #[gpui_kit::test]
 fn ctrl_k_workspace_browser_profile_persists_and_isolates_only_its_sessions(
@@ -446,5 +448,213 @@ fn browser_pane_saved_ratio_loads_and_round_trips() {
     assert_eq!(
         DesktopBrowserPane::with_split_ratio(None).model.split_ratio,
         DEFAULT_SPLIT_RATIO
+    );
+}
+
+fn seed_two_open_browser_sessions(
+    v: &mut MultibotView,
+    cx: &mut Context<MultibotView>,
+) -> (String, String) {
+    use multibot_proto::{AgentKind, SessionSummary};
+    let one = SessionSummary {
+        id: "browser-one".into(),
+        title: "Browser One".into(),
+        agent: AgentKind::Claude,
+        ..Default::default()
+    };
+    let two = SessionSummary {
+        id: "browser-two".into(),
+        title: "Browser Two".into(),
+        agent: AgentKind::Claude,
+        ..Default::default()
+    };
+    v.connection.sessions = vec![one.clone(), two.clone()];
+    let k1 = v.session_key_for(&one);
+    let k2 = v.session_key_for(&two);
+    assert!(v.browser.model.toggle(&k1));
+    assert!(v.browser.model.toggle(&k2));
+    v.browser
+        .model
+        .set_url(&k1, "https://clickblades.com.au/products/mower".into());
+    v.browser
+        .model
+        .set_url(&k2, "https://docs.example.com/guide?x=1".into());
+    v.sync_open_browsers_to_shared(cx);
+    (k1, k2)
+}
+
+#[gpui_kit::test]
+fn ctrl_k_lists_browser_close_all_and_open_sessions_with_live_count(
+    cx: &mut TestAppContext,
+) {
+    use crate::palette::PaletteMode;
+    use multibot_core::workspaces::PaletteRow;
+    let (handle, view) = crate::app::tests::open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            seed_two_open_browser_sessions(v, cx);
+        });
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("browser", cx);
+        window.render_frame(cx);
+        assert!(window.find("pal-cmd-browser-close-all").visible());
+        assert!(window.find("pal-cmd-browser-open-sessions").visible());
+        let rows = view.read_with(cx, |v, _| v.build_palette_rows("browser", now_unix_ms()));
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            PaletteRow::Command { id, label, .. }
+                if id == "pal-cmd-browser-close-all"
+                    && label == "Browser: Close all browser windows (2)"
+        )));
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            PaletteRow::Command { id, label, .. }
+                if id == "pal-cmd-browser-open-sessions"
+                    && label == "Browser: Open browser sessions (2)"
+        )));
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::Global);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn browser_open_sessions_picker_lists_sessions_and_jumps_to_chosen_session(
+    cx: &mut TestAppContext,
+) {
+    use crate::palette::PaletteMode;
+    use crate::state::{ActiveModal, MainSurface};
+    use multibot_core::workspaces::PaletteRow;
+    let (handle, view) = crate::app::tests::open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (k1, k2) = view.update(cx, seed_two_open_browser_sessions);
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("Browser: Open browser sessions", cx);
+        window.render_frame(cx);
+        assert!(window.find("pal-cmd-browser-open-sessions").visible());
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::OpenBrowserSessions
+        );
+        let rows = view.read_with(cx, |v, _| v.build_palette_rows("", now_unix_ms()));
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(
+            &rows[0],
+            PaletteRow::Command { id, label, .. }
+                if id == "pal-open-browsers-close-all"
+                    && label == "Close all browser windows (2)"
+        ));
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            PaletteRow::Command { id, label, chord, .. }
+                if id == &format!("pal-open-browser-session:{k1}")
+                    && label == "Browser One"
+                    && chord == "clickblades.com.au/products/mower"
+        )));
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            PaletteRow::Command { id, label, chord, .. }
+                if id == &format!("pal-open-browser-session:{k2}")
+                    && label == "Browser Two"
+                    && chord == "docs.example.com/guide"
+        )));
+        window.render_frame(cx);
+        assert!(window.find("pal-open-browsers-close-all").visible());
+        assert!(
+            window
+                .find(format!("pal-open-browser-session:{k2}"))
+                .visible()
+        );
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.active_modal, ActiveModal::None);
+        assert_eq!(v.palette_state.mode, PaletteMode::Global);
+        assert_eq!(v.main_surface, MainSurface::Chat);
+        assert_eq!(
+            v.selection.selected_session.as_ref().map(|s| s.id.as_str()),
+            Some("browser-two")
+        );
+        assert!(v.browser.model.is_open(&k1));
+        assert!(v.browser.model.is_open(&k2));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn browser_close_all_closes_local_and_sibling_window_panes_and_syncs_seq(
+    cx: &mut TestAppContext,
+) {
+    use crate::state::SharedAppStore;
+    let (handle_a, view_a) = crate::app::tests::open_test_view_with_entity(cx);
+    let (handle_b, view_b) = crate::app::tests::open_test_view_with_entity(cx);
+    cx.update_window(handle_a, |_, window_a, cx| {
+        view_a.update(cx, |v, cx| {
+            assert!(v.browser.model.toggle("local:claude:window-a-one"));
+            assert!(v.browser.model.toggle("local:claude:window-a-two"));
+            v.browser
+                .model
+                .set_url("local:claude:window-a-one", "https://one.example/a".into());
+            v.sync_open_browsers_to_shared(cx);
+        });
+        window_a.render_frame(cx);
+    })
+    .unwrap();
+    cx.update_window(handle_b, |_, window_b, cx| {
+        view_b.update(cx, |v, cx| {
+            assert!(v.browser.model.toggle("local:claude:window-b-browser"));
+            v.sync_open_browsers_to_shared(cx);
+        });
+        window_b.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| view_a.read(cx).all_open_browser_sessions().len()),
+        3
+    );
+
+    let seq_before = cx.update(|cx| cx.global::<SharedAppStore>().browser_close_all_seq);
+    cx.update_window(handle_a, |_, window_a, cx| {
+        window_a.render_frame(cx);
+        window_a.press("ctrl-k", cx);
+        window_a.input("Browser: Close all browser windows", cx);
+        window_a.render_frame(cx);
+        assert!(window_a.find("pal-cmd-browser-close-all").visible());
+        window_a.click("pal-cmd-browser-close-all", cx);
+        window_a.render_frame(cx);
+        let v = view_a.read(cx);
+        assert_eq!(v.notice.as_deref(), Some("Closed 3 browser windows."));
+        assert_eq!(v.browser.model.open_sessions().count(), 0);
+        assert_eq!(v.active_modal, crate::state::ActiveModal::None);
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.browser_close_all_seq, seq_before + 1);
+        assert!(!store.open_browser_sessions.contains_key(&v.sync.view_id));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle_b, |_, window_b, cx| {
+        window_b.render_frame(cx);
+        let v = view_b.read(cx);
+        assert_eq!(v.browser.model.open_sessions().count(), 0);
+        assert_eq!(
+            v.last_browser_close_all_seq,
+            cx.global::<SharedAppStore>().browser_close_all_seq
+        );
+        assert!(
+            !cx.global::<SharedAppStore>()
+                .open_browser_sessions
+                .contains_key(&v.sync.view_id)
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        cx.update(|cx| cx.global::<SharedAppStore>().browser_close_all_seq),
+        seq_before + 1
     );
 }

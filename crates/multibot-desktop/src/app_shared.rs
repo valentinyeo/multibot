@@ -205,6 +205,13 @@ impl MultibotView {
         let mut changed = false;
         let mut sidebar_changed = false;
         let mut ready_hosts = Vec::new();
+        let next_open_browsers = cx
+            .global::<SharedAppStore>()
+            .merged_open_browser_sessions();
+        if self.shared_open_browsers != next_open_browsers {
+            self.shared_open_browsers = next_open_browsers;
+            changed = true;
+        }
 
         let (
             rev,

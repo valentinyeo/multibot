@@ -2,7 +2,171 @@ use crate::app::MultibotView;
 use gpui_kit::{Context, Window};
 use multibot_core::browser_pane::BrowserProfileSpec;
 
+fn merge_open_browser_entry(
+    by_key: &mut std::collections::HashMap<String, Option<String>>,
+    key: &str,
+    url: Option<String>,
+) {
+    by_key
+        .entry(key.to_owned())
+        .and_modify(|existing| {
+            if existing.is_none() && url.is_some() {
+                *existing = url.clone();
+            }
+        })
+        .or_insert(url);
+}
+
 impl MultibotView {
+    /// Every open docked browser across local and sibling windows, deduplicated by
+    /// `session_key` with a known URL preferred and sorted deterministically.
+    pub(crate) fn all_open_browser_sessions(&self) -> Vec<(String, Option<String>)> {
+        let mut by_key = std::collections::HashMap::new();
+        #[cfg(any(windows, test))]
+        for key in self.browser.model.open_sessions() {
+            let url = self.browser.model.tab(key).and_then(|tab| tab.url.clone());
+            merge_open_browser_entry(&mut by_key, key, url);
+        }
+        for (key, url) in &self.shared_open_browsers {
+            merge_open_browser_entry(&mut by_key, key, url.clone());
+        }
+        let mut list: Vec<_> = by_key.into_iter().collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list
+    }
+
+    /// Stops and forgets every local docked browser pane without touching sibling windows.
+    pub(crate) fn clear_local_browser_panes(&mut self) {
+        #[cfg(any(windows, test))]
+        {
+            #[cfg(windows)]
+            let keys = {
+                let mut keys: Vec<String> = self
+                    .browser
+                    .model
+                    .open_sessions()
+                    .map(str::to_owned)
+                    .collect();
+                for key in self.browser.tabs.keys() {
+                    if !keys.contains(key) {
+                        keys.push(key.clone());
+                    }
+                }
+                keys
+            };
+            #[cfg(not(windows))]
+            let keys: Vec<String> = self
+                .browser
+                .model
+                .open_sessions()
+                .map(str::to_owned)
+                .collect();
+            self.browser.model.close_all();
+            #[cfg(windows)]
+            {
+                for key in &keys {
+                    self.browser.place(key, None);
+                    self.browser.stop_tab(key);
+                }
+                self.browser.focus_on_show = None;
+            }
+            #[cfg(not(windows))]
+            let _ = keys;
+        }
+    }
+
+    /// Sibling window response to `browser_close_all_seq`: closes local panes and clears its
+    /// shared entry without bumping the sequence again.
+    pub(crate) fn close_local_browser_panes_on_close_all(&mut self, cx: &mut Context<Self>) {
+        self.clear_local_browser_panes();
+        if cx.has_global::<crate::state::SharedAppStore>() {
+            let view_id = self.sync.view_id;
+            {
+                let store = cx.global_mut::<crate::state::SharedAppStore>();
+                if store.open_browser_sessions.remove(&view_id).is_some() {
+                    store.bump_revision();
+                }
+            }
+            self.shared_open_browsers = cx
+                .global::<crate::state::SharedAppStore>()
+                .merged_open_browser_sessions();
+        } else {
+            self.shared_open_browsers.clear();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_all_browser_windows(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let count = self.all_open_browser_sessions().len();
+        self.clear_local_browser_panes();
+        if cx.has_global::<crate::state::SharedAppStore>() {
+            let view_id = self.sync.view_id;
+            {
+                let store = cx.global_mut::<crate::state::SharedAppStore>();
+                store.open_browser_sessions.remove(&view_id);
+                store.browser_close_all_seq = store.browser_close_all_seq.wrapping_add(1);
+                self.last_browser_close_all_seq = store.browser_close_all_seq;
+                store.bump_revision();
+            }
+            self.shared_open_browsers.clear();
+        } else {
+            self.shared_open_browsers.clear();
+        }
+        #[cfg(windows)]
+        if let Some(win) = window {
+            self.focus_browser_composer(win, cx);
+        }
+        #[cfg(not(windows))]
+        let _ = window;
+        self.notice = Some(match count {
+            0 => "No browser windows are open.".into(),
+            1 => "Closed 1 browser window.".into(),
+            count => format!("Closed {count} browser windows."),
+        });
+        cx.notify();
+        count
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn sync_open_browsers_to_shared(&mut self, cx: &mut Context<Self>) {
+        let mut entries: Vec<(String, Option<String>)> = self
+            .browser
+            .model
+            .open_sessions()
+            .map(|key| {
+                (
+                    key.to_owned(),
+                    self.browser.model.tab(key).and_then(|tab| tab.url.clone()),
+                )
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        if cx.has_global::<crate::state::SharedAppStore>() {
+            let view_id = self.sync.view_id;
+            {
+                let store = cx.global_mut::<crate::state::SharedAppStore>();
+                let changed = if entries.is_empty() {
+                    store.open_browser_sessions.remove(&view_id).is_some()
+                } else if store.open_browser_sessions.get(&view_id) != Some(&entries) {
+                    store.open_browser_sessions.insert(view_id, entries);
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    store.bump_revision();
+                }
+            }
+            self.shared_open_browsers = cx
+                .global::<crate::state::SharedAppStore>()
+                .merged_open_browser_sessions();
+        }
+    }
+
     #[cfg(any(windows, test))]
     pub(crate) fn browser_profile_for_session(&self, key: &str) -> BrowserProfileSpec {
         let id = self.sidebar_state.workspace_store.effective_workspace_id(key);
@@ -33,7 +197,7 @@ impl MultibotView {
             .workspace_store
             .set_workspace_own_browser_profile(workspace_id, own)?;
         #[cfg(any(windows, test))]
-        self.close_workspace_browsers(workspace_id);
+        self.close_workspace_browsers(workspace_id, cx);
         self.persist_workspace_store_if_enabled();
         self.sync_workspace_to_shared(cx);
         self.settings_workspaces.profile_accounts.clear();
@@ -86,7 +250,11 @@ impl MultibotView {
     }
 
     #[cfg(any(windows, test))]
-    pub(crate) fn close_workspace_browsers(&mut self, workspace_id: &str) {
+    pub(crate) fn close_workspace_browsers(
+        &mut self,
+        workspace_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         let keys: Vec<_> = self
             .browser
             .model
@@ -107,6 +275,7 @@ impl MultibotView {
                 self.browser.stop_tab(&key);
             }
         }
+        self.sync_open_browsers_to_shared(cx);
     }
 }
 
@@ -154,6 +323,7 @@ impl MultibotView {
             });
             if let Some(key) = key {
                 self.browser.model.set_url(&key, url.to_string());
+                self.sync_open_browsers_to_shared(cx);
                 #[cfg(windows)]
                 if let Some(windows::Tab::Ready(_, browser, _)) = self.browser.tabs.get(&key) {
                     let cdp = browser.cdp.clone();
@@ -246,7 +416,7 @@ pub(crate) mod windows {
         shortcuts: Option<native::Shortcuts>,
         clock: Option<Instant>,
         shown: Option<String>,
-        focus_on_show: Option<String>,
+        pub(super) focus_on_show: Option<String>,
         pane_rect: Option<BrowserPaneRect>,
         hibernation: Option<(u64, Task<()>)>,
         generation: u64,
@@ -443,6 +613,7 @@ pub(crate) mod windows {
                     return;
                 }
             };
+            self.sync_open_browsers_to_shared(cx);
             self.focus_browser_composer(window, cx);
             self.notice = Some(format!(
                 "Opening Google sign-in for the {} browser profile. Finish signing in, then close the Chrome window to return to docked browsing.",
@@ -501,10 +672,15 @@ pub(crate) mod windows {
                 self.browser.stop_tab(&key);
                 self.focus_browser_composer(window, cx);
             }
+            self.sync_open_browsers_to_shared(cx);
             cx.notify();
         }
 
-        fn focus_browser_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        pub(super) fn focus_browser_composer(
+            &mut self,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) {
             self.browser.focus_on_show = None;
             if let Some(parent) = parent_handle(window) {
                 native::focus(parent);
@@ -794,8 +970,12 @@ pub(crate) mod windows {
                 .hibernate_idle_where(now, |key| working.contains(key))
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
+            let had_expired = !expired.is_empty();
             for key in expired {
                 self.browser.stop_tab(&key);
+            }
+            if had_expired {
+                self.sync_open_browsers_to_shared(cx);
             }
             let next = self.browser.model.next_hibernation_ms();
             if self

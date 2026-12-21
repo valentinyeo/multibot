@@ -103,6 +103,30 @@ fn palette_left_dock_layout(available_right_edge: Option<f32>) -> (f32, f32) {
     }
 }
 
+/// Compact host/path subtitle for an open browser session in the Ctrl+K picker.
+fn compact_browser_url(url: Option<&str>) -> String {
+    let Some(url) = url.map(str::trim).filter(|url| !url.is_empty() && *url != "about:blank") else {
+        return "Browser open".into();
+    };
+    let trimmed = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let compact = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if compact.is_empty() {
+        return "Browser open".into();
+    }
+    let mut out: String = compact.chars().take(64).collect();
+    if compact.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
+
 /// Agent a directory-picker create or clone spawns once the folder exists on `host`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingSpawnDir {
@@ -183,6 +207,7 @@ pub(crate) enum PaletteMode {
     PickWorkspaceForArchive,
     PickArchivedWorkspaceToRestore,
     PickWorkspaceForDelete,
+    OpenBrowserSessions,
     ConfirmDeleteWorkspace {
         workspace_id: String,
     },
@@ -595,6 +620,65 @@ impl MultibotView {
                         frecency: 0,
                     })
                     .collect();
+            }
+            PaletteMode::OpenBrowserSessions => {
+                let open = self.all_open_browser_sessions();
+                if open.is_empty() {
+                    return Vec::new();
+                }
+                let query = query.trim().to_lowercase();
+                let mut rows = Vec::new();
+                if query.is_empty() || "close all browser windows".contains(&query) {
+                    rows.push(PaletteRow::Command {
+                        id: "pal-open-browsers-close-all".into(),
+                        label: format!("Close all browser windows ({})", open.len()),
+                        chord: "Closes every docked browser across all sessions and windows".into(),
+                        category: PaletteCategory::Browser,
+                        destructive: true,
+                        match_rank: 0,
+                        frecency: 0,
+                    });
+                }
+                for (session_key, url) in open {
+                    let title = self
+                        .find_session_by_key(&session_key)
+                        .map(|session| {
+                            self.sidebar_state
+                                .workspace_store
+                                .effective_title(&session_key, &session.title)
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| session_key.clone());
+                    let workspace_name = self
+                        .sidebar_state
+                        .workspace_store
+                        .workspace_by_id(
+                            &self
+                                .sidebar_state
+                                .workspace_store
+                                .effective_workspace_id(&session_key),
+                        )
+                        .map(|workspace| workspace.name.clone())
+                        .unwrap_or_default();
+                    let detail = compact_browser_url(url.as_deref());
+                    if !query.is_empty()
+                        && !format!("{title} {workspace_name} {session_key} {detail}")
+                            .to_lowercase()
+                            .contains(&query)
+                    {
+                        continue;
+                    }
+                    rows.push(PaletteRow::Command {
+                        id: format!("pal-open-browser-session:{session_key}"),
+                        label: title,
+                        chord: detail,
+                        category: PaletteCategory::Browser,
+                        destructive: false,
+                        match_rank: 0,
+                        frecency: 0,
+                    });
+                }
+                return rows;
             }
             PaletteMode::ConfirmDeleteWorkspace { workspace_id } => {
                 let name = self
@@ -1388,6 +1472,7 @@ impl MultibotView {
                 | PaletteMode::PickWorkspaceForArchive
                 | PaletteMode::PickArchivedWorkspaceToRestore
                 | PaletteMode::PickWorkspaceForDelete
+                | PaletteMode::OpenBrowserSessions
                 | PaletteMode::ConfirmDeleteWorkspace { .. }
                 | PaletteMode::HostPicker(_)
                 | PaletteMode::DirectoryPicker(_) => PaletteMode::Global,
@@ -1797,6 +1882,13 @@ impl MultibotView {
                                                     )
                                                     .text_xs()
                                                     .text_color(theme::text_muted())
+                                                    .when(
+                                                        matches!(
+                                                            self.palette_state.mode,
+                                                            PaletteMode::OpenBrowserSessions
+                                                        ),
+                                                        |el| el.min_w_0().truncate(),
+                                                    )
                                                     .child(chord_owned),
                                             )
                                         }),
@@ -2026,6 +2118,9 @@ impl MultibotView {
             ),
             PaletteMode::PickWorkspaceForDelete => {
                 ("Delete workspace".into(), "Up/Down · Enter · Backspace")
+            }
+            PaletteMode::OpenBrowserSessions => {
+                ("Open browser sessions".into(), "Up/Down · Enter · Esc")
             }
             PaletteMode::ConfirmDeleteWorkspace { workspace_id } => {
                 let name = self
