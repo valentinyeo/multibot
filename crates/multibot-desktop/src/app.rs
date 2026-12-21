@@ -173,6 +173,10 @@ pub struct MultibotView {
     pub(crate) inputs: ViewInputs,
     /// Open room, its thread and the room editor modal (MBRU-10).
     pub(crate) rooms: crate::rooms::RoomsViewState,
+    /// Merged open browser sessions mirrored from `SharedAppStore` so palette rows can read them.
+    pub(crate) shared_open_browsers: Vec<(String, Option<String>)>,
+    /// Last `SharedAppStore::browser_close_all_seq` this window acted on.
+    pub(crate) last_browser_close_all_seq: u64,
     pub(crate) notice: Option<String>,
 }
 
@@ -398,6 +402,11 @@ impl MultibotView {
         let mut account_status = cx.global::<SharedAppStore>().account.status.clone();
         let _shared_store_sub = cx.observe_global::<SharedAppStore>(move |this, cx| {
             this.sync_from_shared_store(cx);
+            let next_close_seq = cx.global::<SharedAppStore>().browser_close_all_seq;
+            if next_close_seq > this.last_browser_close_all_seq {
+                this.last_browser_close_all_seq = next_close_seq;
+                this.close_local_browser_panes_on_close_all(cx);
+            }
             let next_status = &cx.global::<SharedAppStore>().account.status;
             if account_status != *next_status {
                 account_status = next_status.clone();
@@ -517,9 +526,14 @@ impl MultibotView {
         cx.on_release(|view, cx| {
             crate::workspace_persistence::flush();
             view.release_watched_session_on_close(cx);
+            view.clear_local_browser_panes();
             if cx.has_global::<SharedAppStore>() {
                 view.capture_startup_view(cx);
+                let view_id = view.sync.view_id;
                 let store = cx.global_mut::<SharedAppStore>();
+                if store.open_browser_sessions.remove(&view_id).is_some() {
+                    store.bump_revision();
+                }
                 store.save_startup_snapshot();
                 store.flush_startup_snapshot();
                 store.window_count = store.window_count.saturating_sub(1);
@@ -579,6 +593,10 @@ impl MultibotView {
             Some(gpui_kit::component::ThemeMode::from(window.appearance()).is_dark());
         let parent = cx.entity();
         let chat_messages = cx.new(|cx| crate::chat_view::ChatMessagesView::new(parent, cx));
+        let shared_open_browsers = cx
+            .global::<SharedAppStore>()
+            .merged_open_browser_sessions();
+        let last_browser_close_all_seq = cx.global::<SharedAppStore>().browser_close_all_seq;
         let mut view = Self {
             #[cfg(target_os = "windows")]
             native_title_bar_dark,
@@ -663,7 +681,6 @@ impl MultibotView {
                 remote_search_truncated: false,
             },
             sync: ViewSyncState {
-                #[cfg(test)]
                 view_id,
                 last_synced_revision: revision,
                 last_synced_connection_gen: connection_gen,
@@ -710,6 +727,8 @@ impl MultibotView {
                 palette_input,
             },
             rooms: Default::default(),
+            shared_open_browsers,
+            last_browser_close_all_seq,
             notice: None,
         };
         view.restore_startup_view(cx);

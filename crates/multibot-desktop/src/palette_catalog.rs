@@ -16,6 +16,7 @@ impl MultibotView {
         let move_session_target = session_target
             .clone()
             .or_else(|| self.target_triage_session_key());
+        let open_browser_count = self.all_open_browser_sessions().len();
         let has_renamable_workspaces = !self
             .sidebar_state
             .workspace_store
@@ -824,6 +825,44 @@ impl MultibotView {
                 category: PaletteCategory::Browser,
                 destructive: false,
                 aliases: vec![],
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-browser-close-all".into(),
+                label: if open_browser_count > 0 {
+                    format!("Browser: Close all browser windows ({open_browser_count})")
+                } else {
+                    "Browser: Close all browser windows".into()
+                },
+                chord: String::new(),
+                category: PaletteCategory::Browser,
+                destructive: false,
+                aliases: vec![
+                    "close all browsers".into(),
+                    "close browser windows".into(),
+                    "kill browsers".into(),
+                    "stop browsers".into(),
+                ],
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-browser-open-sessions".into(),
+                label: if open_browser_count > 0 {
+                    format!("Browser: Open browser sessions ({open_browser_count})")
+                } else {
+                    "Browser: Open browser sessions".into()
+                },
+                chord: String::new(),
+                category: PaletteCategory::Browser,
+                destructive: false,
+                aliases: vec![
+                    "open browsers".into(),
+                    "browser sessions".into(),
+                    "active browsers".into(),
+                    "list browsers".into(),
+                ],
                 tab_context: false,
                 global: true,
             },

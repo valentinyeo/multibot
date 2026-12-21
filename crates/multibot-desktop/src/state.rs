@@ -208,6 +208,10 @@ pub(crate) struct SharedAppStore {
     pub(crate) host_rooms: HashMap<String, Vec<RoomSummary>>,
     /// Windows currently watching each `(host, session_id)` over the shared daemon connection.
     pub(crate) watched_session_refs: HashMap<(String, String), usize>,
+    /// Open docked browser panes per view: `view_id -> [(session_key, active_url)]`.
+    pub open_browser_sessions: HashMap<u64, Vec<(String, Option<String>)>>,
+    /// Monotonic trigger bumped whenever any window runs `Browser: Close all browser windows`.
+    pub browser_close_all_seq: u64,
     pub settings: MultibotSettings,
     pub sessions: Vec<SessionSummary>,
     pub workspace_store: WorkspaceStore,
@@ -327,6 +331,8 @@ impl SharedAppStore {
             host_sessions: Vec::new(),
             host_rooms: HashMap::new(),
             watched_session_refs: HashMap::new(),
+            open_browser_sessions: HashMap::new(),
+            browser_close_all_seq: 0,
             settings,
             sessions: Vec::new(),
             workspace_store: WorkspaceStore::new(),
@@ -383,6 +389,8 @@ impl SharedAppStore {
             host_sessions: Vec::new(),
             host_rooms: HashMap::new(),
             watched_session_refs: HashMap::new(),
+            open_browser_sessions: HashMap::new(),
+            browser_close_all_seq: 0,
             settings,
             sessions: Vec::new(),
             workspace_store: WorkspaceStore::load(),
@@ -630,6 +638,27 @@ impl SharedAppStore {
             .collect();
         snapshots.sort_by(|a, b| a.host_label.cmp(&b.host_label));
         snapshots
+    }
+
+    /// Every open docked browser across all OS windows, deduplicated by `session_key`
+    /// with a non-empty URL preferred and sorted deterministically.
+    pub(crate) fn merged_open_browser_sessions(&self) -> Vec<(String, Option<String>)> {
+        let mut by_key: HashMap<String, Option<String>> = HashMap::new();
+        for entries in self.open_browser_sessions.values() {
+            for (key, url) in entries {
+                by_key
+                    .entry(key.clone())
+                    .and_modify(|existing| {
+                        if existing.is_none() && url.is_some() {
+                            *existing = url.clone();
+                        }
+                    })
+                    .or_insert_with(|| url.clone());
+            }
+        }
+        let mut list: Vec<_> = by_key.into_iter().collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list
     }
 
     pub(crate) fn bump_revision(&mut self) -> u64 {

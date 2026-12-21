@@ -763,6 +763,36 @@ impl MultibotView {
                 cx.notify();
                 return;
             }
+            PaletteMode::OpenBrowserSessions => {
+                match &row {
+                    PaletteRow::Command { id, .. } if id == "pal-open-browsers-close-all" => {
+                        self.close_palette();
+                        self.close_all_browser_windows(window, cx);
+                    }
+                    PaletteRow::Command { id, .. }
+                        if id.starts_with("pal-open-browser-session:") =>
+                    {
+                        let key = id
+                            .strip_prefix("pal-open-browser-session:")
+                            .unwrap_or_default()
+                            .to_string();
+                        self.close_palette();
+                        if self.find_session_by_key(&key).is_some() {
+                            self.open_session_key_with_tracking(&key, false, cx);
+                        } else {
+                            self.notice =
+                                Some("That browser session is no longer open.".into());
+                        }
+                    }
+                    _ => {
+                        self.palette_state.mode = PaletteMode::OpenBrowserSessions;
+                        cx.notify();
+                        return;
+                    }
+                }
+                cx.notify();
+                return;
+            }
 
             PaletteMode::Global | PaletteMode::Workspaces | PaletteMode::TabContext { .. } => {
                 self.palette_state.mode = mode;
@@ -1279,6 +1309,43 @@ impl MultibotView {
                         if let Some(win) = window {
                             self.focus_browser_pane(win, cx);
                         }
+                    }
+                    "pal-cmd-browser-close-all" => {
+                        self.close_all_browser_windows(window, cx);
+                        return;
+                    }
+                    "pal-cmd-browser-open-sessions" => {
+                        if self.all_open_browser_sessions().is_empty() {
+                            self.notice = Some("No browser windows are open.".into());
+                            cx.notify();
+                            return;
+                        }
+                        match window {
+                            Some(win) => {
+                                self.open_palette(win, cx);
+                                self.palette_state.mode = PaletteMode::OpenBrowserSessions;
+                                self.palette_state.selected_index = 0;
+                                self.palette_state.scroll_handle.scroll_to_item(0);
+                                self.inputs.palette_input.update(cx, |input, cx| {
+                                    input.set_placeholder(
+                                        "Filter open browser sessions…",
+                                        win,
+                                        cx,
+                                    );
+                                    input.set_value("", win, cx);
+                                    input.focus(win, cx);
+                                });
+                            }
+                            None => {
+                                self.active_modal = ActiveModal::Palette;
+                                self.palette_state.reset();
+                                self.palette_state.mode = PaletteMode::OpenBrowserSessions;
+                                self.palette_state.selected_index = 0;
+                                self.palette_state.scroll_handle.scroll_to_item(0);
+                            }
+                        }
+                        cx.notify();
+                        return;
                     }
                     "pal-cmd-toggle-computer-view" => {
                         // The palette runs over the chat surface; the pane docks beside it.
