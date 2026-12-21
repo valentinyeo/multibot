@@ -5,7 +5,9 @@ use gpui_kit::{
     div, point, px, size, test::TestWindowExt,
 };
 use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
-use multibot_core::{browser_pane::DEFAULT_SPLIT_RATIO, settings::MultibotSettings};
+use multibot_core::{
+    browser_pane::DEFAULT_SPLIT_RATIO, settings::MultibotSettings, workspaces::now_unix_ms,
+};
 
 #[gpui_kit::test]
 fn ctrl_k_workspace_browser_profile_persists_and_isolates_only_its_sessions(
@@ -612,7 +614,10 @@ fn browser_close_all_closes_local_and_sibling_window_panes_and_syncs_seq(
     })
     .unwrap();
     cx.run_until_parked();
-    assert_eq!(view_a.read(cx).all_open_browser_sessions().len(), 3);
+    assert_eq!(
+        cx.update(|cx| view_a.read(cx).all_open_browser_sessions().len()),
+        3
+    );
 
     let seq_before = cx.update(|cx| cx.global::<SharedAppStore>().browser_close_all_seq);
     cx.update_window(handle_a, |_, window_a, cx| {
