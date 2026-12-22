@@ -4,6 +4,7 @@ use crate::daemon_deploy::{
 };
 use crate::settings::SshHostConfig;
 use anyhow::{Context, Result, anyhow, bail};
+use flate2::{Compression, write::GzEncoder};
 use multibot_proto::{
     AgentKind, ClientRequest, ServerEvent, build_version, decode_line, encode_line,
 };
@@ -11,10 +12,11 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 pub const DAEMON_VERSION: &str = match option_env!("MULTIBOT_BUILD_VERSION") {
     Some(v) if !v.is_empty() => v,
@@ -522,10 +524,45 @@ pub fn build_remote_install_command(binary_name: &str, expected_bytes: usize) ->
     build_remote_install_command_inner(binary_name, expected_bytes, true)
 }
 
+/// Builds a POSIX `sh` command for a gzip-compressed daemon upload on stdin.
+pub fn build_remote_gzip_install_command(
+    binary_name: &str,
+    expected_bytes: usize,
+) -> Result<String> {
+    build_remote_gzip_install_command_inner(binary_name, expected_bytes, true)
+}
+
 fn build_remote_install_command_inner(
     binary_name: &str,
     expected_bytes: usize,
     force_upload: bool,
+) -> Result<String> {
+    build_remote_install_command_with(
+        binary_name,
+        expected_bytes,
+        force_upload,
+        r#"cat > "$tmp""#,
+    )
+}
+
+fn build_remote_gzip_install_command_inner(
+    binary_name: &str,
+    expected_bytes: usize,
+    force_upload: bool,
+) -> Result<String> {
+    build_remote_install_command_with(
+        binary_name,
+        expected_bytes,
+        force_upload,
+        r#"gzip -dc > "$tmp""#,
+    )
+}
+
+fn build_remote_install_command_with(
+    binary_name: &str,
+    expected_bytes: usize,
+    force_upload: bool,
+    stream_into_tmp: &str,
 ) -> Result<String> {
     validate_remote_binary_name(binary_name)?;
     if expected_bytes == 0 {
@@ -541,8 +578,20 @@ fn build_remote_install_command_inner(
         format!(r#"if [ ! -x "{symlink}" ]; then {activate}; fi"#)
     };
     Ok(format!(
-        r#"umask 077 && mkdir -p "{dir}" && tmp="{dir}/{binary_name}.tmp.$$" && trap 'rm -f "$tmp"' EXIT INT TERM HUP && cat > "$tmp" && [ "$(wc -c < "$tmp")" -eq {expected_bytes} ] && chmod +x "$tmp" && mv -f "$tmp" "{dir}/{binary_name}" && {activate} && trap - EXIT INT TERM HUP"#
+        r#"umask 077 && mkdir -p "{dir}" && tmp="{dir}/{binary_name}.tmp.$$" && trap 'rm -f "$tmp"' EXIT INT TERM HUP && {stream_into_tmp} && [ "$(wc -c < "$tmp")" -eq {expected_bytes} ] && chmod +x "$tmp" && mv -f "$tmp" "{dir}/{binary_name}" && {activate} && trap - EXIT INT TERM HUP"#
     ))
+}
+
+/// Gzip-compresses the bundled `multibotd` payload for faster uploads over slow SSH links.
+pub fn compress_daemon_bytes_gzip(bytes: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(bytes)
+        .context("gzip-compressing daemon upload")?;
+    encoder
+        .finish()
+        .context("finishing gzip-compressed daemon upload")
 }
 
 pub fn build_remote_launch_command() -> &'static str {
@@ -720,6 +769,10 @@ pub fn build_ssh_exec_args(host: &SshHostConfig, remote_cmd: &str) -> Result<Vec
         "StrictHostKeyChecking=accept-new".to_string(),
         "-o".to_string(),
         "ConnectTimeout=10".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=10".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
     ];
     if let Some(identity) = host.validated_identity_file()? {
         args.push("-i".to_string());
@@ -789,45 +842,85 @@ fn spawn_ssh_daemon(host: &SshHostConfig) -> Result<Child> {
         .with_context(|| format!("spawning ssh multibotd on {}", host.ssh_target()))
 }
 
-/// Atomically deploys `multibotd-<version>-<sha12>` to `$HOME/.multibot/` on the remote VPS.
-async fn ensure_remote_daemon_deployed(
-    host: &SshHostConfig,
-    bytes: &[u8],
-    binary_name: &str,
-    force_upload: bool,
-) -> Result<()> {
-    validate_ssh_host(host)?;
-    validate_remote_binary_name(binary_name)?;
+const DAEMON_UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
+const DAEMON_UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 
-    if !force_upload {
-        let check_cmd = build_remote_check_command(binary_name)?;
-        let check_args = build_ssh_exec_args(host, &check_cmd)?;
-        let mut cmd = Command::new(resolve_ssh_program("ssh"));
-        cmd.args(&check_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        apply_no_window(&mut cmd);
-        let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
-            .await
-            .context("Timed out checking remote daemon")?
-            .context("checking remote daemon via ssh")?;
-        let status = output.status;
-        if status.success() {
-            return Ok(());
-        }
-        if status.code() != Some(1) {
-            let detail = format_ssh_stderr_summary(&output.stderr);
-            if detail.is_empty() {
-                bail!("Remote daemon check failed: {status}");
-            }
-            bail!("Remote daemon check failed ({status}): {detail}");
-        }
+static REMOTE_DAEMON_UPLOAD_SEMAPHORE: OnceLock<std::sync::Arc<Semaphore>> = OnceLock::new();
+
+fn remote_daemon_upload_semaphore() -> std::sync::Arc<Semaphore> {
+    std::sync::Arc::clone(
+        REMOTE_DAEMON_UPLOAD_SEMAPHORE.get_or_init(|| std::sync::Arc::new(Semaphore::new(1))),
+    )
+}
+
+/// Writes `payload` in chunks, resetting the stall deadline after every completed chunk.
+/// Steady progress on a slow uplink runs to completion; a connection that accepts no bytes
+/// for `stall_timeout` aborts cleanly.
+async fn write_all_with_stall_timeout<W>(
+    writer: &mut W,
+    payload: &[u8],
+    chunk_size: usize,
+    stall_timeout: Duration,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    if chunk_size == 0 {
+        bail!("upload chunk size must be > 0");
     }
+    for chunk in payload.chunks(chunk_size) {
+        tokio::time::timeout(stall_timeout, writer.write_all(chunk))
+            .await
+            .map_err(|_| anyhow!("daemon upload stalled for {stall_timeout:?}"))?
+            .context("writing daemon upload chunk")?;
+    }
+    tokio::time::timeout(stall_timeout, writer.shutdown())
+        .await
+        .map_err(|_| anyhow!("daemon upload stalled while closing stdin for {stall_timeout:?}"))?
+        .context("closing daemon upload")?;
+    Ok(())
+}
 
-    let install_cmd = build_remote_install_command_inner(binary_name, bytes.len(), force_upload)?;
-    let install_args = build_ssh_exec_args(host, &install_cmd)?;
+async fn remote_daemon_present(host: &SshHostConfig, binary_name: &str) -> Result<bool> {
+    let check_cmd = build_remote_check_command(binary_name)?;
+    let check_args = build_ssh_exec_args(host, &check_cmd)?;
+    let mut cmd = Command::new(resolve_ssh_program("ssh"));
+    cmd.args(&check_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    apply_no_window(&mut cmd);
+    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .context("Timed out checking remote daemon")?
+        .context("checking remote daemon via ssh")?;
+    let status = output.status;
+    if status.success() {
+        return Ok(true);
+    }
+    if status.code() == Some(1) {
+        return Ok(false);
+    }
+    let detail = format_ssh_stderr_summary(&output.stderr);
+    if detail.is_empty() {
+        bail!("Remote daemon check failed: {status}");
+    }
+    bail!("Remote daemon check failed ({status}): {detail}");
+}
+
+struct RemoteUploadOutcome {
+    status: std::process::ExitStatus,
+    stderr: Vec<u8>,
+    write_error: Option<String>,
+}
+
+async fn upload_daemon_payload(
+    host: &SshHostConfig,
+    payload: &[u8],
+    install_cmd: &str,
+) -> Result<RemoteUploadOutcome> {
+    let install_args = build_ssh_exec_args(host, install_cmd)?;
     let mut cmd = Command::new(resolve_ssh_program("ssh"));
     cmd.args(&install_args)
         .stdin(Stdio::piped())
@@ -838,21 +931,32 @@ async fn ensure_remote_daemon_deployed(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning ssh upload for multibotd on {}", host.ssh_target()))?;
-    let stderr_handle = child.stderr.take();
 
-    let upload = tokio::time::timeout(Duration::from_secs(90), async {
-        use tokio::io::AsyncReadExt as _;
-        let mut stdin = child.stdin.take().context("missing ssh upload stdin")?;
-        let write_res: Result<()> = async {
-            stdin
-                .write_all(bytes)
-                .await
-                .context("writing daemon upload")?;
-            stdin.shutdown().await.context("closing daemon upload")?;
-            Ok(())
+    let write_res = match child.stdin.take() {
+        Some(mut stdin) => {
+            write_all_with_stall_timeout(
+                &mut stdin,
+                payload,
+                DAEMON_UPLOAD_CHUNK_SIZE,
+                DAEMON_UPLOAD_STALL_TIMEOUT,
+            )
+            .await
         }
-        .await;
-        drop(stdin);
+        None => Err(anyhow!("missing ssh upload stdin")),
+    };
+    let write_error = write_res.err().map(|err| format!("{err:#}"));
+    if let Some(err) = &write_error
+        && err.contains("stalled")
+    {
+        let _ = child.kill().await;
+        bail!("{err}");
+    }
+
+    // Wait for the remote command even after a stdin error: a host without gzip exits 127
+    // immediately, which closes local stdin and lets us fall back to an uncompressed upload.
+    let stderr_handle = child.stderr.take();
+    let wait_result = tokio::time::timeout(DAEMON_UPLOAD_STALL_TIMEOUT, async {
+        use tokio::io::AsyncReadExt as _;
         let stderr_fut = async {
             match stderr_handle {
                 Some(mut stderr) => {
@@ -876,31 +980,107 @@ async fn ensure_remote_daemon_deployed(
             }
         };
         let status_fut = async { child.wait().await.context("waiting for daemon upload") };
-        let (stderr_bytes, status_res) = tokio::join!(stderr_fut, status_fut);
+        let (stderr, status_res) = tokio::join!(stderr_fut, status_fut);
         let status = status_res?;
-        if !status.success() {
-            let detail = format_ssh_stderr_summary(&stderr_bytes);
-            if detail.is_empty() {
-                bail!("failed to deploy {binary_name} to {}", host.ssh_target());
+        Ok::<RemoteUploadOutcome, anyhow::Error>(RemoteUploadOutcome {
+            status,
+            stderr,
+            write_error: None,
+        })
+    })
+    .await;
+    match wait_result {
+        Ok(result) => result.map(|mut outcome| {
+            outcome.write_error = write_error;
+            outcome
+        }),
+        Err(_) => {
+            let _ = child.kill().await;
+            if let Some(err) = write_error {
+                bail!("{err}; timed out waiting for remote daemon upload to finish");
             }
+            bail!("Timed out waiting for remote daemon upload to finish");
+        }
+    }
+}
+
+/// Atomically deploys `multibotd-<version>-<sha12>` to `$HOME/.multibot/` on the remote VPS.
+async fn ensure_remote_daemon_deployed(
+    host: &SshHostConfig,
+    bytes: &[u8],
+    binary_name: &str,
+    force_upload: bool,
+) -> Result<()> {
+    validate_ssh_host(host)?;
+    validate_remote_binary_name(binary_name)?;
+
+    if !force_upload && remote_daemon_present(host, binary_name).await? {
+        return Ok(());
+    }
+
+    // Serialize actual uploads across hosts so slow uplinks are not split several ways.
+    let _permit = remote_daemon_upload_semaphore()
+        .acquire_owned()
+        .await
+        .context("acquiring remote daemon upload semaphore")?;
+
+    // Another client may have uploaded the same binary while we waited for the permit.
+    if !force_upload && remote_daemon_present(host, binary_name).await? {
+        return Ok(());
+    }
+
+    let compressed = compress_daemon_bytes_gzip(bytes)?;
+    let gzip_cmd = build_remote_gzip_install_command_inner(binary_name, bytes.len(), force_upload)?;
+    let outcome = upload_daemon_payload(host, &compressed, &gzip_cmd).await?;
+    if outcome.status.success() && outcome.write_error.is_none() {
+        return Ok(());
+    }
+
+    let detail = format_ssh_stderr_summary(&outcome.stderr);
+    let gzip_missing = outcome.status.code() == Some(127)
+        || detail.contains("gzip: not found")
+        || detail.contains("gzip: command not found");
+    if gzip_missing {
+        let raw_cmd = build_remote_install_command_inner(binary_name, bytes.len(), force_upload)?;
+        let raw_outcome = upload_daemon_payload(host, bytes, &raw_cmd).await?;
+        if raw_outcome.status.success() && raw_outcome.write_error.is_none() {
+            return Ok(());
+        }
+        let raw_detail = format_ssh_stderr_summary(&raw_outcome.stderr);
+        let failure_detail = match raw_outcome.write_error {
+            Some(err) if raw_detail.is_empty() => err,
+            Some(err) => format!("{raw_detail} ({err})"),
+            None => raw_detail,
+        };
+        if failure_detail.is_empty() {
+            bail!("failed to deploy {binary_name} to {}", host.ssh_target());
+        }
+        bail!(
+            "failed to deploy {binary_name} to {}: {failure_detail}",
+            host.ssh_target()
+        );
+    }
+
+    if let Some(err) = outcome.write_error {
+        if detail.is_empty() {
             bail!(
-                "failed to deploy {binary_name} to {}: {detail}",
+                "failed to deploy {binary_name} to {}: {err}",
                 host.ssh_target()
             );
         }
-        write_res?;
-        Ok(())
-    })
-    .await;
-    let result = upload
-        .context("Timed out uploading remote daemon")
-        .and_then(|result| result);
-    if result.is_err() {
-        // Kill and reap even when writing stdin failed before we could wait.
-        let _ = child.kill().await;
+        bail!(
+            "failed to deploy {binary_name} to {}: {err}: {detail}",
+            host.ssh_target()
+        );
     }
-    result?;
-    Ok(())
+
+    if detail.is_empty() {
+        bail!("failed to deploy {binary_name} to {}", host.ssh_target());
+    }
+    bail!(
+        "failed to deploy {binary_name} to {}: {detail}",
+        host.ssh_target()
+    );
 }
 
 #[cfg(test)]
@@ -1100,6 +1280,18 @@ mod tests {
                 .windows(2)
                 .any(|args| args == ["-o", "ConnectTimeout=10"])
         );
+        assert!(
+            exec_none
+                .windows(2)
+                .any(|args| args == ["-o", "ServerAliveInterval=10"]),
+            "{exec_none:?}"
+        );
+        assert!(
+            exec_none
+                .windows(2)
+                .any(|args| args == ["-o", "ServerAliveCountMax=3"]),
+            "{exec_none:?}"
+        );
         for args in [&daemon_none, &exec_none] {
             let accept_new_pos = args
                 .windows(2)
@@ -1185,6 +1377,127 @@ mod tests {
         assert_eq!(summary.chars().count(), MAX_SSH_STDERR_SUMMARY_CHARS);
         assert!(summary.ends_with("..."));
         assert!(!summary.contains('\n'));
+    }
+
+    #[test]
+    fn gzip_compress_round_trips_and_shrinks_daemon_payload() {
+        let mut payload = Vec::new();
+        for i in 0..64u32 * 1024 {
+            payload.extend_from_slice(b"\x7fELF\x02\x01\x01\x00");
+            payload.push((i % 16) as u8);
+        }
+        let compressed = compress_daemon_bytes_gzip(&payload).unwrap();
+        assert!(compressed.starts_with(&[0x1f, 0x8b]));
+        assert!(
+            compressed.len() < payload.len() / 2,
+            "expected gzip to shrink payload: {} -> {}",
+            payload.len(),
+            compressed.len()
+        );
+        use std::io::Read as _;
+        let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+        let mut round_trip = Vec::new();
+        decoder.read_to_end(&mut round_trip).unwrap();
+        assert_eq!(round_trip, payload);
+    }
+
+    #[test]
+    fn remote_gzip_install_command_streams_gzip_and_verifies_uncompressed_size() {
+        let name = "multibotd-0.1.780-abcdef012345";
+        let expected = 987_654;
+        let cmd = build_remote_gzip_install_command(name, expected).unwrap();
+        assert!(cmd.contains(r#"gzip -dc > "$tmp""#), "{cmd}");
+        assert!(cmd.contains(r#"wc -c < "$tmp""#), "{cmd}");
+        assert!(cmd.contains(&format!("-eq {expected}")), "{cmd}");
+        assert!(cmd.contains("chmod +x"), "{cmd}");
+        assert!(cmd.contains("mv -f"), "{cmd}");
+        assert!(cmd.contains("ln -sfn"), "{cmd}");
+        assert!(
+            cmd.contains(r#"trap 'rm -f "$tmp"' EXIT INT TERM HUP"#),
+            "{cmd}"
+        );
+        assert!(cmd.contains("trap - EXIT INT TERM HUP"), "{cmd}");
+        assert!(!cmd.contains("ZigShell"));
+        assert!(!cmd.contains("multiprompt"));
+    }
+
+    #[tokio::test]
+    async fn write_all_with_stall_timeout_allows_steady_progress_past_one_stall_window() {
+        use tokio::io::AsyncReadExt as _;
+        let (mut writer, mut reader) = tokio::io::duplex(4);
+        let reader_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4];
+            let mut collected = Vec::new();
+            loop {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                match reader.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => collected.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+            collected
+        });
+        let payload: Vec<u8> = (0..40u8).collect();
+        // Ten chunks paced 25ms apart take ~225ms total, well past one 150ms stall window,
+        // but every individual chunk completes within 25ms.
+        let res = write_all_with_stall_timeout(
+            &mut writer,
+            &payload,
+            4,
+            Duration::from_millis(150),
+        )
+        .await;
+        assert!(res.is_ok(), "{res:?}");
+        drop(writer);
+        assert_eq!(reader_task.await.unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn write_all_with_stall_timeout_fails_when_writer_hangs() {
+        let (mut writer, _reader) = tokio::io::duplex(4);
+        let err = write_all_with_stall_timeout(
+            &mut writer,
+            &[0u8; 8],
+            4,
+            Duration::from_millis(40),
+        )
+        .await
+        .expect_err("stalled writer must fail");
+        assert!(err.to_string().contains("stalled"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gzip_install_command_round_trips_payload_through_shell() {
+        let name = "multibotd-0.1.780-abcdef012345";
+        let payload = b"#!/bin/sh\necho multibotd gzip\n".repeat(200);
+        let compressed = compress_daemon_bytes_gzip(&payload).unwrap();
+        let install_cmd = build_remote_gzip_install_command(name, payload.len()).unwrap();
+        let fake_home = temp_dir("sh-gzip-deploy");
+
+        let mut child = Command::new("sh")
+            .args(["-c", &install_cmd])
+            .env("HOME", &fake_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&compressed)
+            .await
+            .unwrap();
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(
+            std::fs::read(fake_home.join(".multibot").join(name)).unwrap(),
+            payload
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_home);
     }
 
     #[tokio::test]
