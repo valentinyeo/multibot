@@ -310,6 +310,8 @@ pub fn build_ssh_deploy_args(host: &SshHostConfig, remote_cmd: &str) -> Result<V
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+        "-o".to_string(),
         "ConnectTimeout=10".to_string(),
     ];
     if let Some(identity) = host.validated_identity_file()? {
@@ -1138,6 +1140,15 @@ mod tests {
         // Verify build_ssh_deploy_args passes -i <path> strictly before -- and rejects injection.
         let args_none = build_ssh_deploy_args(&good_host, "true").unwrap();
         assert!(!args_none.contains(&"-i".to_string()));
+        let accept_new_pos = args_none
+            .windows(2)
+            .position(|pair| pair == ["-o", "StrictHostKeyChecking=accept-new"])
+            .expect("expected -o StrictHostKeyChecking=accept-new");
+        let dd_pos = args_none.iter().position(|a| a == "--").unwrap();
+        assert!(
+            accept_new_pos < dd_pos,
+            "StrictHostKeyChecking=accept-new must appear before --: {args_none:?}"
+        );
         let with_key = SshHostConfig {
             identity_file: Some("C:/Users/Val/ZigShell/ssh-key/multibot_ed25519".into()),
             ..good_host.clone()

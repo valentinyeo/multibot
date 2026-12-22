@@ -70,6 +70,8 @@ pub(crate) fn build_computer_tunnel_ssh_args(
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+        "-o".to_string(),
         "ExitOnForwardFailure=yes".to_string(),
         "-o".to_string(),
         "ConnectTimeout=10".to_string(),
@@ -93,6 +95,8 @@ pub(crate) fn build_computer_vnc_auth_ssh_args(host: &SshHostConfig) -> anyhow::
     let mut args = vec![
         "-o".to_string(),
         "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
         "-o".to_string(),
         "ConnectTimeout=10".to_string(),
     ];
@@ -334,6 +338,7 @@ mod tests {
         assert_eq!(args[0], "-N");
         for option in [
             "BatchMode=yes",
+            "StrictHostKeyChecking=accept-new",
             "ExitOnForwardFailure=yes",
             "ConnectTimeout=10",
             "ServerAliveInterval=5",
@@ -401,6 +406,11 @@ mod tests {
         );
         assert_eq!(args[args.len() - 3], "--");
         assert_eq!(args[args.len() - 2], "ubuntu@10.0.0.1");
+        let accept_new_pos = args
+            .windows(2)
+            .position(|pair| pair == ["-o", "StrictHostKeyChecking=accept-new"])
+            .expect("expected -o StrictHostKeyChecking=accept-new");
+        assert!(accept_new_pos < args.len() - 3);
     }
 
     #[test]
