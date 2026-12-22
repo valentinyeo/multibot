@@ -332,7 +332,7 @@ fn native_user_text(content: &str) -> String {
     let mut cleaned = strip_tag_block(body, "ADDITIONAL_METADATA");
     cleaned = strip_tag_block(&cleaned, "USER_SETTINGS_CHANGE");
     cleaned = strip_tag_block(&cleaned, "SYSTEM_MESSAGE");
-    cleaned.trim().to_string()
+    multibot_proto::restore_collapsed_slash_quote(cleaned.trim()).into_owned()
 }
 
 /// True when `<USER_REQUEST>` sits outside every `<SYSTEM_MESSAGE>` block.

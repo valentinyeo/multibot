@@ -1217,10 +1217,77 @@ pub fn queued_prompt_preview(text: &str) -> String {
     out
 }
 
+fn is_skill_token_byte(b: u8) -> bool {
+    matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b':' | b'_' | b'-')
+}
+
+/// Restores the blockquote line break that Antigravity CLI collapses when it
+/// hydrates leading `/skill` commands (`/skill > quote` -> `/skill\n\n> quote`).
+/// Non-matching text is returned unchanged.
+pub fn restore_collapsed_slash_quote(text: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t') {
+        start += 1;
+    }
+    let line_end = bytes[start..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |offset| start + offset);
+    let line_end = if line_end > start && bytes[line_end - 1] == b'\r' {
+        line_end - 1
+    } else {
+        line_end
+    };
+    let mut pos = start;
+    loop {
+        if pos >= line_end || bytes[pos] != b'/' {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let mut name_end = pos + 1;
+        while name_end < line_end && is_skill_token_byte(bytes[name_end]) {
+            name_end += 1;
+        }
+        if name_end == pos + 1
+            || name_end >= line_end
+            || !matches!(bytes[name_end], b' ' | b'\t')
+        {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let mut after = name_end;
+        while after < line_end && matches!(bytes[after], b' ' | b'\t') {
+            after += 1;
+        }
+        if after >= line_end {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        if bytes[after] == b'>' {
+            let quote_end = after + 1;
+            if quote_end < text.len()
+                && !matches!(bytes[quote_end], b' ' | b'\t' | b'\r' | b'\n')
+            {
+                return std::borrow::Cow::Borrowed(text);
+            }
+            let cmd_prefix = text[start..after].trim_end_matches([' ', '\t']);
+            let quote_and_rest = &text[after..];
+            return std::borrow::Cow::Owned(format!("{cmd_prefix}\n\n{quote_and_rest}"));
+        }
+        pos = after;
+    }
+}
+
 /// Re-orders a hoisted slash-command prompt (command line above a `>` quote
 /// block, later followed by an optional body) into the quote-first form echoed
 /// by `command_reply` in `multibotd`. Non-matching text is returned unchanged.
 pub fn canonicalize_hoisted_slash_quote(text: &str) -> std::borrow::Cow<'_, str> {
+    let restored = restore_collapsed_slash_quote(text);
+    match canonicalize_hoisted_slash_quote_text(restored.as_ref()) {
+        Some(canonical) => std::borrow::Cow::Owned(canonical),
+        None => restored,
+    }
+}
+
+fn canonicalize_hoisted_slash_quote_text(text: &str) -> Option<String> {
     let normalized;
     let source = if text.contains("\r\n") {
         normalized = text.replace("\r\n", "\n");
@@ -1230,25 +1297,14 @@ pub fn canonicalize_hoisted_slash_quote(text: &str) -> std::borrow::Cow<'_, str>
     };
     let source = source.trim_start();
     if !source.starts_with('/') || !source.contains("\n>") {
-        return std::borrow::Cow::Borrowed(text);
+        return None;
     }
-    let Some((cmd_line, rest)) = source.split_once('\n') else {
-        return std::borrow::Cow::Borrowed(text);
-    };
+    let (cmd_line, rest) = source.split_once('\n')?;
     let cmd_trimmed = cmd_line.trim();
-    let Some(token) = cmd_trimmed.split_whitespace().next() else {
-        return std::borrow::Cow::Borrowed(text);
-    };
-    let Some(name) = token.strip_prefix('/') else {
-        return std::borrow::Cow::Borrowed(text);
-    };
-    if name.is_empty()
-        || name.contains('/')
-        || !name
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b':' | b'_' | b'-'))
-    {
-        return std::borrow::Cow::Borrowed(text);
+    let token = cmd_trimmed.split_whitespace().next()?;
+    let name = token.strip_prefix('/')?;
+    if name.is_empty() || name.contains('/') || !name.bytes().all(is_skill_token_byte) {
+        return None;
     }
 
     let lines: Vec<&str> = rest.split('\n').collect();
@@ -1275,7 +1331,7 @@ pub fn canonicalize_hoisted_slash_quote(text: &str) -> std::borrow::Cow<'_, str>
         }
     }
     if quote_end == quote_start {
-        return std::borrow::Cow::Borrowed(text);
+        return None;
     }
 
     let quote_part = lines[quote_start..quote_end].join("\n");
@@ -1286,7 +1342,7 @@ pub fn canonicalize_hoisted_slash_quote(text: &str) -> std::borrow::Cow<'_, str>
     } else {
         format!("{quote_part}\n\n{cmd_trimmed} {body_part}")
     };
-    std::borrow::Cow::Owned(canonical)
+    Some(canonical)
 }
 
 /// Body key shared by queue previews and transcript messages.
@@ -3053,6 +3109,89 @@ mod correlation_tests {
         assert!(!prompt_text_matches_delivered(
             "/plan\n\n> quoted one\n\nbody",
             "> quoted two\n\n/plan body",
+        ));
+    }
+
+    #[test]
+    fn restore_collapsed_slash_quote_restores_blockquote_breaks() {
+        assert_eq!(
+            restore_collapsed_slash_quote("/poteto-mode > quote\n\nbody").as_ref(),
+            "/poteto-mode\n\n> quote\n\nbody"
+        );
+        assert_eq!(
+            restore_collapsed_slash_quote("/poteto-mode /correct > quote\n\nbody").as_ref(),
+            "/poteto-mode /correct\n\n> quote\n\nbody"
+        );
+        assert_eq!(
+            restore_collapsed_slash_quote("/pstack:poteto-help > line 1\n> line 2\n\nbody")
+                .as_ref(),
+            "/pstack:poteto-help\n\n> line 1\n> line 2\n\nbody"
+        );
+        assert_eq!(
+            restore_collapsed_slash_quote("  /poteto-mode /correct > quote\r\n> line 2\r\n\r\nbody")
+                .as_ref(),
+            "/poteto-mode /correct\n\n> quote\r\n> line 2\r\n\r\nbody"
+        );
+        assert_eq!(
+            restore_collapsed_slash_quote("/poteto-mode >").as_ref(),
+            "/poteto-mode\n\n>"
+        );
+        assert_eq!(
+            restore_collapsed_slash_quote("/poteto-mode >\tbody").as_ref(),
+            "/poteto-mode\n\n>\tbody"
+        );
+
+        // Already valid multiline text stays untouched without extra blank lines.
+        let already = "/poteto-mode /correct\n\n> quote\n\nbody";
+        assert!(matches!(
+            restore_collapsed_slash_quote(already),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(restore_collapsed_slash_quote(already).as_ref(), already);
+
+        for input in [
+            "/tmp/foo > bar",
+            "/poteto-mode /tmp/foo > bar",
+            "/poteto-mode/is/a/path > bar",
+            "/poteto-mode is a > b",
+            "/poteto-mode >foo",
+            "> quote",
+            "  > quote",
+            "/poteto-mode",
+        ] {
+            assert!(matches!(
+                restore_collapsed_slash_quote(input),
+                std::borrow::Cow::Borrowed(_)
+            ));
+            assert_eq!(restore_collapsed_slash_quote(input).as_ref(), input);
+        }
+    }
+
+    #[test]
+    fn canonicalize_hoisted_slash_quote_handles_collapsed_and_hoisted_forms() {
+        assert_eq!(
+            canonicalize_hoisted_slash_quote("/poteto-mode /correct > quote\n\nbody").as_ref(),
+            "> quote\n\n/poteto-mode /correct body"
+        );
+        assert_eq!(
+            canonicalize_hoisted_slash_quote("/poteto-mode /correct\n\n> quote\n\nbody").as_ref(),
+            "> quote\n\n/poteto-mode /correct body"
+        );
+        assert!(matches!(
+            canonicalize_hoisted_slash_quote("/tmp/foo > bar"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn prompt_text_matches_delivered_collapsed_slash_quotes() {
+        let sent = "/poteto-mode /correct\n\n> How to enforce it: Add a Vstack Stop hook blocking any reply or ticket that suggests paid minutes or higher limits, backed by a settled decision.\n\nhow would lauren tan do this?";
+        let delivered = "/poteto-mode /correct > How to enforce it: Add a Vstack Stop hook blocking any reply or ticket that suggests paid minutes or higher limits, backed by a settled decision.\n\nhow would lauren tan do this?";
+        assert!(prompt_text_matches_delivered(sent, delivered));
+        assert!(prompt_text_matches_delivered(delivered, sent));
+        assert!(prompt_text_matches_delivered(
+            "/poteto-mode > quote\n\nbody",
+            "/poteto-mode\n\n> quote\n\nbody"
         ));
     }
 

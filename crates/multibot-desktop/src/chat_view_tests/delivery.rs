@@ -1105,3 +1105,79 @@ fn hoisted_slash_quoted_reply_echo_consumes_pending_without_failed_send(
     })
     .unwrap();
 }
+
+/// MBRU-517: Antigravity collapses leading `/skill` commands and a following
+/// quote onto one line. The delivered echo must confirm the pending send without
+/// a duplicate bubble, and the bubble must render the quote as a blockquote.
+#[gpui_kit::test]
+fn collapsed_slash_quote_echo_confirms_delivery_and_renders_blockquote(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let session = SessionSummary {
+                id: "slash-quote-collapsed".into(),
+                agent: AgentKind::Antigravity,
+                ..Default::default()
+            };
+            v.selection.selected_session = Some(session.clone());
+            let host = v.active_session_host().to_string();
+            let key = v.session_key_for(&session);
+            let mut transcript = vec![delivery_user("u0", "start"), delivery_reply("r0", "ok")];
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript.clone()),
+                false,
+                cx,
+            );
+            let quote = "How to enforce it: Add a Vstack Stop hook blocking any reply or ticket that suggests paid minutes or higher limits, backed by a settled decision.";
+            let sent = format!("/poteto-mode /correct\n\n> {quote}\n\nhow would lauren tan do this?");
+            v.record_pending_sent_message(
+                &host,
+                &session,
+                "local-collapsed".into(),
+                sent,
+            );
+            assert_eq!(v.history.pending_sent_messages[&key].len(), 1);
+
+            let echo = format!("/poteto-mode /correct > {quote}\n\nhow would lauren tan do this?");
+            transcript.push(delivery_user("echo", &echo));
+            transcript.push(delivery_reply("reply", "Ask her directly."));
+            v.handle_daemon_server_event_with_hint(
+                &host,
+                delivery_history(&session.id, transcript),
+                false,
+                cx,
+            );
+            assert!(!v.history.pending_sent_messages.contains_key(&key));
+            assert!(v.chat_state.failed_sends.is_empty());
+            assert_eq!(
+                v.history
+                    .messages
+                    .iter()
+                    .filter(|m| m.text.contains("how would lauren tan do this?"))
+                    .count(),
+                1,
+                "collapsed echo must replace the optimistic bubble with no duplicate"
+            );
+            assert_eq!(message_ids(v), ["u0", "r0", "echo", "reply"]);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let texts = gpui_kit::base::test_support::texts(window);
+        let rendered = texts
+            .iter()
+            .map(|t| t.text())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!texts.iter().any(|t| t.text().contains("Not delivered")));
+        assert!(
+            !rendered.contains("/poteto-mode /correct >"),
+            "collapsed slash quote must render as a blockquote, got: {rendered}"
+        );
+        assert!(rendered.contains("How to enforce it:"));
+        assert!(rendered.contains("how would lauren tan do this?"));
+    })
+    .unwrap();
+}
