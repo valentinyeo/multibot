@@ -652,6 +652,37 @@ fn spawn_local(path: &Path) -> Result<Child> {
         .with_context(|| format!("spawning local multibotd at {}", path.display()))
 }
 
+/// Raw stderr bytes kept from an SSH child before summarizing it for an error message.
+const MAX_SSH_STDERR_SUMMARY_BYTES: usize = 4096;
+/// Maximum characters in the single-line SSH stderr summary attached to errors.
+const MAX_SSH_STDERR_SUMMARY_CHARS: usize = 240;
+
+/// Collapses OpenSSH stderr into one trimmed, bounded line joined with `" | "`.
+fn format_ssh_stderr_summary(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut summary = String::new();
+    for raw_line in text.split('\n') {
+        let line: String = raw_line.chars().filter(|ch| !ch.is_control()).collect();
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !summary.is_empty() {
+            summary.push_str(" | ");
+        }
+        summary.push_str(line);
+    }
+    if summary.chars().count() > MAX_SSH_STDERR_SUMMARY_CHARS {
+        let mut truncated: String = summary
+            .chars()
+            .take(MAX_SSH_STDERR_SUMMARY_CHARS - 3)
+            .collect();
+        truncated.push_str("...");
+        return truncated;
+    }
+    summary
+}
+
 /// Builds the `ssh` argv for launching the remote `multibotd --stdio` process.
 /// Appends `-i <identity_file>` before `--` when configured and valid (never shell-interpolated).
 pub fn build_ssh_daemon_args(host: &SshHostConfig) -> Result<Vec<String>> {
@@ -659,6 +690,8 @@ pub fn build_ssh_daemon_args(host: &SshHostConfig) -> Result<Vec<String>> {
     let mut args = vec![
         "-o".to_string(),
         "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
         "-o".to_string(),
         "ServerAliveInterval=5".to_string(),
         "-o".to_string(),
@@ -683,6 +716,8 @@ pub fn build_ssh_exec_args(host: &SshHostConfig, remote_cmd: &str) -> Result<Vec
     let mut args = vec![
         "-o".to_string(),
         "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
         "-o".to_string(),
         "ConnectTimeout=10".to_string(),
     ];
@@ -771,18 +806,23 @@ async fn ensure_remote_daemon_deployed(
         cmd.args(&check_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         apply_no_window(&mut cmd);
-        let status = tokio::time::timeout(Duration::from_secs(30), cmd.status())
+        let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
             .await
             .context("Timed out checking remote daemon")?
             .context("checking remote daemon via ssh")?;
+        let status = output.status;
         if status.success() {
             return Ok(());
         }
         if status.code() != Some(1) {
-            bail!("Remote daemon check failed: {status}");
+            let detail = format_ssh_stderr_summary(&output.stderr);
+            if detail.is_empty() {
+                bail!("Remote daemon check failed: {status}");
+            }
+            bail!("Remote daemon check failed ({status}): {detail}");
         }
     }
 
@@ -792,25 +832,63 @@ async fn ensure_remote_daemon_deployed(
     cmd.args(&install_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_no_window(&mut cmd);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning ssh upload for multibotd on {}", host.ssh_target()))?;
+    let stderr_handle = child.stderr.take();
 
     let upload = tokio::time::timeout(Duration::from_secs(90), async {
+        use tokio::io::AsyncReadExt as _;
         let mut stdin = child.stdin.take().context("missing ssh upload stdin")?;
-        stdin
-            .write_all(bytes)
-            .await
-            .context("writing daemon upload")?;
-        stdin.shutdown().await.context("closing daemon upload")?;
-        drop(stdin);
-        let status = child.wait().await.context("waiting for daemon upload")?;
-        if !status.success() {
-            bail!("failed to deploy {binary_name} to {}", host.ssh_target());
+        let write_res: Result<()> = async {
+            stdin
+                .write_all(bytes)
+                .await
+                .context("writing daemon upload")?;
+            stdin.shutdown().await.context("closing daemon upload")?;
+            Ok(())
         }
+        .await;
+        drop(stdin);
+        let stderr_fut = async {
+            match stderr_handle {
+                Some(mut stderr) => {
+                    let mut captured = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match stderr.read(&mut chunk).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let room = MAX_SSH_STDERR_SUMMARY_BYTES - captured.len();
+                                if room > 0 {
+                                    captured.extend_from_slice(&chunk[..n.min(room)]);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    captured
+                }
+                None => Vec::new(),
+            }
+        };
+        let status_fut = async { child.wait().await.context("waiting for daemon upload") };
+        let (stderr_bytes, status_res) = tokio::join!(stderr_fut, status_fut);
+        let status = status_res?;
+        if !status.success() {
+            let detail = format_ssh_stderr_summary(&stderr_bytes);
+            if detail.is_empty() {
+                bail!("failed to deploy {binary_name} to {}", host.ssh_target());
+            }
+            bail!(
+                "failed to deploy {binary_name} to {}: {detail}",
+                host.ssh_target()
+            );
+        }
+        write_res?;
         Ok(())
     })
     .await;
@@ -1022,6 +1100,20 @@ mod tests {
                 .windows(2)
                 .any(|args| args == ["-o", "ConnectTimeout=10"])
         );
+        for args in [&daemon_none, &exec_none] {
+            let accept_new_pos = args
+                .windows(2)
+                .position(|pair| pair == ["-o", "StrictHostKeyChecking=accept-new"])
+                .expect("expected -o StrictHostKeyChecking=accept-new");
+            let dd_pos = args
+                .iter()
+                .position(|a| a == "--")
+                .expect("expected -- delimiter");
+            assert!(
+                accept_new_pos < dd_pos,
+                "StrictHostKeyChecking=accept-new must appear before --: {args:?}"
+            );
+        }
 
         // 5s interval x 2 misses = a dead socket is detected in 10s, not 45s.
         assert!(
@@ -1073,6 +1165,26 @@ mod tests {
             assert!(build_ssh_daemon_args(&host).is_err());
             assert!(build_ssh_exec_args(&host, "true").is_err());
         }
+    }
+
+    #[test]
+    fn format_ssh_stderr_summary_cleans_and_truncates() {
+        let multi = b"Warning: Permanently added '10.0.0.1' (ED25519) to the list of known hosts.\r\nPermission denied (publickey).\n\n";
+        assert_eq!(
+            format_ssh_stderr_summary(multi),
+            "Warning: Permanently added '10.0.0.1' (ED25519) to the list of known hosts. | Permission denied (publickey)."
+        );
+        assert_eq!(format_ssh_stderr_summary(b"  \r\n\t\n"), "");
+        assert_eq!(
+            format_ssh_stderr_summary(b"ssh: no route\x07 to host\n"),
+            "ssh: no route to host"
+        );
+
+        let huge = "Host key verification failed ".repeat(40);
+        let summary = format_ssh_stderr_summary(huge.as_bytes());
+        assert_eq!(summary.chars().count(), MAX_SSH_STDERR_SUMMARY_CHARS);
+        assert!(summary.ends_with("..."));
+        assert!(!summary.contains('\n'));
     }
 
     #[tokio::test]
