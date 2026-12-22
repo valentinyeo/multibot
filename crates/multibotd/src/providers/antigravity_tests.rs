@@ -531,6 +531,15 @@ fn native_system_message_quoting_a_user_request_tag_is_a_collapsed_system_block(
 }
 
 #[test]
+fn native_user_text_restores_collapsed_skill_quote() {
+    let content = "<USER_REQUEST>\n/poteto-mode /correct > How to enforce it: Add a Vstack Stop hook blocking any reply or ticket that suggests paid minutes or higher limits, backed by a settled decision.\n\nhow would lauren tan do this?\n</USER_REQUEST>";
+    assert_eq!(
+        native_user_text(content),
+        "/poteto-mode /correct\n\n> How to enforce it: Add a Vstack Stop hook blocking any reply or ticket that suggests paid minutes or higher limits, backed by a settled decision.\n\nhow would lauren tan do this?"
+    );
+}
+
+#[test]
 fn native_tools_pair_outputs_by_id_or_order_and_cap_hidden_details() {
     let long = "a long line 🚀 ".repeat(5000);
     let rows = [

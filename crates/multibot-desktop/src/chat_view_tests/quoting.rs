@@ -194,6 +194,46 @@ fn quoted_reply_with_text_blocks_renders_body_once_without_duplicate_blockquote(
 }
 
 #[gpui_kit::test]
+fn collapsed_slash_quote_text_block_renders_blockquote_without_literal_prefix(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let raw = "/poteto-mode /correct > How to enforce it\n\nhow would lauren tan do this?"
+                .to_string();
+            v.selection.selected_session = Some(SessionSummary {
+                id: "collapsed-block".into(),
+                agent: AgentKind::Antigravity,
+                ..Default::default()
+            });
+            v.history.messages = vec![ChatMessage {
+                id: "u-collapsed".into(),
+                role: MessageRole::User,
+                text: raw.clone(),
+                blocks: vec![MessageBlock::Text { text: raw }],
+                ..Default::default()
+            }];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let texts = gpui_kit::base::test_support::texts(window);
+        let rendered = texts
+            .iter()
+            .map(|t| t.text())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !rendered.contains("/poteto-mode /correct >"),
+            "collapsed slash quote in MessageBlock::Text must not render inline, got: {rendered}"
+        );
+        assert!(rendered.contains("How to enforce it"));
+        assert!(rendered.contains("how would lauren tan do this?"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn message_navigation_scroll_menu_copy_reply_quote_and_focus(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);
     cx.update_window(handle, |_, window, cx| {

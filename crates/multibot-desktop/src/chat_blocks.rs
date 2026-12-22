@@ -274,8 +274,15 @@ impl MultibotView {
         msg_idx: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let restored = match multibot_proto::restore_collapsed_slash_quote(&text) {
+            std::borrow::Cow::Owned(restored) => Some(restored),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        let restored_quote = restored.is_some();
+        let text = restored.unwrap_or(text);
         // Every mention starts with `@`, so the `@` check already covers mention chips.
-        let plain = crate::external_url::url_ranges(&text).is_empty()
+        let plain = !restored_quote
+            && crate::external_url::url_ranges(&text).is_empty()
             && !text.contains(['@', '`'])
             && !text.contains("~~~")
             && crate::slash_picker::skill_ranges(&text).is_empty();
