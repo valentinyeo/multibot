@@ -30,6 +30,21 @@ const VOICE_TURN_MAX_STDERR_BYTES: usize = 4 * 1024;
 /// User-facing error when no supported voice agent exists on the host.
 pub(crate) const NO_VOICE_TURN_AGENT: &str =
     "No supported voice turn agent (claude or codex) is installed on this host.";
+/// Fallback needs more than this much budget left to be worth starting another agent.
+const VOICE_FALLBACK_MIN_BUDGET: Duration = Duration::from_secs(1);
+/// One-shot start failure text from `execute_voice_turn`.
+const VOICE_START_FAILURE: &str = "Failed to start voice turn agent";
+/// Case-insensitive markers for an expired or missing agent login.
+const VOICE_AUTH_ERROR_MARKERS: [&str; 8] = [
+    "failed to authenticate",
+    "oauth",
+    "not logged in",
+    "please run /login",
+    "authentication_error",
+    "unauthorized",
+    "invalid api key",
+    "token expired",
+];
 /// A warm voice worker idle this long is killed, so an idle daemon holds no agent process.
 pub(crate) const VOICE_WARM_IDLE_TTL: Duration = Duration::from_secs(90);
 /// Turns one warm worker answers before it is replaced. A `stream-json` Claude process keeps the
@@ -129,44 +144,58 @@ pub(crate) fn build_codex_voice_args(prompt: &str) -> Vec<String> {
     ]
 }
 
-/// Picks the voice turn harness for this host.
-///
-/// `MULTIBOT_VOICE_TURN_CMD` overrides everything (whitespace-separated program and args) for
-/// deterministic tests and custom fast local commands. Otherwise `claude` wins over `codex`.
-pub(crate) fn select_voice_turn_command(home: &Path) -> Option<VoiceTurnCmd> {
-    let override_cmd = std::env::var("MULTIBOT_VOICE_TURN_CMD").ok();
-    let path_var = std::env::var_os("PATH");
-    select_voice_turn_command_in(home, override_cmd.as_deref(), path_var.as_deref())
-}
-
+#[cfg(test)]
 fn select_voice_turn_command_in(
     home: &Path,
     override_cmd: Option<&str>,
     path_var: Option<&OsStr>,
 ) -> Option<VoiceTurnCmd> {
+    select_voice_turn_commands_in(home, override_cmd, path_var)
+        .into_iter()
+        .next()
+}
+
+/// Ordered voice turn candidates for this host.
+///
+/// `MULTIBOT_VOICE_TURN_CMD` returns only the custom command, so an explicit override never falls
+/// back silently. Otherwise installed agents appear in preference order: `claude`, then `codex`.
+pub(crate) fn select_voice_turn_commands(home: &Path) -> Vec<VoiceTurnCmd> {
+    let override_cmd = std::env::var("MULTIBOT_VOICE_TURN_CMD").ok();
+    let path_var = std::env::var_os("PATH");
+    select_voice_turn_commands_in(home, override_cmd.as_deref(), path_var.as_deref())
+}
+
+fn select_voice_turn_commands_in(
+    home: &Path,
+    override_cmd: Option<&str>,
+    path_var: Option<&OsStr>,
+) -> Vec<VoiceTurnCmd> {
     if let Some(spec) = override_cmd.map(str::trim).filter(|spec| !spec.is_empty()) {
         let mut parts = spec.split_whitespace();
-        let program = parts.next()?;
-        return Some(VoiceTurnCmd::custom(
+        let Some(program) = parts.next() else {
+            return Vec::new();
+        };
+        return vec![VoiceTurnCmd::custom(
             program,
             parts.map(str::to_string).collect(),
-        ));
+        )];
     }
+    let mut commands = Vec::new();
     if let Some(program) = resolve_voice_binary(home, path_var, "claude") {
-        return Some(VoiceTurnCmd {
+        commands.push(VoiceTurnCmd {
             program,
             harness: VoiceTurnHarness::Claude,
             custom_args: Vec::new(),
         });
     }
     if let Some(program) = resolve_voice_binary(home, path_var, "codex") {
-        return Some(VoiceTurnCmd {
+        commands.push(VoiceTurnCmd {
             program,
             harness: VoiceTurnHarness::Codex,
             custom_args: Vec::new(),
         });
     }
-    None
+    commands
 }
 
 fn resolve_voice_binary(home: &Path, path_var: Option<&OsStr>, name: &str) -> Option<PathBuf> {
@@ -347,7 +376,8 @@ struct WarmSpec {
 enum TurnFailure {
     /// The worker closed its pipes before answering. It is dead and must be replaced.
     Exited,
-    /// The worker answered with an error. It is still usable.
+    /// The worker answered with an error. Its process is discarded so a poisoned session is
+    /// never reused.
     Reply(String),
 }
 
@@ -475,26 +505,83 @@ impl VoiceTurnPool {
         prompt: &str,
     ) -> Result<String, String> {
         validate_prompt(prompt)?;
-        let cmd =
-            select_voice_turn_command(home).ok_or_else(|| NO_VOICE_TURN_AGENT.to_string())?;
+        let candidates = select_voice_turn_commands(home);
+        if candidates.is_empty() {
+            return Err(NO_VOICE_TURN_AGENT.to_string());
+        }
+        self.run_voice_turn_with_candidates(&candidates, target, prompt, VOICE_TURN_TIMEOUT)
+            .await
+    }
+
+    /// Tries candidates in order. An auth or start failure on the primary falls back to the next
+    /// candidate while more than one second of the turn budget remains.
+    async fn run_voice_turn_with_candidates(
+        &self,
+        candidates: &[VoiceTurnCmd],
+        target: &str,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let Some((primary, fallbacks)) = candidates.split_first() else {
+            return Err(NO_VOICE_TURN_AGENT.to_string());
+        };
+        let started = Instant::now();
+        let primary_error = match self.run_candidate(primary, target, prompt, timeout).await {
+            Ok(reply) => return Ok(reply),
+            Err(message) => message,
+        };
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if fallbacks.is_empty()
+            || remaining <= VOICE_FALLBACK_MIN_BUDGET
+            || !should_fall_back(&primary_error)
+        {
+            return Err(primary_error);
+        }
+        let mut last_fallback_error = None;
+        for fallback in fallbacks {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining <= VOICE_FALLBACK_MIN_BUDGET {
+                break;
+            }
+            match self
+                .run_candidate(fallback, target, prompt, remaining)
+                .await
+            {
+                Ok(reply) => return Ok(reply),
+                Err(message) => last_fallback_error = Some(message),
+            }
+        }
+        match last_fallback_error {
+            Some(fallback_error) => Err(format!(
+                "{primary_error} (fallback failed: {})",
+                trim_to_boundary(fallback_error.trim(), 256)
+            )),
+            None => Err(primary_error),
+        }
+    }
+
+    async fn run_candidate(
+        &self,
+        cmd: &VoiceTurnCmd,
+        target: &str,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
         if cmd.harness != VoiceTurnHarness::Claude {
-            return run_voice_turn_with_command(&cmd, prompt, VOICE_TURN_TIMEOUT).await;
+            return run_voice_turn_with_command(cmd, prompt, timeout).await;
         }
         let spec = WarmSpec {
             program: cmd.program.clone(),
             args: build_claude_warm_voice_args(),
         };
         let started = Instant::now();
-        match self
-            .run_warm(&spec, target, prompt, VOICE_TURN_TIMEOUT)
-            .await
-        {
+        match self.run_warm(&spec, target, prompt, timeout).await {
             Ok(reply) => Ok(reply),
             Err(WarmFailure::Turn(message)) => Err(message),
             // A busy or broken warm worker never blocks the call: answer one-shot instead.
             Err(WarmFailure::Busy | WarmFailure::Unavailable) => {
-                let remaining = VOICE_TURN_TIMEOUT.saturating_sub(started.elapsed());
-                run_voice_turn_with_command(&cmd, prompt, remaining).await
+                let remaining = timeout.saturating_sub(started.elapsed());
+                run_voice_turn_with_command(cmd, prompt, remaining).await
             }
         }
     }
@@ -532,7 +619,7 @@ impl VoiceTurnPool {
                     return Ok(reply);
                 }
                 Ok(Err(TurnFailure::Reply(message))) => {
-                    self.keep(&mut state, current).await;
+                    current.kill().await;
                     return Err(WarmFailure::Turn(message));
                 }
                 Ok(Err(TurnFailure::Exited)) => {
@@ -602,6 +689,16 @@ impl VoiceTurnPool {
         let state = self.state.lock().await;
         state.worker.as_ref().and_then(|worker| worker.child.id())
     }
+}
+
+fn should_fall_back(message: &str) -> bool {
+    if message.contains(VOICE_START_FAILURE) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    VOICE_AUTH_ERROR_MARKERS
+        .iter()
+        .any(|marker| lower.contains(*marker))
 }
 
 async fn run_voice_turn_with_command(
@@ -870,6 +967,54 @@ mod tests {
     }
 
     #[test]
+    fn voice_turn_candidates_order_claude_then_codex_and_override_wins() {
+        let home = temp_home("commands");
+        let no_path = std::ffi::OsStr::new("");
+        assert!(select_voice_turn_commands_in(&home, None, Some(no_path)).is_empty());
+
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let codex = home.join(".local/bin/codex");
+        std::fs::write(&codex, "fake").unwrap();
+        let only_codex = select_voice_turn_commands_in(&home, None, Some(no_path));
+        assert_eq!(only_codex.len(), 1);
+        assert_eq!(only_codex[0].harness, VoiceTurnHarness::Codex);
+        assert_eq!(only_codex[0].program, codex);
+
+        let claude = home.join(".local/bin/claude");
+        std::fs::write(&claude, "fake").unwrap();
+        let both = select_voice_turn_commands_in(&home, None, Some(no_path));
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].harness, VoiceTurnHarness::Claude);
+        assert_eq!(both[0].program, claude);
+        assert_eq!(both[1].harness, VoiceTurnHarness::Codex);
+        assert_eq!(both[1].program, codex);
+
+        std::fs::remove_file(&codex).unwrap();
+        let only_claude = select_voice_turn_commands_in(&home, None, Some(no_path));
+        assert_eq!(only_claude.len(), 1);
+        assert_eq!(only_claude[0].harness, VoiceTurnHarness::Claude);
+        assert_eq!(only_claude[0].program, claude);
+
+        std::fs::write(&codex, "fake").unwrap();
+        let overridden = select_voice_turn_commands_in(
+            &home,
+            Some("  /usr/local/bin/fast-voice --flag  "),
+            Some(no_path),
+        );
+        assert_eq!(overridden.len(), 1);
+        assert_eq!(overridden[0].harness, VoiceTurnHarness::Custom);
+        assert_eq!(
+            overridden[0].program,
+            PathBuf::from("/usr/local/bin/fast-voice")
+        );
+        assert_eq!(
+            overridden[0].args_for("ping"),
+            vec!["--flag".to_string(), "ping".to_string()]
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn override_command_wins_over_installed_agents() {
         let home = temp_home("override");
         std::fs::create_dir_all(home.join(".local/bin")).unwrap();
@@ -1130,13 +1275,13 @@ done"#;
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn warm_pool_reports_agent_errors_and_keeps_the_child() {
+    async fn warm_pool_evicts_the_child_after_an_agent_error() {
         let pool = VoiceTurnPool::default();
         let spec = WarmSpec {
             program: PathBuf::from("/bin/sh"),
             args: vec![
                 "-c".into(),
-                r#"while IFS= read -r line; do printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"result":"API overloaded"}'; done"#.into(),
+                r#"while IFS= read -r line; do printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}'; done"#.into(),
             ],
         };
         let Err(WarmFailure::Turn(err)) = pool
@@ -1145,9 +1290,149 @@ done"#;
         else {
             panic!("is_error must surface as a turn error");
         };
-        assert!(err.contains("API overloaded"), "{err}");
-        assert!(pool.warm_pid().await.is_some());
+        assert!(err.contains("Failed to authenticate"), "{err}");
+        assert_eq!(
+            pool.warm_pid().await,
+            None,
+            "a failed warm worker must be evicted, not kept"
+        );
         pool.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    fn write_fake_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn fake_claude_warm_cmd(path: &Path, result: &str, is_error: bool) -> VoiceTurnCmd {
+        let line = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": is_error,
+            "result": result,
+        })
+        .to_string();
+        write_fake_script(
+            path,
+            &format!("while IFS= read -r line; do\n  printf '%s\\n' '{line}'\ndone"),
+        );
+        VoiceTurnCmd {
+            program: path.to_path_buf(),
+            harness: VoiceTurnHarness::Claude,
+            custom_args: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn fake_codex_cmd(path: &Path, reply: &str) -> VoiceTurnCmd {
+        write_fake_script(path, &format!("printf '%s\\n' '{reply}'"));
+        VoiceTurnCmd {
+            program: path.to_path_buf(),
+            harness: VoiceTurnHarness::Codex,
+            custom_args: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn voice_turn_falls_back_to_codex_when_claude_auth_expires() {
+        let home = temp_home("fallback-auth");
+        let claude = fake_claude_warm_cmd(
+            &home.join("claude"),
+            "Failed to authenticate: OAuth session expired and could not be refreshed",
+            true,
+        );
+        let codex = fake_codex_cmd(&home.join("codex"), "Fallback answer");
+        let pool = VoiceTurnPool::default();
+        let reply = pool
+            .run_voice_turn_with_candidates(&[claude, codex], "s1", "hello", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(reply, "Fallback answer");
+        assert_eq!(
+            pool.warm_pid().await,
+            None,
+            "failed warm worker must be evicted"
+        );
+        pool.shutdown().await;
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn voice_turn_falls_back_when_primary_cannot_start() {
+        let home = temp_home("fallback-start");
+        let missing = VoiceTurnCmd {
+            program: home.join("missing-claude"),
+            harness: VoiceTurnHarness::Claude,
+            custom_args: Vec::new(),
+        };
+        let codex = fake_codex_cmd(&home.join("codex"), "Fallback answer");
+        let pool = VoiceTurnPool::default();
+        let reply = pool
+            .run_voice_turn_with_candidates(&[missing, codex], "s1", "hello", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(reply, "Fallback answer");
+        pool.shutdown().await;
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn voice_turn_keeps_error_on_non_auth_failure_or_without_fallback() {
+        let home = temp_home("no-fallback");
+        let pool = VoiceTurnPool::default();
+        let overloaded = fake_claude_warm_cmd(&home.join("claude"), "API overloaded", true);
+        let codex = fake_codex_cmd(&home.join("codex"), "Fallback answer");
+        let err = pool
+            .run_voice_turn_with_candidates(
+                &[overloaded, codex],
+                "s1",
+                "hello",
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("API overloaded"), "{err}");
+        assert!(!err.contains("Fallback answer"), "{err}");
+        assert_eq!(pool.warm_pid().await, None);
+
+        let auth_failure = fake_claude_warm_cmd(
+            &home.join("claude-auth"),
+            "Failed to authenticate: OAuth session expired and could not be refreshed",
+            true,
+        );
+        let err = pool
+            .run_voice_turn_with_candidates(
+                &[auth_failure],
+                "s1",
+                "hello",
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("Failed to authenticate"), "{err}");
+        assert_eq!(pool.warm_pid().await, None);
+
+        let missing = VoiceTurnCmd {
+            program: home.join("missing-claude"),
+            harness: VoiceTurnHarness::Claude,
+            custom_args: Vec::new(),
+        };
+        let err = pool
+            .run_voice_turn_with_candidates(&[missing], "s1", "hello", Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.contains("Failed to start voice turn agent"), "{err}");
+        assert_eq!(pool.warm_pid().await, None);
+        pool.shutdown().await;
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[cfg(unix)]
