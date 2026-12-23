@@ -144,16 +144,7 @@ pub(crate) fn build_codex_voice_args(prompt: &str) -> Vec<String> {
     ]
 }
 
-/// Picks the voice turn harness for this host.
-///
-/// `MULTIBOT_VOICE_TURN_CMD` overrides everything (whitespace-separated program and args) for
-/// deterministic tests and custom fast local commands. Otherwise `claude` wins over `codex`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn select_voice_turn_command(home: &Path) -> Option<VoiceTurnCmd> {
-    select_voice_turn_commands(home).into_iter().next()
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn select_voice_turn_command_in(
     home: &Path,
     override_cmd: Option<&str>,
