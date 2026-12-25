@@ -53,8 +53,10 @@ mod watchdog;
 
 use args::*;
 pub(crate) use args::{agent_binary_name, is_binary_installed, resolve_binary_with_path};
+#[cfg(all(test, unix))]
+use shell::switch_shell_client_at;
 #[cfg(test)]
-use shell::{switch_shell_client_at, validate_client_tty};
+use shell::validate_client_tty;
 #[cfg(test)]
 pub use stream::AgyTurnSignal;
 pub use stream::apply_agy_stream_output;

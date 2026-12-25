@@ -380,12 +380,14 @@ async fn multi_session_concurrent_watch_and_selective_unwatch() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     while rx.try_recv().is_ok() {}
 
+    let mut fb = OpenOptions::new().append(true).open(&path_b).unwrap();
     writeln!(
         fb,
         r#"{{"type":"assistant","uuid":"b2","message":{{"content":"after unwatch"}}}}"#
     )
     .unwrap();
     fb.flush().unwrap();
+    drop(fb);
 
     let after = recv_matching(&mut rx, Duration::from_millis(120), |e| {
         matches!(e, ServerEvent::HistoryAppend { .. })
