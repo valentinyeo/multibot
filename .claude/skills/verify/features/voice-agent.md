@@ -7,8 +7,10 @@ A user can start a live voice call from anywhere in Multibot Desktop with `Ctrl+
 - `voice-turn-stdio` an isolated daemon accepts `{"op":"voice_turn","request_id":"...","target_session_id":"...","prompt":"..."}` and returns one `voice_turn_reply` line without touching any live session queue.
 - `voice-turn-empty-error` an empty prompt returns a clean `voice_turn_reply` with a non-empty `error` and the daemon keeps serving.
 - `voice-turn-memory` the daemon stays under 10 MB RSS (`< 10240` KB) after handling a voice turn.
-- `voice-turn-warm-worker` on a host with `claude` and no `MULTIBOT_VOICE_TURN_CMD`, the first voice turn starts one `claude --print --input-format stream-json ... --strict-mcp-config` child, later turns of the same call reuse it, and it is gone 90 seconds after the last turn. No such child exists before the first turn.
+- `voice-turn-warm-worker` on a host with `claude` and no `MULTIBOT_VOICE_TURN_CMD`, the first voice turn starts one `claude --print --input-format stream-json ... --strict-mcp-config` child with `--tools Read,Grep,Glob` in the session's project folder, later turns of the same call reuse it, a changed `cwd`, `model` or `effort` replaces it, and it is gone 90 seconds after the last turn. No such child exists before the first turn.
+- `voice-turn-read-only` optional `cwd`, `model` (`opus`, `sonnet`, `haiku`) and `effort` (`low`, `medium`, `high`) fields pick where and how the agent reads. Missing or unknown values fall back to the home folder, `opus` and `medium`. The agent can read and search files but never write or run commands.
 - `voice-call-turn-taking` a thinking pause does not end the user's turn. Call settings -> `Turn pause` cycles `Balanced`, `Patient`, `Snappy`. A fragment that stops on a word like "and" is held and joined with the next words, or sent after 2.2 seconds of silence. A lone "um" is ignored, and a `[[WAIT]]` reply keeps the call listening without speaking.
+- `voice-call-model` the call settings popover has a `Voice brain` button that switches between `Opus 5.6 Medium` and `Sonnet 5.6 Low`, and the choice survives a restart.
 - `voice-call-desktop` on Windows (`laptop1`), starting a voice call (`Ctrl+K` -> `Start / End Voice Call` or `Alt+Shift+V`) mounts the floating pill, keeps 0% NVIDIA GPU (`last-gpu.txt`), and leaves zero idle background work after hang-up.
 
 ## How to get to it (user POV)
@@ -54,7 +56,7 @@ Preconditions:
 
   Expected: every `multibotd` row shows `rss` below `10240` KB after handling a voice turn.
 
-- **Warm Claude worker starts lazily and is reaped.** Uses the host's Claude subscription (two short Haiku turns), so run it only when proving a change to `voice_turn.rs`. Run:
+- **Warm Claude worker starts lazily and is reaped.** Uses the host's Claude subscription (two short Opus turns), so run it only when proving a change to `voice_turn.rs`. Run:
 
   ```sh
   warm() { pgrep -af 'input-format stream-json.*strict-mcp-config' >&2 || echo "$1" >&2; }

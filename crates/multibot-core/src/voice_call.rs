@@ -167,7 +167,9 @@ pub fn build_voice_agent_prompt(
     let mut prompt = String::new();
     prompt.push_str("You are the fast voice layer for Multibot during a live voice call.\n");
     prompt.push_str("Reply in 1-3 short plain spoken sentences.\n");
-    prompt.push_str("Do not use markdown, bullet lists, file paths, or code blocks.\n\n");
+    prompt.push_str("Do not use markdown, bullet lists, file paths, or code blocks.\n");
+    prompt.push_str("You have strictly read-only file and search tools (Read, Grep, Glob) in the target session's project folder.\n");
+    prompt.push_str("Use them to inspect files, code, docs, or configs and answer questions yourself instead of handing them off.\n\n");
     prompt.push_str(&format!(
         "Target session: \"{}\" (id: {}) - {}.\n",
         target.title.trim(),
@@ -217,6 +219,9 @@ pub fn build_voice_agent_prompt(
     prompt.push_str("ACTION: SEND_TO_SESSION <session_id> | <message>\n");
     prompt.push_str("ACTION: SWITCH_SESSION <session_id>\n");
     prompt.push_str("ACTION: HANDOFF_TO_MAIN | <summary>\n");
+    prompt.push_str("Hand work to the target session with SEND_TO_SESSION only when the user wants to edit code, run commands or builds, create commits or pull requests, or start multi-step work.\n");
+    prompt.push_str("You cannot do that work yourself, so never claim you did it.\n");
+    prompt.push_str("Messaging or switching to another session is fine when the user asks for it.\n");
     prompt.push_str("Do not emit an action line otherwise.\n");
     prompt.push_str(&format!(
         "If the user's transcript clearly stopped mid-sentence and they seem to be thinking, reply with only {WAIT_MARKER} so the call stays quiet and listens for the rest of their thought.\n\n"
@@ -1456,6 +1461,8 @@ mod tests {
         assert!(prompt.contains("ACTION: SWITCH_SESSION <session_id>"));
         assert!(prompt.contains("ACTION: HANDOFF_TO_MAIN | <summary>"));
         assert!(prompt.contains("reply with only [[WAIT]]"));
+        assert!(prompt.contains("strictly read-only file and search tools (Read, Grep, Glob)"));
+        assert!(prompt.contains("only when the user wants to edit code, run commands or builds"));
         assert!(prompt.contains("User: Send an update"));
 
         let empty_prompt = build_voice_agent_prompt(

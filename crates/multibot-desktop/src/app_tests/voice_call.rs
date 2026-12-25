@@ -17,6 +17,7 @@ fn voice_turn_request(requests: &[ClientRequest]) -> Option<(String, String, Str
             request_id,
             target_session_id,
             prompt,
+            ..
         } => Some((
             request_id.clone(),
             target_session_id.clone(),
@@ -24,6 +25,19 @@ fn voice_turn_request(requests: &[ClientRequest]) -> Option<(String, String, Str
         )),
         _ => None,
     })
+}
+
+/// The `cwd`, `model`, and `effort` of the voice turn in `requests`.
+fn voice_turn_options(requests: &[ClientRequest]) -> [Option<&str>; 3] {
+    requests
+        .iter()
+        .find_map(|request| match request {
+            ClientRequest::VoiceTurn {
+                cwd, model, effort, ..
+            } => Some([cwd.as_deref(), model.as_deref(), effort.as_deref()]),
+            _ => None,
+        })
+        .expect("voice turn sent")
 }
 
 fn reply(request_id: &str, text: &str) -> UiBridgeEvent {
@@ -236,6 +250,48 @@ fn drawer_mute_and_settings_controls_work_from_the_pill(cx: &mut TestAppContext)
         let call = &view.read(cx).voice_call;
         assert_eq!(call.target_session_id.as_deref(), Some("call-gamma"));
         assert!(!call.settings_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn voice_turns_carry_the_project_folder_and_the_chosen_voice_brain(cx: &mut TestAppContext) {
+    use multibot_core::voice::VoiceAgentModel;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let mut fixture = start_call_with_sessions(&view, cx);
+        view.update(cx, |v, cx| {
+            v.update_ui.settings_path_override = Some(path.clone());
+            v.handle_voice_call_utterance("What does the README say", cx);
+        });
+        assert_eq!(
+            voice_turn_options(&drain_requests(&mut fixture.rx)),
+            [Some("/srv/app"), Some("opus"), Some("medium")]
+        );
+
+        window.render_frame(cx);
+        window.click("voice-call-settings-btn", cx);
+        window.render_frame(cx);
+        window.click("voice-call-model-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).settings.voice.agent_model,
+            VoiceAgentModel::SonnetLow
+        );
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["voice"]["agent_model"], "sonnet_low");
+
+        view.update(cx, |v, cx| {
+            v.handle_voice_call_utterance("And what does the changelog say", cx)
+        });
+        assert_eq!(
+            voice_turn_options(&drain_requests(&mut fixture.rx)),
+            [Some("/srv/app"), Some("sonnet"), Some("low")]
+        );
     })
     .unwrap();
 }

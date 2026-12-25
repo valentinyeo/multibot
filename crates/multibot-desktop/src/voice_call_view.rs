@@ -262,6 +262,25 @@ impl MultibotView {
                     ),
             )
             .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        Label::new("Voice brain")
+                            .text_sm()
+                            .text_color(theme::text_secondary()),
+                    )
+                    .child(
+                        Button::new("voice-call-model-btn")
+                            .small()
+                            .rounded(RADIUS_CHIP)
+                            .label(self.settings.voice.agent_model.label())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_voice_call_model(cx);
+                            })),
+                    ),
+            )
+            .child(
                 Button::new("voice-call-follow-btn")
                     .small()
                     .w_full()

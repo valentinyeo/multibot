@@ -157,8 +157,14 @@ fn dictation_settings_save_language_and_key_and_escape_stops_listening(cx: &mut 
             v.inputs
                 .deepgram_language_input
                 .update(cx, |input, cx| input.set_value("de", window, cx));
+            v.settings.voice.agent_model = multibot_core::voice::VoiceAgentModel::SonnetLow;
         });
         window.click("save-deepgram-settings", cx);
+        assert_eq!(
+            view.read(cx).settings.voice.agent_model,
+            multibot_core::voice::VoiceAgentModel::SonnetLow,
+            "saving dictation settings keeps the voice brain"
+        );
         assert_eq!(view.read(cx).settings.voice.api_key, "test-key");
         assert_eq!(view.read(cx).settings.voice.language, "de");
         assert_eq!(cx.global::<SharedAppStore>().settings.voice.language, "de");

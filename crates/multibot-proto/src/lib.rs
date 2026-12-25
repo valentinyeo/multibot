@@ -1034,6 +1034,13 @@ pub enum ClientRequest {
         request_id: String,
         target_session_id: String,
         prompt: String,
+        /// Project folder the voice agent may read. The daemon falls back to its home folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     /// Runs one host diagnostic. The daemon refuses it unless it was started with
     /// `--enable-host-helper` or `MULTIBOT_ENABLE_HOST_HELPER=1`.
@@ -2515,6 +2522,9 @@ mod tests {
                 request_id: "voice-1".into(),
                 target_session_id: "s1".into(),
                 prompt: "Is option two ready?".into(),
+                cwd: Some("/repo".into()),
+                model: Some("opus".into()),
+                effort: Some("medium".into()),
             },
         ];
         for req in requests {
@@ -2713,10 +2723,32 @@ mod tests {
             request_id: "voice-9".into(),
             target_session_id: "s1".into(),
             prompt: "Read me the last update".into(),
+            cwd: None,
+            model: None,
+            effort: None,
         };
         let line = encode_line(&request).unwrap();
+        for field in ["cwd", "model", "effort"] {
+            assert!(!line.contains(field), "{field} must be omitted: {line}");
+        }
         let decoded: ClientRequest = decode_line(&line).unwrap();
         assert_eq!(decoded, request);
+        let from_old_client: ClientRequest = decode_line(
+            r#"{"op":"voice_turn","request_id":"voice-9","target_session_id":"s1","prompt":"Read me the last update"}"#,
+        )
+        .unwrap();
+        assert_eq!(from_old_client, request);
+
+        let with_options = ClientRequest::VoiceTurn {
+            request_id: "voice-10".into(),
+            target_session_id: "s1".into(),
+            prompt: "What does the README say?".into(),
+            cwd: Some("/repo".into()),
+            model: Some("sonnet".into()),
+            effort: Some("low".into()),
+        };
+        let decoded: ClientRequest = decode_line(&encode_line(&with_options).unwrap()).unwrap();
+        assert_eq!(decoded, with_options);
 
         let ok = ServerEvent::VoiceTurnReply {
             request_id: "voice-9".into(),
