@@ -431,8 +431,8 @@ impl MultibotView {
                     deepgram_key.as_deref(),
                     cohere_key.as_deref(),
                 );
-                let source_hint = source.map_or_else(
-                    || match provider {
+                let source_hint = source.map_or(
+                    match provider {
                         VoiceProvider::Deepgram => {
                             "No API key detected. Enter an override or set DEEPGRAM_API_KEY."
                         }
