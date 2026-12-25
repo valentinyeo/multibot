@@ -60,6 +60,52 @@ pub enum BrowserResponse {
     Error { message: String },
 }
 
+/// One Windows host diagnostic, run only by a daemon started with its host helper enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum HostHelperCommand {
+    /// Hostname, OS, architecture, daemon version, pid and uptime.
+    Status,
+    /// Runs PowerShell on Windows and `sh` elsewhere.
+    Shell {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+    },
+    /// Lists processes. `sort` is `memory` (default), `cpu` or `name`.
+    Ps {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Reads a text file. `grep` filters lines first, then `tail` keeps the last ones.
+    Read {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grep: Option<String>,
+    },
+    Ls {
+        path: String,
+    },
+    /// Reads the clipboard, or replaces it when `set` is present.
+    Clip {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<String>,
+    },
+    /// Captures the primary screen as a base64 PNG.
+    Screenshot,
+    Notify {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+}
+
 /// Build version embedded at compile time via `MULTIBOT_BUILD_VERSION` (injected by CI for
 /// versioned GitHub Releases), falling back to `CARGO_PKG_VERSION` for local dev builds.
 pub fn build_version() -> &'static str {
@@ -989,6 +1035,12 @@ pub enum ClientRequest {
         target_session_id: String,
         prompt: String,
     },
+    /// Runs one host diagnostic. The daemon refuses it unless it was started with
+    /// `--enable-host-helper` or `MULTIBOT_ENABLE_HOST_HELPER=1`.
+    HostHelper {
+        id: String,
+        command: HostHelperCommand,
+    },
 }
 
 /// One GitHub repository from the authenticated user's account, as shown in project pickers.
@@ -1197,6 +1249,16 @@ pub enum ServerEvent {
         new_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new_source_path: Option<String>,
+    },
+    /// Answers the `HostHelper` request with the same `id`. A failure can still carry `data`,
+    /// such as the partial output of a shell command that timed out.
+    HostHelperResult {
+        id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Error {
         code: String,
@@ -2688,6 +2750,143 @@ mod tests {
                 error: None,
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod host_helper_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn request(command: HostHelperCommand) -> ClientRequest {
+        ClientRequest::HostHelper {
+            id: "h1".into(),
+            command,
+        }
+    }
+
+    #[test]
+    fn requests_roundtrip_with_snake_case_cmd_tags() {
+        let cases = [
+            (HostHelperCommand::Status, json!({"cmd": "status"})),
+            (
+                HostHelperCommand::Shell {
+                    command: "Get-Date".into(),
+                    timeout_secs: Some(5),
+                },
+                json!({"cmd": "shell", "command": "Get-Date", "timeout_secs": 5}),
+            ),
+            (
+                HostHelperCommand::Ps {
+                    sort: Some("cpu".into()),
+                    limit: Some(3),
+                    name: Some("multibot".into()),
+                },
+                json!({"cmd": "ps", "sort": "cpu", "limit": 3, "name": "multibot"}),
+            ),
+            (
+                HostHelperCommand::Read {
+                    path: "C:\\app.log".into(),
+                    tail: Some(10),
+                    grep: Some("error".into()),
+                },
+                json!({"cmd": "read", "path": "C:\\app.log", "tail": 10, "grep": "error"}),
+            ),
+            (
+                HostHelperCommand::Ls { path: "C:\\".into() },
+                json!({"cmd": "ls", "path": "C:\\"}),
+            ),
+            (
+                HostHelperCommand::Clip {
+                    set: Some("hi".into()),
+                },
+                json!({"cmd": "clip", "set": "hi"}),
+            ),
+            (HostHelperCommand::Screenshot, json!({"cmd": "screenshot"})),
+            (
+                HostHelperCommand::Notify {
+                    message: "Done".into(),
+                    title: Some("Build".into()),
+                },
+                json!({"cmd": "notify", "message": "Done", "title": "Build"}),
+            ),
+        ];
+        for (command, wire) in cases {
+            let request = request(command);
+            let line = encode_line(&request).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                json!({"op": "host_helper", "id": "h1", "command": wire})
+            );
+            assert_eq!(decode_line::<ClientRequest>(&line).unwrap(), request);
+        }
+    }
+
+    #[test]
+    fn optional_request_fields_may_be_absent() {
+        let cases = [
+            (
+                json!({"cmd": "shell", "command": "Get-Date"}),
+                HostHelperCommand::Shell {
+                    command: "Get-Date".into(),
+                    timeout_secs: None,
+                },
+            ),
+            (
+                json!({"cmd": "ps"}),
+                HostHelperCommand::Ps {
+                    sort: None,
+                    limit: None,
+                    name: None,
+                },
+            ),
+            (
+                json!({"cmd": "read", "path": "a"}),
+                HostHelperCommand::Read {
+                    path: "a".into(),
+                    tail: None,
+                    grep: None,
+                },
+            ),
+            (json!({"cmd": "clip"}), HostHelperCommand::Clip { set: None }),
+            (
+                json!({"cmd": "notify", "message": "Done"}),
+                HostHelperCommand::Notify {
+                    message: "Done".into(),
+                    title: None,
+                },
+            ),
+        ];
+        for (wire, command) in cases {
+            let line = json!({"op": "host_helper", "id": "h1", "command": wire}).to_string();
+            assert_eq!(decode_line::<ClientRequest>(&line).unwrap(), request(command));
+        }
+    }
+
+    #[test]
+    fn results_roundtrip_and_omit_absent_fields() {
+        let ok = ServerEvent::HostHelperResult {
+            id: "h1".into(),
+            ok: true,
+            data: Some(json!({"stdout": "ok"})),
+            error: None,
+        };
+        let line = encode_line(&ok).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            json!({"event": "host_helper_result", "id": "h1", "ok": true, "data": {"stdout": "ok"}})
+        );
+        assert_eq!(decode_line::<ServerEvent>(&line).unwrap(), ok);
+
+        let refused = ServerEvent::HostHelperResult {
+            id: "h2".into(),
+            ok: false,
+            data: None,
+            error: Some("host helper is disabled on this daemon".into()),
+        };
+        let line = encode_line(&refused).unwrap();
+        assert!(!line.contains("data"));
+        assert_eq!(decode_line::<ServerEvent>(&line).unwrap(), refused);
     }
 }
 

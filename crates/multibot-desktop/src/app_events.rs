@@ -123,6 +123,7 @@ impl MultibotView {
                 changed = true;
             }
             ServerEvent::CrashRecorded { .. }
+            | ServerEvent::HostHelperResult { .. }
             | ServerEvent::RepoFavicon { .. }
             | ServerEvent::Unknown => {}
             ServerEvent::ProjectDirReady {

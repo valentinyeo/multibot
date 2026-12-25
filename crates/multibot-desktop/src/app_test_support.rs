@@ -72,6 +72,7 @@ impl MultibotView {
                     cx.notify();
                 }
                 ServerEvent::CrashRecorded { .. }
+                | ServerEvent::HostHelperResult { .. }
                 | ServerEvent::RepoFavicon { .. }
                 | ServerEvent::Unknown => {}
                 ServerEvent::VoiceTurnReply {

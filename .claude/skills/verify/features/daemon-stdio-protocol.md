@@ -7,6 +7,7 @@ The daemon speaks JSON lines in both directions. A client sends one request obje
 - `stdio-handshake` a disposable instance answers `{"op":"list_sessions"}` with one `sessions` line.
 - `stdio-bad-request` an unknown operation returns a structured `error` line naming the rejected variant, and the process keeps serving.
 - `stdio-cli-versions` `{"op":"list_harnesses"}` answers at once, then a second `harnesses` line carries `cli_versions` once the background check finishes.
+- `stdio-host-helper` `host_helper` requests are refused by default and answered once the daemon is started with `--enable-host-helper`.
 - `stdio-version` the binary reports the version it was built from.
 - `stdio-memory` an idle live daemon stays under 10 MB of resident memory.
 
@@ -57,6 +58,16 @@ Preconditions:
   ```
 
   The `sleep` holds stdin open; the daemon exits at end of input and may drop the check. Expected: one `cli_versions` object naming each harness found on `PATH` with its `installed` version, plus `latest` for Codex and Pi when npm is reachable. The cache file holds the same versions. A second run answers from the cache in its only line. `MULTIBOT_DISABLE_CLI_VERSIONS=1` keeps the field absent on a fresh profile.
+
+- **Host helper.** Ask a default daemon, then an enabled one. Run:
+
+  ```sh
+  REQUEST='{"op":"host_helper","id":"h1","command":{"cmd":"status"}}'
+  printf '%s\n' "$REQUEST" | HOME="$VERIFY_HOME" MULTIBOT_DISABLE_HUB=1 timeout 5 ~/.multibot/multibotd --stdio
+  printf '%s\n' "$REQUEST" | HOME="$VERIFY_HOME" MULTIBOT_DISABLE_HUB=1 timeout 5 ~/.multibot/multibotd --stdio --enable-host-helper
+  ```
+
+  Expected: the first run prints `"event":"host_helper_result"` with `"ok":false` and `host helper is disabled on this daemon`. The second prints `"ok":true` with `hostname`, `os`, `daemon_version`, `pid`, and `uptime_secs`. A shared hub that is already running keeps the setting it started with, so the drive turns the hub off.
 
 - **Version.** Run:
 

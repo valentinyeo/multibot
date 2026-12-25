@@ -8,6 +8,7 @@ mod computer_browser;
 mod continuity;
 mod crash;
 mod feedback;
+mod host_helper;
 #[cfg(unix)]
 mod hub;
 mod peers;
@@ -232,6 +233,7 @@ struct Daemon {
     /// Reads for the chat on screen. Nothing slow may be queued here.
     interactive_tx: std::sync::mpsc::Sender<DiskJob>,
     voice_pool: voice_turn::VoiceTurnPool,
+    host_helper: host_helper::HostHelper,
     #[cfg(unix)]
     browser_bridge: browser_bridge::BrowserBridge,
     #[cfg(unix)]
@@ -298,6 +300,7 @@ impl Daemon {
             disk_tx,
             interactive_tx,
             voice_pool: voice_turn::VoiceTurnPool::default(),
+            host_helper: host_helper::HostHelper::new(),
             #[cfg(unix)]
             browser_bridge,
             #[cfg(unix)]
@@ -318,6 +321,7 @@ impl Daemon {
             disk_tx,
             interactive_tx,
             voice_pool,
+            host_helper,
             ..
         } = self;
         #[cfg(unix)]
@@ -1142,6 +1146,9 @@ impl Daemon {
                         error,
                     });
                 });
+            }
+            ClientRequest::HostHelper { id, command } => {
+                host_helper.dispatch(id, command, hostname, out_tx);
             }
         }
     }
