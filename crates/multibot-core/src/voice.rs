@@ -64,6 +64,34 @@ impl VoiceSpeed {
     }
 }
 
+/// How long a live call waits through a pause before it treats the turn as finished.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceTurnPace {
+    Snappy,
+    #[default]
+    Balanced,
+    Patient,
+}
+
+impl VoiceTurnPace {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Snappy => "Snappy",
+            Self::Balanced => "Balanced",
+            Self::Patient => "Patient",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Snappy => Self::Balanced,
+            Self::Balanced => Self::Patient,
+            Self::Patient => Self::Snappy,
+        }
+    }
+}
+
 const COHERE_LANGUAGE_CODES: [&str; 14] = [
     "en", "fr", "de", "es", "pt", "it", "nl", "pl", "el", "ar", "ko", "ja", "vi", "zh",
 ];
@@ -77,6 +105,8 @@ pub struct VoiceSettings {
     pub language: String,
     #[serde(default)]
     pub speed: VoiceSpeed,
+    #[serde(default)]
+    pub turn_pace: VoiceTurnPace,
 }
 
 impl std::fmt::Debug for VoiceSettings {
@@ -87,6 +117,7 @@ impl std::fmt::Debug for VoiceSettings {
             .field("cohere_api_key", &"[redacted]")
             .field("language", &self.language)
             .field("speed", &self.speed)
+            .field("turn_pace", &self.turn_pace)
             .finish()
     }
 }
@@ -99,6 +130,7 @@ impl Default for VoiceSettings {
             cohere_api_key: String::new(),
             language: "multi".into(),
             speed: VoiceSpeed::S100,
+            turn_pace: VoiceTurnPace::Balanced,
         }
     }
 }
@@ -1159,6 +1191,26 @@ mod tests {
         let round_trip: VoiceSettings =
             serde_json::from_str(&serde_json::to_string(&fast).unwrap()).unwrap();
         assert_eq!(round_trip, fast);
+    }
+
+    #[test]
+    fn voice_turn_pace_cycles_labels_and_defaults_legacy_settings() {
+        assert_eq!(VoiceTurnPace::default(), VoiceTurnPace::Balanced);
+        assert_eq!(VoiceTurnPace::Snappy.label(), "Snappy");
+        assert_eq!(VoiceTurnPace::Balanced.label(), "Balanced");
+        assert_eq!(VoiceTurnPace::Patient.label(), "Patient");
+        assert_eq!(VoiceTurnPace::Snappy.next(), VoiceTurnPace::Balanced);
+        assert_eq!(VoiceTurnPace::Balanced.next(), VoiceTurnPace::Patient);
+        assert_eq!(VoiceTurnPace::Patient.next(), VoiceTurnPace::Snappy);
+
+        let legacy: VoiceSettings =
+            serde_json::from_str(r#"{"api_key":"legacy-key","language":"de"}"#).unwrap();
+        assert_eq!(legacy.turn_pace, VoiceTurnPace::Balanced);
+        let patient: VoiceSettings = serde_json::from_str(r#"{"turn_pace":"patient"}"#).unwrap();
+        assert_eq!(patient.turn_pace, VoiceTurnPace::Patient);
+        let round_trip: VoiceSettings =
+            serde_json::from_str(&serde_json::to_string(&patient).unwrap()).unwrap();
+        assert_eq!(round_trip, patient);
     }
 
     #[test]

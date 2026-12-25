@@ -8,6 +8,7 @@ A user can start a live voice call from anywhere in Multibot Desktop with `Ctrl+
 - `voice-turn-empty-error` an empty prompt returns a clean `voice_turn_reply` with a non-empty `error` and the daemon keeps serving.
 - `voice-turn-memory` the daemon stays under 10 MB RSS (`< 10240` KB) after handling a voice turn.
 - `voice-turn-warm-worker` on a host with `claude` and no `MULTIBOT_VOICE_TURN_CMD`, the first voice turn starts one `claude --print --input-format stream-json ... --strict-mcp-config` child, later turns of the same call reuse it, and it is gone 90 seconds after the last turn. No such child exists before the first turn.
+- `voice-call-turn-taking` a thinking pause does not end the user's turn. Call settings -> `Turn pause` cycles `Balanced`, `Patient`, `Snappy`. A fragment that stops on a word like "and" is held and joined with the next words, or sent after 2.2 seconds of silence. A lone "um" is ignored, and a `[[WAIT]]` reply keeps the call listening without speaking.
 - `voice-call-desktop` on Windows (`laptop1`), starting a voice call (`Ctrl+K` -> `Start / End Voice Call` or `Alt+Shift+V`) mounts the floating pill, keeps 0% NVIDIA GPU (`last-gpu.txt`), and leaves zero idle background work after hang-up.
 
 ## How to get to it (user POV)

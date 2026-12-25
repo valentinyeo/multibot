@@ -4,19 +4,23 @@ use gpui_kit::{Context, ScrollHandle, Task};
 use multibot_core::cache::CacheKey;
 use multibot_core::voice_call::{
     VoiceCallAction, VoiceCallPhase, VoiceCallTurn, VoiceSessionContext, VoiceTurnRole,
-    build_voice_agent_prompt, format_call_handoff, parse_voice_agent_reply, speak_url,
+    build_voice_agent_prompt, format_call_handoff, is_pure_filler_utterance,
+    looks_incomplete_utterance, parse_voice_agent_reply, speak_url, stitch_utterances,
     strip_echo_prefix, synthesize_speech_streaming, transcript_echoes_spoken_text,
 };
 use multibot_core::workspaces::canonical_session_key;
 use multibot_proto::{AgentKind, ClientRequest, MessageRole, SessionSummary};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 pub(crate) const CALL_LEVEL_DOTS: usize = 8;
 const RECENT_MESSAGES: usize = 6;
 const RECENT_MESSAGE_CHARS: usize = 400;
 const OTHER_SESSIONS: usize = 12;
 const PROMPT_HISTORY_TURNS: usize = 20;
+/// How long an unfinished fragment waits for more speech before it is sent as it is.
+const HOLD_FLUSH: Duration = Duration::from_millis(2_200);
 
 // Every window sees every daemon reply, so request ids are unique across windows.
 static NEXT_VOICE_REQUEST: AtomicU64 = AtomicU64::new(1);
@@ -40,6 +44,16 @@ pub(crate) struct VoiceCallState {
     pub levels: [f32; CALL_LEVEL_DOTS],
     pub error: Option<String>,
     pub summary_posted: bool,
+    /// An unfinished thought, already shown as the last user turn, that the user's next
+    /// words are stitched onto.
+    pub buffered_utterance: Option<String>,
+    /// Bumped whenever the hold changes, so a stale hold timer does nothing.
+    pub hold_seq: u64,
+    /// Sends the buffered fragment if the user stays silent. A thought held by the voice
+    /// agent's `[[WAIT]]` has no timer: the agent has already seen it.
+    pub hold_task: Option<Task<()>>,
+    /// The microphone hears speech that has not been transcribed yet.
+    pub speech_active: bool,
     audio: Option<VoiceCallAudio>,
     audio_task: Option<Task<()>>,
     tts_task: Option<Task<()>>,
@@ -72,6 +86,10 @@ impl Default for VoiceCallState {
             levels: [0.0; CALL_LEVEL_DOTS],
             error: None,
             summary_posted: false,
+            buffered_utterance: None,
+            hold_seq: 0,
+            hold_task: None,
+            speech_active: false,
             audio: None,
             audio_task: None,
             tts_task: None,
@@ -141,6 +159,22 @@ impl VoiceCallState {
         self.request_drawer_scroll_to_bottom();
     }
 
+    fn cancel_hold_timer(&mut self) {
+        self.hold_seq += 1;
+        self.hold_task = None;
+    }
+
+    fn clear_hold(&mut self) {
+        self.cancel_hold_timer();
+        self.buffered_utterance = None;
+    }
+
+    fn last_user_turn(&self) -> Option<usize> {
+        self.turns
+            .iter()
+            .rposition(|turn| turn.role == VoiceTurnRole::User)
+    }
+
     pub fn has_user_turns(&self) -> bool {
         self.turns
             .iter()
@@ -149,6 +183,8 @@ impl VoiceCallState {
 
     pub fn hang_up(&mut self) {
         self.cancel_speech_download();
+        self.clear_hold();
+        self.speech_active = false;
         self.send_audio(CallAudioCommand::Stop);
         self.audio = None;
         self.audio_task = None;
@@ -339,6 +375,13 @@ impl MultibotView {
                 }
             }
             CallAudioEvent::BargeIn => self.handle_voice_call_barge_in(cx),
+            CallAudioEvent::SpeechActive(active) => {
+                self.voice_call.speech_active = active;
+                // The words just spoken still need transcribing, so the wait starts over.
+                if !active {
+                    self.restart_voice_hold_timer(cx);
+                }
+            }
             CallAudioEvent::Utterance(text) => self.handle_voice_call_utterance(&text, cx),
             CallAudioEvent::SpeakingStarted => {}
             CallAudioEvent::SpeakingFinished => {
@@ -375,9 +418,84 @@ impl MultibotView {
         if text.is_empty() {
             return;
         }
+        // A lone "um" says nothing new: it must not cancel a reply, only extend a hold.
+        if is_pure_filler_utterance(&text) {
+            self.restart_voice_hold_timer(cx);
+            return;
+        }
+        let call = &mut self.voice_call;
+        // The user turn these words continue: a held thought, or one the agent has not
+        // answered yet.
+        let continued = if call.buffered_utterance.take().is_some() {
+            call.last_user_turn()
+        } else if call.phase == VoiceCallPhase::Thinking {
+            call.turns
+                .len()
+                .checked_sub(1)
+                .filter(|&last| call.turns[last].role == VoiceTurnRole::User)
+        } else {
+            None
+        };
+        call.cancel_hold_timer();
         // A new utterance replaces any reply still on its way.
-        self.voice_call.cancel_reply();
+        call.cancel_reply();
+        let utterance = if let Some(index) = continued {
+            let turn = &mut call.turns[index];
+            turn.text = stitch_utterances(&turn.text, &text);
+            let stitched = turn.text.clone();
+            call.request_drawer_scroll_to_bottom();
+            stitched
+        } else {
+            call.push_turn(VoiceTurnRole::User, text.clone());
+            text
+        };
+        if looks_incomplete_utterance(&utterance) {
+            call.buffered_utterance = Some(utterance);
+            self.start_voice_hold_timer(cx);
+            cx.notify();
+            return;
+        }
+        self.submit_last_user_turn(cx);
+    }
+
+    fn start_voice_hold_timer(&mut self, cx: &mut Context<Self>) {
+        self.voice_call.cancel_hold_timer();
+        let seq = self.voice_call.hold_seq;
+        let timer = cx.background_executor().timer(HOLD_FLUSH);
+        self.voice_call.hold_task = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |view, cx| view.flush_buffered_voice_utterance(seq, cx));
+        }));
+    }
+
+    fn restart_voice_hold_timer(&mut self, cx: &mut Context<Self>) {
+        if self.voice_call.hold_task.is_some() {
+            self.start_voice_hold_timer(cx);
+        }
+    }
+
+    /// Sends a held fragment as it is once the user has stayed silent.
+    pub(crate) fn flush_buffered_voice_utterance(&mut self, seq: u64, cx: &mut Context<Self>) {
+        if self.voice_call.hold_seq != seq || !self.voice_call.phase.is_active() {
+            return;
+        }
+        // The user is mid-sentence again; their words will be stitched on when they land.
+        if self.voice_call.speech_active {
+            self.start_voice_hold_timer(cx);
+            return;
+        }
+        self.voice_call.hold_task = None;
+        if self.voice_call.buffered_utterance.take().is_some() {
+            self.submit_last_user_turn(cx);
+        }
+    }
+
+    /// Asks the voice agent to answer the newest user turn, which is already in the drawer.
+    fn submit_last_user_turn(&mut self, cx: &mut Context<Self>) {
         let Some(target_id) = self.voice_call.target_session_id.clone() else {
+            return;
+        };
+        let Some(turn_index) = self.voice_call.last_user_turn() else {
             return;
         };
         let target = self.voice_call_target();
@@ -402,9 +520,9 @@ impl MultibotView {
         };
         let others = self.voice_other_sessions(&host, &target_id);
         let turns = &self.voice_call.turns;
-        let history = &turns[turns.len().saturating_sub(PROMPT_HISTORY_TURNS)..];
-        let prompt = build_voice_agent_prompt(&context, &others, history, &text);
-        self.voice_call.push_turn(VoiceTurnRole::User, text);
+        let history = &turns[turn_index.saturating_sub(PROMPT_HISTORY_TURNS)..turn_index];
+        let prompt =
+            build_voice_agent_prompt(&context, &others, history, &turns[turn_index].text);
         self.voice_call.request_seq += 1;
         let request_id = format!(
             "voice-{}",
@@ -449,6 +567,15 @@ impl MultibotView {
             return;
         }
         let parsed = parse_voice_agent_reply(reply);
+        if parsed.wait_for_user && parsed.spoken.is_empty() && parsed.actions.is_empty() {
+            let call = &mut self.voice_call;
+            call.buffered_utterance = call
+                .last_user_turn()
+                .map(|index| call.turns[index].text.clone());
+            call.phase = VoiceCallPhase::Listening;
+            cx.notify();
+            return;
+        }
         if !parsed.spoken.is_empty() {
             self.voice_call
                 .push_turn(VoiceTurnRole::Agent, parsed.spoken.clone());
@@ -684,12 +811,25 @@ impl MultibotView {
         call.send_audio(CallAudioCommand::SetMuted(call.muted));
         if call.muted {
             call.levels = [0.0; CALL_LEVEL_DOTS];
+            call.speech_active = false;
         }
         cx.notify();
     }
 
     pub(crate) fn cycle_voice_call_speed(&mut self, cx: &mut Context<Self>) {
         self.settings.voice.speed = self.settings.voice.speed.next();
+        self.save_voice_call_settings(cx);
+    }
+
+    pub(crate) fn cycle_voice_call_pace(&mut self, cx: &mut Context<Self>) {
+        let pace = self.settings.voice.turn_pace.next();
+        self.settings.voice.turn_pace = pace;
+        self.voice_call
+            .send_audio(CallAudioCommand::SetTurnPace(pace));
+        self.save_voice_call_settings(cx);
+    }
+
+    fn save_voice_call_settings(&mut self, cx: &mut Context<Self>) {
         self.sync_settings_to_shared(cx);
         let saved = match self.update_ui.settings_path_override.as_deref() {
             Some(path) => self.settings.save_to(path),
