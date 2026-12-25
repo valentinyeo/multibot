@@ -209,6 +209,8 @@ pub(crate) struct SharedAppStore {
     pub(crate) host_sessions: Vec<(String, SessionSummary)>,
     /// Rooms per connected host (MBRU-10), applied once at App scope for every window.
     pub(crate) host_rooms: HashMap<String, Vec<RoomSummary>>,
+    /// Harness CLI versions per host, so a new `Ctrl+N` window starts with what is known.
+    pub(crate) host_cli_versions: crate::provider_switch::HostCliVersions,
     /// Windows currently watching each `(host, session_id)` over the shared daemon connection.
     pub(crate) watched_session_refs: HashMap<(String, String), usize>,
     /// Open docked browser panes per view: `view_id -> [(session_key, active_url)]`.
@@ -333,6 +335,7 @@ impl SharedAppStore {
             host_connections: HashMap::new(),
             host_sessions: Vec::new(),
             host_rooms: HashMap::new(),
+            host_cli_versions: HashMap::new(),
             watched_session_refs: HashMap::new(),
             open_browser_sessions: HashMap::new(),
             browser_close_all_seq: 0,
@@ -391,6 +394,7 @@ impl SharedAppStore {
             host_connections: HashMap::new(),
             host_sessions: Vec::new(),
             host_rooms: HashMap::new(),
+            host_cli_versions: HashMap::new(),
             watched_session_refs: HashMap::new(),
             open_browser_sessions: HashMap::new(),
             browser_close_all_seq: 0,

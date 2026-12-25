@@ -1018,6 +1018,7 @@ fn composer_shows_all_server_discovered_codex_and_claude_models_and_matches_exac
                             is_default: false,
                         },
                     ],
+                    cli_versions: Default::default(),
                 },
                 cx,
             );

@@ -18,6 +18,8 @@ pub(crate) struct ViewConnectionState {
     pub(crate) host_project_remotes: HashMap<String, std::collections::BTreeMap<String, String>>,
     /// Per host: the authenticated user's GitHub repositories, cached by the daemon.
     pub(crate) host_github_repos: HashMap<String, Vec<GitHubRepoSummary>>,
+    /// Per host: the harness CLI versions its daemon last reported.
+    pub(crate) host_cli_versions: crate::provider_switch::HostCliVersions,
     pub(crate) host_txs: HashMap<String, mpsc::UnboundedSender<ClientRequest>>,
     pub(crate) host_statuses: Vec<HostStatusSnapshot>,
     pub(crate) daemon_version: Option<String>,

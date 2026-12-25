@@ -6,6 +6,7 @@ The daemon speaks JSON lines in both directions. A client sends one request obje
 
 - `stdio-handshake` a disposable instance answers `{"op":"list_sessions"}` with one `sessions` line.
 - `stdio-bad-request` an unknown operation returns a structured `error` line naming the rejected variant, and the process keeps serving.
+- `stdio-cli-versions` `{"op":"list_harnesses"}` answers at once, then a second `harnesses` line carries `cli_versions` once the background check finishes.
 - `stdio-version` the binary reports the version it was built from.
 - `stdio-memory` an idle live daemon stays under 10 MB of resident memory.
 
@@ -47,6 +48,15 @@ Preconditions:
   ```
 
   Expected: two response lines and exit code `0`. The error line may arrive before the sessions line because responses are written as work completes.
+
+- **CLI versions.** Ask a fresh profile for its harnesses. Run:
+
+  ```sh
+  { printf '%s\n' '{"op":"list_harnesses"}'; sleep 20; } | HOME="$VERIFY_HOME" timeout 30 ~/.multibot/multibotd --stdio | grep -o '"cli_versions":.*'
+  cat "$VERIFY_HOME/.multibot/cli-versions-cache.json"
+  ```
+
+  The `sleep` holds stdin open; the daemon exits at end of input and may drop the check. Expected: one `cli_versions` object naming each harness found on `PATH` with its `installed` version, plus `latest` for Codex and Pi when npm is reachable. The cache file holds the same versions. A second run answers from the cache in its only line. `MULTIBOT_DISABLE_CLI_VERSIONS=1` keeps the field absent on a fresh profile.
 
 - **Version.** Run:
 

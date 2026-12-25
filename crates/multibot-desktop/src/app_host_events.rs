@@ -215,6 +215,11 @@ impl MultibotView {
                             .detach();
                         }
                     }
+                    ServerEvent::Harnesses { cli_versions, .. } if !cli_versions.is_empty() => {
+                        cx.global_mut::<SharedAppStore>()
+                            .host_cli_versions
+                            .insert(host_label.to_string(), cli_versions.clone());
+                    }
                     ServerEvent::CrashRecorded { report_id } => {
                         crate::crash_capture::recorded(host_label, report_id);
                     }
