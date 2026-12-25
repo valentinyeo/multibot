@@ -140,6 +140,7 @@ impl WatchManager {
         }
     }
 
+    #[cfg(unix)]
     pub fn is_watching(&self, session_id: &str) -> bool {
         self.sessions.contains_key(session_id)
     }

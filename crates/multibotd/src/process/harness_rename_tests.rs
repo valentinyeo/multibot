@@ -318,6 +318,7 @@ fn unsafe_ids_and_foreign_transcripts_are_never_written_to() {
     fs::remove_dir_all(outside).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn dissolve_stops_only_the_external_claude_process_that_owns_the_session() {
     use std::os::unix::fs::PermissionsExt;
@@ -381,6 +382,7 @@ async fn dissolve_stops_only_the_external_claude_process_that_owns_the_session()
     fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn dissolve_leaves_a_recycled_non_claude_pid_running() {
     let home = temp_home("dissolve-recycled-pid");

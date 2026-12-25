@@ -292,7 +292,9 @@ fn dir_is_non_empty(dir: &Path) -> bool {
 }
 
 fn run_git_clone(url: &str, target: &Path) -> Result<(), String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    crate::process::platform::apply_no_window_std(&mut command);
+    let output = command
         .arg("clone")
         .arg("--")
         .arg(url)

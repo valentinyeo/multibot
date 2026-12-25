@@ -39,6 +39,7 @@ mod external_claude;
 mod harness_rename;
 mod interrupt;
 mod permissions;
+pub(crate) mod platform;
 mod queue_store;
 mod remote_control;
 mod rewind;
@@ -51,7 +52,7 @@ mod stream;
 mod watchdog;
 
 use args::*;
-pub(crate) use args::{agent_binary_name, is_binary_installed};
+pub(crate) use args::{agent_binary_name, is_binary_installed, resolve_binary_with_path};
 #[cfg(test)]
 use shell::{switch_shell_client_at, validate_client_tty};
 #[cfg(test)]
@@ -295,6 +296,7 @@ impl ProcessManager {
         resolve_binary(&self.home, bin_name)
     }
 
+    #[cfg(unix)]
     pub(crate) fn event_sender(&self) -> mpsc::UnboundedSender<ServerEvent> {
         self.out_tx.clone()
     }
@@ -312,14 +314,7 @@ impl ProcessManager {
             };
             if !process.busy && !process.awaiting_result && process.stdin_tx.is_some() {
                 process.stdin_tx.take();
-                if process.pid != 0 {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-s", "TERM", &process.pid.to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+                platform::terminate_pid_sync(process.pid);
                 false
             } else {
                 true
@@ -497,6 +492,7 @@ impl ProcessManager {
             .collect()
     }
 
+    #[cfg(any(unix, test))]
     pub fn has_live_work(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active.values().any(ActiveSlot::busy)
@@ -903,14 +899,7 @@ impl ProcessManager {
         let result = {
             if let Some(mut previous) = previous {
                 previous.stdin_tx.take();
-                if previous.pid != 0 {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-s", "TERM", &previous.pid.to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+                platform::terminate_pid_sync(previous.pid);
             }
             self.dispatch_reserved(session_id, agent, cwd, text, is_new, options, token)
         };

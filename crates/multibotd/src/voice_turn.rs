@@ -199,21 +199,7 @@ fn select_voice_turn_commands_in(
 }
 
 fn resolve_voice_binary(home: &Path, path_var: Option<&OsStr>, name: &str) -> Option<PathBuf> {
-    if let Some(path_var) = path_var {
-        for dir in std::env::split_paths(path_var) {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    for dir in [".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin"] {
-        let candidate = home.join(dir).join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    crate::process::resolve_binary_with_path(home, path_var, name)
 }
 
 fn validate_prompt(prompt: &str) -> Result<(), String> {
@@ -395,7 +381,9 @@ impl WarmWorker {
     /// Starts a worker. `None` sends the turn down the one-shot path, which reports why the
     /// agent could not start.
     fn spawn(spec: &WarmSpec, target: &str) -> Option<Self> {
-        let mut child = tokio::process::Command::new(&spec.program)
+        let mut command = tokio::process::Command::new(&spec.program);
+        crate::process::platform::apply_no_window(&mut command);
+        let mut child = command
             .args(&spec.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -676,7 +664,7 @@ impl VoiceTurnPool {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_idle_ttl(idle_ttl: Duration) -> Self {
         Self {
             state: Arc::default(),
@@ -684,7 +672,7 @@ impl VoiceTurnPool {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn warm_pid(&self) -> Option<u32> {
         let state = self.state.lock().await;
         state.worker.as_ref().and_then(|worker| worker.child.id())
@@ -717,6 +705,7 @@ async fn run_voice_turn_with_command(
 
 async fn execute_voice_turn(cmd: &VoiceTurnCmd, prompt: &str) -> Result<String, String> {
     let mut command = tokio::process::Command::new(&cmd.program);
+    crate::process::platform::apply_no_window(&mut command);
     command
         .args(cmd.args_for(prompt))
         .stdin(Stdio::null())

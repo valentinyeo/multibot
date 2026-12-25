@@ -394,5 +394,6 @@ mod interrupt;
 #[path = "process/tests/watchdog.rs"]
 mod watchdog;
 
+#[cfg(unix)]
 #[path = "process/tests/codex_app_server.rs"]
 mod codex_app_server;

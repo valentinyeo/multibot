@@ -63,6 +63,7 @@ pathlib.Path(__file__).with_suffix(".done").write_text("ok")
     bin
 }
 
+#[cfg(unix)]
 async fn next_permission(rx: &mut mpsc::UnboundedReceiver<ServerEvent>) -> PermissionPrompt {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

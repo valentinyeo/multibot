@@ -20,7 +20,8 @@ fn is_live_socket(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        path.exists()
+        let _ = path;
+        false
     }
 }
 
@@ -408,6 +409,7 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn has_tmux_socket_requires_existing_entry() {
         let dir = std::env::temp_dir().join(format!(
@@ -420,22 +422,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!has_tmux_socket(&dir));
         let sock = dir.join("default");
-        #[cfg(unix)]
-        {
-            std::fs::write(dir.join("plain"), b"").unwrap();
-            assert!(!has_tmux_socket(&dir));
-            std::os::unix::net::UnixListener::bind(&sock).unwrap();
-            assert!(!has_tmux_socket(&dir));
-            let _ = std::fs::remove_file(&sock);
-            let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-            assert!(has_tmux_socket(&dir));
-            drop(listener);
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&sock, b"").unwrap();
-            assert!(has_tmux_socket(&dir));
-        }
+        std::fs::write(dir.join("plain"), b"").unwrap();
+        assert!(!has_tmux_socket(&dir));
+        std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(!has_tmux_socket(&dir));
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(has_tmux_socket(&dir));
+        drop(listener);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

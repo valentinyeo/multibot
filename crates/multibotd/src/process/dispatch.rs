@@ -87,6 +87,7 @@ impl ProcessManager {
                     .windows(2)
                     .any(|pair| pair == ["--permission-mode", "bypassPermissions"]);
                 let mut cmd = Command::new(&bin_path);
+                platform::apply_no_window(&mut cmd);
                 cmd.kill_on_drop(true);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
                     .env("MULTIBOT_BIN", self.multibot_bin())
@@ -222,6 +223,7 @@ impl ProcessManager {
                     args.insert(1, "--json".into());
                 }
                 let mut cmd = Command::new(&bin_path);
+                platform::apply_no_window(&mut cmd);
                 cmd.kill_on_drop(true);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
                     .env("MULTIBOT_BIN", self.multibot_bin());
@@ -393,6 +395,7 @@ impl ProcessManager {
                     options,
                 )?;
                 let mut cmd = Command::new(&bin_path);
+                platform::apply_no_window(&mut cmd);
                 cmd.kill_on_drop(true);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
                     .env("MULTIBOT_BIN", self.multibot_bin());
@@ -511,6 +514,7 @@ impl ProcessManager {
                 }))? + "\n";
 
                 let mut cmd = Command::new(&bin_path);
+                platform::apply_no_window(&mut cmd);
                 cmd.kill_on_drop(true);
                 cmd.env("MULTIBOT_SESSION_ID", session_id)
                     .env("MULTIBOT_BIN", self.multibot_bin());

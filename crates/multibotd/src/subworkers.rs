@@ -899,7 +899,11 @@ pub(crate) fn populate(
         *cached = Some((std::time::Instant::now(), snapshot));
     }
     let snapshot = &cached.as_ref().unwrap().1;
+    #[cfg(unix)]
     let mut panes: HashMap<String, Vec<u32>> = HashMap::new();
+    #[cfg(not(unix))]
+    let panes: HashMap<String, Vec<u32>> = HashMap::new();
+    #[cfg(unix)]
     if sessions.iter().any(|s| s.agent == AgentKind::Shell)
         && let Ok(output) = std::process::Command::new("tmux")
             .args(["list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}"])

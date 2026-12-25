@@ -436,30 +436,41 @@ impl ProcessManager {
             });
 
         if agent == AgentKind::Shell {
-            let result = Command::new("tmux")
-                .args([
-                    "new-session",
-                    "-d",
-                    "-s",
-                    &session_id,
-                    "-c",
-                    &cwd,
-                    "-e",
-                    &format!("MULTIBOT_SESSION_ID={session_id}"),
-                    "-e",
-                    &format!("MULTIBOT_BIN={}", self.multibot_bin().display()),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-            if !result.is_ok_and(|status| status.success()) {
+            #[cfg(not(unix))]
+            {
                 let _ = reply.send(ServerEvent::Error {
                     code: "spawn_failed".into(),
-                    message: "Could not create server shell with tmux".into(),
+                    message: "Embedded tmux shell sessions require Linux/macOS".into(),
                 });
                 return;
+            }
+            #[cfg(unix)]
+            {
+                let result = Command::new("tmux")
+                    .args([
+                        "new-session",
+                        "-d",
+                        "-s",
+                        &session_id,
+                        "-c",
+                        &cwd,
+                        "-e",
+                        &format!("MULTIBOT_SESSION_ID={session_id}"),
+                        "-e",
+                        &format!("MULTIBOT_BIN={}", self.multibot_bin().display()),
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+                if !result.is_ok_and(|status| status.success()) {
+                    let _ = reply.send(ServerEvent::Error {
+                        code: "spawn_failed".into(),
+                        message: "Could not create server shell with tmux".into(),
+                    });
+                    return;
+                }
             }
         }
 
@@ -529,6 +540,7 @@ impl ProcessManager {
             if created_history_file {
                 let _ = std::fs::remove_file(&source_path);
             }
+            #[cfg(unix)]
             if agent == AgentKind::Shell {
                 let _ = Command::new("tmux")
                     .args(["kill-session", "-t", &format!("={session_id}")])
@@ -781,40 +793,43 @@ impl ProcessManager {
         kill_process: bool,
     ) {
         if agent == AgentKind::Shell && kill_process {
-            let mut command = Command::new("tmux");
-            if let Ok(tmux) = std::env::var("TMUX")
-                && let Some(socket) = tmux.split(',').next().filter(|s| !s.is_empty())
+            #[cfg(unix)]
             {
-                command.args(["-S", socket]);
-            }
-            let result = command
-                .env_remove("TMUX")
-                .args(["kill-session", "-t", &format!("={session_id}")])
-                .stdin(Stdio::null())
-                .output()
-                .await;
-            match result {
-                Ok(output) if output.status.success() => {}
-                Ok(output) => {
-                    let error = String::from_utf8_lossy(&output.stderr);
-                    // A shell can exit between discovery and the dissolve request.
-                    if !error.contains("can't find session")
-                        && !error.contains("no server running")
-                        && !error.contains("No such file or directory")
-                    {
+                let mut command = Command::new("tmux");
+                if let Ok(tmux) = std::env::var("TMUX")
+                    && let Some(socket) = tmux.split(',').next().filter(|s| !s.is_empty())
+                {
+                    command.args(["-S", socket]);
+                }
+                let result = command
+                    .env_remove("TMUX")
+                    .args(["kill-session", "-t", &format!("={session_id}")])
+                    .stdin(Stdio::null())
+                    .output()
+                    .await;
+                match result {
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => {
+                        let error = String::from_utf8_lossy(&output.stderr);
+                        // A shell can exit between discovery and the dissolve request.
+                        if !error.contains("can't find session")
+                            && !error.contains("no server running")
+                            && !error.contains("No such file or directory")
+                        {
+                            let _ = reply.send(ServerEvent::Error {
+                                code: "archive_failed".into(),
+                                message: format!("Could not kill server shell {session_id}: {error}"),
+                            });
+                            return;
+                        }
+                    }
+                    Err(err) => {
                         let _ = reply.send(ServerEvent::Error {
                             code: "archive_failed".into(),
-                            message: format!("Could not kill server shell {session_id}: {error}"),
+                            message: format!("Could not kill server shell {session_id}: {err}"),
                         });
                         return;
                     }
-                }
-                Err(err) => {
-                    let _ = reply.send(ServerEvent::Error {
-                        code: "archive_failed".into(),
-                        message: format!("Could not kill server shell {session_id}: {err}"),
-                    });
-                    return;
                 }
             }
             if let Err(err) = MetadataStore::update(&self.home, |metadata| {
@@ -922,32 +937,7 @@ impl ProcessManager {
         if let Some(pid) = pid_opt
             && pid > 0
         {
-            let _ = Command::new("kill")
-                .args(["-s", "TERM", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            // Check if still alive with `kill -0`, escalate to KILL if needed
-            let still_alive = Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await
-                .is_ok_and(|s| s.success());
-            if still_alive {
-                let _ = Command::new("kill")
-                    .args(["-s", "KILL", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-            }
+            platform::terminate_pid_graceful(pid, Duration::from_millis(200)).await;
         }
     }
 

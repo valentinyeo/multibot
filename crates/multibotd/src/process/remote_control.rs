@@ -189,7 +189,9 @@ async fn ensure_attached(
         terminate(child).await;
     }
     let bridge = if binary.is_file() {
-        match Command::new(&binary)
+        let mut cmd = Command::new(&binary);
+        platform::apply_no_window(&mut cmd);
+        match cmd
             .args([
                 "remote-control",
                 "--session-id",

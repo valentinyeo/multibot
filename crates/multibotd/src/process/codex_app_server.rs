@@ -333,6 +333,7 @@ pub(super) async fn revert_thread(bin: &Path, thread: &str, before_turn_id: &str
         return Err(anyhow!("this codex has no app-server"));
     }
     let mut cmd = Command::new(bin);
+    platform::apply_no_window(&mut cmd);
     cmd.kill_on_drop(true)
         .arg("app-server")
         .stdin(Stdio::piped())
@@ -842,6 +843,7 @@ impl ProcessManager {
         token: u64,
     ) -> Result<String> {
         let mut cmd = Command::new(bin);
+        platform::apply_no_window(&mut cmd);
         cmd.kill_on_drop(true);
         cmd.env("MULTIBOT_SESSION_ID", session_id)
             .env("MULTIBOT_BIN", self.multibot_bin())
