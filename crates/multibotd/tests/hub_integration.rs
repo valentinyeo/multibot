@@ -858,6 +858,17 @@ async fn a_reconnected_laptop_survives_the_end_of_its_old_connection() {
     wait_stopped(&home).await;
 }
 
+/// Peak memory of `pid` since its start, in KiB.
+#[cfg(target_os = "linux")]
+fn peak_kib(pid: u64) -> u64 {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let peak = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .unwrap();
+    peak.trim().trim_end_matches(" kB").parse().unwrap()
+}
+
 /// Two laptops deliver a reply of the largest size at once while the hub stays in its budget.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -874,6 +885,28 @@ async fn large_host_helper_replies_keep_the_hub_under_ten_megabytes() {
     settle(&mut a).await;
     b.send(register("b")).await;
     settle(&mut b).await;
+    let idle = peak_kib(hub);
+
+    let ((ok, _), ()) = tokio::join!(
+        host_helper(&home, &["screenshot", "--machine", "a"]),
+        async {
+            let call = a.event("host_helper_call").await;
+            a.send(json!({"op":"host_helper_reply","id":call["id"],"ok":true})).await;
+        }
+    );
+    assert!(ok);
+    let small = peak_kib(hub);
+
+    let ((ok, _), ()) = tokio::join!(
+        host_helper(&home, &["screenshot", "--machine", "a"]),
+        async {
+            let call = a.event("host_helper_call").await;
+            a.send(reply(&call["id"])).await;
+        }
+    );
+    assert!(ok);
+    let one = peak_kib(hub);
+
     let (first, second, ()) = tokio::join!(
         host_helper(&home, &["screenshot", "--machine", "a"]),
         host_helper(&home, &["screenshot", "--machine", "b"]),
@@ -887,14 +920,11 @@ async fn large_host_helper_replies_keep_the_hub_under_ten_megabytes() {
         assert!(ok);
         assert_eq!(answer["data"]["data_base64"], image);
     }
-    let status = fs::read_to_string(format!("/proc/{hub}/status")).unwrap();
-    let peak = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
-        .unwrap();
-    let peak: u64 = peak.trim().trim_end_matches(" kB").parse().unwrap();
-    eprintln!("hub VmHWM after two full-size replies: {peak} KiB");
-    assert!(peak < 10 * 1024, "hub peak RSS {peak} KiB");
+    let two = peak_kib(hub);
+    assert!(
+        two < 10 * 1024,
+        "hub peak KiB: idle {idle}, small reply {small}, one large {one}, two large {two}"
+    );
     a.close().await;
     b.close().await;
     wait_stopped(&home).await;
