@@ -442,14 +442,20 @@ pub(crate) fn prompt_for_session(
     ))
 }
 
+#[inline]
+fn has_strip_prefix(text: &str) -> bool {
+    text.starts_with("[Multibot handover]\n")
+        || text.starts_with(multibot_proto::VOICE_TRANSCRIPT_FYI_HEADER)
+}
+
 /// Leaves only what the user typed, dropping a harness handover and voice call background.
 #[inline]
 pub(crate) fn strip_context(messages: &mut [ChatMessage]) {
     if messages.iter().any(|m| {
-        m.text.starts_with('[')
+        has_strip_prefix(&m.text)
             || m.blocks
                 .iter()
-                .any(|b| matches!(b, MessageBlock::Text { text } if text.starts_with('[')))
+                .any(|b| matches!(b, MessageBlock::Text { text } if has_strip_prefix(text)))
     }) {
         strip_context_cold(messages);
     }
