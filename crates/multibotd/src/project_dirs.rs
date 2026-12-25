@@ -1,9 +1,19 @@
+use multibot_proto::GitHubRepoSummary;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// A repository's `.git/config` is tiny; anything larger is not a file we parse.
 const MAX_GIT_CONFIG_BYTES: u64 = 64 * 1024;
+const GITHUB_REPOS_CACHE_FILE: &str = "github-repos-cache.json";
+const GITHUB_REPOS_CACHE_MAX_BYTES: u64 = 512 * 1024;
+const GITHUB_REPOS_CACHE_TTL_MS: i64 = 5 * 60 * 1000;
+const GITHUB_REPOS_LIMIT: usize = 100;
+const GITHUB_REPO_DESCRIPTION_MAX_CHARS: usize = 160;
+const GITHUB_REPOS_OUTPUT_MAX_BYTES: usize = 2 * 1024 * 1024;
+const GITHUB_REPOS_API_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn list_project_dirs(home: &Path) -> Vec<String> {
     let mut directories = BTreeSet::new();
@@ -180,6 +190,252 @@ pub(crate) fn list_project_dirs_with_remotes(
         }
     }
     (directories, git_remotes)
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct GitHubReposCacheFile {
+    #[serde(default)]
+    fetched_at_ms: i64,
+    #[serde(default)]
+    repos: Vec<GitHubRepoSummary>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GitHubApiRepo {
+    #[serde(default)]
+    full_name: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    pushed_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+}
+
+#[cold]
+#[inline(never)]
+fn github_repos_cache_path(home: &Path) -> std::path::PathBuf {
+    home.join(".multibot").join(GITHUB_REPOS_CACHE_FILE)
+}
+
+/// Reads the bounded on-disk cache. Always returns any usable repos, fresh or stale.
+#[cold]
+#[inline(never)]
+pub(crate) fn load_cached_github_repos(home: &Path, now_ms: i64) -> (Vec<GitHubRepoSummary>, bool) {
+    let Ok(file) = std::fs::File::open(github_repos_cache_path(home)) else {
+        return (Vec::new(), false);
+    };
+    let mut raw = Vec::new();
+    let mut limited = Read::take(file, GITHUB_REPOS_CACHE_MAX_BYTES + 1);
+    if limited.read_to_end(&mut raw).is_err()
+        || raw.len() as u64 > GITHUB_REPOS_CACHE_MAX_BYTES
+    {
+        return (Vec::new(), false);
+    }
+    let Ok(cache) = serde_json::from_slice::<GitHubReposCacheFile>(&raw) else {
+        return (Vec::new(), false);
+    };
+    let age_ms = now_ms.saturating_sub(cache.fetched_at_ms);
+    let is_fresh = cache.fetched_at_ms > 0 && (0..GITHUB_REPOS_CACHE_TTL_MS).contains(&age_ms);
+    let repos = cache.repos.into_iter().take(GITHUB_REPOS_LIMIT).collect();
+    (repos, is_fresh)
+}
+
+/// Writes the cache atomically so a crash never leaves a half-written JSON file.
+#[cold]
+#[inline(never)]
+pub(crate) fn save_cached_github_repos(
+    home: &Path,
+    now_ms: i64,
+    repos: &[GitHubRepoSummary],
+) -> std::io::Result<()> {
+    let dir = home.join(".multibot");
+    std::fs::create_dir_all(&dir)?;
+    let cache = GitHubReposCacheFile {
+        fetched_at_ms: now_ms,
+        repos: repos.iter().take(GITHUB_REPOS_LIMIT).cloned().collect(),
+    };
+    let raw = serde_json::to_vec(&cache)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    if raw.len() as u64 > GITHUB_REPOS_CACHE_MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "github repo cache exceeds 512 KiB",
+        ));
+    }
+    let tmp = dir.join(format!(
+        "{GITHUB_REPOS_CACHE_FILE}.tmp-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    if let Err(error) = file.write_all(&raw).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&tmp, github_repos_cache_path(home)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Parses the raw `user/repos` array. Unknown fields are ignored and malformed entries skipped.
+#[cold]
+#[inline(never)]
+fn parse_github_repos_json(raw: &[u8]) -> Option<Vec<GitHubRepoSummary>> {
+    let parsed = serde_json::from_slice::<Vec<GitHubApiRepo>>(raw).ok()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut repos = Vec::new();
+    for item in parsed {
+        if repos.len() >= GITHUB_REPOS_LIMIT {
+            break;
+        }
+        let name_with_owner = item.full_name.trim();
+        let url = item.html_url.trim();
+        if name_with_owner.is_empty() || url.is_empty() {
+            continue;
+        }
+        if !seen.insert(name_with_owner.to_ascii_lowercase()) {
+            continue;
+        }
+        let description = item
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(GITHUB_REPO_DESCRIPTION_MAX_CHARS)
+            .collect();
+        let updated_at = [item.pushed_at.as_deref(), item.updated_at.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+            .map(str::to_string);
+        repos.push(GitHubRepoSummary {
+            name_with_owner: name_with_owner.to_string(),
+            url: url.to_string(),
+            description,
+            is_private: item.private,
+            updated_at,
+        });
+    }
+    Some(repos)
+}
+
+/// True when a background `gh api` refresh has any chance of succeeding on this host.
+#[cold]
+#[inline(never)]
+pub(crate) fn has_gh_auth_config(home: &Path) -> bool {
+    if std::env::var_os("MULTIBOT_DISABLE_GH_REPOS").is_some_and(|value| value == "1") {
+        return false;
+    }
+    if ["GH_TOKEN", "GITHUB_TOKEN"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+    {
+        return true;
+    }
+    if home.join(".config/gh/hosts.yml").is_file() {
+        return true;
+    }
+    #[cfg(windows)]
+    if let Some(app_data) = std::env::var_os("APPDATA")
+        && Path::new(&app_data).join("GitHub CLI/hosts.yml").is_file()
+    {
+        return true;
+    }
+    false
+}
+
+/// Fetches the signed-in user's repositories with the existing `gh` login, then caches them.
+/// Any missing binary, logged-out state, network error or timeout returns `None` quietly.
+#[cold]
+#[inline(never)]
+pub(crate) fn fetch_github_repos(home: &Path) -> Option<Vec<GitHubRepoSummary>> {
+    if std::env::var_os("MULTIBOT_DISABLE_GH_REPOS").is_some_and(|value| value == "1") {
+        return None;
+    }
+    let path_var = std::env::var_os("PATH");
+    let gh = crate::process::resolve_binary_with_path(home, path_var.as_deref(), "gh")?;
+    let raw = run_gh_repos_api(&gh)?;
+    let repos = parse_github_repos_json(&raw)?;
+    let _ = save_cached_github_repos(home, crate::providers::now_ms(), &repos);
+    Some(repos)
+}
+
+#[cold]
+#[inline(never)]
+fn run_gh_repos_api(gh: &Path) -> Option<Vec<u8>> {
+    let mut command = Command::new(gh);
+    crate::process::platform::apply_no_window_std(&mut command);
+    command
+        .arg("api")
+        .arg("user/repos?affiliation=owner,collaborator,organization_member&sort=updated&per_page=100")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return None;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let Ok(reader) = std::thread::Builder::new()
+        .name("gh-repos-stdout".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let mut raw = Vec::new();
+            let mut limited = Read::take(&mut stdout, GITHUB_REPOS_OUTPUT_MAX_BYTES as u64 + 1);
+            let _ = limited.read_to_end(&mut raw);
+            let _ = stdout_tx.send(raw);
+        })
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let deadline = Instant::now() + GITHUB_REPOS_API_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let raw = stdout_rx.recv_timeout(Duration::from_secs(1)).ok();
+    let _ = reader.join();
+    let status = status?;
+    let raw = raw?;
+    if !status.success() || raw.len() > GITHUB_REPOS_OUTPUT_MAX_BYTES {
+        return None;
+    }
+    Some(raw)
 }
 
 pub(crate) fn create_or_clone_project_dir(
@@ -616,6 +872,140 @@ mod tests {
         .collect();
         assert_eq!(paths, expected);
         assert_eq!(paths.iter().collect::<BTreeSet<_>>().len(), paths.len());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn parses_github_repos_payload_with_nulls_duplicates_truncation_and_cap() {
+        let long_description = format!("  {}  ", "\u{e9}".repeat(200));
+        let payload = serde_json::json!([
+            {
+                "full_name": "Owner/Alpha",
+                "html_url": "https://github.com/Owner/Alpha",
+                "description": null,
+                "private": true,
+                "pushed_at": "2026-01-02T03:04:05Z",
+                "updated_at": "2025-12-01T00:00:00Z"
+            },
+            {
+                "full_name": "owner/alpha",
+                "html_url": "https://github.com/owner/alpha",
+                "description": "duplicate must be skipped",
+                "private": false
+            },
+            {
+                "full_name": "org/beta",
+                "html_url": "https://github.com/org/beta",
+                "description": long_description,
+                "private": false,
+                "pushed_at": null,
+                "updated_at": "2025-11-20T00:00:00Z"
+            },
+            { "full_name": "", "html_url": "https://github.com/empty/name" },
+            { "full_name": "no/url", "html_url": "" }
+        ]);
+        let repos = parse_github_repos_json(&payload.to_string().into_bytes()).unwrap();
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].name_with_owner, "Owner/Alpha");
+        assert_eq!(repos[0].url, "https://github.com/Owner/Alpha");
+        assert!(repos[0].description.is_empty());
+        assert!(repos[0].is_private);
+        assert_eq!(repos[0].updated_at.as_deref(), Some("2026-01-02T03:04:05Z"));
+        assert_eq!(repos[1].name_with_owner, "org/beta");
+        assert!(!repos[1].is_private);
+        assert_eq!(repos[1].description, "\u{e9}".repeat(160));
+        assert_eq!(repos[1].updated_at.as_deref(), Some("2025-11-20T00:00:00Z"));
+
+        let many: Vec<_> = (0..130)
+            .map(|index| {
+                serde_json::json!({
+                    "full_name": format!("owner/repo-{index}"),
+                    "html_url": format!("https://github.com/owner/repo-{index}")
+                })
+            })
+            .collect();
+        let capped = parse_github_repos_json(&serde_json::Value::Array(many).to_string().into_bytes())
+            .unwrap();
+        assert_eq!(capped.len(), 100);
+        assert_eq!(capped.last().unwrap().name_with_owner, "owner/repo-99");
+        assert!(parse_github_repos_json(b"not json").is_none());
+    }
+
+    #[test]
+    fn github_repos_cache_round_trips_ttl_and_rejects_corrupt_or_oversize_files() {
+        let home = temp_home("gh-cache");
+        let path = home.join(".multibot/github-repos-cache.json");
+        assert_eq!(load_cached_github_repos(&home, 1_000), (Vec::new(), false));
+        let repos = vec![GitHubRepoSummary {
+            name_with_owner: "valentinyeo/multiprompt".into(),
+            url: "https://github.com/valentinyeo/multiprompt".into(),
+            description: "Chat workspace".into(),
+            is_private: false,
+            updated_at: Some("2026-01-01T00:00:00Z".into()),
+        }];
+        let fetched_at = 1_000_000;
+        save_cached_github_repos(&home, fetched_at, &repos).unwrap();
+        assert!(path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(
+            load_cached_github_repos(&home, fetched_at),
+            (repos.clone(), true)
+        );
+        assert_eq!(
+            load_cached_github_repos(&home, fetched_at + 299_999),
+            (repos.clone(), true)
+        );
+        assert_eq!(
+            load_cached_github_repos(&home, fetched_at + 300_000),
+            (repos.clone(), false)
+        );
+        assert_eq!(
+            load_cached_github_repos(&home, fetched_at - 1),
+            (repos.clone(), false)
+        );
+
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(
+            load_cached_github_repos(&home, fetched_at),
+            (Vec::new(), false)
+        );
+        std::fs::write(&path, vec![b' '; 512 * 1024 + 1]).unwrap();
+        assert_eq!(
+            load_cached_github_repos(&home, fetched_at),
+            (Vec::new(), false)
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn has_gh_auth_config_detects_the_hosts_file() {
+        let home = temp_home("gh-auth");
+        if std::env::var_os("MULTIBOT_DISABLE_GH_REPOS").is_some_and(|value| value == "1") {
+            assert!(!has_gh_auth_config(&home));
+            std::fs::remove_dir_all(home).unwrap();
+            return;
+        }
+        let env_token = ["GH_TOKEN", "GITHUB_TOKEN"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+        #[cfg(windows)]
+        let app_data_hosts = std::env::var_os("APPDATA").is_some_and(|app_data| {
+            Path::new(&app_data).join("GitHub CLI/hosts.yml").is_file()
+        });
+        #[cfg(not(windows))]
+        let app_data_hosts = false;
+        if !env_token && !app_data_hosts {
+            assert!(!has_gh_auth_config(&home));
+        }
+        let gh_dir = home.join(".config/gh");
+        std::fs::create_dir_all(&gh_dir).unwrap();
+        std::fs::write(gh_dir.join("hosts.yml"), "github.com:\n").unwrap();
+        assert!(has_gh_auth_config(&home));
         std::fs::remove_dir_all(home).unwrap();
     }
 }

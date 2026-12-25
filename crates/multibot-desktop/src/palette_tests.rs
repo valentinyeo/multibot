@@ -3945,7 +3945,7 @@ fn workspace_folders_discover_direct_host_projects_when_directory_response_arriv
         window.click("pal-cmd-ws-folders", cx);
         view.update(cx, |v, cx| {
             let host = v.current_host_label().to_string();
-            v.handle_daemon_server_event_with_hint(&host, multibot_proto::ServerEvent::ProjectDirs { directories: vec!["/arrived/project".into()], git_remotes: std::collections::BTreeMap::new() }, false, cx);
+            v.handle_daemon_server_event_with_hint(&host, multibot_proto::ServerEvent::ProjectDirs { directories: vec!["/arrived/project".into()], git_remotes: std::collections::BTreeMap::new(), github_repos: Vec::new() }, false, cx);
         });
         window.render_frame(cx);
         let rows = view.read(cx).build_palette_rows("/arrived/project", now_unix_ms());
@@ -4404,6 +4404,7 @@ fn open_draft_project_picker(
                     multibot_proto::ServerEvent::ProjectDirs {
                         directories,
                         git_remotes,
+                        github_repos: Vec::new(),
                     },
                     false,
                     cx,

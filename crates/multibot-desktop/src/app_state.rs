@@ -16,6 +16,9 @@ pub(crate) struct ViewConnectionState {
     pub(crate) host_project_dirs: HashMap<String, Vec<String>>,
     /// Per host: project folder path to its git `origin` URL.
     pub(crate) host_project_remotes: HashMap<String, std::collections::BTreeMap<String, String>>,
+    /// Per host: the authenticated user's GitHub repositories, cached by the daemon.
+    #[allow(dead_code)]
+    pub(crate) host_github_repos: HashMap<String, Vec<GitHubRepoSummary>>,
     pub(crate) host_txs: HashMap<String, mpsc::UnboundedSender<ClientRequest>>,
     pub(crate) host_statuses: Vec<HostStatusSnapshot>,
     pub(crate) daemon_version: Option<String>,

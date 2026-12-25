@@ -954,6 +954,19 @@ pub enum ClientRequest {
     },
 }
 
+/// One GitHub repository from the authenticated user's account, as shown in project pickers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubRepoSummary {
+    pub name_with_owner: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub is_private: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
 // Wire protocol enum: boxing a variant would ripple through every caller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -1012,6 +1025,8 @@ pub enum ServerEvent {
         directories: Vec<String>,
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         git_remotes: std::collections::BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        github_repos: Vec<GitHubRepoSummary>,
     },
     ProjectDirReady {
         path: String,
@@ -2745,6 +2760,7 @@ mod project_dir_tests {
                 "/projects/unused".to_string(),
                 "https://github.com/valentinyeo/multiprompt.git".to_string(),
             )]),
+            github_repos: Vec::new(),
         };
         assert_eq!(
             decode_line::<ServerEvent>(&encode_line(&event).unwrap()).unwrap(),
@@ -2755,6 +2771,7 @@ mod project_dir_tests {
             ServerEvent::ProjectDirs {
                 directories: Vec::new(),
                 git_remotes: std::collections::BTreeMap::new(),
+                github_repos: Vec::new(),
             }
         );
         assert_eq!(
@@ -2765,8 +2782,50 @@ mod project_dir_tests {
             ServerEvent::ProjectDirs {
                 directories: vec!["/projects/legacy".into()],
                 git_remotes: std::collections::BTreeMap::new(),
+                github_repos: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn project_dirs_round_trips_github_repos_and_defaults_when_omitted() {
+        let repos = vec![
+            GitHubRepoSummary {
+                name_with_owner: "valentinyeo/multiprompt".into(),
+                url: "https://github.com/valentinyeo/multiprompt".into(),
+                description: "Multi agent chat workspace".into(),
+                is_private: true,
+                updated_at: Some("2026-11-26T10:00:00Z".into()),
+            },
+            GitHubRepoSummary {
+                name_with_owner: "valentinyeo/calorie-mcp".into(),
+                url: "https://github.com/valentinyeo/calorie-mcp".into(),
+                description: String::new(),
+                is_private: false,
+                updated_at: None,
+            },
+        ];
+        let event = ServerEvent::ProjectDirs {
+            directories: vec!["/projects/unused".into()],
+            git_remotes: std::collections::BTreeMap::new(),
+            github_repos: repos.clone(),
+        };
+        let line = encode_line(&event).unwrap();
+        assert!(line.contains("\"github_repos\""));
+        assert_eq!(decode_line::<ServerEvent>(&line).unwrap(), event);
+
+        // An omitted field decodes to an empty list, and an empty list is left off the wire.
+        let legacy = decode_line::<ServerEvent>(r#"{"event":"project_dirs"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            ServerEvent::ProjectDirs {
+                directories: Vec::new(),
+                git_remotes: std::collections::BTreeMap::new(),
+                github_repos: Vec::new(),
+            }
+        );
+        let encoded = encode_line(&legacy).unwrap();
+        assert!(!encoded.contains("github_repos"));
     }
 
     #[test]

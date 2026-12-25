@@ -985,6 +985,7 @@ fn localhost_appears_in_new_chat_pickers_alongside_remote_host_and_sessions_coex
                 ServerEvent::ProjectDirs {
                     directories: vec!["/home/valentin/projects/local-app".into()],
                     git_remotes: Default::default(),
+                    github_repos: Default::default(),
                 },
                 false,
                 cx,
@@ -994,6 +995,7 @@ fn localhost_appears_in_new_chat_pickers_alongside_remote_host_and_sessions_coex
                 ServerEvent::ProjectDirs {
                     directories: vec!["/srv/vps-app".into()],
                     git_remotes: Default::default(),
+                    github_repos: Default::default(),
                 },
                 false,
                 cx,
