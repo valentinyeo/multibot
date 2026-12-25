@@ -2534,31 +2534,18 @@ fn palette_escape_clears_every_submode_before_ctrl_k(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn palette_backspace_exits_draft_picker_and_shell_confirmation(cx: &mut TestAppContext) {
+fn palette_backspace_exits_shell_confirmation_to_server_shells(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {
-        for (mode, expected) in [
-            (
-                PaletteMode::DraftProjectPicker {
-                    scope: DraftLauncherScope::All,
-                },
-                PaletteMode::Global,
-            ),
-            (
-                PaletteMode::ShellKillConfirm {
-                    target: "shell".into(),
-                },
-                PaletteMode::ServerShells,
-            ),
-        ] {
-            view.update(cx, |v, cx| {
-                v.open_palette(window, cx);
-                v.palette_state.mode = mode;
-            });
-            window.render_frame(cx);
-            window.press("backspace", cx);
-            assert_eq!(view.read(cx).palette_state.mode, expected);
-        }
+        view.update(cx, |v, cx| {
+            v.open_palette(window, cx);
+            v.palette_state.mode = PaletteMode::ShellKillConfirm {
+                target: "shell".into(),
+            };
+        });
+        window.render_frame(cx);
+        window.press("backspace", cx);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::ServerShells);
     })
     .unwrap();
 }
@@ -5008,6 +4995,63 @@ fn draft_launcher_tab_and_shift_tab_cycle_scopes_keeping_input_focused(cx: &mut 
                 .focus_handle(cx)
                 .is_focused(window)
         );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_launcher_backspace_on_empty_query_keeps_launcher_and_scope(cx: &mut TestAppContext) {
+    let (handle, view, _rx_local, _rx_contabo, _rx_hetzner) = setup_unified_launcher_hosts(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let assert_launcher = |scope: DraftLauncherScope, query: &str, cx: &gpui_kit::App| {
+            let v = view.read(cx);
+            assert_eq!(v.active_modal, ActiveModal::Palette);
+            assert_eq!(
+                v.palette_state.mode,
+                PaletteMode::DraftProjectPicker { scope }
+            );
+            assert_eq!(v.inputs.palette_input.read(cx).value().as_ref(), query);
+        };
+
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.press("backspace", cx);
+        window.render_frame(cx);
+        assert_launcher(DraftLauncherScope::All, "", cx);
+
+        // Type a folder query on a host scope, delete it, then keep holding Backspace.
+        window.press("tab", cx);
+        window.render_frame(cx);
+        window.input("multibot", cx);
+        window.render_frame(cx);
+        assert_launcher(DraftLauncherScope::Host("contabo".into()), "multibot", cx);
+        window.press("ctrl-a", cx);
+        for _ in 0..4 {
+            window.press("backspace", cx);
+            window.render_frame(cx);
+            assert_launcher(DraftLauncherScope::Host("contabo".into()), "", cx);
+        }
+
+        // The clone-target step still steps back to the launcher, which then stays put.
+        window.click("palette-scope-github", cx);
+        window.render_frame(cx);
+        window.input("multibot", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::DraftCloneTarget { .. }
+        ));
+        window.press("backspace", cx);
+        window.render_frame(cx);
+        assert_launcher(DraftLauncherScope::GitHub, "multibot", cx);
+        window.press("ctrl-a", cx);
+        for _ in 0..2 {
+            window.press("backspace", cx);
+            window.render_frame(cx);
+            assert_launcher(DraftLauncherScope::GitHub, "", cx);
+        }
     })
     .unwrap();
 }
