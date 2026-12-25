@@ -76,6 +76,8 @@ mod activity;
 mod attachments;
 #[path = "chat_view_tests/favicons.rs"]
 mod chat_favicons;
+#[path = "chat_view_tests/cli_versions.rs"]
+mod cli_versions;
 #[path = "chat_view_tests/composer.rs"]
 mod composer;
 #[path = "chat_view_tests/composer_options.rs"]

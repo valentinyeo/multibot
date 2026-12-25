@@ -1,6 +1,7 @@
 #[cfg(unix)]
 mod browser_bridge;
 mod board_pulse;
+mod cli_versions;
 mod commands;
 #[cfg(unix)]
 mod computer_browser;
@@ -891,12 +892,7 @@ impl Daemon {
                     }
                 }
             }
-            ClientRequest::ListHarnesses => {
-                let _ = out_tx.send(ServerEvent::Harnesses {
-                    choices: continuity::harnesses(home),
-                    models: continuity::models(home),
-                });
-            }
+            ClientRequest::ListHarnesses => cli_versions::reply_harnesses(home, &out_tx),
             ClientRequest::SwitchHarness {
                 session,
                 target,

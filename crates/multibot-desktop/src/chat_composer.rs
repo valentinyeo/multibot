@@ -1,4 +1,5 @@
 use super::*;
+use crate::provider_switch::ResolvedCliVersion;
 use gpui_kit::base::TestTextExt;
 use multibot_proto::{HarnessChoice, ModelChoice};
 
@@ -162,6 +163,22 @@ fn composer_model_label(agent: AgentKind, model: &str) -> String {
             || model.replace(['-', '_'], " "),
             |(label, _)| label.to_string(),
         )
+}
+
+/// The installed CLI version, amber when a newer one is available.
+fn render_cli_version(id: String, version: &ResolvedCliVersion) -> AnyElement {
+    let color = if version.update_available.is_some() {
+        theme::accent_amber()
+    } else {
+        theme::text_muted()
+    };
+    div()
+        .id(SharedString::from(id))
+        .test_support()
+        .flex_shrink_0()
+        .text_xs()
+        .child(Label::new(version.label()).text_color(color))
+        .into_any_element()
 }
 
 const REMOVE_QUEUED_LABEL: &str = "Remove queued message";
@@ -424,11 +441,22 @@ impl MultibotView {
                     .child("Provider / Harness"),
             )
             .child(
-                Button::new("composer-provider")
-                    .small()
-                    .label(agent.label())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_provider_picker(window, cx)),
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Button::new("composer-provider")
+                            .small()
+                            .label(agent.label())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_provider_picker(window, cx)
+                            })),
+                    )
+                    .children(
+                        self.active_cli_version(agent).map(|version| {
+                            render_cli_version("composer-cli-version".into(), &version)
+                        }),
                     ),
             )
             .child(
@@ -721,16 +749,25 @@ impl MultibotView {
             {
                 let selected = draft.agent == agent;
                 menu = menu.child(
-                    Button::new(format!("draft-harness-option-{i}"))
-                        .small()
-                        .label(agent.label())
-                        .selected(selected)
-                        .toggled(selected)
-                        .when(selected, |button| {
-                            button.icon(lucide_icon(icons::CHECK, 14.0))
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.set_draft_agent(agent, window, cx);
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new(format!("draft-harness-option-{i}"))
+                                .small()
+                                .flex_1()
+                                .label(agent.label())
+                                .selected(selected)
+                                .toggled(selected)
+                                .when(selected, |button| {
+                                    button.icon(lucide_icon(icons::CHECK, 14.0))
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_draft_agent(agent, window, cx);
+                                })),
+                        )
+                        .children(self.active_cli_version(agent).map(|version| {
+                            render_cli_version(format!("draft-harness-version-{i}"), &version)
                         })),
                 );
             }
@@ -1120,7 +1157,12 @@ impl MultibotView {
                                         cx.stop_propagation();
                                         this.chat_state.composer_menu_open = !this.chat_state.composer_menu_open;
                                         if this.chat_state.composer_menu_open
-                                            && this.active_composer_agent() == AgentKind::Pi
+                                            && (this.active_composer_agent() == AgentKind::Pi
+                                                // The daemon re-checks CLI versions when asked.
+                                                || this
+                                                    .connection
+                                                    .host_cli_versions
+                                                    .contains_key(this.active_session_host()))
                                             && let Some(tx) = this.active_session_tx()
                                         {
                                             let _ = tx.send(ClientRequest::ListHarnesses);

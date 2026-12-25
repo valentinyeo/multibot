@@ -4,9 +4,84 @@ use gpui_kit::{Context, Window};
 use multibot_core::cache::{CacheKey, CachedSession};
 use multibot_core::outbox::ChatOutbox;
 use multibot_core::workspaces::{PaletteCategory, PaletteRow, canonical_session_key};
-use multibot_proto::{AgentKind, ClientRequest, HandoverContext, HarnessChoice, SessionSummary};
+use multibot_proto::{
+    AgentKind, CliVersionInfo, ClientRequest, HandoverContext, HarnessChoice, ModelChoice,
+    SessionSummary, is_newer_semver,
+};
+use std::collections::{BTreeMap, HashMap};
+
+/// The harness CLI versions each host's daemon last reported.
+pub(crate) type HostCliVersions = HashMap<String, BTreeMap<AgentKind, CliVersionInfo>>;
+
+/// One harness CLI on one host, and the newer version known to exist, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedCliVersion {
+    pub installed: String,
+    pub update_available: Option<String>,
+}
+
+impl ResolvedCliVersion {
+    pub(crate) fn label(&self) -> String {
+        match &self.update_available {
+            Some(latest) => format!("v{} · {latest} available", self.installed),
+            None => format!("v{}", self.installed),
+        }
+    }
+}
+
+/// Compares the host's CLI with the newest version any host has installed or seen published, so
+/// an outdated harness shows up even when it has no public registry to ask.
+pub(crate) fn resolve_cli_version_for_host(
+    host: &str,
+    agent: AgentKind,
+    all_hosts: &HostCliVersions,
+) -> Option<ResolvedCliVersion> {
+    let installed = all_hosts.get(host)?.get(&agent)?.installed.as_str();
+    let newest = all_hosts
+        .values()
+        .filter_map(|versions| versions.get(&agent))
+        .flat_map(|info| std::iter::once(info.installed.as_str()).chain(info.latest.as_deref()))
+        .fold(installed, |newest, candidate| {
+            if is_newer_semver(newest, candidate) {
+                candidate
+            } else {
+                newest
+            }
+        });
+    Some(ResolvedCliVersion {
+        installed: installed.to_string(),
+        update_available: (newest != installed).then(|| newest.to_string()),
+    })
+}
 
 impl MultibotView {
+    /// Records one host's harness catalog. A daemon that reports no CLI versions (an older build,
+    /// or one still probing) keeps the versions already known for that host.
+    pub(crate) fn store_host_harnesses(
+        &mut self,
+        host: &str,
+        choices: Vec<HarnessChoice>,
+        models: Vec<ModelChoice>,
+        cli_versions: BTreeMap<AgentKind, CliVersionInfo>,
+    ) {
+        self.chat_state.harness_choices.insert(host.into(), choices);
+        self.chat_state.harness_models.insert(host.into(), models);
+        if !cli_versions.is_empty() {
+            self.connection
+                .host_cli_versions
+                .insert(host.into(), cli_versions);
+        }
+    }
+
+    /// The CLI version of `agent` on the host the composer currently talks to.
+    pub(crate) fn active_cli_version(&self, agent: AgentKind) -> Option<ResolvedCliVersion> {
+        resolve_cli_version_for_host(
+            self.active_session_host(),
+            agent,
+            &self.connection.host_cli_versions,
+        )
+    }
+
     pub(crate) fn provider_choices(&self) -> Vec<HarnessChoice> {
         self.chat_state
             .harness_choices
@@ -16,7 +91,7 @@ impl MultibotView {
     }
 
     /// Live models the host reported for one harness, in the daemon's order.
-    pub(crate) fn provider_models(&self, agent: AgentKind) -> Vec<multibot_proto::ModelChoice> {
+    pub(crate) fn provider_models(&self, agent: AgentKind) -> Vec<ModelChoice> {
         self.chat_state
             .harness_models
             .get(self.active_session_host())
@@ -50,6 +125,15 @@ impl MultibotView {
         cx.notify();
     }
 
+    /// Whether the open chat already runs on this provider and model.
+    fn is_active_harness(&self, choice: &HarnessChoice) -> bool {
+        self.selection
+            .selected_session
+            .as_ref()
+            .is_some_and(|session| session.agent == choice.agent)
+            && choice.model == self.active_composer_options().model
+    }
+
     pub(crate) fn provider_picker_rows(&self, query: &str) -> Vec<PaletteRow> {
         let query = query.to_lowercase();
         self.provider_choices()
@@ -58,8 +142,17 @@ impl MultibotView {
             .filter(|(_, choice)| choice.label.to_lowercase().contains(&query))
             .map(|(index, choice)| PaletteRow::Command {
                 id: format!("pal-provider-{index}"),
+                chord: self
+                    .active_cli_version(choice.agent)
+                    .map(|version| version.label())
+                    .into_iter()
+                    .chain(
+                        self.is_active_harness(&choice)
+                            .then(|| "Active".to_string()),
+                    )
+                    .collect::<Vec<_>>()
+                    .join(" · "),
                 label: choice.label,
-                chord: String::new(),
                 category: PaletteCategory::Sessions,
                 destructive: false,
                 match_rank: 0,
@@ -69,11 +162,8 @@ impl MultibotView {
     }
 
     pub(crate) fn request_harness_switch(&mut self, target: HarnessChoice, cx: &mut Context<Self>) {
-        let Some(session) = self.selection.selected_session.clone() else {
-            return;
-        };
         // Picking the provider and model already in use is a no-op in the picker.
-        if target.agent == session.agent && target.model == self.active_composer_options().model {
+        if self.selection.selected_session.is_none() || self.is_active_harness(&target) {
             return;
         }
         self.dispatch_harness_transition(
@@ -271,5 +361,59 @@ impl MultibotView {
         }
         self.persist_workspace_store_if_enabled();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(installed: &str, latest: Option<&str>) -> BTreeMap<AgentKind, CliVersionInfo> {
+        let info = CliVersionInfo {
+            installed: installed.into(),
+            latest: latest.map(Into::into),
+        };
+        [(AgentKind::Codex, info)].into()
+    }
+
+    #[test]
+    fn cli_version_resolves_against_the_registry_and_every_peer_host() {
+        for (local, peer, expected) in [
+            (host("0.180.0", Some("0.180.0")), None, "v0.180.0"),
+            (
+                host("0.160.0", Some("0.180.0")),
+                None,
+                "v0.160.0 · 0.180.0 available",
+            ),
+            (
+                host("0.160.0", None),
+                Some(host("0.170.0", None)),
+                "v0.160.0 · 0.170.0 available",
+            ),
+            (
+                host("0.160.0", Some("0.170.0")),
+                Some(host("0.150.0", Some("0.180.0"))),
+                "v0.160.0 · 0.180.0 available",
+            ),
+            (
+                host("0.180.0", None),
+                Some(host("0.160.0", Some("0.170.0"))),
+                "v0.180.0",
+            ),
+        ] {
+            let mut all_hosts = HostCliVersions::from([("local".to_string(), local)]);
+            all_hosts.extend(peer.map(|versions| ("peer".to_string(), versions)));
+            let resolved =
+                resolve_cli_version_for_host("local", AgentKind::Codex, &all_hosts).unwrap();
+            assert_eq!(resolved.label(), expected);
+            assert_eq!(
+                resolve_cli_version_for_host("local", AgentKind::Claude, &all_hosts),
+                None
+            );
+            assert_eq!(
+                resolve_cli_version_for_host("unknown", AgentKind::Codex, &all_hosts),
+                None
+            );
+        }
     }
 }

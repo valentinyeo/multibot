@@ -249,14 +249,16 @@ impl MultibotView {
                     }
                 }
             }
-            ServerEvent::Harnesses { choices, models } => {
-                self.chat_state
-                    .harness_choices
-                    .insert(host_label.into(), choices);
-                self.chat_state
-                    .harness_models
-                    .insert(host_label.into(), models);
+            ServerEvent::Harnesses {
+                choices,
+                models,
+                cli_versions,
+            } => {
+                self.store_host_harnesses(host_label, choices, models, cli_versions);
                 changed = self.chat_state.composer_menu_open
+                    || self.chat_state.draft_session.as_ref().is_some_and(|draft| {
+                        draft.open_picker == Some(crate::chat_view::DraftPicker::Harness)
+                    })
                     || (self.active_modal == ActiveModal::Palette
                         && matches!(
                             self.palette_state.mode,

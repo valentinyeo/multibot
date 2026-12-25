@@ -99,7 +99,7 @@ pub enum PermissionLevel {
     FullAccess,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
     Claude,
@@ -230,6 +230,43 @@ pub struct ModelChoice {
     /// instead of guessing from list order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_default: bool,
+}
+
+/// The CLI version a host runs for one harness, plus the newest published one when known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliVersionInfo {
+    pub installed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+}
+
+/// The first standalone `MAJOR.MINOR.PATCH` in `raw`, with an optional `v` prefix.
+fn semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+        .find_map(|token| {
+            let token = token.trim_end_matches('.');
+            let mut parts = token.strip_prefix(['v', 'V']).unwrap_or(token).split('.');
+            let triplet: (u64, u64, u64) = (
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+            );
+            parts.next().is_none().then_some(triplet)
+        })
+}
+
+/// Extracts the clean `MAJOR.MINOR.PATCH` from a CLI's `--version` output.
+pub fn parse_cli_version(raw: &str) -> Option<String> {
+    let (major, minor, patch) = semver_triplet(raw)?;
+    Some(format!("{major}.{minor}.{patch}"))
+}
+
+/// True only when both versions parse and `candidate` is strictly newer than `installed`.
+pub fn is_newer_semver(installed: &str, candidate: &str) -> bool {
+    match (semver_triplet(installed), semver_triplet(candidate)) {
+        (Some(installed), Some(candidate)) => candidate > installed,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1092,6 +1129,8 @@ pub enum ServerEvent {
         choices: Vec<HarnessChoice>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         models: Vec<ModelChoice>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        cli_versions: std::collections::BTreeMap<AgentKind, CliVersionInfo>,
     },
     HarnessSwitched {
         previous: SessionSummary,
@@ -1551,9 +1590,14 @@ mod tests {
         }))
         .unwrap();
         match legacy {
-            ServerEvent::Harnesses { choices, models } => {
+            ServerEvent::Harnesses {
+                choices,
+                models,
+                cli_versions,
+            } => {
                 assert_eq!(choices.len(), 1);
                 assert!(models.is_empty());
+                assert!(cli_versions.is_empty());
             }
             other => panic!("expected harnesses, got {other:?}"),
         }
@@ -1574,18 +1618,83 @@ mod tests {
                     is_default: false,
                 },
             ],
+            cli_versions: [
+                (
+                    AgentKind::Claude,
+                    CliVersionInfo {
+                        installed: "2.1.358".into(),
+                        latest: None,
+                    },
+                ),
+                (
+                    AgentKind::Codex,
+                    CliVersionInfo {
+                        installed: "0.160.0".into(),
+                        latest: Some("0.180.0".into()),
+                    },
+                ),
+            ]
+            .into(),
         };
         let wire = serde_json::to_value(&event).unwrap();
         assert_eq!(wire["models"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            wire["cli_versions"],
+            serde_json::json!({
+                "claude": {"installed": "2.1.358"},
+                "codex": {"installed": "0.160.0", "latest": "0.180.0"},
+            })
+        );
         assert_eq!(serde_json::from_value::<ServerEvent>(wire).unwrap(), event);
 
         let empty = ServerEvent::Harnesses {
             choices: HarnessChoice::defaults(),
             models: Vec::new(),
+            cli_versions: Default::default(),
         };
         let wire = serde_json::to_value(&empty).unwrap();
         assert!(wire.get("models").is_none());
+        assert!(wire.get("cli_versions").is_none());
         assert_eq!(serde_json::from_value::<ServerEvent>(wire).unwrap(), empty);
+    }
+
+    #[test]
+    fn parse_cli_version_reads_every_harness_format_and_rejects_garbage() {
+        for (raw, expected) in [
+            ("2.1.358 (Claude Code)\n", Some("2.1.358")),
+            ("codex-cli 0.180.0\n", Some("0.180.0")),
+            ("1.6.4\n", Some("1.6.4")),
+            ("1.12.0", Some("1.12.0")),
+            ("hax v0.8.0-16-gabc1234", Some("0.8.0")),
+            ("Update ready.\nVersion 3.4.5.", Some("3.4.5")),
+            ("", None),
+            ("command not found", None),
+            ("version 1.2", None),
+            ("listening on 127.0.0.1", None),
+            ("build2.1.3", None),
+        ] {
+            assert_eq!(parse_cli_version(raw).as_deref(), expected, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn is_newer_semver_compares_numerically_and_strictly() {
+        for (installed, candidate, expected) in [
+            ("2.1.9", "2.1.10", true),
+            ("0.160.0", "0.180.0", true),
+            ("1.99.99", "2.0.0", true),
+            ("1.6.4", "1.6.4", false),
+            ("2.0.0", "1.99.99", false),
+            ("0.180.0", "0.160.0", false),
+            ("unknown", "1.0.0", false),
+            ("1.0.0", "latest", false),
+        ] {
+            assert_eq!(
+                is_newer_semver(installed, candidate),
+                expected,
+                "{installed} -> {candidate}"
+            );
+        }
     }
 
     #[test]
