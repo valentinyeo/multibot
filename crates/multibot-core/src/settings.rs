@@ -127,6 +127,9 @@ pub struct MultibotSettings {
     pub gpu: GpuPreference,
     #[serde(default)]
     pub ssh_hosts: Vec<SshHostConfig>,
+    /// Connect the bundled local `multibotd` as the `localhost` host alongside SSH hosts.
+    #[serde(default = "default_true")]
+    pub enable_local_host: bool,
     #[serde(default)]
     pub selected_host: Option<String>,
     #[serde(default)]
@@ -157,6 +160,7 @@ impl Default for MultibotSettings {
             voice: crate::voice::VoiceSettings::default(),
             gpu: GpuPreference::default(),
             ssh_hosts: Vec::new(),
+            enable_local_host: true,
             selected_host: None,
             sidebar_mode: SidebarMode::Open,
             shell_fullscreen: false,
@@ -317,6 +321,29 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn local_host_is_enabled_by_default_and_roundtrips_disabled() {
+        assert!(MultibotSettings::default().enable_local_host);
+        let legacy: MultibotSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.enable_local_host);
+        let legacy_hosts: MultibotSettings =
+            serde_json::from_str(r#"{"ssh_hosts":[]}"#).unwrap();
+        assert!(legacy_hosts.enable_local_host);
+
+        let dir = std::env::temp_dir().join(format!(
+            "multibot-local-host-{}",
+            std::process::id()
+        ));
+        let path = dir.join("settings.json");
+        let settings = MultibotSettings {
+            enable_local_host: false,
+            ..Default::default()
+        };
+        settings.save_to(&path).unwrap();
+        assert!(!MultibotSettings::load_from(&path).unwrap().enable_local_host);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

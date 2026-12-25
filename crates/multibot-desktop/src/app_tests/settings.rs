@@ -95,3 +95,75 @@ fn dev_stats_warning_starts_compact_and_toggles_in_both_sidebar_modes(cx: &mut T
         }
     }).unwrap();
 }
+
+#[gpui_kit::test]
+fn settings_local_host_connect_and_disconnect_toggle_enable_local_host(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.settings.enable_local_host = false;
+            v.update_ui.settings_path_override = Some(settings_path.clone());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("ctrl-,", cx);
+        window.render_frame(cx);
+        window.click("settings-tab-hosts", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("connect-local").is_some());
+        assert!(window.try_find("disconnect-local").is_none());
+
+        window.click("connect-local", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).settings.enable_local_host);
+        assert!(cx.global::<SharedAppStore>().settings.enable_local_host);
+        assert!(
+            view.read(cx)
+                .notice
+                .as_deref()
+                .is_some_and(|note| note.contains("No local multibotd found")),
+            "expected missing-daemon notice, got {:?}",
+            view.read(cx).notice
+        );
+        assert!(
+            MultibotSettings::load_from(&settings_path)
+                .unwrap()
+                .enable_local_host
+        );
+    })
+    .unwrap();
+
+    let (_rx, _shutdown) = cx.update(|cx| install_test_host(cx, "localhost"));
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("disconnect-local").is_some());
+        assert!(window.try_find("connect-local").is_none());
+
+        window.click("disconnect-local", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).settings.enable_local_host);
+        {
+            let store = cx.global::<SharedAppStore>();
+            assert!(!store.settings.enable_local_host);
+            assert!(store.host_connections["localhost"].manually_disconnected);
+            assert!(!store.host_connections["localhost"].connected);
+        }
+        window.render_frame(cx);
+        assert!(window.try_find("connect-local").is_some());
+        assert!(window.try_find("disconnect-local").is_none());
+        assert!(
+            !MultibotSettings::load_from(&settings_path)
+                .unwrap()
+                .enable_local_host
+        );
+    })
+    .unwrap();
+}

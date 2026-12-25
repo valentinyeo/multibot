@@ -246,6 +246,35 @@ impl MultibotView {
         cx.notify();
     }
 
+    pub(crate) fn set_local_host_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.enable_local_host = enabled;
+        self.sync_settings_to_shared(cx);
+        if enabled {
+            if let Some(bin) = Self::find_local_daemon() {
+                self.connect_to_target(
+                    "localhost".into(),
+                    multibot_core::DaemonTarget::LocalBinary(bin),
+                    cx,
+                );
+            } else {
+                self.notice =
+                    Some("No local multibotd found. Add a remote SSH host below.".into());
+            }
+        } else {
+            Self::disconnect_host_on_app("localhost", cx);
+        }
+        let saved = match self.update_ui.settings_path_override.as_deref() {
+            Some(path) => self.settings.save_to(path),
+            None if self.is_disk_persistence_enabled(cx) => self.settings.save(),
+            None => Ok(()),
+        };
+        if let Err(err) = saved {
+            self.notice = Some(format!("Failed to save settings: {err}"));
+        }
+        self.sync_from_shared_store(cx);
+        cx.notify();
+    }
+
     pub(crate) fn disconnect_host(&mut self, cx: &mut Context<Self>) {
         if !self.connection.host_statuses.is_empty() {
             let host = self.active_session_host().to_string();
@@ -520,16 +549,32 @@ impl MultibotView {
                         .child("Messages queue while the agent works. Use Send now beside a queued message to interrupt and send it immediately. Offline messages wait for reconnecting.")));
             }
             SettingsTab::Hosts => {
+                let local_active = self
+                    .connection
+                    .host_statuses
+                    .iter()
+                    .find(|s| s.host_label == "localhost")
+                    .is_some_and(|s| s.connected || s.status.starts_with("Connecting to "));
+                let local_button = if local_active {
+                    Button::new("disconnect-local")
+                        .small()
+                        .label("Disconnect")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_local_host_enabled(false, cx)
+                        }))
+                } else {
+                    Button::new("connect-local")
+                        .small()
+                        .label("Connect")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_local_host_enabled(true, cx)
+                        }))
+                };
                 let mut hosts = v_flex().gap_3().p_4().rounded(RADIUS_BUBBLE)
                     .bg(theme::bg_surface()).border_1().border_color(theme::border_subtle())
                     .child(div().text_xs().text_color(theme::text_secondary()).child(self.connection.connection_status.clone()))
                     .child(h_flex().justify_between().items_center().gap_2().child("Local")
-                        .child(Button::new("connect-local").small().label("Connect")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(bin) = Self::find_local_daemon() {
-                                    this.connect_to_target("localhost".into(), multibot_core::DaemonTarget::LocalBinary(bin), cx);
-                                } else { this.notice = Some("No local multibotd found. Add a remote SSH host below.".into()); cx.notify(); }
-                            }))));
+                        .child(local_button));
                 if self.settings.ssh_hosts.len() > 1 || self.connection.host_statuses.len() > 1 {
                     hosts = hosts.child(
                         h_flex()

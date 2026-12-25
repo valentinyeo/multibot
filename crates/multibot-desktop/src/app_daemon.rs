@@ -5,28 +5,35 @@ impl MultibotView {
     // Live Daemon Connection, Cache, Outbox & M3/M5 RPC Helpers
     // =========================================================================
 
+    pub(crate) fn configured_host_targets(
+        settings: &MultibotSettings,
+        local_daemon: Option<PathBuf>,
+        bundled_linux_daemon: Option<PathBuf>,
+    ) -> Vec<(String, DaemonTarget)> {
+        let mut targets = Vec::new();
+        if settings.enable_local_host
+            && let Some(bin) = local_daemon
+        {
+            targets.push(("localhost".to_string(), DaemonTarget::LocalBinary(bin)));
+        }
+        targets.extend(settings.ssh_hosts.iter().cloned().map(|host| {
+            (
+                host.name.clone(),
+                DaemonTarget::RemoteSsh {
+                    host,
+                    bundled_linux_binary: bundled_linux_daemon.clone(),
+                },
+            )
+        }));
+        targets
+    }
+
     pub(crate) fn auto_connect_configured_hosts(&mut self, cx: &mut Context<Self>) {
-        let targets: Vec<_> = if self.settings.ssh_hosts.is_empty() {
-            Self::find_local_daemon()
-                .map(|bin| ("localhost".to_string(), DaemonTarget::LocalBinary(bin)))
-                .into_iter()
-                .collect()
-        } else {
-            self.settings
-                .ssh_hosts
-                .iter()
-                .cloned()
-                .map(|host| {
-                    (
-                        host.name.clone(),
-                        DaemonTarget::RemoteSsh {
-                            host,
-                            bundled_linux_binary: Self::find_bundled_linux_daemon(),
-                        },
-                    )
-                })
-                .collect()
-        };
+        let targets = Self::configured_host_targets(
+            &self.settings,
+            Self::find_local_daemon(),
+            Self::find_bundled_linux_daemon(),
+        );
         for (label, target) in targets {
             let skip = cx
                 .global::<SharedAppStore>()
@@ -107,13 +114,19 @@ impl MultibotView {
             .global::<SharedAppStore>()
             .host_connections
             .iter()
-            .filter(|(_, h)| h.daemon_tx.as_ref().is_none_or(|tx| tx.is_closed()))
+            .filter(|(label, h)| {
+                !(label.as_str() == "localhost" && !self.settings.enable_local_host)
+                    && h.daemon_tx.as_ref().is_none_or(|tx| tx.is_closed())
+            })
             .map(|(label, h)| (label.clone(), h.target.clone()))
             .collect();
         for (label, target) in targets {
             Self::connect_host_on_app(self.runtime.clone(), label, target, true, cx);
         }
-        if !self.settings.ssh_hosts.is_empty() || self.connection.host_statuses.is_empty() {
+        if !self.settings.ssh_hosts.is_empty()
+            || (self.settings.enable_local_host && Self::find_local_daemon().is_some())
+            || self.connection.host_statuses.is_empty()
+        {
             self.auto_connect_configured_hosts(cx);
         } else {
             self.sync_from_shared_store(cx);
