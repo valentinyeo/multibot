@@ -241,14 +241,13 @@ pub(crate) fn normalize_github_remote_slug(raw: &str) -> Option<String> {
             return None;
         }
         path
-    } else if let Some(rest) = trimmed.strip_prefix("git@") {
+    } else {
+        let rest = trimmed.strip_prefix("git@")?;
         let (host, path) = rest.split_once(':')?;
         if !host.eq_ignore_ascii_case("github.com") {
             return None;
         }
         path
-    } else {
-        return None;
     };
     let path = path.trim_start_matches('/').trim_end_matches('/');
     let mut parts = path.split('/');
