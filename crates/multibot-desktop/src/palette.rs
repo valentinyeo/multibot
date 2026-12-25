@@ -2224,12 +2224,43 @@ impl MultibotView {
                         matches!(self.palette_state.mode, PaletteMode::Reminder { .. }),
                         |el| el.key_context("HibernatePicker"),
                     )
+                    .when(
+                        matches!(
+                            self.palette_state.mode,
+                            PaletteMode::DraftProjectPicker { .. }
+                        ),
+                        |el| el.key_context("DraftProjectPicker"),
+                    )
                     .capture_action(cx.listener(
                         |this, _: &crate::app::ToggleHibernateMode, _, cx| {
                             if matches!(this.palette_state.mode, PaletteMode::Reminder { .. }) {
                                 this.palette_state.mode.toggle_wake_on_reply();
                                 cx.stop_propagation();
                                 cx.notify();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &crate::app::LauncherNextScope, window, cx| {
+                            if let PaletteMode::DraftProjectPicker { scope } =
+                                &this.palette_state.mode
+                            {
+                                let hosts = this.connected_project_hosts();
+                                let next = launcher::cycle_launcher_scope(scope, &hosts, false);
+                                this.set_draft_launcher_scope(next, window, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &crate::app::LauncherPrevScope, window, cx| {
+                            if let PaletteMode::DraftProjectPicker { scope } =
+                                &this.palette_state.mode
+                            {
+                                let hosts = this.connected_project_hosts();
+                                let next = launcher::cycle_launcher_scope(scope, &hosts, true);
+                                this.set_draft_launcher_scope(next, window, cx);
+                                cx.stop_propagation();
                             }
                         },
                     ))

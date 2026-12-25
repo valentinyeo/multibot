@@ -50,6 +50,8 @@ actions!(
         OpenHibernated,
         OpenDissolved,
         ToggleHibernateMode,
+        LauncherNextScope,
+        LauncherPrevScope,
         // Slice 3 — Workspaces & views (16 actions)
         ToggleFavorite,
         SnoozeWorkspace,
