@@ -1298,9 +1298,14 @@ fn directory_picker_cancels_without_spawning_and_ctrl_t_opens_draft(cx: &mut Tes
         assert!(rx.try_recv().is_err());
         window.press("ctrl-t", cx);
         window.render_frame(cx);
-        // The new draft only asks for its harness's slash commands.
-        assert!(std::iter::from_fn(|| rx.try_recv().ok())
-            .all(|request| matches!(request, ClientRequest::ListCommands { .. })));
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        // The new draft only asks for its harness's slash commands and project dirs.
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).all(|request| matches!(
+            request,
+            ClientRequest::ListCommands { .. } | ClientRequest::ListProjectDirs
+        )));
         assert!(window.find("draft-harness-pill").visible());
         window.input("Start here", cx);
         window.press("enter", cx);
@@ -2420,7 +2425,9 @@ fn palette_search_breadcrumb_headers_and_labels_share_one_leading_edge(cx: &mut 
         view.update(cx, |v, cx| {
             v.connection.daemon_tx = Some(tx);
             v.open_palette(window, cx);
-            v.palette_state.mode = crate::palette::PaletteMode::DraftProjectPicker;
+            v.palette_state.mode = crate::palette::PaletteMode::DraftProjectPicker {
+                scope: DraftLauncherScope::All,
+            };
             cx.notify();
         });
         window.render_frame(cx);
@@ -2496,7 +2503,8 @@ fn palette_escape_clears_every_submode_before_ctrl_k(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         for mode in [
             PaletteMode::ProviderPicker, PaletteMode::PermissionPicker,
-            PaletteMode::DraftProjectPicker, PaletteMode::ServerShells,
+            PaletteMode::DraftProjectPicker { scope: DraftLauncherScope::All },
+            PaletteMode::ServerShells,
             PaletteMode::ShellKillConfirm { target: "shell".into() },
             PaletteMode::Workspaces,
             PaletteMode::TabContext { target_session_key: "chat".into() },
@@ -2530,7 +2538,12 @@ fn palette_backspace_exits_draft_picker_and_shell_confirmation(cx: &mut TestAppC
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {
         for (mode, expected) in [
-            (PaletteMode::DraftProjectPicker, PaletteMode::Global),
+            (
+                PaletteMode::DraftProjectPicker {
+                    scope: DraftLauncherScope::All,
+                },
+                PaletteMode::Global,
+            ),
             (
                 PaletteMode::ShellKillConfirm {
                     target: "shell".into(),
@@ -2556,7 +2569,9 @@ fn palette_draft_project_completion_closes_when_draft_disappears(cx: &mut TestAp
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
             v.open_palette(window, cx);
-            v.palette_state.mode = PaletteMode::DraftProjectPicker;
+            v.palette_state.mode = PaletteMode::DraftProjectPicker {
+                scope: DraftLauncherScope::All,
+            };
             v.chat_state.draft_session = None;
             v.execute_palette_row(
                 PaletteRow::Command {
@@ -4739,6 +4754,567 @@ fn palette_centers_without_computer_view_and_shifts_left_of_it(cx: &mut TestAppC
             "palette must not overlap Computer View: modal={modal:?} divider={divider:?}"
         );
         assert!(modal.left() >= px(8.0));
+    })
+    .unwrap();
+}
+
+fn launcher_gh_repo(
+    name: &str,
+    description: &str,
+    is_private: bool,
+    updated_at: Option<&str>,
+) -> GitHubRepoSummary {
+    GitHubRepoSummary {
+        name_with_owner: name.into(),
+        url: format!("https://github.com/{name}"),
+        description: description.into(),
+        is_private,
+        updated_at: updated_at.map(str::to_string),
+    }
+}
+
+fn setup_unified_launcher_hosts(
+    cx: &mut TestAppContext,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    Entity<MultibotView>,
+    ProjectRequests,
+    ProjectRequests,
+    ProjectRequests,
+) {
+    let (handle, view) = open_view(cx);
+    let (tx_local, rx_local) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_contabo, rx_contabo) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_hetzner, rx_hetzner) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.connected_host = Some("contabo".into());
+            v.connection.host_txs.insert("localhost".into(), tx_local);
+            v.connection.host_txs.insert("contabo".into(), tx_contabo);
+            v.connection.host_txs.insert("hetzner".into(), tx_hetzner);
+            let active = SessionSummary {
+                id: "seed-chat".into(),
+                agent: AgentKind::Claude,
+                cwd: Some("/home/valentin/projects/multibot".into()),
+                ..Default::default()
+            };
+            v.connection.sessions = vec![active.clone()];
+            v.selection.selected_session = Some(active);
+            v.selection.selected_session_host = Some("contabo".into());
+
+            v.handle_daemon_server_event_with_hint(
+                "localhost",
+                multibot_proto::ServerEvent::ProjectDirs {
+                    directories: vec![
+                        "C:\\Users\\valen\\projects\\multibot".into(),
+                        "C:\\Users\\valen\\projects\\local-scratch".into(),
+                    ],
+                    git_remotes: std::collections::BTreeMap::from([(
+                        "C:\\Users\\valen\\projects\\multibot".into(),
+                        "git@github.com:ValentinYeo/Multibot.git".into(),
+                    )]),
+                    github_repos: vec![
+                        launcher_gh_repo(
+                            "valentinyeo/multibot",
+                            "Rust desktop & daemon",
+                            false,
+                            Some("2026-12-20T12:00:00Z"),
+                        ),
+                        launcher_gh_repo(
+                            "valentinyeo/postbox",
+                            "Unified inbox client",
+                            false,
+                            Some("2026-12-18T10:00:00Z"),
+                        ),
+                    ],
+                },
+                false,
+                cx,
+            );
+            v.handle_daemon_server_event_with_hint(
+                "contabo",
+                multibot_proto::ServerEvent::ProjectDirs {
+                    directories: vec![
+                        "/home/valentin/projects/multibot".into(),
+                        "/home/valentin/projects/hypertask".into(),
+                    ],
+                    git_remotes: std::collections::BTreeMap::from([
+                        (
+                            "/home/valentin/projects/multibot".into(),
+                            "https://github.com/valentinyeo/multibot.git".into(),
+                        ),
+                        (
+                            "/home/valentin/projects/hypertask".into(),
+                            "https://github.com/hypertask-ai/hypertask.git".into(),
+                        ),
+                    ]),
+                    github_repos: vec![
+                        launcher_gh_repo(
+                            "valentinyeo/multibot",
+                            "Older copy",
+                            false,
+                            Some("2026-12-10T12:00:00Z"),
+                        ),
+                        launcher_gh_repo(
+                            "hypertask-ai/hypertask",
+                            "Product workspace",
+                            true,
+                            Some("2026-12-19T08:00:00Z"),
+                        ),
+                    ],
+                },
+                false,
+                cx,
+            );
+            v.handle_daemon_server_event_with_hint(
+                "hetzner",
+                multibot_proto::ServerEvent::ProjectDirs {
+                    directories: vec!["/srv/valentinyeo.com".into()],
+                    git_remotes: std::collections::BTreeMap::new(),
+                    github_repos: Vec::new(),
+                },
+                false,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    (handle, view, rx_local, rx_contabo, rx_hetzner)
+}
+
+#[gpui_kit::test]
+fn ctrl_t_opens_unified_launcher_and_escape_focuses_draft_prompt(cx: &mut TestAppContext) {
+    let (handle, view, _rx_local, _rx_contabo, _rx_hetzner) = setup_unified_launcher_hosts(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        {
+            let v = view.read(cx);
+            assert_eq!(v.active_modal, ActiveModal::Palette);
+            assert_eq!(
+                v.palette_state.mode,
+                PaletteMode::DraftProjectPicker {
+                    scope: DraftLauncherScope::All,
+                }
+            );
+            assert!(
+                v.inputs
+                    .palette_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert!(window.find("palette-scope-bar").visible());
+            assert!(window.find("palette-launcher-footer").visible());
+            let draft = v.chat_state.draft_session.as_ref().unwrap();
+            assert_eq!(draft.host, "contabo");
+            assert_eq!(draft.cwd.as_deref(), Some("/home/valentin/projects/multibot"));
+            assert_eq!(draft.agent, AgentKind::Claude);
+        }
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.active_modal, ActiveModal::None);
+        assert!(v.chat_state.draft_session.is_some());
+        assert!(
+            v.inputs
+                .prompt_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_launcher_tab_and_shift_tab_cycle_scopes_keeping_input_focused(cx: &mut TestAppContext) {
+    let (handle, view, _rx_local, _rx_contabo, _rx_hetzner) = setup_unified_launcher_hosts(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+
+        // Connected hosts order: draft host ("contabo") first, then sorted ("hetzner", "localhost").
+        let expected_forward = [
+            DraftLauncherScope::Host("contabo".into()),
+            DraftLauncherScope::Host("hetzner".into()),
+            DraftLauncherScope::Host("localhost".into()),
+            DraftLauncherScope::GitHub,
+            DraftLauncherScope::All,
+        ];
+        for expected in &expected_forward {
+            window.press("tab", cx);
+            window.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!(
+                v.palette_state.mode,
+                PaletteMode::DraftProjectPicker {
+                    scope: expected.clone(),
+                }
+            );
+            assert_eq!(v.palette_state.selected_index, 0);
+            assert!(
+                v.inputs
+                    .palette_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        }
+
+        // Shift+Tab cycles backward from All -> GitHub -> localhost.
+        window.press("shift-tab", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::DraftProjectPicker {
+                scope: DraftLauncherScope::GitHub,
+            }
+        );
+        assert!(
+            view.read(cx)
+                .inputs
+                .palette_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+
+        window.press("shift-tab", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::DraftProjectPicker {
+                scope: DraftLauncherScope::Host("localhost".into()),
+            }
+        );
+
+        // Clicking a scope pill sets scope and keeps palette_input focused.
+        window.click("palette-scope-github", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::DraftProjectPicker {
+                scope: DraftLauncherScope::GitHub,
+            }
+        );
+        assert!(
+            view.read(cx)
+                .inputs
+                .palette_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_launcher_smart_token_narrowing_filters_github_hosts_and_this_pc(cx: &mut TestAppContext) {
+    let (handle, view, _rx_local, _rx_contabo, _rx_hetzner) = setup_unified_launcher_hosts(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+
+        // "github" narrows to GitHub repos only.
+        let gh_rows = draft_picker_rows(view.read(cx), "github");
+        assert_eq!(gh_rows.len(), 3);
+        assert!(
+            gh_rows
+                .iter()
+                .all(|(id, _, _)| id.starts_with("pal-draft-github-repo:")),
+            "{gh_rows:?}"
+        );
+
+        // "github postbox" filters GitHub repos by "postbox".
+        let postbox_rows = draft_picker_rows(view.read(cx), "github postbox");
+        assert_eq!(postbox_rows.len(), 1);
+        assert_eq!(postbox_rows[0].1, "valentinyeo/postbox");
+        assert_eq!(postbox_rows[0].2, "Clone… · Unified inbox client");
+
+        // "hetzner" narrows to Hetzner folders only.
+        let hz_rows = draft_picker_rows(view.read(cx), "hetzner");
+        assert!(
+            hz_rows.iter().all(|(id, _, _)| id.contains("\"hetzner\"")),
+            "{hz_rows:?}"
+        );
+        assert!(hz_rows.iter().any(|(_, label, _)| label == "valentinyeo.com"));
+
+        // "local" / "pc" / "this pc" narrow to localhost ("This PC") folders only.
+        for token in ["local", "pc", "this pc"] {
+            let local_rows = draft_picker_rows(view.read(cx), token);
+            assert!(
+                local_rows
+                    .iter()
+                    .all(|(id, _, _)| id.contains("\"localhost\"")),
+                "{token}: {local_rows:?}"
+            );
+            assert!(
+                local_rows
+                    .iter()
+                    .any(|(_, label, chord)| label == "local-scratch"
+                        && chord == "This PC · C:\\Users\\valen\\projects\\local-scratch"),
+                "{token}: {local_rows:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_launcher_deduplicates_github_repos_and_matches_https_and_ssh_remotes(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, _rx_local, _rx_contabo, _rx_hetzner) = setup_unified_launcher_hosts(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+
+        let gh_rows = draft_picker_rows(view.read(cx), "github");
+        let multibot_rows: Vec<_> = gh_rows
+            .iter()
+            .filter(|(_, label, _)| label == "valentinyeo/multibot")
+            .collect();
+        assert_eq!(multibot_rows.len(), 1, "repo must be deduplicated across hosts");
+        assert_eq!(
+            multibot_rows[0].2,
+            "On contabo, This PC · Rust desktop & daemon"
+        );
+
+        let ht = gh_rows
+            .iter()
+            .find(|(_, label, _)| label == "hypertask-ai/hypertask")
+            .expect("private repo missing");
+        assert_eq!(ht.2, "Private · On contabo · Product workspace");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_launcher_github_drilldown_opens_existing_clones_missing_and_esc_returns(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, mut rx_local, mut rx_contabo, mut rx_hetzner) =
+        setup_unified_launcher_hosts(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+
+        // Drain initial ListProjectDirs requests.
+        while rx_local.try_recv().is_ok() {}
+        while rx_contabo.try_recv().is_ok() {}
+        while rx_hetzner.try_recv().is_ok() {}
+
+        // Switch to GitHub scope and filter to "multibot".
+        window.click("palette-scope-github", cx);
+        window.render_frame(cx);
+        window.input("multibot", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        assert!(matches!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::DraftCloneTarget {
+                ref repo,
+                return_scope: DraftLauncherScope::GitHub,
+                ref return_query,
+            } if repo.name_with_owner == "valentinyeo/multibot" && return_query == "multibot"
+        ));
+        assert!(window.try_find("palette-scope-bar").is_none());
+        assert!(window.find("palette-launcher-footer").visible());
+
+        // Rows list Open existing on contabo & This PC BEFORE Clone to hetzner.
+        let target_rows = draft_picker_rows(view.read(cx), "");
+        assert_eq!(
+            target_rows
+                .iter()
+                .map(|(_, label, chord)| (label.as_str(), chord.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Open existing on contabo", "/home/valentin/projects/multibot"),
+                ("Open existing on This PC", "C:\\Users\\valen\\projects\\multibot"),
+                ("Clone to hetzner", "hetzner · ~/projects/multibot"),
+            ]
+        );
+
+        // Esc returns to DraftProjectPicker restoring scope and query (does not close palette).
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::DraftProjectPicker {
+                scope: DraftLauncherScope::GitHub,
+            }
+        );
+        assert_eq!(
+            view.read(cx).inputs.palette_input.read(cx).value().as_ref(),
+            "multibot"
+        );
+
+        // Enter drill-down again, verify Backspace on empty query also returns, then enter and pick "Open existing on This PC" (row index 1).
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::DraftCloneTarget { .. }
+        ));
+        window.press("backspace", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::DraftProjectPicker {
+                scope: DraftLauncherScope::GitHub,
+            }
+        );
+        assert_eq!(
+            view.read(cx).inputs.palette_input.read(cx).value().as_ref(),
+            "multibot"
+        );
+        window.press("enter", cx);
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        {
+            let v = view.read(cx);
+            assert_eq!(v.active_modal, ActiveModal::None);
+            let draft = v.chat_state.draft_session.as_ref().unwrap();
+            assert_eq!(draft.host, "localhost");
+            assert_eq!(
+                draft.cwd.as_deref(),
+                Some("C:\\Users\\valen\\projects\\multibot")
+            );
+            assert!(
+                v.inputs
+                    .prompt_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        }
+
+        // Re-open launcher, pick uncloned "valentinyeo/postbox", and clone to hetzner.
+        window.click("draft-project-pill", cx);
+        window.render_frame(cx);
+        window.input("github postbox", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::DraftCloneTarget { ref repo, .. } if repo.name_with_owner == "valentinyeo/postbox"
+        ));
+        let clone_row = draft_picker_row(view.read(cx), "", "Clone to hetzner");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(clone_row, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+        assert_eq!(
+            take_create_project_request(&mut rx_hetzner),
+            Some((
+                "postbox".into(),
+                Some("https://github.com/valentinyeo/postbox.git".into()),
+            ))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_launcher_footer_harness_pills_switch_agent_without_closing_launcher(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, _rx_local, mut rx_contabo, _rx_hetzner) = setup_unified_launcher_hosts(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        while rx_contabo.try_recv().is_ok() {}
+
+        window.click("palette-harness-pi", cx);
+        window.render_frame(cx);
+        {
+            let v = view.read(cx);
+            assert_eq!(v.active_modal, ActiveModal::Palette);
+            assert_eq!(v.chat_state.draft_session.as_ref().unwrap().agent, AgentKind::Pi);
+            assert!(
+                v.inputs
+                    .palette_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        }
+        assert!(
+            std::iter::from_fn(|| rx_contabo.try_recv().ok())
+                .any(|req| matches!(req, ClientRequest::ListCommands { agent: AgentKind::Pi, .. }))
+        );
+
+        // Selecting a project carries the chosen harness into the focused draft composer.
+        window.input("hypertask", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.active_modal, ActiveModal::None);
+        let draft = v.chat_state.draft_session.as_ref().unwrap();
+        assert_eq!(draft.agent, AgentKind::Pi);
+        assert_eq!(draft.host, "contabo");
+        assert_eq!(
+            draft.cwd.as_deref(),
+            Some("/home/valentin/projects/hypertask")
+        );
+        assert!(
+            v.inputs
+                .prompt_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_launcher_displays_localhost_as_this_pc_in_scope_pills_and_rows(cx: &mut TestAppContext) {
+    let (handle, view, _rx_local, _rx_contabo, _rx_hetzner) = setup_unified_launcher_hosts(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+
+        let scope_bar_id = gpui_kit::ElementId::from("palette-scope-bar");
+        let scope_texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+            .into_iter()
+            .filter(|t| t.visible() && t.path().contains(&scope_bar_id))
+            .map(|t| t.text().to_string())
+            .collect();
+        assert!(
+            scope_texts.iter().any(|t| t == "This PC"),
+            "scope pill must display 'This PC' for localhost: {scope_texts:?}"
+        );
+        assert!(
+            !scope_texts.iter().any(|t| t == "localhost"),
+            "scope pill must not display raw 'localhost': {scope_texts:?}"
+        );
+
+        // Host-scoped localhost rows display "This PC".
+        view.update(cx, |v, cx| {
+            v.set_draft_launcher_scope(DraftLauncherScope::Host("localhost".into()), window, cx);
+        });
+        window.render_frame(cx);
+        let rows = draft_picker_rows(view.read(cx), "");
+        assert!(
+            rows.iter()
+                .all(|(_, _, chord)| chord == "This PC" || chord.starts_with("This PC · ")),
+            "localhost rows must display 'This PC': {rows:?}"
+        );
     })
     .unwrap();
 }

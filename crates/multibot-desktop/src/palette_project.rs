@@ -96,13 +96,14 @@ fn project_row(id: String, label: String, chord: String) -> PaletteRow {
 }
 
 fn clone_row(host: &str, folder: &str, url: &str, label: String) -> PaletteRow {
+    let display = super::launcher::host_display_label(host);
     project_row(
         format!(
             "pal-draft-clone-project:{}",
             serde_json::to_string(&(host, folder, url)).unwrap()
         ),
         label,
-        format!("{host} · ~/projects/{folder}"),
+        format!("{display} · ~/projects/{folder}"),
     )
 }
 
@@ -136,75 +137,97 @@ impl MultibotView {
         hosts
     }
 
+    /// Clone rows for a pasted git URL or `owner/repo` targeting `target_hosts`.
+    pub(super) fn draft_project_custom_clone_rows(
+        &self,
+        raw: &str,
+        choices: &[(String, Option<String>)],
+        target_hosts: &[String],
+    ) -> Vec<PaletteRow> {
+        let Some((url, folder)) = parse_clone_query(raw) else {
+            return Vec::new();
+        };
+        let has_folder = |host: &str, folder: &str| {
+            choices.iter().any(|(choice_host, cwd)| {
+                choice_host == host && cwd.as_deref().is_some_and(|p| folder_leaf(p) == folder)
+            })
+        };
+        target_hosts
+            .iter()
+            .filter(|host| !has_folder(host.as_str(), folder.as_str()))
+            .map(|host| {
+                let display = super::launcher::host_display_label(host);
+                clone_row(host, &folder, &url, format!("Clone {raw} onto {display}"))
+            })
+            .collect()
+    }
+
     /// Clone and create rows shown below the matching folders in the project picker.
     pub(super) fn draft_project_create_rows(
         &self,
         raw: &str,
         choices: &[(String, Option<String>)],
+        target_hosts: &[String],
     ) -> Vec<PaletteRow> {
-        if raw.is_empty() {
+        if raw.is_empty() || target_hosts.is_empty() {
             return Vec::new();
         }
-        let hosts = self.connected_project_hosts();
+        if parse_clone_query(raw).is_some() {
+            return self.draft_project_custom_clone_rows(raw, choices, target_hosts);
+        }
         let has_folder = |host: &str, folder: &str| {
             choices.iter().any(|(choice_host, cwd)| {
                 choice_host == host && cwd.as_deref().is_some_and(|p| folder_leaf(p) == folder)
             })
         };
         let mut rows = Vec::new();
-        if let Some((url, folder)) = parse_clone_query(raw) {
-            for host in hosts.iter().filter(|host| !has_folder(host.as_str(), folder.as_str())) {
-                rows.push(clone_row(
-                    host,
-                    &folder,
-                    &url,
-                    format!("Clone {raw} onto {host}"),
-                ));
+        let query = raw.to_lowercase();
+        let mut offered = BTreeSet::new();
+        for (source_host, cwd) in choices {
+            let Some(path) = cwd else { continue };
+            let folder = folder_leaf(path);
+            let Some(url) = self
+                .connection
+                .host_project_remotes
+                .get(source_host)
+                .and_then(|remotes| remotes.get(path))
+                // Local or file:// origins only exist on their own server.
+                .filter(|url| parse_clone_query(url).is_some())
+            else {
+                continue;
+            };
+            if !folder.to_lowercase().contains(&query) || !is_valid_new_project_name(folder) {
+                continue;
             }
-        } else {
-            let query = raw.to_lowercase();
-            let mut offered = BTreeSet::new();
-            for (source_host, cwd) in choices {
-                let Some(path) = cwd else { continue };
-                let folder = folder_leaf(path);
-                let Some(url) = self
-                    .connection
-                    .host_project_remotes
-                    .get(source_host)
-                    .and_then(|remotes| remotes.get(path))
-                    // Local or file:// origins only exist on their own server.
-                    .filter(|url| parse_clone_query(url).is_some())
-                else {
-                    continue;
-                };
-                if !folder.to_lowercase().contains(&query) || !is_valid_new_project_name(folder) {
-                    continue;
-                }
-                for host in hosts
-                    .iter()
-                    .filter(|host| *host != source_host && !has_folder(host.as_str(), folder))
-                {
-                    if offered.insert((host.clone(), folder.to_string())) {
-                        rows.push(clone_row(
-                            host,
-                            folder,
-                            url,
-                            format!("Clone {folder} onto {host}"),
-                        ));
-                    }
-                }
-            }
-            if let Some(name) = normalize_new_project_name(raw) {
-                for host in hosts.iter().filter(|host| !has_folder(host.as_str(), &name)) {
-                    rows.push(project_row(
-                        format!(
-                            "pal-draft-create-project:{}",
-                            serde_json::to_string(&(host, name.as_str())).unwrap()
-                        ),
-                        format!("Create folder “{name}” on {host}"),
-                        format!("{host} · ~/projects/{name}"),
+            for host in target_hosts
+                .iter()
+                .filter(|host| *host != source_host && !has_folder(host.as_str(), folder))
+            {
+                if offered.insert((host.clone(), folder.to_string())) {
+                    let display = super::launcher::host_display_label(host);
+                    rows.push(clone_row(
+                        host,
+                        folder,
+                        url,
+                        format!("Clone {folder} onto {display}"),
                     ));
                 }
+            }
+        }
+        if let Some(name) = normalize_new_project_name(raw) {
+            for host in target_hosts
+                .iter()
+                .filter(|host| !has_folder(host.as_str(), &name))
+            {
+                let display = super::launcher::host_display_label(host);
+                rows.push(project_row(
+                    format!(
+                        "pal-draft-create-project:{}",
+                        serde_json::to_string(&(host, name.as_str())).unwrap()
+                    ),
+                    format!("Create folder “{name}” on {display}"),
+                    format!("{display} · ~/projects/{name}"),
+                ));
             }
         }
         rows

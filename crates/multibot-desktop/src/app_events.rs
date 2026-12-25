@@ -186,7 +186,8 @@ impl MultibotView {
                 changed = self.active_modal == ActiveModal::Palette
                     && matches!(
                         self.palette_state.mode,
-                        crate::palette::PaletteMode::DraftProjectPicker
+                        crate::palette::PaletteMode::DraftProjectPicker { .. }
+                            | crate::palette::PaletteMode::DraftCloneTarget { .. }
                             | crate::palette::PaletteMode::ManageWorkspaceFolders { .. }
                     );
             }

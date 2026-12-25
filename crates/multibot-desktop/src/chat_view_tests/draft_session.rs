@@ -24,14 +24,16 @@ fn seed_draft_sessions(v: &mut MultibotView, agent: AgentKind) {
     v.selection.selected_session = Some(v.connection.sessions[0].clone());
 }
 
-/// Next request other than the slash-command refresh or unwatch a draft sends on open or harness switch.
+/// Next request other than the slash-command, project-dir refresh, or unwatch a draft sends on open or harness switch.
 fn next_non_command_request(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientRequest>,
 ) -> Option<ClientRequest> {
     std::iter::from_fn(|| rx.try_recv().ok()).find(|request| {
         !matches!(
             request,
-            ClientRequest::ListCommands { .. } | ClientRequest::UnwatchSession { .. }
+            ClientRequest::ListCommands { .. }
+                | ClientRequest::UnwatchSession { .. }
+                | ClientRequest::ListProjectDirs
         )
     })
 }
@@ -66,7 +68,27 @@ fn draft_session_opens_locally_with_focus_and_inherited_defaults(cx: &mut TestAp
         window.render_frame(cx);
         window.press("ctrl-t", cx);
         window.render_frame(cx);
+        {
+            let v = view.read(cx);
+            assert_eq!(v.active_modal, ActiveModal::Palette);
+            assert_eq!(
+                v.palette_state.mode,
+                crate::palette::PaletteMode::DraftProjectPicker {
+                    scope: crate::palette::DraftLauncherScope::All,
+                }
+            );
+            assert!(
+                v.inputs
+                    .palette_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        }
+        window.press("escape", cx);
+        window.render_frame(cx);
         let v = view.read(cx);
+        assert_eq!(v.active_modal, ActiveModal::None);
         let draft = v.chat_state.draft_session.as_ref().unwrap();
         assert_eq!(draft.agent, AgentKind::Antigravity);
         assert_eq!(draft.cwd.as_deref(), Some("/projects/a"));
@@ -133,6 +155,8 @@ fn draft_session_escape_closes_picker_then_restores_unsent_prompt(cx: &mut TestA
         window.render_frame(cx);
         window.press("ctrl-t", cx);
         window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
         window.click("draft-harness-pill", cx);
         window.render_frame(cx);
         assert!(window.find("draft-harness-menu").visible());
@@ -181,6 +205,8 @@ fn draft_session_pickers_and_options_are_sent_atomically(cx: &mut TestAppContext
         });
         window.render_frame(cx);
         window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
         window.render_frame(cx);
         window.click("draft-harness-pill", cx);
         window.render_frame(cx);
@@ -280,6 +306,9 @@ fn draft_session_switching_real_session_discards_without_spawn(cx: &mut TestAppC
         window.render_frame(cx);
         window.press("alt-t", cx);
         window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        window.press("escape", cx);
+        window.render_frame(cx);
         assert_eq!(
             view.read(cx)
                 .chat_state
@@ -306,6 +335,8 @@ fn draft_session_failed_spawn_preserves_input_and_shell_can_submit_empty(cx: &mu
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
         window.render_frame(cx);
         window.input("Keep this", cx);
         window.press("enter", cx);
@@ -339,6 +370,8 @@ fn draft_session_no_project_resolves_shared_parent_and_inbox_discards(cx: &mut T
         });
         window.render_frame(cx);
         window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
         window.render_frame(cx);
         assert_eq!(
             view.read(cx)
@@ -374,6 +407,8 @@ fn draft_session_all_supported_harness_options_and_resets(cx: &mut TestAppContex
         view.update(cx, |v, _| v.connection.daemon_tx = Some(tx));
         window.render_frame(cx);
         window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
         window.render_frame(cx);
         for (index, agent, model) in [
             (0, AgentKind::Antigravity, "gemini-4-carbon"),
@@ -417,6 +452,8 @@ fn draft_session_empty_ai_is_local_and_attachment_only_spawns_once(cx: &mut Test
         view.update(cx, |v, _| v.connection.daemon_tx = Some(tx));
         window.render_frame(cx);
         window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
@@ -489,6 +526,8 @@ fn draft_session_sidebar_returns_to_top_in_both_modes(cx: &mut TestAppContext) {
             assert!(scroll.offset().y < px(0.0));
             window.press("ctrl-t", cx);
             window.render_frame(cx);
+            window.press("escape", cx);
+            window.render_frame(cx);
             assert_eq!(scroll.offset().y, px(0.0));
             let (draft_id, real_id) = if mode == SidebarMode::Open {
                 ("sidebar-draft-row", "session-0")
@@ -554,6 +593,8 @@ fn draft_session_background_events_never_hijack_draft(cx: &mut TestAppContext) {
         view.update(cx, |v, _| seed_draft_sessions(v, AgentKind::Codex));
         window.render_frame(cx);
         window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
         window.render_frame(cx);
         view.update(cx, |v, cx| {
             let session = v.connection.sessions[0].clone();
@@ -628,17 +669,28 @@ fn draft_session_project_palette_searches_all_hosts_and_routes_spawn(cx: &mut Te
         window.render_frame(cx);
         window.press("ctrl-t", cx);
         window.render_frame(cx);
-        window.click("draft-project-pill", cx);
-        window.render_frame(cx);
         assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
         assert!(window.try_find("draft-project-menu").is_none());
-        assert!(matches!(next_non_command_request(&mut rx_a), Some(ClientRequest::ListProjectDirs)));
-        assert!(matches!(next_non_command_request(&mut rx_b), Some(ClientRequest::ListProjectDirs)));
-        let rows = view.read(cx).build_palette_rows("", now_unix_ms());
-        assert_eq!(rows.len(), 5);
+        assert!(
+            std::iter::from_fn(|| rx_a.try_recv().ok())
+                .any(|req| matches!(req, ClientRequest::ListProjectDirs))
+        );
+        assert!(
+            std::iter::from_fn(|| rx_b.try_recv().ok())
+                .any(|req| matches!(req, ClientRequest::ListProjectDirs))
+        );
+        let command_count = |query: &str| {
+            view.read(cx)
+                .build_palette_rows(query, now_unix_ms())
+                .into_iter()
+                .filter(|row| matches!(row, multibot_core::workspaces::PaletteRow::Command { .. }))
+                .count()
+        };
+        assert_eq!(command_count(""), 5);
+        // Leading host token narrows to vps-b's folders (`No project`, `session-only`, `unused-b`).
+        assert_eq!(command_count("vps-b"), 3);
         // Valid folder names also offer "Create folder" on servers that lack that folder.
-        assert_eq!(view.read(cx).build_palette_rows("vps-b", now_unix_ms()).len(), 5);
-        assert_eq!(view.read(cx).build_palette_rows("unused-b", now_unix_ms()).len(), 2);
+        assert_eq!(command_count("unused-b"), 2);
         window.input("unused-b", cx);
         window.render_frame(cx);
         window.press("enter", cx);
@@ -666,6 +718,8 @@ fn draft_session_project_palette_escape_preserves_draft_and_focus(cx: &mut TestA
         view.update(cx, |v, _| v.connection.daemon_tx = Some(tx));
         window.render_frame(cx);
         window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
         window.render_frame(cx);
         window.input("Keep this draft", cx);
         window.click("draft-project-pill", cx);
@@ -754,11 +808,15 @@ fn draft_session_loads_draft_harness_skills_for_first_slash_command(cx: &mut Tes
         window.render_frame(cx);
         window.press("ctrl-t", cx);
         window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
         assert!(matches!(
             rx.try_recv(),
             Ok(ClientRequest::ListCommands { agent: AgentKind::Antigravity, cwd: Some(cwd) })
                 if cwd == "/projects/a"
         ));
+        // Drain the launcher's ListProjectDirs request.
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::ListProjectDirs)));
         // The skills arrive while the user is already typing the command.
         for key in ["/", "v", "a", "l"] {
             window.press(key, cx);
@@ -808,6 +866,8 @@ fn draft_session_slash_command_with_text_uses_cached_harness_skills(cx: &mut Tes
         window.render_frame(cx);
         window.press("ctrl-t", cx);
         window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
         // The skills arrive before the user types.
         deliver_commands(&view, AgentKind::Antigravity, cx);
         for key in ["/", "v", "a", "l"] {
@@ -850,10 +910,13 @@ fn draft_session_harness_switch_reloads_slash_commands(cx: &mut TestAppContext) 
         window.render_frame(cx);
         window.press("ctrl-t", cx);
         window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
         assert!(matches!(
             rx.try_recv(),
             Ok(ClientRequest::ListCommands { agent: AgentKind::Antigravity, .. })
         ));
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::ListProjectDirs)));
         window.click("draft-harness-pill", cx);
         window.render_frame(cx);
         window.click("draft-harness-option-1", cx);
@@ -897,6 +960,8 @@ fn draft_session_command_browser_shows_draft_harness_commands(cx: &mut TestAppCo
         });
         window.render_frame(cx);
         window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
         window.render_frame(cx);
         deliver_commands(&view, AgentKind::Antigravity, cx);
         while rx.try_recv().is_ok() {}
