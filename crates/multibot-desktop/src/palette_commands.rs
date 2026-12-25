@@ -1515,9 +1515,6 @@ impl MultibotView {
                     "pal-cmd-window" => {
                         self.open_extra_window(cx);
                     }
-                    "pal-cmd-import" => {
-                        self.import_from_zigshel(cx);
-                    }
                     "pal-cmd-shortcuts" => {
                         self.active_modal = ActiveModal::Shortcuts;
                     }

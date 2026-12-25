@@ -105,8 +105,6 @@ crates/multibot-core/src/voice.rs
 crates/multibot-core/src/workspaces.rs
 crates/multibot-desktop/src/browser_pane_windows.rs
 crates/multibot-desktop/src/computer_view.rs
-crates/multibot-desktop/src/palette_catalog.rs
-crates/multibot-desktop/src/settings.rs
 crates/multibotd/src/providers/activity.rs"
 zigshel_files="$(grep -rlF --exclude='*_tests.rs' --exclude='tests.rs' --exclude-dir='*_tests' --exclude-dir='tests' 'ZigShell' crates/ || true)"
 while IFS= read -r file; do
