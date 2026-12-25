@@ -598,3 +598,82 @@ async fn watch_session_skip_initial_history_streams_only_new_appends() {
     wm.shutdown().await;
     fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test]
+async fn blocked_background_lane_does_not_delay_watched_replies() {
+    let home = temp_home("blocked-background");
+    let dir = home.join(".claude/projects/p");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("fast.jsonl");
+    fs::write(
+        &path,
+        "{\"type\":\"user\",\"uuid\":\"old\",\"message\":{\"content\":\"Question\"}}\n",
+    )
+    .unwrap();
+
+    let (disk_tx, disk) = spawn_disk_lane(std::thread::Builder::new()).unwrap();
+    let (interactive_tx, interactive) = spawn_disk_lane(std::thread::Builder::new()).unwrap();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = tokio::sync::oneshot::channel();
+    disk_tx
+        .send(Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = blocked.recv();
+        }))
+        .unwrap();
+    started.await.unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::with_disk_lanes(home.clone(), tx, pm, disk_tx, interactive_tx);
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        wm.watch_session(
+            wm.out_tx.clone(),
+            "fast".into(),
+            path.clone(),
+            AgentKind::Claude,
+            false,
+        ),
+    )
+    .await
+    .expect("opening a chat waited for the background lane")
+    .unwrap();
+    assert!(matches!(rx.try_recv(), Ok(ServerEvent::History { .. })));
+
+    // Two appends, so a summary stuck behind the barrier cannot hold back the next reply either.
+    for text in ["First reply", "Second reply"] {
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            file,
+            "{{\"type\":\"assistant\",\"uuid\":\"{text}\",\"message\":{{\"content\":\"{text}\"}}}}"
+        )
+        .unwrap();
+        drop(file);
+        let mut early_summary = false;
+        let reply = recv_matching(&mut rx, Duration::from_millis(500), |event| {
+            early_summary |= matches!(event, ServerEvent::SessionUpdated { .. });
+            matches!(event, ServerEvent::HistoryAppend { messages, .. } if messages.iter().any(|m| m.text == text))
+        })
+        .await;
+        assert!(reply.is_some(), "{text} waited for the background lane");
+        assert!(!early_summary, "the sidebar summary ran on the chat lane");
+    }
+
+    release.send(()).unwrap();
+    assert!(
+        recv_matching(&mut rx, Duration::from_secs(3), |event| matches!(
+            event,
+            ServerEvent::SessionUpdated { session } if session.id == "fast"
+        ))
+        .await
+        .is_some(),
+        "the sidebar summary must follow once the background lane is free"
+    );
+
+    wm.shutdown().await;
+    drop(wm);
+    disk.join().unwrap();
+    interactive.join().unwrap();
+    fs::remove_dir_all(home).unwrap();
+}

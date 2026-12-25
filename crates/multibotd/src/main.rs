@@ -37,12 +37,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
-use watcher::{DiskJob, WatchManager};
+use watcher::{DiskJob, WatchManager, spawn_disk_lane};
 
 /// At most one background `gh api` refresh runs across concurrent project dir requests.
 static GITHUB_REPOS_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 fn main() -> Result<()> {
+    share_one_malloc_arena();
     #[cfg(unix)]
     if let Some(home) = dirs::home_dir()
         && std::env::current_exe().ok().as_deref()
@@ -107,26 +108,39 @@ fn main() -> Result<()> {
             }
         })?;
 
-    let (disk_tx, disk_rx) = std::sync::mpsc::channel::<DiskJob>();
-    let disk_handle = std::thread::Builder::new()
-        .name("disk-worker".into())
-        .stack_size(1024 * 1024)
-        .spawn(move || {
-            while let Ok(job) = disk_rx.recv() {
-                job();
-            }
-        })?;
+    let (disk_tx, disk_handle) = spawn_disk_lane(
+        std::thread::Builder::new()
+            .name("disk-worker".into())
+            .stack_size(1024 * 1024),
+    )?;
+    let (interactive_tx, interactive_handle) = spawn_disk_lane(
+        std::thread::Builder::new()
+            .name("stdio-interactive".into())
+            .stack_size(512 * 1024),
+    )?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let res = rt.block_on(async_main(out_tx, disk_tx));
-    // Dropping `rt` cancels any detached background tasks so every clone of `disk_tx` and
-    // `out_tx` is released; both worker threads then drain all pending responses and exit cleanly.
+    let res = rt.block_on(async_main(out_tx, disk_tx, interactive_tx));
+    // Dropping `rt` cancels any detached background tasks so every clone of the lane senders and
+    // `out_tx` is released; the worker threads then drain all pending responses and exit cleanly.
     drop(rt);
     let _ = disk_handle.join();
+    let _ = interactive_handle.join();
     let _ = stdout_handle.join();
     res
+}
+
+/// Makes every daemon thread allocate from one heap.
+///
+/// glibc gives each new thread its own arena, and an arena keeps the pages it frees. With two disk
+/// lanes that would hold two copies of the page buffers history reads need, against a 10 MB budget.
+fn share_one_malloc_arena() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
 }
 
 #[cfg(unix)]
@@ -157,6 +171,7 @@ fn ensure_cli_alias(home: &std::path::Path) {
 async fn async_main(
     out_tx: mpsc::UnboundedSender<ServerEvent>,
     disk_tx: std::sync::mpsc::Sender<DiskJob>,
+    interactive_tx: std::sync::mpsc::Sender<DiskJob>,
 ) -> Result<()> {
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<String>();
     let stdin_handle = std::thread::Builder::new()
@@ -180,7 +195,7 @@ async fn async_main(
             }
         })?;
 
-    let mut daemon = Daemon::new(out_tx.clone(), disk_tx).await?;
+    let mut daemon = Daemon::new(out_tx.clone(), disk_tx, interactive_tx).await?;
     while let Some(line) = in_rx.recv().await {
         if line.trim().is_empty() {
             continue;
@@ -208,7 +223,10 @@ struct Daemon {
     sessions: sessions::Sessions,
     rooms: rooms::Rooms,
     watch_mgr: WatchManager,
+    /// Background work: session lists, sidebar scans, search. One job can take seconds.
     disk_tx: std::sync::mpsc::Sender<DiskJob>,
+    /// Reads for the chat on screen. Nothing slow may be queued here.
+    interactive_tx: std::sync::mpsc::Sender<DiskJob>,
     voice_pool: voice_turn::VoiceTurnPool,
     #[cfg(unix)]
     browser_bridge: browser_bridge::BrowserBridge,
@@ -222,6 +240,7 @@ impl Daemon {
     async fn new(
         events: mpsc::UnboundedSender<ServerEvent>,
         disk_tx: std::sync::mpsc::Sender<DiskJob>,
+        interactive_tx: std::sync::mpsc::Sender<DiskJob>,
     ) -> Result<Self> {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         #[cfg(unix)]
@@ -253,11 +272,12 @@ impl Daemon {
                 eprintln!("Session control socket unavailable: {error:#}");
             })
             .ok();
-        let watch_mgr = WatchManager::with_disk_worker(
+        let watch_mgr = WatchManager::with_disk_lanes(
             home.clone(),
             events.clone(),
             Arc::clone(&process_mgr),
             disk_tx.clone(),
+            interactive_tx.clone(),
         );
         // A prompt queued before the last restart still belongs to its chat. Send it now that
         // the daemon can host the agent again.
@@ -272,6 +292,7 @@ impl Daemon {
             rooms,
             watch_mgr,
             disk_tx,
+            interactive_tx,
             voice_pool: voice_turn::VoiceTurnPool::default(),
             #[cfg(unix)]
             browser_bridge,
@@ -291,6 +312,7 @@ impl Daemon {
             sessions,
             watch_mgr,
             disk_tx,
+            interactive_tx,
             voice_pool,
             ..
         } = self;
@@ -520,7 +542,7 @@ impl Daemon {
                 }
                 let tx = out_tx.clone();
                 let history_home = home.clone();
-                let _ = disk_tx.send(Box::new(move || {
+                let _ = interactive_tx.send(Box::new(move || {
                     let path = PathBuf::from(&source_path);
                     match continuity::read_page(
                         &history_home,

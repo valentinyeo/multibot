@@ -1,4 +1,7 @@
-use crate::{Daemon, compute_binary_hash, watcher::DiskJob};
+use crate::{
+    Daemon, compute_binary_hash,
+    watcher::{DiskJob, spawn_disk_lane},
+};
 use anyhow::{Context, Result, bail, ensure};
 use multibot_proto::{ClientRequest, ServerEvent};
 use serde_json::json;
@@ -239,20 +242,19 @@ pub(crate) fn run() -> Result<()> {
     if !try_lock(&lock) {
         return Ok(());
     }
-    let (disk_tx, disk_rx) = std::sync::mpsc::channel::<DiskJob>();
-    let disk = std::thread::Builder::new()
-        .name("hub-disk".into())
-        .spawn(move || {
-            while let Ok(job) = disk_rx.recv() {
-                job();
-            }
-        })?;
+    let (disk_tx, disk) = spawn_disk_lane(std::thread::Builder::new().name("hub-disk".into()))?;
+    let (interactive_tx, interactive) = spawn_disk_lane(
+        std::thread::Builder::new()
+            .name("hub-interactive".into())
+            .stack_size(512 * 1024),
+    )?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = rt.block_on(serve(root, disk_tx));
+    let result = rt.block_on(serve(root, disk_tx, interactive_tx));
     drop(rt);
     let _ = disk.join();
+    let _ = interactive.join();
     drop(lock);
     result
 }
@@ -357,7 +359,32 @@ async fn connection(
     }
 }
 
-async fn serve(root: PathBuf, disk: std::sync::mpsc::Sender<DiskJob>) -> Result<()> {
+/// Finishes one client's replies after its stdin closed, without holding up the other clients.
+///
+/// Each reply relay outlives its disk jobs, so joining the relays drains every response before the
+/// bridge is told. The hub loop then releases the client through the normal disconnect path.
+#[cold]
+#[inline(never)]
+fn spawn_drain(
+    id: ClientId,
+    relays: Vec<tokio::task::JoinHandle<()>>,
+    wire: mpsc::Sender<String>,
+    input: mpsc::UnboundedSender<Input>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        for relay in relays {
+            let _ = relay.await;
+        }
+        let _ = wire.try_send("{\"__hub_op\":\"drained\"}\n".into());
+        let _ = input.send(Input::Disconnected(id));
+    })
+}
+
+async fn serve(
+    root: PathBuf,
+    disk_tx: std::sync::mpsc::Sender<DiskJob>,
+    interactive_tx: std::sync::mpsc::Sender<DiskJob>,
+) -> Result<()> {
     let path = root.join("hub.sock");
     match std::fs::remove_file(&path) {
         Ok(()) => {}
@@ -368,7 +395,7 @@ async fn serve(root: PathBuf, disk: std::sync::mpsc::Sender<DiskJob>) -> Result<
     let _socket = SocketGuard(path.clone());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let (events, mut event_rx) = mpsc::unbounded_channel();
-    let mut daemon = Daemon::new(events.clone(), disk).await?;
+    let mut daemon = Daemon::new(events.clone(), disk_tx, interactive_tx).await?;
     let clients: Clients = Arc::new(Mutex::new(HashMap::new()));
     let (input, mut inputs) = mpsc::unbounded_channel();
     let mut connections = Vec::new();
@@ -434,11 +461,9 @@ async fn serve(root: PathBuf, disk: std::sync::mpsc::Sender<DiskJob>) -> Result<
                                     if replacing { break; }
                                 }
                                 "drain" => {
-                                    // Each reply relay outlives its disk jobs. Joining it drains every
-                                    // synchronous response before acknowledging stdin EOF to the bridge.
-                                    if let Some(tasks) = pending.remove(&id) { for task in tasks { let _ = task.await; } }
-                                    let _ = wire.try_send("{\"__hub_op\":\"drained\"}\n".into());
-                                    disconnect(&clients, id, &mut daemon);
+                                    // Kept in `pending`, so shutdown waits for it and a lost client aborts it.
+                                    let relays = pending.remove(&id).unwrap_or_default();
+                                    pending.insert(id, vec![spawn_drain(id, relays, wire, input.clone())]);
                                 }
                                 _ => {}
                             }
@@ -470,7 +495,7 @@ async fn serve(root: PathBuf, disk: std::sync::mpsc::Sender<DiskJob>) -> Result<
                                         if daemon.process_mgr.is_session_busy(session_id) {
                                             let session_id = session_id.clone();
                                             let reply = reply.clone();
-                                            let _ = daemon.disk_tx.send(Box::new(move || {
+                                            let _ = daemon.interactive_tx.send(Box::new(move || {
                                                 let _ = reply.send(ServerEvent::HistoryAppend { working: Some(true), session_id, messages: Vec::new(), latest_offset: None, todos: Vec::new(), probe_sha256: None });
                                             }));
                                         }
@@ -504,7 +529,7 @@ async fn serve(root: PathBuf, disk: std::sync::mpsc::Sender<DiskJob>) -> Result<
                         }
                         daemon.handle(request, reply.clone()).await;
                         if let Some(session_id) = watched.filter(|session| daemon.process_mgr.is_session_busy(session)) {
-                            let _ = daemon.disk_tx.send(Box::new(move || {
+                            let _ = daemon.interactive_tx.send(Box::new(move || {
                                 let _ = reply.send(ServerEvent::HistoryAppend { working: Some(true), session_id, messages: Vec::new(), latest_offset: None, todos: Vec::new(), probe_sha256: None });
                             }));
                         }

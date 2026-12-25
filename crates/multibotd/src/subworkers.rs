@@ -885,8 +885,7 @@ pub(crate) fn populate(
     if sessions.is_empty() {
         return;
     }
-    // Sidebar enrichment shares the disk worker with live history. Do not rescan
-    // every host process for each transcript append or each connected device.
+    // Do not rescan every host process for each transcript append or each connected device.
     static SNAPSHOT: std::sync::Mutex<Option<(std::time::Instant, Vec<ProcInfo>)>> =
         std::sync::Mutex::new(None);
     let mut cached = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());

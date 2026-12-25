@@ -629,3 +629,115 @@ async fn sessions_cli_auto_starts_hub_when_no_client_is_connected() {
     // A short idle grace leaves no stray test hub behind.
     wait_stopped(&home).await;
 }
+
+/// Keeps the hub's background lane busy until dropped: a search reads a named pipe that stays
+/// open and empty.
+struct BlockedBackgroundLane {
+    _pipe: fs::File,
+}
+impl BlockedBackgroundLane {
+    async fn start(home: &Home, client: &mut Client) -> Self {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = home.0.join("slow.jsonl");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        client
+            .send(json!({"op":"search_history","request_id":"slow","session_id":"slow","source_path":path,"agent":"claude","query":"needle"}))
+            .await;
+        // A non-blocking writer can open the pipe only once the search is reading it.
+        let pipe = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(pipe) = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path)
+                {
+                    return pipe;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the slow search never started");
+        Self { _pipe: pipe }
+    }
+}
+
+async fn promptly<T>(what: &str, work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_millis(500), work)
+        .await
+        .unwrap_or_else(|_| panic!("{what} waited for the blocked background lane"))
+}
+
+#[tokio::test]
+async fn open_chat_stays_live_while_the_background_lane_is_blocked() {
+    use std::io::Write;
+    let home = Home::new();
+    let chat = home.0.join(".claude/projects/p/chat.jsonl");
+    fs::create_dir_all(chat.parent().unwrap()).unwrap();
+    fs::write(
+        &chat,
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"Question\"}}\n",
+    )
+    .unwrap();
+    let (mut slow, mut reader) = (Client::start(&home), Client::start(&home));
+    slow.hello().await;
+    reader.hello().await;
+    let blocked = BlockedBackgroundLane::start(&home, &mut slow).await;
+
+    reader
+        .send(json!({"op":"read_history","session_id":"chat","source_path":chat,"agent":"claude"}))
+        .await;
+    let page = promptly("read_history", reader.event("history")).await;
+    assert_eq!(page["messages"][0]["text"], "Question");
+    reader
+        .send(json!({"op":"watch_session","session_id":"chat","source_path":chat,"agent":"claude"}))
+        .await;
+    promptly("watch_session", reader.event("history")).await;
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&chat).unwrap(),
+        "{{\"type\":\"assistant\",\"uuid\":\"a1\",\"message\":{{\"content\":\"Live answer\"}}}}"
+    )
+    .unwrap();
+    let append = promptly("live reply", reader.event("history_append")).await;
+    assert_eq!(append["messages"][0]["text"], "Live answer");
+
+    drop(blocked);
+    assert_eq!(slow.event("search_results").await["request_id"], "slow");
+    slow.close().await;
+    reader.close().await;
+    wait_stopped(&home).await;
+}
+
+#[tokio::test]
+async fn a_draining_client_does_not_freeze_the_others() {
+    let home = Home::new();
+    let (mut leaving, mut staying) = (Client::start(&home), Client::start(&home));
+    leaving.hello().await;
+    staying.hello().await;
+    let blocked = BlockedBackgroundLane::start(&home, &mut leaving).await;
+    // Closing stdin makes the bridge ask the hub to drain, which must wait for the slow search.
+    leaving.input.take();
+    // The drain reaches the hub on its own connection, so keep asking until well after it landed.
+    for nonce in 0..8 {
+        staying.send(json!({"op":"ping","nonce":nonce})).await;
+        let pong = promptly("ping", staying.event("pong")).await;
+        assert_eq!(pong["nonce"], nonce);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        leaving.child.try_wait().unwrap().is_none(),
+        "the client left before its search was answered"
+    );
+
+    drop(blocked);
+    assert_eq!(leaving.event("search_results").await["request_id"], "slow");
+    leaving.close().await;
+    staying.close().await;
+    wait_stopped(&home).await;
+}
