@@ -46,6 +46,7 @@ fn sample_release(version: &str, notes: Vec<&str>) -> ReleaseInfo {
             size_bytes: 10_000_000,
             multibot_exe_sha256: "b".repeat(64),
             multibotd_linux_x86_64_sha256: "c".repeat(64),
+            multibotd_exe_sha256: None,
         },
     }
 }
@@ -57,8 +58,10 @@ fn sample_staged(version: &str, notes: Vec<&str>) -> StagedUpdate {
         staging_dir: PathBuf::from("/tmp/staging"),
         multibot_exe_path: PathBuf::from("/tmp/staging/multibot.exe"),
         multibotd_linux_path: PathBuf::from("/tmp/staging/multibotd-linux-x86_64"),
+        multibotd_exe_path: None,
         multibot_exe_sha256: "b".repeat(64),
         multibotd_linux_x86_64_sha256: "c".repeat(64),
+        multibotd_exe_sha256: None,
         notes: notes.into_iter().map(String::from).collect(),
     }
 }

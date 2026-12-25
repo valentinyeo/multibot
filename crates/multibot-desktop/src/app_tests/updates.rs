@@ -22,6 +22,7 @@ fn wave1_updates_offers_install_even_with_hidden_sidebar_and_dismissed_card(
                         size_bytes: 1024,
                         multibot_exe_sha256: "b".repeat(64),
                         multibotd_linux_x86_64_sha256: "c".repeat(64),
+                        multibotd_exe_sha256: None,
                     },
                 }));
             cx.notify();
@@ -125,6 +126,7 @@ fn update_poller_304_triggers_zero_state_changes_and_persists_etag_and_preserves
                     size_bytes: 1024,
                     multibot_exe_sha256: "b".repeat(64),
                     multibotd_linux_x86_64_sha256: "c".repeat(64),
+                    multibotd_exe_sha256: None,
                 },
             };
             v.handle_update_bridge_event(
@@ -339,6 +341,7 @@ fn app_scoped_updater_survives_window1_close_and_etag_only_triggers_zero_sibling
             size_bytes: 2048,
             multibot_exe_sha256: "b".repeat(64),
             multibotd_linux_x86_64_sha256: "c".repeat(64),
+            multibotd_exe_sha256: None,
         },
     };
     cx.update(|cx| {
@@ -505,6 +508,7 @@ fn collapsed_sidebar_background_update_available_syncs_silently_for_palette_and_
             size_bytes: 2048,
             multibot_exe_sha256: "b".repeat(64),
             multibotd_linux_x86_64_sha256: "c".repeat(64),
+            multibotd_exe_sha256: None,
         },
     };
 
@@ -771,6 +775,7 @@ fn unmounted_button_focus_recovers_for_shortcuts_sidebar_settings_find_and_updat
                 size_bytes: 1024,
                 multibot_exe_sha256: "b".repeat(64),
                 multibotd_linux_x86_64_sha256: "c".repeat(64),
+                multibotd_exe_sha256: None,
             },
         };
         view.update(cx, |v, cx| {

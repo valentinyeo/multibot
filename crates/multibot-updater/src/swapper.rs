@@ -24,6 +24,9 @@ const STALE_ARTIFACT_NAMES: &[&str] = &[
     "multibotd-linux-x86_64.old",
     "multibotd-linux-x86_64.tmp",
     "multibotd-linux-x86_64.failed",
+    "multibotd.exe.old",
+    "multibotd.exe.tmp",
+    "multibotd.exe.failed",
     READINESS_MARKER_FILENAME,
 ];
 /// Prefixes of stale backups left behind when the default `.old`/`.failed`/`.tmp` name is locked.
@@ -34,6 +37,9 @@ const SUFFIXED_STALE_PREFIXES: &[&str] = &[
     "multibotd-linux-x86_64.old.",
     "multibotd-linux-x86_64.failed.",
     "multibotd-linux-x86_64.tmp.",
+    "multibotd.exe.old.",
+    "multibotd.exe.tmp.",
+    "multibotd.exe.failed.",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +260,25 @@ impl FileSwapper for DefaultFileSwapper {
                 plan.current_daemon.display()
             );
         }
+        let local_daemon_pair = match (&plan.current_local_daemon, &plan.staged_local_daemon) {
+            (None, None) => None,
+            (Some(current), Some(staged)) => {
+                if !staged.is_file() {
+                    bail!(
+                        "staged local daemon binary does not exist: {}",
+                        staged.display()
+                    );
+                }
+                if current.exists() && !current.is_file() {
+                    bail!(
+                        "current local daemon path is not a regular file: {}",
+                        current.display()
+                    );
+                }
+                Some((current, staged))
+            }
+            _ => bail!("incomplete multibotd.exe swap plan"),
+        };
 
         // Verify install_dir is writable before touching live binaries.
         let probe = plan
@@ -271,6 +296,8 @@ impl FileSwapper for DefaultFileSwapper {
         let _ = fs::remove_file(&probe);
 
         let daemon_tmp = append_suffix(&plan.current_daemon, ".tmp");
+        let local_daemon_tmp = local_daemon_pair
+            .map(|(current, _)| append_suffix(current, ".tmp"));
 
         // Best-effort clear stale artifacts before swapping.
         for candidate in [
@@ -281,6 +308,10 @@ impl FileSwapper for DefaultFileSwapper {
             append_suffix(&plan.current_daemon, ".failed"),
         ] {
             let _ = best_effort_remove(&candidate);
+        }
+        if let (Some((current, _)), Some(tmp)) = (local_daemon_pair, &local_daemon_tmp) {
+            let _ = best_effort_remove(tmp);
+            let _ = best_effort_remove(&append_suffix(current, ".failed"));
         }
 
         // Step 1: Rename running executable to .old (legal on Windows even while running).
@@ -340,9 +371,64 @@ impl FileSwapper for DefaultFileSwapper {
             return Err(err).context("failed replacing sibling daemon binary (rolled back both)");
         }
 
+        // Step 4: Atomically replace sibling multibotd.exe on Windows when staged; roll back all
+        // three binaries on error.
+        let mut backup_local_daemon: Option<PathBuf> = None;
+        if let (Some((current_local, staged_local)), Some(local_tmp)) =
+            (local_daemon_pair, local_daemon_tmp.as_ref())
+        {
+            let local_swap_res: Result<()> = (|| {
+                copy_into_temp(staged_local, local_tmp)?;
+                if current_local.exists() {
+                    backup_local_daemon = Some(rename_to_available_backup(
+                        current_local,
+                        &append_suffix(current_local, ".old"),
+                        "backing up local daemon",
+                    )?);
+                }
+                fs::rename(local_tmp, current_local).with_context(|| {
+                    format!(
+                        "failed replacing local daemon binary {} -> {}",
+                        local_tmp.display(),
+                        current_local.display()
+                    )
+                })?;
+                Ok(())
+            })();
+
+            if let Err(err) = local_swap_res {
+                let _ = fs::remove_file(local_tmp);
+                if let Some(ref backup_local_path) = backup_local_daemon
+                    && backup_local_path.exists()
+                {
+                    let _ = fs::remove_file(current_local);
+                    let _ = fs::rename(backup_local_path, current_local);
+                }
+                if let Some(ref backup_daemon_path) = backup_daemon
+                    && backup_daemon_path.exists()
+                {
+                    let _ = fs::remove_file(&plan.current_daemon);
+                    let _ = fs::rename(backup_daemon_path, &plan.current_daemon);
+                }
+                if rename_to_available_backup(
+                    &plan.current_exe,
+                    &append_suffix(&plan.current_exe, ".failed"),
+                    "moving failed executable",
+                )
+                .is_err()
+                {
+                    let _ = fs::remove_file(&plan.current_exe);
+                }
+                let _ = fs::rename(&backup_exe, &plan.current_exe);
+                return Err(err)
+                    .context("failed replacing local daemon binary (rolled back all)");
+            }
+        }
+
         Ok(SwapOutcome {
             backup_exe,
             backup_daemon,
+            backup_local_daemon,
         })
     }
 
@@ -399,6 +485,32 @@ impl FileSwapper for DefaultFileSwapper {
             }
         } else if plan.current_daemon.exists() {
             let _ = fs::remove_file(&plan.current_daemon);
+        }
+
+        if let Some(current_local) = &plan.current_local_daemon {
+            if let Some(backup_local) = &outcome.backup_local_daemon {
+                if backup_local.exists() {
+                    if current_local.exists()
+                        && rename_to_available_backup(
+                            current_local,
+                            &append_suffix(current_local, ".failed"),
+                            "moving failed local daemon",
+                        )
+                        .is_err()
+                    {
+                        let _ = fs::remove_file(current_local);
+                    }
+                    fs::rename(backup_local, current_local).with_context(|| {
+                        format!(
+                            "failed restoring local daemon backup {} -> {}",
+                            backup_local.display(),
+                            current_local.display()
+                        )
+                    })?;
+                }
+            } else if current_local.exists() {
+                let _ = fs::remove_file(current_local);
+            }
         }
         Ok(())
     }
@@ -545,6 +657,19 @@ impl AtomicSwapper {
             .context("current_exe has no parent directory")?
             .to_path_buf();
         let current_daemon = install_dir.join("multibotd-linux-x86_64");
+        let (current_local_daemon, staged_local_daemon) =
+            match (&staged.multibotd_exe_path, &staged.multibotd_exe_sha256) {
+                (None, None) => (None, None),
+                (Some(staged_path), Some(expected_sha)) => {
+                    let local_hash = sha256_file(staged_path)?;
+                    verify_sha256_hex(&local_hash, expected_sha, "staged multibotd.exe")?;
+                    (
+                        Some(install_dir.join("multibotd.exe")),
+                        Some(staged_path.clone()),
+                    )
+                }
+                _ => bail!("staged update has incomplete multibotd.exe metadata"),
+            };
 
         let plan = SwapPlan {
             install_dir,
@@ -552,6 +677,8 @@ impl AtomicSwapper {
             staged_exe: staged.multibot_exe_path.clone(),
             current_daemon,
             staged_daemon: staged.multibotd_linux_path.clone(),
+            current_local_daemon,
+            staged_local_daemon,
         };
 
         let launch_args = build_relaunch_args(&platform.preserved_cli_args());

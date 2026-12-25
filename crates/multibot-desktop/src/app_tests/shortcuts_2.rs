@@ -155,6 +155,7 @@ fn test_round7_chat_find_slash_picker_and_message_nav_restore_focus_after_modals
                 size_bytes: 1024,
                 multibot_exe_sha256: "b".repeat(64),
                 multibotd_linux_x86_64_sha256: "c".repeat(64),
+                multibotd_exe_sha256: None,
             },
         };
         view.update(cx, |v, cx| {

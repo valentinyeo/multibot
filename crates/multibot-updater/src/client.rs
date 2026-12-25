@@ -182,7 +182,14 @@ pub enum CheckOutcome {
 
 /// Parses a `ReleaseManifest` from JSON text.
 pub fn parse_release_manifest(json: &str) -> Result<ReleaseManifest> {
-    serde_json::from_str(json).context("failed to parse update-manifest.json")
+    let manifest: ReleaseManifest =
+        serde_json::from_str(json).context("failed to parse update-manifest.json")?;
+    if let Some(ref local_daemon_sha) = manifest.windows_x64.multibotd_exe_sha256
+        && !is_valid_sha256_hex(local_daemon_sha)
+    {
+        bail!("invalid multibotd_exe_sha256 in update-manifest.json");
+    }
+    Ok(manifest)
 }
 
 /// Parses `SHA256SUMS.txt` lines (`<64-hex>  <filename>`, `<64-hex> <filename>`, or `<64-hex> *<filename>`).
@@ -650,6 +657,12 @@ impl UpdateClient {
             .get("multibot.exe")
             .cloned()
             .with_context(|| format!("{sums_asset_name} missing multibot.exe"))?;
+        let local_daemon_sha256 = sums.get("multibotd.exe").cloned();
+        if let Some(ref local_sha) = local_daemon_sha256
+            && !is_valid_sha256_hex(local_sha)
+        {
+            bail!("invalid multibotd.exe SHA-256 in {sums_asset_name}");
+        }
         // ARM64 packages reuse the release's Linux daemon, whose hash is in the shared sums.
         let (daemon_sums, daemon_sums_name) = if self.config.target_arch == TargetArch::Arm64
             && !sums.contains_key("multibotd-linux-x86_64")
@@ -690,6 +703,7 @@ impl UpdateClient {
                 size_bytes: zip_asset.size,
                 multibot_exe_sha256: exe_sha256,
                 multibotd_linux_x86_64_sha256: daemon_sha256,
+                multibotd_exe_sha256: local_daemon_sha256,
             },
         };
 
@@ -744,6 +758,11 @@ impl UpdateClient {
         }
         if !is_valid_sha256_hex(&manifest.windows_x64.multibotd_linux_x86_64_sha256) {
             bail!("invalid multibotd_linux_x86_64_sha256 in update-manifest.json");
+        }
+        if let Some(ref local_daemon_sha) = manifest.windows_x64.multibotd_exe_sha256
+            && !is_valid_sha256_hex(local_daemon_sha)
+        {
+            bail!("invalid multibotd_exe_sha256 in update-manifest.json");
         }
         Ok(())
     }
