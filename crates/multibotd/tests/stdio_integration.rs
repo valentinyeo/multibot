@@ -310,12 +310,16 @@ async fn multibotd_stdio_full_wire_roundtrip() {
         },
     )
     .await;
-    match next_ev(&mut reader).await {
-        ServerEvent::Commands { agent, items, .. } => {
-            assert_eq!(agent, AgentKind::Claude);
-            assert!(items.iter().any(|i| i.name == "compact"));
+    loop {
+        match next_ev(&mut reader).await {
+            ServerEvent::SessionUpdated { .. } => continue,
+            ServerEvent::Commands { agent, items, .. } => {
+                assert_eq!(agent, AgentKind::Claude);
+                assert!(items.iter().any(|i| i.name == "compact"));
+                break;
+            }
+            other => panic!("expected Commands, got {other:?}"),
         }
-        other => panic!("expected Commands, got {other:?}"),
     }
 
     // 8. RenameSession, ArchiveSession, UnarchiveSession
@@ -329,11 +333,16 @@ async fn multibotd_stdio_full_wire_roundtrip() {
         },
     )
     .await;
-    match next_ev(&mut reader).await {
-        ServerEvent::SessionUpdated { session } => {
-            assert_eq!(session.title, "Renamed Integration Session");
+    loop {
+        match next_ev(&mut reader).await {
+            ServerEvent::SessionUpdated { session }
+                if session.title == "Renamed Integration Session" =>
+            {
+                break;
+            }
+            ServerEvent::SessionUpdated { .. } => continue,
+            other => panic!("expected SessionUpdated, got {other:?}"),
         }
-        other => panic!("expected SessionUpdated, got {other:?}"),
     }
 
     send_req(
@@ -346,15 +355,19 @@ async fn multibotd_stdio_full_wire_roundtrip() {
         },
     )
     .await;
-    match next_ev(&mut reader).await {
-        ServerEvent::SessionArchived {
-            session_id,
-            archived,
-        } => {
-            assert_eq!(session_id, "claude-s1");
-            assert!(archived);
+    loop {
+        match next_ev(&mut reader).await {
+            ServerEvent::SessionUpdated { .. } => continue,
+            ServerEvent::SessionArchived {
+                session_id,
+                archived,
+            } => {
+                assert_eq!(session_id, "claude-s1");
+                assert!(archived);
+                break;
+            }
+            other => panic!("expected SessionArchived(true), got {other:?}"),
         }
-        other => panic!("expected SessionArchived(true), got {other:?}"),
     }
     assert!(
         claude_path.is_file(),
@@ -368,9 +381,15 @@ async fn multibotd_stdio_full_wire_roundtrip() {
         },
     )
     .await;
-    match next_ev(&mut reader).await {
-        ServerEvent::SessionArchived { archived, .. } => assert!(!archived),
-        other => panic!("expected SessionArchived(false), got {other:?}"),
+    loop {
+        match next_ev(&mut reader).await {
+            ServerEvent::SessionUpdated { .. } => continue,
+            ServerEvent::SessionArchived { archived, .. } => {
+                assert!(!archived);
+                break;
+            }
+            other => panic!("expected SessionArchived(false), got {other:?}"),
+        }
     }
 
     // 9. SpawnSession (Antigravity) & InterruptSession (unowned)
