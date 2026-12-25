@@ -362,65 +362,8 @@ fn server_workspace_hint_lands_in_app_and_view_paths_and_keeps_manual_moves(
 }
 
 #[gpui_kit::test]
-fn manual_import_reconciles_already_loaded_sessions(cx: &mut TestAppContext) {
-    let seq = APP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let root =
-        std::env::temp_dir().join(format!("multibot-live-import-{}-{seq}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let source = r#"{"workspaces":[{"id":"work","name":"Work"}],"tabs":[{"host":"remote-1","csid":"c0a80101-1234-4567-89ab-0123456789ab","workspace":0,"favorite":true,"pinned_top":true}]}"#;
-    std::fs::write(root.join("session.json"), source).unwrap();
-    let (handle, view) = open_test_view_with_entity(cx);
-    cx.update_window(handle, |_, _window, cx| {
-        view.update(cx, |v, cx| {
-            let sid = "c0a80101-1234-4567-89ab-0123456789ab";
-            let live = format!("vps hetzner:codex:{sid}");
-            v.connection.connected_host = Some("VPS Hetzner".into());
-            v.connection.sessions = vec![make_session(sid, AgentKind::Codex, "Live", false)];
-            v.sidebar_state
-                .workspace_store
-                .record_session_view(&live, 123);
-            v.import_from_zigshel_dir(Some(&root), cx);
-            let store = &v.sidebar_state.workspace_store;
-            assert_eq!(
-                store.session_meta[&live].workspace_id.as_deref(),
-                Some("work")
-            );
-            assert!(store.session_meta[&live].pinned);
-            assert!(store.is_favorite(&live));
-            assert_eq!(cx.global::<SharedAppStore>().workspace_store, *store);
-        });
-    })
-    .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(root.join("session.json")).unwrap(),
-        source
-    );
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[gpui_kit::test]
-fn settings_shows_build_version_and_imports_zigshel_bundle_readonly(cx: &mut TestAppContext) {
-    let seq = APP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
-        "multibot-desktop-zigshel-test-{}-{seq}",
-        std::process::id()
-    ));
-    let ssh_dir = root.join("ssh-key");
-    std::fs::create_dir_all(&ssh_dir).unwrap();
-    std::fs::write(
-        ssh_dir.join("config"),
-        "Host vps1\n  HostName 10.9.0.1\n  User ubuntu\n  IdentityFile id_ed25519\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("session.json"),
-        r#"{"workspaces":[{"id":"work","name":"Work"}],"tabs":[{"host":"vps1","csid":"s1","favorite":true},{"host":"vps1","csid":"s2","name":"Ordinary session"}]}"#,
-    )
-    .unwrap();
-
-    let before_hosts = std::fs::read(ssh_dir.join("config")).unwrap();
-    let before_workspaces = std::fs::read(root.join("session.json")).unwrap();
-    let (handle, view) = open_test_view_with_entity(cx);
+fn settings_shows_build_version_and_update_check(cx: &mut TestAppContext) {
+    let (handle, _view) = open_test_view_with_entity(cx);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.press("ctrl-,", cx);
@@ -429,46 +372,8 @@ fn settings_shows_build_version_and_imports_zigshel_bundle_readonly(cx: &mut Tes
         window.render_frame(cx);
         assert!(window.try_find("settings-version-label").is_some());
         assert!(window.try_find("settings-check-updates-btn").is_some());
-
-        view.update(cx, |v, cx| {
-            v.import_from_zigshel_dir(Some(&root), cx);
-        });
-        let v = view.read(cx);
-        assert_eq!(v.settings.ssh_hosts.len(), 1);
-        assert_eq!(
-            v.settings.ssh_hosts[0].identity_file.as_deref(),
-            Some(ssh_dir.join("id_ed25519").to_string_lossy().as_ref())
-        );
-        assert!(
-            v.sidebar_state
-                .workspace_store
-                .workspaces
-                .iter()
-                .any(|w| w.name == "Work")
-        );
-        assert!(
-            v.sidebar_state
-                .workspace_store
-                .is_favorite("vps1:claude:s1")
-        );
-        assert_eq!(
-            v.sidebar_state.workspace_store.session_meta["vps1:claude:s2"]
-                .workspace_id.as_deref(),
-            Some("work")
-        );
-        assert_eq!(
-            v.notice.as_deref(),
-            Some("Imported 1 host(s), 1 workspace(s), 2 session assignment(s), and 1 favorite(s) from ZigShell (read-only).")
-        );
     })
     .unwrap();
-
-    assert_eq!(std::fs::read(ssh_dir.join("config")).unwrap(), before_hosts);
-    assert_eq!(
-        std::fs::read(root.join("session.json")).unwrap(),
-        before_workspaces
-    );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[gpui_kit::test]

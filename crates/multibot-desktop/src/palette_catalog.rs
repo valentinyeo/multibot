@@ -642,16 +642,6 @@ impl MultibotView {
                 global: true,
             },
             PaletteCommandSpec {
-                id: "pal-cmd-import".into(),
-                label: "Import SSH Hosts from ZigShell (read-only)".into(),
-                chord: String::new(),
-                category: PaletteCategory::LookAndSettings,
-                destructive: false,
-                aliases: vec!["zigshel".into(), "import".into()],
-                tab_context: false,
-                global: true,
-            },
-            PaletteCommandSpec {
                 id: "pal-cmd-shortcuts".into(),
                 label: "Show Keyboard Shortcuts".into(),
                 chord: "F1".into(),

@@ -16,11 +16,9 @@ use gpui_kit::{
     prelude::FluentBuilder,
     px,
 };
-use multibot_core::zigshel_import::{import_zigshel_bundle_readonly, merge_zigshel_bundle};
 use multibot_core::voice::VoiceProvider;
 use multibot_core::{MultibotSettings, SshHostConfig, ThemePreference};
 use multibot_gpu::GpuPreference;
-use multibot_proto::SessionSummary;
 
 #[path = "settings_workspaces.rs"]
 pub(crate) mod workspaces;
@@ -193,56 +191,6 @@ impl MultibotView {
             state.set_value("", window, cx);
         });
         self.notice = Some("SSH host added.".into());
-        cx.notify();
-    }
-
-    pub(crate) fn import_from_zigshel(&mut self, cx: &mut Context<Self>) {
-        self.import_from_zigshel_dir(None, cx);
-    }
-
-    pub(crate) fn import_from_zigshel_dir(
-        &mut self,
-        dir_override: Option<&std::path::Path>,
-        cx: &mut Context<Self>,
-    ) {
-        let bundle = import_zigshel_bundle_readonly(dir_override);
-        let hosts_found = bundle.hosts.len();
-        let ws_found = bundle.workspaces.len();
-        let fav_found = bundle.favorites.len();
-        let sessions_found = bundle.sessions.len();
-
-        let hosts_added = self.settings.merge_hosts(bundle.hosts.clone());
-        let merge_stats = merge_zigshel_bundle(&mut self.sidebar_state.workspace_store, &bundle);
-        let live: Vec<(String, SessionSummary)> = self
-            .session_inputs()
-            .into_iter()
-            .map(|input| (input.host.to_string(), input.summary.clone()))
-            .collect();
-        self.sidebar_state
-            .workspace_store
-            .reconcile_live_sessions(live.iter().map(|(host, summary)| (host.as_str(), summary)));
-
-        self.sync_settings_to_shared(cx);
-        self.sync_workspace_to_shared(cx);
-        if self.is_disk_persistence_enabled(cx) {
-            let _ = self.settings.save();
-            self.auto_connect_configured_hosts(cx);
-        }
-        self.persist_workspace_store_if_enabled();
-
-        self.notice = Some(
-            if hosts_found == 0 && ws_found == 0 && fav_found == 0 && sessions_found == 0 {
-                "No SSH hosts, workspaces, sessions, or favorites found in %APPDATA%\\ZigShell (read-only check)."
-                .into()
-            } else {
-                format!(
-                    "Imported {hosts_added} host(s), {} workspace(s), {} session assignment(s), and {} favorite(s) from ZigShell (read-only).",
-                    merge_stats.workspaces_added,
-                    merge_stats.sessions_assigned,
-                    merge_stats.favorites_added
-                )
-            },
-        );
         cx.notify();
     }
 
@@ -669,11 +617,7 @@ impl MultibotView {
                     .bg(theme::bg_surface()).border_1().border_color(theme::border_subtle())
                     .child(div().text_sm().child("Add a host"))
                     .child(h_flex().gap_2().child(div().flex_1().min_w_0().child(Input::new(&self.inputs.host_input).id("host-input")))
-                        .child(Button::new("add-host").label("Add Host").on_click(cx.listener(|this, _, window, cx| this.add_ssh_host_from_input(window, cx)))))
-                    .child(Button::new("import-zigshel").label("Import from ZigShell (read-only)")
-                        .on_click(cx.listener(|this, _, _, cx| this.import_from_zigshel(cx))))
-                    .child(div().text_xs().text_color(theme::text_secondary())
-                        .child("Imports hosts, SSH keys, workspaces, session assignments and favorites. Never changes ZigShell files.")));
+                        .child(Button::new("add-host").label("Add Host").on_click(cx.listener(|this, _, window, cx| this.add_ssh_host_from_input(window, cx))))));
             }
             // Rendered by `render_settings_workspaces` in place of the shared scroller.
             SettingsTab::Workspaces => {}

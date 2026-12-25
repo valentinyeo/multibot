@@ -197,7 +197,7 @@ fn wave1_settings_console_tabs_hosts_and_canonical_shortcuts(cx: &mut TestAppCon
             assert!(window.try_find(control).is_some(), "Missing {control}");
             if tab == "settings-tab-hosts" {
                 assert!(window.try_find("host-0").is_some());
-                assert!(window.try_find("import-zigshel").is_some());
+                assert!(window.try_find("import-zigshel").is_none());
                 assert!(window.try_find("add-host").is_some());
             }
         }
@@ -256,7 +256,6 @@ fn wave1_palette_keeps_removed_actions_discoverable(cx: &mut TestAppContext) {
         let catalog = view.read(cx).build_palette_command_catalog(now_unix_ms());
         for id in [
             "pal-cmd-settings",
-            "pal-cmd-import",
             "pal-cmd-hosts",
             "pal-cmd-sidebar",
             "pal-cmd-inbox",
@@ -268,6 +267,7 @@ fn wave1_palette_keeps_removed_actions_discoverable(cx: &mut TestAppContext) {
         ] {
             assert!(catalog.iter().any(|c| c.id == id), "Missing command: {id}");
         }
+        assert!(!catalog.iter().any(|c| c.id == "pal-cmd-import"));
     })
     .unwrap();
 }
