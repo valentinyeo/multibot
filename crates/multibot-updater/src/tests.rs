@@ -3451,7 +3451,7 @@ fn atomic_swapper_stages_and_rolls_back_optional_local_daemon() {
     fs::write(&staged_daemon, b"new-daemon").unwrap();
     fs::write(&staged_local, b"new-local").unwrap();
 
-    let mut staged = StagedUpdate {
+    let staged = StagedUpdate {
         version: "0.2.0".into(),
         tag: "v0.2.0".into(),
         staging_dir: staging_dir.clone(),
