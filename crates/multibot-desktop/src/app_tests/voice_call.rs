@@ -1,4 +1,6 @@
 use super::*;
+use crate::voice_audio::CallAudioEvent;
+use multibot_core::voice::VoiceTurnPace;
 use multibot_core::voice_call::{VoiceCallPhase, VoiceTurnRole};
 
 fn drain_requests(rx: &mut mpsc::UnboundedReceiver<ClientRequest>) -> Vec<ClientRequest> {
@@ -210,6 +212,23 @@ fn drawer_mute_and_settings_controls_work_from_the_pill(cx: &mut TestAppContext)
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["voice"]["speed"], "s125");
 
+        assert_eq!(
+            view.read(cx).settings.voice.turn_pace,
+            VoiceTurnPace::Balanced
+        );
+        for (pace, saved_name) in [
+            (VoiceTurnPace::Patient, "patient"),
+            (VoiceTurnPace::Snappy, "snappy"),
+            (VoiceTurnPace::Balanced, "balanced"),
+        ] {
+            window.click("voice-call-pace-btn", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).settings.voice.turn_pace, pace);
+            let saved: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved["voice"]["turn_pace"], saved_name);
+        }
+
         view.update(cx, |v, cx| v.select_session(fixture.gamma.clone(), cx));
         window.render_frame(cx);
         window.click("voice-call-follow-btn", cx);
@@ -309,7 +328,7 @@ fn voice_turn_replies_send_to_sessions_and_switch_the_call_target(cx: &mut TestA
 
         view.update(cx, |v, cx| {
             v.voice_call.drawer_open = true;
-            v.handle_voice_call_utterance("What is Gamma working on", cx);
+            v.handle_voice_call_utterance("What is Gamma working on?", cx);
         });
         let (_, target, _) =
             voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
@@ -352,7 +371,7 @@ fn stale_errors_and_echoes_never_change_the_call(cx: &mut TestAppContext) {
         );
 
         view.update(cx, |v, cx| {
-            v.handle_voice_call_utterance("Is Beta still busy with that", cx)
+            v.handle_voice_call_utterance("Is Beta still busy with that?", cx)
         });
         let (failing_id, _, _) =
             voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
@@ -618,6 +637,201 @@ fn call_pill_and_drawer_render_in_day_and_night(cx: &mut TestAppContext) {
                 assert!(window.find(id).visible(), "{preference:?}: {id}");
             }
         }
+    })
+    .unwrap();
+}
+
+fn say(view: &Entity<MultibotView>, text: &str, cx: &mut App) {
+    view.update(cx, |v, cx| {
+        v.handle_voice_call_audio_event(CallAudioEvent::Utterance(text.into()), cx)
+    });
+}
+
+fn user_turns(view: &Entity<MultibotView>, cx: &App) -> Vec<String> {
+    view.read(cx)
+        .voice_call
+        .turns
+        .iter()
+        .filter(|turn| turn.role == VoiceTurnRole::User)
+        .map(|turn| turn.text.clone())
+        .collect()
+}
+
+#[gpui_kit::test]
+fn words_added_while_thinking_join_the_unanswered_turn(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _window, cx| {
+        let mut fixture = start_call_with_sessions(&view, cx);
+        drain_requests(&mut fixture.rx);
+
+        say(&view, "Tell Beta to run the tests", cx);
+        let (stale_id, _, _) =
+            voice_turn_request(&drain_requests(&mut fixture.rx)).expect("first half sent");
+        say(&view, "um", cx);
+        assert_eq!(
+            view.read(cx).voice_call.pending_request_id.as_deref(),
+            Some(stale_id.as_str()),
+            "a hesitation noise must not cancel the reply"
+        );
+
+        say(&view, "before it ships the release", cx);
+        let whole = "Tell Beta to run the tests before it ships the release";
+        assert_eq!(user_turns(&view, cx), [whole]);
+        let (request_id, _, prompt) =
+            voice_turn_request(&drain_requests(&mut fixture.rx)).expect("whole thought sent");
+        assert!(prompt.contains(&format!("User: {whole}\nAssistant:")));
+        assert_eq!(
+            prompt.matches("Tell Beta to run the tests").count(),
+            1,
+            "the first half must not also appear in the call history"
+        );
+        assert_eq!(view.read(cx).voice_call.phase, VoiceCallPhase::Thinking);
+
+        view.update(cx, |v, cx| {
+            v.handle_bridge_event(reply(&stale_id, "Half an answer."), cx);
+            v.handle_bridge_event(reply(&request_id, "Will do."), cx);
+        });
+        let turns = &view.read(cx).voice_call.turns;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].text, "Will do.");
+
+        // The answered turn is closed: the next words start a new one.
+        say(&view, "Thanks", cx);
+        assert_eq!(user_turns(&view, cx), [whole, "Thanks"]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn unfinished_fragment_is_held_until_the_rest_arrives(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let mut rx = cx
+        .update_window(handle, |_, _window, cx| {
+            let mut fixture = start_call_with_sessions(&view, cx);
+            drain_requests(&mut fixture.rx);
+
+            say(&view, "I was thinking we should maybe and", cx);
+            assert!(voice_turn_request(&drain_requests(&mut fixture.rx)).is_none());
+            assert_eq!(view.read(cx).voice_call.phase, VoiceCallPhase::Listening);
+            assert_eq!(user_turns(&view, cx), ["I was thinking we should maybe and"]);
+
+            say(&view, "switch to Beta", cx);
+            let whole = "I was thinking we should maybe and switch to Beta";
+            assert_eq!(user_turns(&view, cx), [whole]);
+            let (_, _, prompt) =
+                voice_turn_request(&drain_requests(&mut fixture.rx)).expect("whole thought sent");
+            assert!(prompt.contains(&format!("User: {whole}\nAssistant:")));
+            assert!(view.read(cx).voice_call.buffered_utterance.is_none());
+            fixture.rx
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert!(
+        voice_turn_request(&drain_requests(&mut rx)).is_none(),
+        "the cancelled hold timer must not send the fragment again"
+    );
+}
+
+#[gpui_kit::test]
+fn held_fragment_is_sent_only_after_real_silence(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let mut rx = cx
+        .update_window(handle, |_, _window, cx| {
+            let mut fixture = start_call_with_sessions(&view, cx);
+            drain_requests(&mut fixture.rx);
+            say(&view, "Tell Beta to run the tests and", cx);
+            view.update(cx, |v, cx| {
+                v.handle_voice_call_audio_event(CallAudioEvent::SpeechActive(true), cx)
+            });
+            fixture.rx
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert!(
+        voice_turn_request(&drain_requests(&mut rx)).is_none(),
+        "the fragment must not be sent while the user is talking"
+    );
+
+    cx.update_window(handle, |_, _window, cx| {
+        view.update(cx, |v, cx| {
+            v.handle_voice_call_audio_event(CallAudioEvent::SpeechActive(false), cx)
+        });
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(2_100));
+    cx.run_until_parked();
+    assert!(voice_turn_request(&drain_requests(&mut rx)).is_none());
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    let (_, _, prompt) = voice_turn_request(&drain_requests(&mut rx)).expect("fragment sent");
+    assert!(prompt.contains("User: Tell Beta to run the tests and\nAssistant:"));
+    cx.update_window(handle, |_, _window, cx| {
+        assert_eq!(user_turns(&view, cx), ["Tell Beta to run the tests and"]);
+        assert_eq!(view.read(cx).voice_call.phase, VoiceCallPhase::Thinking);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn filler_is_ignored_and_hanging_up_drops_a_held_fragment(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let mut rx = cx
+        .update_window(handle, |_, _window, cx| {
+            let mut fixture = start_call_with_sessions(&view, cx);
+            drain_requests(&mut fixture.rx);
+            say(&view, "um", cx);
+            assert!(view.read(cx).voice_call.turns.is_empty());
+            assert!(view.read(cx).voice_call.buffered_utterance.is_none());
+            assert_eq!(view.read(cx).voice_call.phase, VoiceCallPhase::Listening);
+
+            say(&view, "Tell Beta to", cx);
+            assert!(view.read(cx).voice_call.buffered_utterance.is_some());
+            view.update(cx, |v, cx| v.end_voice_call(cx));
+            assert!(view.read(cx).voice_call.buffered_utterance.is_none());
+            assert!(view.read(cx).voice_call.hold_task.is_none());
+            fixture.rx
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert!(voice_turn_request(&drain_requests(&mut rx)).is_none());
+}
+
+#[gpui_kit::test]
+fn wait_reply_stays_silent_and_joins_the_next_words(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let mut rx = cx
+        .update_window(handle, |_, _window, cx| {
+            let mut fixture = start_call_with_sessions(&view, cx);
+            drain_requests(&mut fixture.rx);
+            say(&view, "The thing I want from Beta is", cx);
+            let (request_id, _, _) =
+                voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
+            view.update(cx, |v, cx| {
+                v.handle_bridge_event(reply(&request_id, "[[WAIT]]"), cx)
+            });
+            let call = &view.read(cx).voice_call;
+            assert_eq!(call.phase, VoiceCallPhase::Listening);
+            assert_eq!(call.turns.len(), 1, "a wait reply adds no agent turn");
+            assert!(call.last_spoken.is_empty());
+            fixture.rx
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    assert!(
+        voice_turn_request(&drain_requests(&mut rx)).is_none(),
+        "the agent already saw this thought, so silence must not send it again"
+    );
+    cx.update_window(handle, |_, _window, cx| {
+        say(&view, "a full test run", cx);
+        let whole = "The thing I want from Beta is a full test run";
+        assert_eq!(user_turns(&view, cx), [whole]);
+        let (_, _, prompt) =
+            voice_turn_request(&drain_requests(&mut rx)).expect("whole thought sent");
+        assert!(prompt.contains(&format!("User: {whole}\nAssistant:")));
     })
     .unwrap();
 }

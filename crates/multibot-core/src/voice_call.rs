@@ -1,4 +1,4 @@
-use crate::voice::VoiceSettings;
+use crate::voice::{VoiceSettings, VoiceTurnPace};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -8,9 +8,11 @@ pub const DEEPGRAM_TTS_MODEL: &str = "aura-2-thalia-en";
 pub const DEEPGRAM_TTS_SAMPLE_RATE: u32 = 24_000;
 pub const TTS_ECHO_LEARN_FRAMES: u32 = 20;
 pub const PRE_ROLL_SAMPLES: usize = 9600;
-/// Silence that ends a spoken turn: 28 frames of 20 ms, well above the 150-300 ms pauses
-/// between words.
-pub const CALL_SILENCE_END_MS: u32 = 560;
+/// Silence that ends a spoken turn at the default `Balanced` pace: above the 700-1100 ms
+/// pauses people make while thinking mid-sentence.
+pub const CALL_SILENCE_END_MS: u32 = 1_200;
+/// Once a turn holds this much speech, its pace's longer silence window applies.
+pub const CALL_EXTENDED_SPEECH_MS: u32 = 3_000;
 pub const CALL_MIN_SPEECH_MS: u32 = 240;
 pub const CALL_MAX_UTTERANCE_MS: u32 = 30_000;
 
@@ -18,6 +20,19 @@ const SPEECH_MAX_CHARS: usize = 600;
 const MAX_TTS_BYTES: u64 = 4 * 1024 * 1024;
 /// Speech audio is handed to the speaker in reads of at most this many bytes (85 ms at 24 kHz).
 const TTS_STREAM_CHUNK_BYTES: usize = 4096;
+/// The voice model replies with only this line when the user stopped mid-thought.
+const WAIT_MARKER: &str = "[[WAIT]]";
+/// Trailing marks a transcript leaves where the speaker broke off.
+const BREAK_OFF_MARKS: [&str; 6] = ["...", "…", ",", "—", "–", "-"];
+const FILLER_WORDS: [&str; 10] = [
+    "um", "uh", "uhh", "umm", "hmm", "hm", "er", "erm", "like", "well",
+];
+/// A sentence that stops on one of these words is almost always unfinished.
+const CONTINUATION_WORDS: [&str; 30] = [
+    "and", "or", "but", "so", "because", "if", "when", "while", "although", "though", "that",
+    "which", "who", "where", "with", "for", "to", "of", "in", "on", "at", "about", "like", "um",
+    "uh", "uhh", "umm", "well", "then", "also",
+];
 const TOOL_NAMES: [&str; 16] = [
     "Bash",
     "Read",
@@ -121,6 +136,8 @@ pub enum VoiceCallAction {
 pub struct ParsedVoiceReply {
     pub spoken: String,
     pub actions: Vec<VoiceCallAction>,
+    /// The model judged the user is still thinking and wants the call to keep listening.
+    pub wait_for_user: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,7 +217,10 @@ pub fn build_voice_agent_prompt(
     prompt.push_str("ACTION: SEND_TO_SESSION <session_id> | <message>\n");
     prompt.push_str("ACTION: SWITCH_SESSION <session_id>\n");
     prompt.push_str("ACTION: HANDOFF_TO_MAIN | <summary>\n");
-    prompt.push_str("Do not emit an action line otherwise.\n\n");
+    prompt.push_str("Do not emit an action line otherwise.\n");
+    prompt.push_str(&format!(
+        "If the user's transcript clearly stopped mid-sentence and they seem to be thinking, reply with only {WAIT_MARKER} so the call stays quiet and listens for the rest of their thought.\n\n"
+    ));
     prompt.push_str(&format!("User: {}\nAssistant: ", user_utterance.trim()));
     prompt
 }
@@ -208,6 +228,7 @@ pub fn build_voice_agent_prompt(
 pub fn parse_voice_agent_reply(raw: &str) -> ParsedVoiceReply {
     let mut spoken_lines = Vec::new();
     let mut actions = Vec::new();
+    let mut wait_for_user = false;
     for line in raw.lines() {
         let trimmed = line.trim();
         if let Some(rest) = strip_action_prefix(trimmed) {
@@ -216,10 +237,58 @@ pub fn parse_voice_agent_reply(raw: &str) -> ParsedVoiceReply {
             }
             continue;
         }
-        spoken_lines.push(line);
+        wait_for_user |= line.contains(WAIT_MARKER);
+        spoken_lines.push(line.replace(WAIT_MARKER, ""));
     }
     let spoken = prepare_for_speech(&spoken_lines.join("\n"));
-    ParsedVoiceReply { spoken, actions }
+    ParsedVoiceReply {
+        spoken,
+        actions,
+        wait_for_user,
+    }
+}
+
+/// One or two hesitation noises and nothing else, such as "Um..." or "uh, well".
+pub fn is_pure_filler_utterance(text: &str) -> bool {
+    let words = lower_words(text);
+    matches!(words.len(), 1 | 2)
+        && words
+            .iter()
+            .all(|word| FILLER_WORDS.contains(&word.as_str()))
+}
+
+/// Whether a transcript reads as if the speaker broke off mid-thought.
+pub fn looks_incomplete_utterance(text: &str) -> bool {
+    if is_pure_filler_utterance(text) {
+        return true;
+    }
+    let text = text.trim();
+    if text.ends_with(['?', '!']) {
+        return false;
+    }
+    BREAK_OFF_MARKS.iter().any(|mark| text.ends_with(*mark))
+        || lower_words(text)
+            .last()
+            .is_some_and(|word| CONTINUATION_WORDS.contains(&word.as_str()))
+}
+
+/// Joins two halves of one thought, dropping the break-off marks between them.
+pub fn stitch_utterances(first: &str, second: &str) -> String {
+    let mut first = first.trim();
+    let second = second.trim();
+    if second.is_empty() {
+        return first.to_owned();
+    }
+    while let Some(rest) = BREAK_OFF_MARKS
+        .iter()
+        .find_map(|mark| first.strip_suffix(*mark))
+    {
+        first = rest.trim_end();
+    }
+    if first.is_empty() {
+        return second.to_owned();
+    }
+    format!("{first} {second}")
 }
 
 fn strip_action_prefix(line: &str) -> Option<&str> {
@@ -716,6 +785,22 @@ impl PreRoll {
     }
 }
 
+impl VoiceTurnPace {
+    /// Silence that ends a turn already holding `speech_ms` of speech.
+    pub fn silence_end_ms(self, speech_ms: u32) -> u32 {
+        let (base, extended) = match self {
+            Self::Snappy => (750, 1_050),
+            Self::Balanced => (CALL_SILENCE_END_MS, 1_650),
+            Self::Patient => (1_700, 2_300),
+        };
+        if speech_ms < CALL_EXTENDED_SPEECH_MS {
+            base
+        } else {
+            extended
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct CallUtteranceTracker {
     active: bool,
@@ -737,6 +822,16 @@ impl CallUtteranceTracker {
     }
 
     pub fn step(&mut self, rms: f32, threshold: f32, frame_ms: u32) -> Option<bool> {
+        self.step_with_pace(rms, threshold, frame_ms, VoiceTurnPace::Balanced)
+    }
+
+    pub fn step_with_pace(
+        &mut self,
+        rms: f32,
+        threshold: f32,
+        frame_ms: u32,
+        pace: VoiceTurnPace,
+    ) -> Option<bool> {
         if !self.active {
             return None;
         }
@@ -747,7 +842,9 @@ impl CallUtteranceTracker {
         } else {
             self.silence_ms = self.silence_ms.saturating_add(frame_ms);
         }
-        if self.silence_ms < CALL_SILENCE_END_MS && self.elapsed_ms < CALL_MAX_UTTERANCE_MS {
+        if self.silence_ms < pace.silence_end_ms(self.speech_ms)
+            && self.elapsed_ms < CALL_MAX_UTTERANCE_MS
+        {
             return None;
         }
         self.active = false;
@@ -1124,17 +1221,17 @@ mod tests {
         tracker.open();
         assert!(tracker.is_open());
         assert_eq!(tracker.step(2000.0, 500.0, 120), None);
-        assert_eq!(tracker.step(0.0, 500.0, 559), None);
+        assert_eq!(tracker.step(0.0, 500.0, 1_199), None);
         assert_eq!(tracker.step(0.0, 500.0, 1), Some(false));
         assert!(!tracker.is_open());
         assert_eq!(tracker.step(2000.0, 500.0, 100), None);
 
-        // A 500 ms pause mid-sentence keeps the turn open; 560 ms of silence ends it.
+        // A 1,100 ms pause mid-sentence keeps the turn open; 1,200 ms of silence ends it.
         tracker.open();
         assert_eq!(tracker.step(2000.0, 500.0, 120), None);
-        assert_eq!(tracker.step(0.0, 500.0, 500), None);
+        assert_eq!(tracker.step(0.0, 500.0, 1_100), None);
         assert_eq!(tracker.step(2000.0, 500.0, 120), None);
-        assert_eq!(tracker.step(0.0, 500.0, 540), None);
+        assert_eq!(tracker.step(0.0, 500.0, 1_180), None);
         assert_eq!(tracker.step(0.0, 500.0, 20), Some(true));
 
         tracker.open();
@@ -1145,6 +1242,94 @@ mod tests {
 
         tracker.open();
         assert_eq!(tracker.step(0.0, 500.0, CALL_MAX_UTTERANCE_MS), Some(false));
+    }
+
+    #[test]
+    fn each_pace_waits_longer_once_the_turn_holds_three_seconds_of_speech() {
+        for (pace, base, extended) in [
+            (VoiceTurnPace::Snappy, 750, 1_050),
+            (VoiceTurnPace::Balanced, 1_200, 1_650),
+            (VoiceTurnPace::Patient, 1_700, 2_300),
+        ] {
+            for (speech_ms, silence_ms) in [(2_999, base), (3_000, extended)] {
+                let mut tracker = CallUtteranceTracker::default();
+                tracker.open();
+                assert_eq!(
+                    tracker.step_with_pace(2000.0, 500.0, speech_ms, pace),
+                    None
+                );
+                assert_eq!(
+                    tracker.step_with_pace(0.0, 500.0, silence_ms - 1, pace),
+                    None,
+                    "{pace:?} after {speech_ms} ms of speech"
+                );
+                assert_eq!(
+                    tracker.step_with_pace(0.0, 500.0, 1, pace),
+                    Some(true),
+                    "{pace:?} after {speech_ms} ms of speech"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unfinished_and_filler_utterances_are_recognized() {
+        for filler in ["um", "Um...", "UH,", "uh, well", "Hmm.", "um?"] {
+            assert!(is_pure_filler_utterance(filler), "{filler}");
+            assert!(looks_incomplete_utterance(filler), "{filler}");
+        }
+        for text in ["", "yes", "um okay", "um uh er"] {
+            assert!(!is_pure_filler_utterance(text), "{text}");
+        }
+        for text in [
+            "I was thinking we should maybe and",
+            "Let's do it because.",
+            "The first one,",
+            "So the plan is...",
+            "So the plan is…",
+            "Move it to —",
+            "Then we -",
+        ] {
+            assert!(looks_incomplete_utterance(text), "{text}");
+        }
+        for text in [
+            "",
+            "Tell Beta to run the tests",
+            "What is Gamma working on?",
+            "Come on!",
+            "Ship it.",
+        ] {
+            assert!(!looks_incomplete_utterance(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn stitching_joins_two_halves_with_one_space() {
+        for (first, second, joined) in [
+            ("we should maybe and", "switch to Beta", "we should maybe and switch to Beta"),
+            (" So the plan is... ", " ship it ", "So the plan is ship it"),
+            ("The first one, -", "not the second", "The first one not the second"),
+            ("Ship it.", "Then tell Beta.", "Ship it. Then tell Beta."),
+            ("...", "go", "go"),
+            ("", "go", "go"),
+            ("Wait...", "", "Wait..."),
+        ] {
+            assert_eq!(stitch_utterances(first, second), joined);
+        }
+    }
+
+    #[test]
+    fn wait_marker_is_never_spoken() {
+        for raw in ["[[WAIT]]", "\n  [[WAIT]]  \n", "`[[WAIT]]`"] {
+            let parsed = parse_voice_agent_reply(raw);
+            assert!(parsed.wait_for_user, "{raw}");
+            assert!(parsed.spoken.is_empty(), "{raw}");
+            assert!(parsed.actions.is_empty(), "{raw}");
+        }
+        let mixed = parse_voice_agent_reply("Take your time.\n[[WAIT]]");
+        assert!(mixed.wait_for_user);
+        assert_eq!(mixed.spoken, "Take your time.");
+        assert!(!parse_voice_agent_reply("Please wait.").wait_for_user);
     }
 
     #[test]
@@ -1270,6 +1455,7 @@ mod tests {
         assert!(prompt.contains("ACTION: SEND_TO_SESSION <session_id> | <message>"));
         assert!(prompt.contains("ACTION: SWITCH_SESSION <session_id>"));
         assert!(prompt.contains("ACTION: HANDOFF_TO_MAIN | <summary>"));
+        assert!(prompt.contains("reply with only [[WAIT]]"));
         assert!(prompt.contains("User: Send an update"));
 
         let empty_prompt = build_voice_agent_prompt(

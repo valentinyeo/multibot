@@ -1,4 +1,4 @@
-use multibot_core::voice::audio_level;
+use multibot_core::voice::{VoiceTurnPace, audio_level};
 use multibot_core::voice_call::{
     AecState, CallUtteranceTracker, NoiseFloor, OnsetDetector, PreRoll, TtsEchoPeak,
     barge_in_threshold,
@@ -13,6 +13,8 @@ const ONSET_SPEECH_MS: u32 = 200;
 pub(crate) enum CallAudioEvent {
     Level(f32),
     BargeIn,
+    /// The microphone picked up speech (`true`) or that speech ended (`false`).
+    SpeechActive(bool),
     Utterance(String),
     SpeakingStarted,
     SpeakingFinished,
@@ -22,6 +24,7 @@ pub(crate) enum CallAudioEvent {
 
 pub(crate) enum CallAudioCommand {
     SetMuted(bool),
+    SetTurnPace(VoiceTurnPace),
     /// Opens a spoken reply. Its audio follows as `StreamPcmChunk`s while it downloads.
     StartStreamPlayback,
     /// Whole 16-bit samples of the open reply, played as soon as they arrive.
@@ -37,6 +40,7 @@ pub(crate) enum CallAudioCommand {
 pub(crate) enum DuplexSignal {
     Level(f32),
     BargeIn,
+    SpeechActive(bool),
     UtteranceReady(Vec<u8>),
 }
 
@@ -46,6 +50,7 @@ pub(crate) struct DuplexProcessor {
     onset: OnsetDetector,
     preroll: PreRoll,
     tracker: CallUtteranceTracker,
+    turn_pace: VoiceTurnPace,
     muted: bool,
     speaking: bool,
     ms_into_reply: u32,
@@ -56,20 +61,20 @@ pub(crate) struct DuplexProcessor {
     pending: Vec<u8>,
 }
 
-impl Default for DuplexProcessor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl DuplexProcessor {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_pace(VoiceTurnPace::default())
+    }
+
+    pub(crate) fn with_pace(turn_pace: VoiceTurnPace) -> Self {
         Self {
             noise_floor: NoiseFloor::new(),
             tts_echo: TtsEchoPeak::new(),
             onset: OnsetDetector::default(),
             preroll: PreRoll::default(),
             tracker: CallUtteranceTracker::default(),
+            turn_pace,
             muted: false,
             speaking: false,
             ms_into_reply: 0,
@@ -84,6 +89,10 @@ impl DuplexProcessor {
     pub(crate) fn set_speaking(&mut self, speaking: bool) {
         self.speaking = speaking;
         self.ms_into_reply = 0;
+    }
+
+    pub(crate) fn set_turn_pace(&mut self, pace: VoiceTurnPace) {
+        self.turn_pace = pace;
     }
 
     pub(crate) fn set_muted(&mut self, muted: bool) {
@@ -183,7 +192,10 @@ impl DuplexProcessor {
             // OnsetDetector only fires after confirming 200 ms of speech; seed the
             // utterance tracker with that confirmed speech so short utterances are
             // not rejected after opening the utterance.
-            let _ = self.tracker.step(rms, threshold, ONSET_SPEECH_MS);
+            let _ =
+                self.tracker
+                    .step_with_pace(rms, threshold, ONSET_SPEECH_MS, self.turn_pace);
+            signals.push(DuplexSignal::SpeechActive(true));
             if self.speaking {
                 self.speaking = false;
                 self.ms_into_reply = 0;
@@ -191,12 +203,17 @@ impl DuplexProcessor {
             }
         } else if self.tracker.is_open() {
             self.active_pcm.extend_from_slice(frame);
-            match self.tracker.step(rms, threshold, FRAME_MS) {
+            match self
+                .tracker
+                .step_with_pace(rms, threshold, FRAME_MS, self.turn_pace)
+            {
                 Some(true) => {
+                    signals.push(DuplexSignal::SpeechActive(false));
                     signals
                         .push(DuplexSignal::UtteranceReady(std::mem::take(&mut self.active_pcm)));
                 }
                 Some(false) => {
+                    signals.push(DuplexSignal::SpeechActive(false));
                     self.active_pcm.clear();
                 }
                 None => {}
@@ -301,7 +318,7 @@ mod stub_audio {
 mod windows_audio {
     use super::{CallAudioCommand, CallAudioEvent, DuplexProcessor, DuplexSignal, StreamQueue};
     use anyhow::{Result, bail};
-    use multibot_core::voice::{VoiceSettings, transcribe_pcm};
+    use multibot_core::voice::{VoiceSettings, VoiceTurnPace, transcribe_pcm};
     use multibot_core::voice_call::DEEPGRAM_TTS_SAMPLE_RATE;
     use std::collections::VecDeque;
     use std::ffi::c_void;
@@ -401,6 +418,7 @@ mod windows_audio {
 
     enum MicCommand {
         SetMuted(bool),
+        SetTurnPace(VoiceTurnPace),
         NoteKeyPress,
         SetSpeaking(bool),
         Stop,
@@ -445,6 +463,7 @@ mod windows_audio {
             let (tts_tx, tts_rx) = mpsc::channel::<TtsCommand>();
             let (stt_tx, stt_rx) = mpsc::sync_channel::<Vec<u8>>(4);
 
+            let turn_pace = config.turn_pace;
             let stt_events = events.clone();
             let stt_stopped = stopped.clone();
             // The transcription worker is detached: it can be inside a network request,
@@ -503,6 +522,7 @@ mod windows_audio {
                         stt_tx,
                         mic_tts,
                         &mic_events,
+                        turn_pace,
                     );
                 });
             match mic_spawn {
@@ -536,6 +556,9 @@ mod windows_audio {
             match command {
                 CallAudioCommand::SetMuted(muted) => {
                     let _ = self.mic_tx.send(MicCommand::SetMuted(muted));
+                }
+                CallAudioCommand::SetTurnPace(pace) => {
+                    let _ = self.mic_tx.send(MicCommand::SetTurnPace(pace));
                 }
                 CallAudioCommand::StartStreamPlayback => self.send_tts(TtsCommand::Start),
                 CallAudioCommand::StreamPcmChunk(pcm) => self.send_tts(TtsCommand::Chunk(pcm)),
@@ -617,8 +640,11 @@ mod windows_audio {
         stt_tx: SyncSender<Vec<u8>>,
         tts_tx: Sender<TtsCommand>,
         events: &UnboundedSender<CallAudioEvent>,
+        turn_pace: VoiceTurnPace,
     ) {
-        if let Err(err) = record(stop, tts_wake, &mic_rx, &stt_tx, &tts_tx, events) {
+        if let Err(err) = record(
+            stop, tts_wake, &mic_rx, &stt_tx, &tts_tx, events, turn_pace,
+        ) {
             let _ = events.send(CallAudioEvent::Error(err.to_string()));
         }
         let _ = events.send(CallAudioEvent::Closed);
@@ -655,6 +681,7 @@ mod windows_audio {
         stt_tx: &SyncSender<Vec<u8>>,
         tts_tx: &Sender<TtsCommand>,
         events: &UnboundedSender<CallAudioEvent>,
+        turn_pace: VoiceTurnPace,
     ) -> Result<()> {
         let audio_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if audio_event.is_null() {
@@ -676,7 +703,7 @@ mod windows_audio {
             bits_per_sample: 16,
             extra_size: 0,
         };
-        let mut processor = DuplexProcessor::new();
+        let mut processor = DuplexProcessor::with_pace(turn_pace);
         let mut next = 0usize;
         let handles = [stop, audio_event];
         unsafe {
@@ -711,6 +738,7 @@ mod windows_audio {
                 while let Ok(command) = mic_rx.try_recv() {
                     match command {
                         MicCommand::SetMuted(muted) => processor.set_muted(muted),
+                        MicCommand::SetTurnPace(pace) => processor.set_turn_pace(pace),
                         MicCommand::NoteKeyPress => processor.note_key_press(),
                         MicCommand::SetSpeaking(speaking) => processor.set_speaking(speaking),
                         MicCommand::Stop => return Ok(()),
@@ -742,6 +770,9 @@ mod windows_audio {
                                     let _ = events.send(CallAudioEvent::BargeIn);
                                     let _ = tts_tx.send(TtsCommand::StopSpeaking);
                                     SetEvent(tts_wake);
+                                }
+                                DuplexSignal::SpeechActive(active) => {
+                                    let _ = events.send(CallAudioEvent::SpeechActive(active));
                                 }
                                 DuplexSignal::UtteranceReady(pcm) => {
                                     let _ = stt_tx.try_send(pcm);
@@ -966,6 +997,16 @@ mod windows_audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use multibot_core::voice_call::CALL_SILENCE_END_MS;
+
+    /// Quiet frames that end a short turn at the default pace.
+    const END_FRAMES: usize = (CALL_SILENCE_END_MS / FRAME_MS) as usize;
+
+    fn uttered(signals: &[DuplexSignal]) -> bool {
+        signals
+            .iter()
+            .any(|s| matches!(s, DuplexSignal::UtteranceReady(_)))
+    }
 
     fn frame(amplitude: i16) -> Vec<u8> {
         amplitude.to_le_bytes().repeat(FRAME_BYTES / 2)
@@ -1003,7 +1044,7 @@ mod tests {
         assert!(barge_in, "loud speech during TTS playback must barge in");
 
         let mut uttered = None;
-        for _ in 0..45 {
+        for _ in 0..END_FRAMES {
             let signals = processor.step_frame(&frame(0));
             if let Some(pcm) = signals.into_iter().find_map(|signal| match signal {
                 DuplexSignal::UtteranceReady(pcm) => Some(pcm),
@@ -1044,19 +1085,19 @@ mod tests {
             .any(|s| matches!(s, DuplexSignal::UtteranceReady(_))));
 
         let _ = feed(&mut processor, 4000, 24);
-        let signals = feed(&mut processor, 0, 45);
+        let signals = feed(&mut processor, 0, END_FRAMES);
         assert!(signals
             .iter()
             .any(|s| matches!(s, DuplexSignal::UtteranceReady(_))));
     }
 
     #[test]
-    fn utterance_needs_560ms_silence_and_discards_short_clicks() {
+    fn utterance_needs_the_full_silence_window_and_discards_short_clicks() {
         let mut processor = DuplexProcessor::new();
         let _ = feed(&mut processor, 4000, 12);
         let mut signals = Vec::new();
-        // 27 quiet 20 ms frames (540 ms) keep the turn open; the 28th (560 ms) ends it.
-        for _ in 0..27 {
+        // 59 quiet 20 ms frames (1,180 ms) keep the turn open; the 60th (1,200 ms) ends it.
+        for _ in 0..END_FRAMES - 1 {
             signals.extend(processor.step_frame(&frame(0)));
             assert!(!signals
                 .iter()
@@ -1069,17 +1110,66 @@ mod tests {
 
         let mut short = DuplexProcessor::new();
         let _ = feed(&mut short, 4000, 11);
-        let short_signals = feed(&mut short, 0, 50);
+        let short_signals = feed(&mut short, 0, END_FRAMES + 10);
         assert!(!short_signals
             .iter()
             .any(|s| matches!(s, DuplexSignal::UtteranceReady(_))));
 
         let mut click = DuplexProcessor::new();
         let _ = feed(&mut click, 4000, 5);
-        let click_signals = feed(&mut click, 0, 50);
+        let click_signals = feed(&mut click, 0, END_FRAMES + 10);
         assert!(!click_signals
             .iter()
             .any(|s| matches!(s, DuplexSignal::UtteranceReady(_))));
+    }
+
+    #[test]
+    fn balanced_pace_keeps_the_turn_open_through_thinking_pauses() {
+        let mut processor = DuplexProcessor::new();
+        let _ = feed(&mut processor, 4000, 20);
+        assert!(!uttered(&feed(&mut processor, 0, 45)), "900 ms pause");
+        assert!(!uttered(&feed(&mut processor, 4000, 20)));
+        assert!(uttered(&feed(&mut processor, 0, END_FRAMES)));
+
+        // 3.2 s of speech earns the longer window: 1,400 ms stays open, 1,660 ms ends it.
+        let mut long = DuplexProcessor::new();
+        assert!(!uttered(&feed(&mut long, 4000, 160)));
+        assert!(!uttered(&feed(&mut long, 0, 70)), "1,400 ms pause");
+        assert!(uttered(&feed(&mut long, 0, 13)));
+    }
+
+    #[test]
+    fn turn_pace_changes_apply_to_the_live_call() {
+        let mut processor = DuplexProcessor::with_pace(VoiceTurnPace::Snappy);
+        let _ = feed(&mut processor, 4000, 20);
+        assert!(uttered(&feed(&mut processor, 0, 38)), "Snappy ends at 750 ms");
+
+        processor.set_turn_pace(VoiceTurnPace::Patient);
+        let _ = feed(&mut processor, 4000, 20);
+        assert!(!uttered(&feed(&mut processor, 0, 84)), "1,680 ms stays open");
+        assert!(uttered(&feed(&mut processor, 0, 1)));
+    }
+
+    #[test]
+    fn speech_activity_brackets_every_turn_even_discarded_ones() {
+        let activity = |signals: Vec<DuplexSignal>| -> Vec<bool> {
+            signals
+                .into_iter()
+                .filter_map(|signal| match signal {
+                    DuplexSignal::SpeechActive(active) => Some(active),
+                    _ => None,
+                })
+                .collect()
+        };
+        // 20 loud frames are a real turn; 11 are too short and get discarded.
+        for loud_frames in [20, 11] {
+            let mut processor = DuplexProcessor::new();
+            assert_eq!(
+                activity(feed(&mut processor, 4000, loud_frames)),
+                [true]
+            );
+            assert_eq!(activity(feed(&mut processor, 0, END_FRAMES)), [false]);
+        }
     }
 
     #[test]

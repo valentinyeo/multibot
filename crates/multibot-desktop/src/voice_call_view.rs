@@ -243,6 +243,25 @@ impl MultibotView {
                     ),
             )
             .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        Label::new("Turn pause")
+                            .text_sm()
+                            .text_color(theme::text_secondary()),
+                    )
+                    .child(
+                        Button::new("voice-call-pace-btn")
+                            .small()
+                            .rounded(RADIUS_CHIP)
+                            .label(self.settings.voice.turn_pace.label())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_voice_call_pace(cx);
+                            })),
+                    ),
+            )
+            .child(
                 Button::new("voice-call-follow-btn")
                     .small()
                     .w_full()
