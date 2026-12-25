@@ -7,7 +7,6 @@ use std::time::Duration;
 /// Suppresses console window popups when spawning child processes on Windows.
 #[cfg(windows)]
 pub(crate) fn apply_no_window(cmd: &mut tokio::process::Command) {
-    use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }

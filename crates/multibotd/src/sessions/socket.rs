@@ -1395,7 +1395,7 @@ mod tests {
         let mut held: Vec<_> = (0..MAX_CONCURRENT_REQUESTS)
             .map(|_| slots.clone().try_acquire_owned().unwrap())
             .collect();
-        let mut waiting = Box::pin(reserve_slot(&slots, &queued));
+        let mut waiting = std::pin::pin!(reserve_slot(&slots, &queued));
         assert!(
             tokio::time::timeout(Duration::from_millis(100), waiting.as_mut())
                 .await

@@ -70,7 +70,7 @@ pub(super) async fn switch_shell_client_at(
                 Err(anyhow!("Embedded tmux shell sessions require Linux/macOS"))
             }
         };
-        let result = tokio::time::timeout_at(deadline, result)
+        let result: Result<String> = tokio::time::timeout_at(deadline, result)
             .await
             .unwrap_or_else(|_| Err(anyhow!("Timed out switching shell client")));
         match result {
