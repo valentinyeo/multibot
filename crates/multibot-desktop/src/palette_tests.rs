@@ -5607,3 +5607,32 @@ fn proactive_mode_uses_the_tab_context_chat_and_refuses_shells(cx: &mut TestAppC
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn proactive_notice_never_claims_a_check_in_started_on_a_busy_chat(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, _, cx| {
+        for (current, pick, expected) in [
+            (
+                None,
+                "pal-proactive-60",
+                "Proactive mode on (every 1h). Chat is busy or paused, so the first check-in runs on schedule.",
+            ),
+            (
+                Some(proactive_on("")),
+                "pal-proactive-run-now",
+                "Chat is busy or paused. The next check-in runs on schedule.",
+            ),
+        ] {
+            let mut rx = select_proactive_chat(&view, AgentKind::Claude, current, cx);
+            view.update(cx, |v, _| {
+                v.connection.sessions[0].working = true;
+                let key = v.session_key_for(&v.connection.sessions[0]);
+                v.apply_proactive_choice(&key, pick, "");
+                assert_eq!(v.notice.as_deref(), Some(expected));
+            });
+            assert_eq!(sent_proactive(&mut rx).len(), 1);
+        }
+    })
+    .unwrap();
+}

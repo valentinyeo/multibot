@@ -222,6 +222,8 @@ impl MultibotView {
             self.notice = Some("That session is no longer available.".into());
             return;
         };
+        // The daemon skips a check-in it cannot start now, so never claim that it started.
+        let busy = session.working || session.blocked_reason.is_some();
         let current = session.proactive.filter(|config| config.enabled);
         let (proactive, notice) = if id == OFF_ID {
             (None, "Proactive mode off.".to_string())
@@ -229,7 +231,12 @@ impl MultibotView {
             let Some(config) = current else {
                 return;
             };
-            (Some(config), "Proactive check-in started.".to_string())
+            let notice = if busy {
+                "Chat is busy or paused. The next check-in runs on schedule."
+            } else {
+                "Proactive check-in started."
+            };
+            (Some(config), notice.to_string())
         } else {
             let Some(preset) = PROACTIVE_PRESETS.iter().find(|preset| preset.id == id) else {
                 return;
@@ -247,9 +254,14 @@ impl MultibotView {
                 label if label == "Daily" => "daily".to_string(),
                 label => format!("every {label}"),
             };
+            let first = if busy {
+                "Chat is busy or paused, so the first check-in runs on schedule."
+            } else {
+                "Starting first check-in."
+            };
             (
                 Some(config),
-                format!("Proactive mode on ({cadence}). Starting first check-in."),
+                format!("Proactive mode on ({cadence}). {first}"),
             )
         };
         let request = ClientRequest::SetSessionProactive {

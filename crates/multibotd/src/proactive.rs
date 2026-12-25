@@ -179,10 +179,22 @@ impl ProactiveManager {
     pub(crate) fn new(home: PathBuf, process_mgr: Arc<ProcessManager>, sessions: Sessions) -> Self {
         let now = now_ms();
         let mut configs = load_all(&home);
-        for config in configs.values_mut().filter(|config| config.enabled) {
-            // Covers a missing time and one a wrong clock pushed too far out.
-            let latest = now.saturating_add(interval_ms(config));
-            config.next_run_ms = Some(config.next_run_ms.map_or(latest, |due| due.min(latest)));
+        for (id, config) in configs.iter_mut().filter(|(_, config)| config.enabled) {
+            // Covers a missing time and one a wrong clock pushed too far out. Written back,
+            // because `claim` trusts the file.
+            let repaired = edit(&home, id, |stored| {
+                let latest = now.saturating_add(interval_ms(stored));
+                let wrong = stored.next_run_ms.is_none_or(|due| due > latest);
+                if wrong {
+                    stored.next_run_ms = Some(latest);
+                }
+                wrong
+            });
+            match repaired {
+                Ok(Some((stored, _))) => *config = stored,
+                Ok(None) => config.enabled = false,
+                Err(err) => eprintln!("failed to check proactive schedule for {id}: {err:#}"),
+            }
         }
         let scheduler = Arc::new(Scheduler {
             home,
@@ -672,6 +684,25 @@ mod tests {
         assert_eq!(restored.last_run_ms, Some(42));
         assert_eq!(restored.goal, "New goal");
         second.shutdown().await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_repairs_a_missing_or_far_future_time_on_disk() {
+        let home = temp_home("repair");
+        for wrong in [None, Some(i64::MAX)] {
+            let broken = ProactiveConfig {
+                next_run_ms: wrong,
+                ..config("")
+            };
+            save(&home, "s1", &broken).unwrap();
+            let mut manager = manager(&home);
+            let latest = now_ms() + 60 * 60_000;
+            let due = load(&home, "s1").unwrap().next_run_ms.unwrap();
+            assert!(due <= latest, "{wrong:?}: {due}");
+            assert!(manager.scheduler.claim("s1", latest), "{wrong:?}");
+            manager.shutdown().await;
+        }
         std::fs::remove_dir_all(home).unwrap();
     }
 
