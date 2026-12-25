@@ -2,10 +2,13 @@ use super::{AgentProvider, ArchiveStore, HeaderMeta, LineSlice, MetadataStore, P
 use crate::server_workspaces::ServerWorkspaceIndex;
 use multibot_proto::{AgentKind, ServerEvent, SessionSummary, TurnOrigin};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
+#[cfg(unix)]
 pub const SESSION_FORMAT: &str = "#{session_name}\t#{session_activity}\t#{pane_current_command}\t#{pane_current_path}\t#{session_attached}\t#{window_name}";
 
+#[cfg(any(unix, test))]
 pub fn parse_tmux_sessions_output(stdout: &str) -> Vec<SessionSummary> {
     stdout
         .lines()
@@ -58,18 +61,25 @@ pub fn parse_tmux_sessions_output(stdout: &str) -> Vec<SessionSummary> {
 }
 
 pub fn discover_sessions() -> Vec<SessionSummary> {
-    let Ok(output) = Command::new("tmux")
-        .args(["list-sessions", "-F", SESSION_FORMAT])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
+    #[cfg(not(unix))]
+    {
+        Vec::new()
     }
-    parse_tmux_sessions_output(&String::from_utf8_lossy(&output.stdout))
+    #[cfg(unix)]
+    {
+        let Ok(output) = Command::new("tmux")
+            .args(["list-sessions", "-F", SESSION_FORMAT])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        parse_tmux_sessions_output(&String::from_utf8_lossy(&output.stdout))
+    }
 }
 
 pub fn apply_metadata(

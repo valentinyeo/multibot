@@ -39,6 +39,7 @@ mod external_claude;
 mod harness_rename;
 mod interrupt;
 mod permissions;
+pub(crate) mod platform;
 mod queue_store;
 mod remote_control;
 mod rewind;
@@ -51,9 +52,11 @@ mod stream;
 mod watchdog;
 
 use args::*;
-pub(crate) use args::{agent_binary_name, is_binary_installed};
+pub(crate) use args::{agent_binary_name, is_binary_installed, resolve_binary_with_path};
+#[cfg(all(test, unix))]
+use shell::switch_shell_client_at;
 #[cfg(test)]
-use shell::{switch_shell_client_at, validate_client_tty};
+use shell::validate_client_tty;
 #[cfg(test)]
 pub use stream::AgyTurnSignal;
 pub use stream::apply_agy_stream_output;
@@ -260,7 +263,7 @@ impl ProcessManager {
         *self.test_agy_acp.lock().unwrap_or_else(|e| e.into_inner()) = force;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn set_test_codex_app_server(&self, force: Option<bool>) {
         *self
             .test_codex_app_server
@@ -295,6 +298,7 @@ impl ProcessManager {
         resolve_binary(&self.home, bin_name)
     }
 
+    #[cfg(unix)]
     pub(crate) fn event_sender(&self) -> mpsc::UnboundedSender<ServerEvent> {
         self.out_tx.clone()
     }
@@ -312,14 +316,7 @@ impl ProcessManager {
             };
             if !process.busy && !process.awaiting_result && process.stdin_tx.is_some() {
                 process.stdin_tx.take();
-                if process.pid != 0 {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-s", "TERM", &process.pid.to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+                platform::terminate_pid_sync(process.pid);
                 false
             } else {
                 true
@@ -497,6 +494,7 @@ impl ProcessManager {
             .collect()
     }
 
+    #[cfg(any(unix, test))]
     pub fn has_live_work(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active.values().any(ActiveSlot::busy)
@@ -570,7 +568,7 @@ impl ProcessManager {
     ///
     /// `busy` is about the turn, not about whether the process can take another message. A
     /// hosted `agy` keeps reading stdin after its turn ends and while background tools run.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn session_accepts_live_stdin(&self, session_id: &str) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -903,14 +901,7 @@ impl ProcessManager {
         let result = {
             if let Some(mut previous) = previous {
                 previous.stdin_tx.take();
-                if previous.pid != 0 {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-s", "TERM", &previous.pid.to_string()])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+                platform::terminate_pid_sync(previous.pid);
             }
             self.dispatch_reserved(session_id, agent, cwd, text, is_new, options, token)
         };

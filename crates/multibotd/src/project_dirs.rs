@@ -292,7 +292,9 @@ fn dir_is_non_empty(dir: &Path) -> bool {
 }
 
 fn run_git_clone(url: &str, target: &Path) -> Result<(), String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    crate::process::platform::apply_no_window_std(&mut command);
+    let output = command
         .arg("clone")
         .arg("--")
         .arg(url)
@@ -489,7 +491,8 @@ mod tests {
         std::fs::create_dir_all(home.join("projects/plain")).unwrap();
         let (directories, git_remotes) = list_project_dirs_with_remotes(&home);
         let repo = home
-            .join("projects/with-origin")
+            .join("projects")
+            .join("with-origin")
             .to_string_lossy()
             .into_owned();
         assert!(directories.contains(&repo));
@@ -507,7 +510,10 @@ mod tests {
         let first = create_or_clone_project_dir(&home, "calorie-mcp", None).unwrap();
         assert_eq!(
             first.path,
-            home.join("projects/calorie-mcp").to_string_lossy().into_owned()
+            home.join("projects")
+                .join("calorie-mcp")
+                .to_string_lossy()
+                .into_owned()
         );
         assert!(first.created && !first.cloned);
         assert!(home.join("projects/calorie-mcp").is_dir());
@@ -538,7 +544,7 @@ mod tests {
 
         let url = file_url(&bare);
         let outcome = create_or_clone_project_dir(&home, "", Some(&url)).unwrap();
-        let target = home.join("projects/calorie-mcp");
+        let target = home.join("projects").join("calorie-mcp");
         assert_eq!(outcome.path, target.to_string_lossy().into_owned());
         assert!(outcome.created && outcome.cloned);
         assert!(target.join(".git").is_dir());
@@ -601,7 +607,12 @@ mod tests {
             "projects/zebra",
         ]
         .into_iter()
-        .map(|path| home.join(path).to_string_lossy().into_owned())
+        .map(|path| {
+            path.split('/')
+                .fold(home.clone(), |acc, part| acc.join(part))
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
         assert_eq!(paths, expected);
         assert_eq!(paths.iter().collect::<BTreeSet<_>>().len(), paths.len());

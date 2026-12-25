@@ -337,6 +337,7 @@ pub(super) async fn fork_conversation(
     after_step: Option<u64>,
 ) -> Result<String> {
     let mut cmd = Command::new(bin);
+    platform::apply_no_window(&mut cmd);
     cmd.kill_on_drop(true)
         .args(["acp", "--stdio", "--dangerously-skip-permissions"])
         .current_dir(cwd)
@@ -447,6 +448,7 @@ impl ProcessManager {
     ) -> Result<String> {
         let dir = cwd.filter(|dir| !dir.trim().is_empty());
         let mut cmd = Command::new(bin);
+        platform::apply_no_window(&mut cmd);
         cmd.kill_on_drop(true);
         cmd.env("MULTIBOT_SESSION_ID", session_id)
             .env("MULTIBOT_BIN", self.multibot_bin())

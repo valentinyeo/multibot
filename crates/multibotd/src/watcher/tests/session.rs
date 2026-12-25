@@ -339,6 +339,7 @@ async fn multi_session_concurrent_watch_and_selective_unwatch() {
     )
     .unwrap();
     fa.flush().unwrap();
+    drop(fa);
 
     let ev_a = recv_matching(
         &mut rx,
@@ -361,6 +362,7 @@ async fn multi_session_concurrent_watch_and_selective_unwatch() {
     )
     .unwrap();
     fb.flush().unwrap();
+    drop(fb);
 
     let ev_b = recv_matching(
         &mut rx,
@@ -378,12 +380,14 @@ async fn multi_session_concurrent_watch_and_selective_unwatch() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     while rx.try_recv().is_ok() {}
 
+    let mut fb = OpenOptions::new().append(true).open(&path_b).unwrap();
     writeln!(
         fb,
         r#"{{"type":"assistant","uuid":"b2","message":{{"content":"after unwatch"}}}}"#
     )
     .unwrap();
     fb.flush().unwrap();
+    drop(fb);
 
     let after = recv_matching(&mut rx, Duration::from_millis(120), |e| {
         matches!(e, ServerEvent::HistoryAppend { .. })
@@ -439,6 +443,7 @@ async fn watcher_handles_partial_line_and_atomic_rename_rotation() {
     // Finish line with '\n' -> emits cleanly
     f.write_all(b" complete\"}}\n").unwrap();
     f.flush().unwrap();
+    drop(f);
 
     let ev = recv_matching(&mut rx, Duration::from_secs(2), |e| {
         matches!(e, ServerEvent::HistoryAppend { .. })
@@ -525,6 +530,7 @@ async fn new_chat_watches_missing_transcript_and_parent_until_first_message() {
     )
     .unwrap();
     file.flush().unwrap();
+    drop(file);
     let event = recv_matching(&mut rx, Duration::from_secs(2), |e| {
         matches!(e, ServerEvent::HistoryAppend { .. })
     })
@@ -579,6 +585,7 @@ async fn watch_session_skip_initial_history_streams_only_new_appends() {
     )
     .unwrap();
     file.flush().unwrap();
+    drop(file);
     let event = recv_matching(&mut rx, Duration::from_secs(2), |e| {
         matches!(e, ServerEvent::HistoryAppend { .. })
     })

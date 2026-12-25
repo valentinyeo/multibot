@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -42,6 +43,7 @@ fn read_log(home: &Path) -> Vec<Value> {
 }
 
 /// A stub CLI that records its argv and answers with a created ticket.
+#[cfg(unix)]
 fn stub_hypertask(home: &Path, stdout: &str) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let bin = home.join("hypertask-stub");
@@ -74,7 +76,9 @@ fn feedback_writes_one_jsonl_entry_and_rejects_an_empty_summary() {
     let env = bare_env(&home);
     let outcome = run(&request("Rename did not stick", Some("it reverted")), &env).unwrap();
     assert!(
-        outcome.message.contains("multibot/feedback.jsonl"),
+        outcome
+            .message
+            .contains(&feedback_log(&home).display().to_string()),
         "{outcome:?}"
     );
     assert!(
@@ -111,6 +115,7 @@ fn feedback_writes_one_jsonl_entry_and_rejects_an_empty_summary() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn feedback_files_the_ticket_and_posts_the_detail_without_leaking_the_token() {
     let home = temp_home("board");
@@ -174,6 +179,7 @@ fn feedback_files_the_ticket_and_posts_the_detail_without_leaking_the_token() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn feedback_still_records_when_the_board_filing_fails() {
     let home = temp_home("board-fail");
@@ -193,7 +199,11 @@ fn feedback_still_records_when_the_board_filing_fails() {
         outcome.message.contains("board filing failed"),
         "{outcome:?}"
     );
-    assert!(outcome.message.contains("multibot/feedback.jsonl"));
+    assert!(
+        outcome
+            .message
+            .contains(&feedback_log(&home).display().to_string())
+    );
     assert!(!outcome.message.contains("secret"));
     assert_eq!(read_log(&home).len(), 1);
     std::fs::remove_dir_all(home).unwrap();
@@ -223,6 +233,7 @@ fn feedback_descriptions_keep_every_sentence_at_twelve_words_or_fewer() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn feedback_files_the_ticket_from_the_real_version_0_2_68_response() {
     let home = temp_home("board-real");
@@ -310,7 +321,8 @@ fn the_hypertask_binary_override_is_honoured_only_when_it_exists() {
     // SAFETY: the test binary sets and clears one variable around this single check.
     unsafe { std::env::set_var("MULTIBOT_HYPERTASK_BIN", &missing) };
     assert_eq!(find_hypertask(), None);
-    let (bin, _) = stub_hypertask(&home, "{}");
+    let bin = home.join("hypertask-stub");
+    std::fs::write(&bin, "stub").unwrap();
     unsafe { std::env::set_var("MULTIBOT_HYPERTASK_BIN", &bin) };
     assert_eq!(find_hypertask().as_deref(), Some(bin.as_path()));
     unsafe { std::env::remove_var("MULTIBOT_HYPERTASK_BIN") };

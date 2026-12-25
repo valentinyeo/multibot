@@ -140,6 +140,7 @@ impl WatchManager {
         }
     }
 
+    #[cfg(unix)]
     pub fn is_watching(&self, session_id: &str) -> bool {
         self.sessions.contains_key(session_id)
     }
@@ -186,11 +187,12 @@ impl WatchManager {
                 return;
             }
             let matches_name = event.paths.iter().any(|p| {
+                let event_path = updates::normalize_watch_path(p);
                 callback_targets
                     .lock()
                     .unwrap()
                     .iter()
-                    .any(|target| target.starts_with(p))
+                    .any(|target| target.starts_with(&event_path))
             }) || (matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)))
                 && event.paths.is_empty());
             if matches_name {

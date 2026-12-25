@@ -23,7 +23,7 @@ fn pid_runs_claude(pid: u32) -> bool {
         .any(|arg| arg.to_ascii_lowercase().contains("claude"))
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn pid_runs_claude(_pid: u32) -> bool {
     false
 }
@@ -44,38 +44,9 @@ fn claude_session_owner(value: &Value) -> Option<(String, u32)> {
 }
 
 impl ProcessManager {
-    /// Sends `SIGTERM` to `pid`, waits up to a second, then escalates to `SIGKILL`.
+    /// Sends `SIGTERM` to `pid`, waits up to a second, then escalates to `SIGKILL` (or `taskkill` on Windows).
     async fn terminate_pid(pid: u32) {
-        let alive = |pid: u32| async move {
-            Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await
-                .is_ok_and(|status| status.success())
-        };
-        let _ = Command::new("kill")
-            .args(["-s", "TERM", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        for _ in 0..40 {
-            if !alive(pid).await {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let _ = Command::new("kill")
-            .args(["-s", "KILL", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        platform::terminate_pid_graceful(pid, Duration::from_secs(1)).await;
     }
 
     /// Stops every external `claude` process that owns `session_id`. Errors stay non-fatal.

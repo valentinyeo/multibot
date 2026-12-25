@@ -197,10 +197,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run fast non-GPUI tests on Windows
-        run: cargo test --no-fail-fast -p multibot-proto -p multibot-gpu -p multibot-keys -p multibot-updater -p multibot-core
+        run: cargo test --no-fail-fast -p multibot-proto -p multibot-gpu -p multibot-keys -p multibot-updater -p multibot-core -p multibotd
 
       - name: Clippy non-GPUI crates on Windows (warnings as errors)
-        run: cargo clippy --no-deps --all-targets -p multibot-proto -p multibot-gpu -p multibot-keys -p multibot-updater -p multibot-core -- -D warnings
+        run: cargo clippy --no-deps --all-targets -p multibot-proto -p multibot-gpu -p multibot-keys -p multibot-updater -p multibot-core -p multibotd -- -D warnings
+
+      - name: Build release multibotd.exe on Windows
+        env:
+          MULTIBOT_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release -p multibotd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = "target/release/multibotd.exe"
+          if (-not (Test-Path $exe)) { throw "$exe was not created" }
+          $actual = (& $exe --version | Out-String).Trim()
+          $expected = "multibotd $env:MULTIBOT_BUILD_VERSION"
+          if ($actual -ne $expected) {
+            throw "Version mismatch: expected '$expected', got '$actual'"
+          }
+          Write-Host "Verified $exe -> $actual"
 
       - name: Build release multibot.exe (single GPUI compile, iGPU-locked DXGI patch)
         env:

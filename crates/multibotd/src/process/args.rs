@@ -325,30 +325,262 @@ pub(crate) fn is_binary_installed(home: &Path, name: &str) -> bool {
     resolve_binary(home, name).is_file()
 }
 
+/// Normalizes Windows `PATHEXT` entries (or `[".exe", ".cmd", ".bat", ""]` when unset),
+/// always placing `.exe` first when present so native executables take precedence over `.cmd`/`.bat`.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_pathext_extensions(pathext: Option<&std::ffi::OsStr>) -> Vec<String> {
+    let mut exts: Vec<String> = match pathext.and_then(|v| v.to_str()) {
+        Some(raw) => raw
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let lower = s.to_ascii_lowercase();
+                if lower.starts_with('.') {
+                    lower
+                } else {
+                    format!(".{lower}")
+                }
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    if exts.is_empty() {
+        return vec![
+            ".exe".to_string(),
+            ".cmd".to_string(),
+            ".bat".to_string(),
+            String::new(),
+        ];
+    }
+    if let Some(pos) = exts.iter().position(|e| e == ".exe")
+        && pos > 0
+    {
+        let exe = exts.remove(pos);
+        exts.insert(0, exe);
+    }
+    let mut deduped = Vec::with_capacity(exts.len() + 1);
+    for ext in exts {
+        if !deduped.contains(&ext) {
+            deduped.push(ext);
+        }
+    }
+    if !deduped.iter().any(String::is_empty) {
+        deduped.push(String::new());
+    }
+    deduped
+}
+
+pub(crate) fn binary_search_dirs(
+    home: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+    app_data: Option<&std::ffi::OsStr>,
+    include_windows_dirs: bool,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path_var) = path_var {
+        dirs.extend(std::env::split_paths(path_var).filter(|d| !d.as_os_str().is_empty()));
+    }
+    dirs.push(home.join(".local/bin"));
+    dirs.push(home.join(".claude/local"));
+    dirs.push(home.join(".npm-global/bin"));
+    dirs.push(home.join(".bun/bin"));
+    if include_windows_dirs {
+        if let Some(local) = local_app_data.filter(|v| !v.is_empty()) {
+            let local = PathBuf::from(local);
+            dirs.push(local.join("agy/bin"));
+            dirs.push(local.join("Programs/OpenAI/Codex/bin"));
+            dirs.push(local.join("Programs/pi-rust"));
+        }
+        if let Some(roaming) = app_data.filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(roaming).join("npm"));
+        }
+    }
+    dirs
+}
+
+pub(crate) fn probe_binary_in_dirs(
+    dirs: &[PathBuf],
+    name: &str,
+    extensions: Option<&[String]>,
+) -> Option<PathBuf> {
+    let has_ext = Path::new(name).extension().is_some();
+    for dir in dirs {
+        if has_ext {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        match extensions {
+            Some(exts) => {
+                for ext in exts {
+                    let candidate = if ext.is_empty() {
+                        dir.join(name)
+                    } else {
+                        dir.join(format!("{name}{ext}"))
+                    };
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+            None => {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_binary_with_path(
+    home: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    name: &str,
+) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let local_app_data = std::env::var_os("LOCALAPPDATA");
+        let app_data = std::env::var_os("APPDATA");
+        let pathext = std::env::var_os("PATHEXT");
+        let exts = windows_pathext_extensions(pathext.as_deref());
+        let dirs = binary_search_dirs(
+            home,
+            path_var,
+            local_app_data.as_deref(),
+            app_data.as_deref(),
+            true,
+        );
+        probe_binary_in_dirs(&dirs, name, Some(&exts))
+    }
+    #[cfg(not(windows))]
+    {
+        let dirs = binary_search_dirs(home, path_var, None, None, false);
+        probe_binary_in_dirs(&dirs, name, None)
+    }
+}
+
 pub(super) fn resolve_binary(home: &Path, name: &str) -> PathBuf {
     if name == "claude"
         && let Some(path) = std::env::var_os("MULTIBOT_CLAUDE_BIN").filter(|p| !p.is_empty())
     {
         return PathBuf::from(path);
     }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
+    let path_var = std::env::var_os("PATH");
+    resolve_binary_with_path(home, path_var.as_deref(), name)
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "multibotd-args-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
-    let fallbacks = [
-        home.join(".local/bin").join(name),
-        home.join(".claude/local").join(name),
-        home.join(".npm-global/bin").join(name),
-        home.join(".bun/bin").join(name),
-    ];
-    for cand in fallbacks {
-        if cand.is_file() {
-            return cand;
-        }
+
+    #[test]
+    fn windows_pathext_prefers_exe_and_handles_unset_or_mixed_case() {
+        assert_eq!(
+            windows_pathext_extensions(None),
+            vec![".exe", ".cmd", ".bat", ""]
+        );
+        assert_eq!(
+            windows_pathext_extensions(Some(OsStr::new(""))),
+            vec![".exe", ".cmd", ".bat", ""]
+        );
+        assert_eq!(
+            windows_pathext_extensions(Some(OsStr::new(".COM;.CMD;EXE;.BAT;.exe"))),
+            vec![".exe", ".com", ".cmd", ".bat", ""]
+        );
     }
-    PathBuf::from(name)
+
+    #[test]
+    fn probe_binary_prefers_exe_over_cmd_and_falls_back_to_windows_install_dirs() {
+        let root = temp_dir("win-resolve");
+        let home = root.join("home");
+        let path_dir = root.join("path");
+        let local_app = root.join("localappdata");
+        let app_data = root.join("appdata");
+        let agy_dir = local_app.join("agy/bin");
+        let codex_dir = local_app.join("Programs/OpenAI/Codex/bin");
+        let pi_dir = local_app.join("Programs/pi-rust");
+        let npm_dir = app_data.join("npm");
+        for dir in [&home, &path_dir, &agy_dir, &codex_dir, &pi_dir, &npm_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        // Prefer .exe over .cmd in the same directory even when PATHEXT lists .CMD first.
+        let claude_cmd = path_dir.join("claude.cmd");
+        let claude_exe = path_dir.join("claude.exe");
+        std::fs::write(&claude_cmd, "@echo off\r\n").unwrap();
+        let exts = windows_pathext_extensions(Some(OsStr::new(".CMD;.EXE;.BAT")));
+        let dirs = binary_search_dirs(
+            &home,
+            Some(path_dir.as_os_str()),
+            Some(local_app.as_os_str()),
+            Some(app_data.as_os_str()),
+            true,
+        );
+        assert_eq!(
+            probe_binary_in_dirs(&dirs, "claude", Some(&exts)),
+            Some(claude_cmd.clone())
+        );
+        std::fs::write(&claude_exe, "MZ").unwrap();
+        assert_eq!(
+            probe_binary_in_dirs(&dirs, "claude", Some(&exts)),
+            Some(claude_exe)
+        );
+
+        // Fallback Windows install directories when not in PATH.
+        let agy_exe = agy_dir.join("agy.exe");
+        let codex_exe = codex_dir.join("codex.exe");
+        let pi_exe = pi_dir.join("pi.exe");
+        let npm_cmd = npm_dir.join("cursor-agent.cmd");
+        for file in [&agy_exe, &codex_exe, &pi_exe, &npm_cmd] {
+            std::fs::write(file, "stub").unwrap();
+        }
+        let dirs_no_path = binary_search_dirs(
+            &home,
+            None,
+            Some(local_app.as_os_str()),
+            Some(app_data.as_os_str()),
+            true,
+        );
+        assert_eq!(
+            probe_binary_in_dirs(&dirs_no_path, "agy", Some(&exts)),
+            Some(agy_exe)
+        );
+        assert_eq!(
+            probe_binary_in_dirs(&dirs_no_path, "codex", Some(&exts)),
+            Some(codex_exe)
+        );
+        assert_eq!(
+            probe_binary_in_dirs(&dirs_no_path, "pi", Some(&exts)),
+            Some(pi_exe)
+        );
+        assert_eq!(
+            probe_binary_in_dirs(&dirs_no_path, "cursor-agent", Some(&exts)),
+            Some(npm_cmd)
+        );
+        assert_eq!(
+            probe_binary_in_dirs(&dirs_no_path, "missing-cli", Some(&exts)),
+            None
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

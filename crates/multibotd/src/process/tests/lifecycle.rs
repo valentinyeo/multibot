@@ -49,6 +49,7 @@ async fn spawn_preserves_other_errors() {
     fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn done_keeps_process_alive_and_dissolve_stops_it_without_touching_history() {
     for agent in [AgentKind::Claude, AgentKind::Codex] {

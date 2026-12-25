@@ -18,10 +18,11 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     time::Duration,
 };
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use ws::{WebSocket, connect_loopback, http_get_json};
 
 pub(crate) const MAX_TABS_PER_SESSION: usize = 3;
@@ -343,14 +344,17 @@ impl RegistryLock {
             .truncate(false)
             .write(true)
             .open(directory.join("computer-browser-tabs.lock"))?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        // The lock is released when the file closes, including on panic or timeout.
-        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            ensure!(
-                std::time::Instant::now() < deadline,
-                "VPS Computer Chrome is busy; retry shortly"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        #[cfg(unix)]
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            // The lock is released when the file closes, including on panic or timeout.
+            while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "VPS Computer Chrome is busy; retry shortly"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
         Ok(Self(file))
     }

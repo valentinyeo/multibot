@@ -264,6 +264,7 @@ fn comment_on_ticket(binary: &Path, token: &str, created: &Value, text: &str) ->
 
 fn hypertask(binary: &Path, token: &str) -> Command {
     let mut command = Command::new(binary);
+    crate::process::platform::apply_no_window_std(&mut command);
     // The token rides the environment, never argv, so it cannot leak into a process list.
     command.env("HYPERTASKS_JWT_TOKEN", token);
     command

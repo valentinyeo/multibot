@@ -22,6 +22,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -402,62 +403,47 @@ pub(crate) fn is_oneshot_or_worker_claude_process(pid: i64) -> bool {
 }
 
 fn pid_alive(pid: i64) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // One stat instead of a `kill` process per record: 244 state files on a busy host.
-        Path::new("/proc").join(pid.to_string()).exists()
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        // `kill(pid, 0)`: ESRCH means gone, EPERM still means the process exists.
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    u32::try_from(pid).is_ok_and(crate::process::platform::is_pid_alive)
 }
 
 /// Terminal session names, or an empty set when this host runs no tmux server.
 fn live_tmux_sessions() -> HashSet<String> {
-    let Ok(child) = Command::new("tmux")
-        .args(["list-sessions", "-F", "#{session_name}"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-    else {
-        return HashSet::new();
-    };
-    let mut child = child;
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if child.try_wait().is_ok_and(|s| s.is_some()) {
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return HashSet::new();
-        }
-        std::thread::sleep(Duration::from_millis(2));
+    #[cfg(not(unix))]
+    {
+        HashSet::new()
     }
-    let Ok(output) = child.wait_with_output() else {
-        return HashSet::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .map(str::to_string)
-        .collect()
+    #[cfg(unix)]
+    {
+        let Ok(child) = Command::new("tmux")
+            .args(["list-sessions", "-F", "#{session_name}"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+        else {
+            return HashSet::new();
+        };
+        let mut child = child;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if child.try_wait().is_ok_and(|s| s.is_some()) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return HashSet::new();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let Ok(output) = child.wait_with_output() else {
+            return HashSet::new();
+        };
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -791,10 +777,16 @@ mod tests {
         write_claude_session(&home, self_pid(), "interactive", Some("inne Design Lead"));
         write(
             &home.join(".multibot/archive.json"),
-            &format!(
-                r#"{{"archived":{{"{CLAUDE_SID}":{{"archived_at_ms":1,"agent":"claude","source_path":"{}"}}}}}}"#,
-                claude_transcript_path(&home).display()
-            ),
+            &serde_json::json!({
+                "archived": {
+                    CLAUDE_SID: {
+                        "archived_at_ms": 1,
+                        "agent": "claude",
+                        "source_path": claude_transcript_path(&home).to_string_lossy(),
+                    }
+                }
+            })
+            .to_string(),
         );
         assert!(discovered_titles(&home).is_empty());
 
@@ -822,10 +814,16 @@ mod tests {
         let metadata = home.join(".multibot/metadata.json");
         write(
             &metadata,
-            &format!(
-                r#"{{"sessions":{{"{CLAUDE_SID}":{{"title":"Manual Name","agent":"claude","source_path":"{}"}}}}}}"#,
-                claude_transcript_path(&home).display()
-            ),
+            &serde_json::json!({
+                "sessions": {
+                    CLAUDE_SID: {
+                        "title": "Manual Name",
+                        "agent": "claude",
+                        "source_path": claude_transcript_path(&home).to_string_lossy(),
+                    }
+                }
+            })
+            .to_string(),
         );
 
         let title = |home: &Path| discovered_titles(home).get(CLAUDE_SID).cloned();

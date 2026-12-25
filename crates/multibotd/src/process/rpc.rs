@@ -83,7 +83,9 @@ pub(super) fn binary_help_prints(bin: &Path, args: &[&str], needle: &str) -> boo
     if !readable || &magic == b"#!" {
         return false;
     }
-    let Ok(child) = std::process::Command::new(bin)
+    let mut cmd = std::process::Command::new(bin);
+    platform::apply_no_window_std(&mut cmd);
+    let Ok(child) = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -111,14 +113,7 @@ pub(super) fn binary_help_prints(bin: &Path, args: &[&str], needle: &str) -> boo
 #[cold]
 #[inline(never)]
 pub(super) fn terminate(pid: u32) {
-    if pid != 0 {
-        let _ = std::process::Command::new("kill")
-            .args(["-s", "TERM", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    platform::terminate_pid_sync(pid);
 }
 
 /// Reads one JSON value per stdout line into `tx` until the host closes its stdout.

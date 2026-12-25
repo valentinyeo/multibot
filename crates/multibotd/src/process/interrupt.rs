@@ -357,11 +357,7 @@ impl ProcessManager {
         {
             let _ = acp;
             for primary_pid in primary {
-                let delivered = Command::new("taskkill")
-                    .args(["/F", "/PID", &primary_pid.to_string()])
-                    .status()
-                    .await
-                    .is_ok_and(|s| s.success());
+                let delivered = platform::terminate_pid_force_async(primary_pid).await;
                 chat_stopped |= delivered;
                 if delivered || primary_pid == 0 {
                     self.on_process_exit(&session_id, primary_pid);
@@ -410,12 +406,7 @@ impl ProcessManager {
             }
             #[cfg(not(unix))]
             for worker in &snapshot.workers {
-                if Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &worker.pid.to_string()])
-                    .status()
-                    .await
-                    .is_ok_and(|s| s.success())
-                {
+                if platform::terminate_pid_force_async(worker.pid).await {
                     stopped_workers += 1;
                 }
             }

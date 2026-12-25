@@ -122,20 +122,58 @@ fn claude_transcript(home: &Path, record: &Value) -> Option<PathBuf> {
         .find(|path| path.is_file() && !is_subagent_transcript_path(path))
 }
 
+/// Normalizes a watch path across Windows 8.3 short paths, `\\?\` verbatim prefixes,
+/// and mixed separators so `notify` event paths match watched targets reliably.
+pub(super) fn normalize_watch_path(path: &Path) -> PathBuf {
+    let mut suffix = Vec::new();
+    let mut current = path.to_path_buf();
+    let canonical = loop {
+        if let Ok(canon) = std::fs::canonicalize(&current) {
+            break Some(canon);
+        }
+        let Some(name) = current.file_name() else {
+            break None;
+        };
+        suffix.push(name.to_os_string());
+        if !current.pop() {
+            break None;
+        }
+    };
+    let normalized = match canonical {
+        Some(mut base) => {
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            base
+        }
+        None => path.to_path_buf(),
+    };
+    #[cfg(windows)]
+    if let Some(raw) = normalized.to_str()
+        && let Some(stripped) = raw.strip_prefix(r"\\?\")
+        && !stripped.starts_with("UNC\\")
+    {
+        return PathBuf::from(stripped);
+    }
+    normalized
+}
+
 pub(super) fn session_watch_targets(
     home: &Path,
     id: &str,
     source: &Path,
     agent: AgentKind,
 ) -> Vec<PathBuf> {
-    let mut targets = vec![source.to_path_buf()];
+    let mut targets = vec![normalize_watch_path(source)];
     if agent == AgentKind::Antigravity {
         let native = crate::providers::antigravity::transcript_target(home, id, source);
         if native.ends_with(".system_generated/logs/transcript.jsonl") {
-            targets.push(native.with_file_name("transcript_full.jsonl"));
+            targets.push(normalize_watch_path(
+                &native.with_file_name("transcript_full.jsonl"),
+            ));
         }
         if native != source {
-            targets.push(native);
+            targets.push(normalize_watch_path(&native));
         }
     }
     targets

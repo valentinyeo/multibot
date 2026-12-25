@@ -424,6 +424,7 @@ async fn switch_harness_preserves_metadata_history_and_rejects_busy_sessions() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn switch_harness_codex_records_native_id_and_visible_reply() {
     let home = temp_home("switch-codex-output");
