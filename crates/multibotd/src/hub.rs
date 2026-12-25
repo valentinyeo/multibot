@@ -99,6 +99,9 @@ fn spawn(root: &Path, lock: File) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if crate::host_helper::is_enabled() {
+        command.arg(crate::host_helper::ENABLE_FLAG);
+    }
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() < 0 {
