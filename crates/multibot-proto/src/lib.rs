@@ -4,7 +4,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_BROWSER_RESULT_BYTES: usize = 2 * 1024 * 1024;
 /// Largest `HostHelperReply` line a laptop may send. The hub holds a reply in memory on its way to
 /// the caller and has to stay under 10 MB.
-pub const MAX_HOST_HELPER_REPLY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_HOST_HELPER_REPLY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -100,7 +100,8 @@ pub enum HostHelperCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         set: Option<String>,
     },
-    /// Captures the primary screen as a base64 PNG, or a JPEG when the PNG is too large to send.
+    /// Captures the primary screen as a base64 PNG, or as a JPEG, smaller if needed, when
+    /// the PNG is too large to send. `width` and `height` are those of the image.
     Screenshot,
     Notify {
         message: String,

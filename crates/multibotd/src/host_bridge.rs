@@ -83,6 +83,13 @@ impl Answer {
     }
 }
 
+/// The parts of a `HostHelperReply` the hub needs. Serde skips the rest without copying it.
+#[derive(Deserialize)]
+struct ReplyHead {
+    op: String,
+    id: String,
+}
+
 #[derive(Serialize)]
 struct Machine {
     machine: String,
@@ -101,7 +108,8 @@ struct Registration {
 struct Pending {
     client: u64,
     machine: String,
-    answer: oneshot::Sender<Answer>,
+    /// Takes the laptop's `HostHelperReply` line as it came.
+    answer: oneshot::Sender<String>,
 }
 
 #[derive(Default)]
@@ -168,7 +176,7 @@ impl State {
 pub(crate) struct HostBridge(Arc<Mutex<State>>);
 
 impl HostBridge {
-    /// Takes one of the three host helper requests a laptop sends. `wire` leads to that laptop.
+    /// Adds or removes a machine of `client`. `wire` leads to that laptop.
     #[cold]
     #[inline(never)]
     pub(crate) fn handle(&self, client: u64, wire: &mpsc::Sender<String>, request: ClientRequest) {
@@ -200,23 +208,36 @@ impl HostBridge {
             ClientRequest::HostHelperUnregister { machine } => {
                 state.remove(client, Some(&normalize_machine_name(&machine)));
             }
-            ClientRequest::HostHelperReply {
-                id,
-                ok,
-                data,
-                error,
-            } => {
-                if state
-                    .pending
-                    .get(&id)
-                    .is_some_and(|call| call.client == client)
-                    && let Some(call) = state.pending.remove(&id)
-                {
-                    let _ = call.answer.send(Answer { ok, data, error });
-                }
-            }
             _ => {}
         }
+    }
+
+    /// Passes a laptop's reply to its caller, and hands back any other line. The reply stays the
+    /// one string it arrived as, because a parsed screenshot would not fit the hub's 10 MB.
+    pub(crate) fn take_reply(&self, client: u64, line: String) -> Option<String> {
+        if !line.contains("host_helper_reply") {
+            return Some(line);
+        }
+        self.pass_reply(client, line)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pass_reply(&self, client: u64, line: String) -> Option<String> {
+        let id = match serde_json::from_str::<ReplyHead>(&line) {
+            Ok(head) if head.op == "host_helper_reply" => head.id,
+            _ => return Some(line),
+        };
+        let mut state = self.0.lock().unwrap();
+        if state
+            .pending
+            .get(&id)
+            .is_some_and(|call| call.client == client)
+            && let Some(call) = state.pending.remove(&id)
+        {
+            let _ = call.answer.send(line);
+        }
+        None
     }
 
     #[cold]
@@ -261,17 +282,22 @@ impl HostBridge {
         let (reader, mut writer) = stream.into_split();
         let line = tokio::time::timeout(IO_TIMEOUT, read_line(reader, MAX_REQUEST_BYTES)).await??;
         let answer = match serde_json::from_str(&line) {
-            Ok(LocalRequest::Machines) => self.machines()?,
+            Ok(LocalRequest::Machines) => Ok(serde_json::to_string(&self.machines()?)?),
             Ok(LocalRequest::Call { machine, command }) => {
                 let limit = call_timeout(&command);
                 self.call(machine.as_deref(), command, limit).await
             }
-            Err(error) => Answer::error(format!("Unreadable request: {error}")),
+            Err(error) => Err(format!("Unreadable request: {error}")),
         };
-        let line = encode_line(&answer)?;
-        // A screenshot is large, and the hub has 10 MB for everything.
-        drop(answer);
-        tokio::time::timeout(IO_TIMEOUT, writer.write_all(line.as_bytes())).await??;
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(message) => serde_json::to_string(&Answer::error(message))?,
+        };
+        let write = async {
+            writer.write_all(answer.as_bytes()).await?;
+            writer.write_all(b"\n").await
+        };
+        tokio::time::timeout(IO_TIMEOUT, write).await??;
         Ok(())
     }
 
@@ -289,22 +315,20 @@ impl HostBridge {
         })
     }
 
+    /// Returns the laptop's reply line, which reads as an `Answer` with two extra fields.
     async fn call(
         &self,
         wanted: Option<&str>,
         command: HostHelperCommand,
         limit: Duration,
-    ) -> Answer {
-        let (id, machine, answer) = match self.send_call(wanted, command) {
-            Ok(sent) => sent,
-            Err(message) => return Answer::error(message),
-        };
+    ) -> Result<String, String> {
+        let (id, machine, answer) = self.send_call(wanted, command)?;
         let outcome = tokio::time::timeout(limit, answer).await;
         self.0.lock().unwrap().pending.remove(&id);
         match outcome {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Answer::error(format!("{machine} disconnected before it answered")),
-            Err(_) => Answer::error(format!(
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(_)) => Err(format!("{machine} disconnected before it answered")),
+            Err(_) => Err(format!(
                 "{machine} did not answer within {} seconds",
                 limit.as_secs()
             )),
@@ -315,7 +339,7 @@ impl HostBridge {
         &self,
         wanted: Option<&str>,
         command: HostHelperCommand,
-    ) -> Result<(String, String, oneshot::Receiver<Answer>), String> {
+    ) -> Result<(String, String, oneshot::Receiver<String>), String> {
         let mut state = self.0.lock().unwrap();
         if state.pending.len() >= MAX_CALLS {
             return Err("The host helper is busy; retry shortly".into());
@@ -430,8 +454,7 @@ async fn ask(socket: &Path, request: &LocalRequest) -> Result<Answer> {
     let exchange = async {
         let (reader, mut writer) = stream.into_split();
         writer.write_all(line.as_bytes()).await?;
-        // The answer wraps the reply in a few more bytes.
-        read_line(reader, MAX_HOST_HELPER_REPLY_BYTES + 1024).await
+        read_line(reader, MAX_HOST_HELPER_REPLY_BYTES).await
     };
     let line = tokio::time::timeout(limit, exchange)
         .await
@@ -593,13 +616,8 @@ mod tests {
         }
     }
 
-    fn reply(id: String) -> ClientRequest {
-        ClientRequest::HostHelperReply {
-            id,
-            ok: true,
-            data: Some(json!({"pid": 7})),
-            error: None,
-        }
+    fn reply(id: &str) -> String {
+        json!({"op": "host_helper_reply", "id": id, "ok": true, "data": {"pid": 7}}).to_string()
     }
 
     #[test]
@@ -651,24 +669,27 @@ mod tests {
     #[tokio::test]
     async fn only_the_asked_connection_can_answer() {
         let bridge = HostBridge::default();
-        let (wire, mut laptop) = register(&bridge, 1, "laptop");
+        let (_wire, mut laptop) = register(&bridge, 1, "laptop");
         let (_, mut other) = register(&bridge, 2, "other");
         let call = bridge.call(Some("laptop"), HostHelperCommand::Status, LONG);
         let answer = async {
             let id = call_id(&mut laptop).await;
-            bridge.handle(2, &wire, reply(id.clone()));
+            assert_eq!(bridge.take_reply(2, reply(&id)), None);
             assert_eq!(bridge.0.lock().unwrap().pending.len(), 1);
-            bridge.handle(1, &wire, reply(id));
+            assert_eq!(bridge.take_reply(1, reply(&id)), None);
         };
         let (answer, ()) = tokio::join!(call, answer);
         assert_eq!(
-            answer,
+            serde_json::from_str::<Answer>(&answer.unwrap()).unwrap(),
             Answer {
                 ok: true,
                 data: Some(json!({"pid": 7})),
                 error: None,
             }
         );
+        // Text that only mentions the message is some other client's line.
+        let prompt = json!({"op": "send_prompt", "text": "host_helper_reply"}).to_string();
+        assert_eq!(bridge.take_reply(1, prompt.clone()), Some(prompt));
         assert!(other.try_recv().is_err());
         assert!(bridge.0.lock().unwrap().pending.is_empty());
     }
@@ -680,7 +701,7 @@ mod tests {
         let silent = bridge
             .call(None, HostHelperCommand::Status, Duration::from_millis(20))
             .await;
-        assert!(silent.error.unwrap().contains("did not answer"));
+        assert!(silent.unwrap_err().contains("did not answer"));
         assert!(bridge.0.lock().unwrap().pending.is_empty());
         call_id(&mut laptop).await;
 
@@ -690,7 +711,7 @@ mod tests {
             bridge.disconnect(1);
         };
         let (departed, ()) = tokio::join!(call, leave);
-        assert!(departed.error.unwrap().contains("disconnected"));
+        assert!(departed.unwrap_err().contains("disconnected"));
     }
 
     #[test]

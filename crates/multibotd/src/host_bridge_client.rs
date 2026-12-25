@@ -56,7 +56,7 @@ impl Host {
                     .all(|byte| byte.is_ascii_alphanumeric() || allowed.contains(&byte))
         };
         let host = Self {
-            hostname: self.hostname.trim().to_lowercase(),
+            hostname: self.hostname.trim().to_owned(),
             user: self.user.trim().to_owned(),
             port: self.port,
             identity_file: self.identity_file.map(|path| path.trim().to_owned()),
@@ -115,7 +115,7 @@ fn configured_hosts(settings: &str) -> Result<Vec<Host>> {
         .ssh_hosts
         .into_iter()
         .filter_map(|entry| serde_json::from_value::<Host>(entry).ok()?.checked())
-        .filter(|host| seen.insert((host.hostname.clone(), host.user.clone(), host.port)))
+        .filter(|host| seen.insert((host.hostname.to_lowercase(), host.user.clone(), host.port)))
         .collect())
 }
 
@@ -260,6 +260,7 @@ mod tests {
                     "identity_file": "~/.ssh/other"},
                 {"name": "Contabo", "hostname": "VPS.example", "user": "", "port": 2222,
                     "identity_file": " C:/Users/Example User/key "},
+                {"name": "Same", "hostname": "vps.EXAMPLE", "user": "", "port": 2222},
             ],
         });
         assert_eq!(
@@ -268,7 +269,7 @@ mod tests {
                 host("10.0.0.1", "valentin"),
                 host("10.0.0.1", "inne"),
                 Host {
-                    hostname: "vps.example".into(),
+                    hostname: "VPS.example".into(),
                     user: String::new(),
                     port: 2222,
                     identity_file: Some("C:/Users/Example User/key".into()),

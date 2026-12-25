@@ -13,9 +13,9 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 const MAX_PROCESS_LIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SCREENSHOT_BASE64_BYTES: usize = 16 * 1024 * 1024;
-/// A larger PNG is sent as JPEG, because base64 adds a third and a reply through a server has to
-/// fit `multibot_proto::MAX_HOST_HELPER_REPLY_BYTES`.
-const MAX_PNG_BYTES: usize = 1_500_000;
+/// Larger screenshots are compressed further, because base64 adds a third and a reply through a
+/// server has to fit `multibot_proto::MAX_HOST_HELPER_REPLY_BYTES`.
+const MAX_IMAGE_BYTES: usize = 750_000;
 const MAX_ERROR_CHARS: usize = 2_000;
 
 /// Keeps progress records off stderr and makes redirected output UTF-8.
@@ -53,13 +53,16 @@ $graphics.CopyFromScreen($bounds.Location,[System.Drawing.Point]::Empty,$bounds.
 $image=New-Object System.IO.MemoryStream
 $media='image/png'
 $bitmap.Save($image,[System.Drawing.Imaging.ImageFormat]::Png)
-if ($image.Length -gt [int]$payload) {
-  $image.SetLength(0)
+while ($image.Length -gt [int]$payload) {
+  if ($media -eq 'image/jpeg') {
+    $bitmap=New-Object System.Drawing.Bitmap $bitmap,([int]($bitmap.Width*0.75)),([int]($bitmap.Height*0.75))
+  }
   $media='image/jpeg'
+  $image.SetLength(0)
   $bitmap.Save($image,[System.Drawing.Imaging.ImageFormat]::Jpeg)
 }
 [Console]::Out.Write((ConvertTo-Json -Compress -InputObject @{
-  width=$bounds.Width; height=$bounds.Height; media_type=$media
+  width=$bitmap.Width; height=$bitmap.Height; media_type=$media
   data_base64=[Convert]::ToBase64String($image.ToArray()) }))
 "#;
 
@@ -184,7 +187,7 @@ pub(super) fn clip(set: Option<&str>) -> Result<Value, String> {
 pub(super) fn screenshot() -> Result<Value, String> {
     run_json_script(
         SCREENSHOT_SCRIPT,
-        Some(&MAX_PNG_BYTES.to_string()),
+        Some(&MAX_IMAGE_BYTES.to_string()),
         MAX_SCREENSHOT_BASE64_BYTES,
     )
 }

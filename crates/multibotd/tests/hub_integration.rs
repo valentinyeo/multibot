@@ -857,3 +857,45 @@ async fn a_reconnected_laptop_survives_the_end_of_its_old_connection() {
     assert!(answer["error"].as_str().unwrap().contains("disconnected"));
     wait_stopped(&home).await;
 }
+
+/// Two laptops deliver a reply of the largest size at once while the hub stays in its budget.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn large_host_helper_replies_keep_the_hub_under_ten_megabytes() {
+    let home = Home::new();
+    let (mut a, mut b) = (Client::start(&home), Client::start(&home));
+    let hub = a.hello().await["pid"].as_u64().unwrap();
+    b.hello().await;
+    let image = "A".repeat(multibot_proto::MAX_HOST_HELPER_REPLY_BYTES - 1024);
+    let reply = |id: &Value| {
+        json!({"op":"host_helper_reply","id":id,"ok":true,"data":{"data_base64":image}})
+    };
+    a.send(register("a")).await;
+    settle(&mut a).await;
+    b.send(register("b")).await;
+    settle(&mut b).await;
+    let (first, second, ()) = tokio::join!(
+        host_helper(&home, &["screenshot", "--machine", "a"]),
+        host_helper(&home, &["screenshot", "--machine", "b"]),
+        async {
+            let to_a = a.event("host_helper_call").await;
+            let to_b = b.event("host_helper_call").await;
+            tokio::join!(a.send(reply(&to_a["id"])), b.send(reply(&to_b["id"])));
+        }
+    );
+    for (ok, answer) in [first, second] {
+        assert!(ok);
+        assert_eq!(answer["data"]["data_base64"], image);
+    }
+    let status = fs::read_to_string(format!("/proc/{hub}/status")).unwrap();
+    let peak = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .unwrap();
+    let peak: u64 = peak.trim().trim_end_matches(" kB").parse().unwrap();
+    eprintln!("hub VmHWM after two full-size replies: {peak} KiB");
+    assert!(peak < 10 * 1024, "hub peak RSS {peak} KiB");
+    a.close().await;
+    b.close().await;
+    wait_stopped(&home).await;
+}

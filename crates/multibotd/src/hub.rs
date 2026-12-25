@@ -466,9 +466,8 @@ async fn serve(
                     Input::Line(id, line) => {
                         let Some(wire) = clients.lock().unwrap().get(&id).map(|c| c.tx.clone()) else { continue; };
                         if line.trim().is_empty() { continue; }
-                        // Parsing a large reply twice would hold two copies of it.
-                        if line.contains("__hub_op")
-                            && let Ok(control) = serde_json::from_str::<serde_json::Value>(&line)
+                        let Some(line) = host_bridge.take_reply(id, line) else { continue; };
+                        if let Ok(control) = serde_json::from_str::<serde_json::Value>(&line)
                             && let Some(op) = control["__hub_op"].as_str()
                         {
                             match op {
@@ -497,8 +496,7 @@ async fn serve(
                             Ok(request) => request,
                             Err(error) => { deliver(&clients, Some(id), ServerEvent::Error { code: "bad_request".into(), message: error.to_string() }); continue; }
                         };
-                        drop(line);
-                        if matches!(request, ClientRequest::HostHelperRegister { .. } | ClientRequest::HostHelperUnregister { .. } | ClientRequest::HostHelperReply { .. }) {
+                        if matches!(request, ClientRequest::HostHelperRegister { .. } | ClientRequest::HostHelperUnregister { .. }) {
                             host_bridge.handle(id, &wire, request);
                             continue;
                         }
