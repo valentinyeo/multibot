@@ -1,5 +1,6 @@
 use crate::{
     Daemon, compute_binary_hash,
+    host_bridge::{self, HostBridge},
     watcher::{DiskJob, spawn_disk_lane},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -383,20 +384,37 @@ fn spawn_drain(
     })
 }
 
-async fn serve(
-    root: PathBuf,
-    disk_tx: std::sync::mpsc::Sender<DiskJob>,
-    interactive_tx: std::sync::mpsc::Sender<DiskJob>,
-) -> Result<()> {
-    let path = root.join("hub.sock");
+/// Binds an owner-only socket at `path`, replacing one a crashed hub left behind.
+fn bind_socket(path: PathBuf) -> Result<(UnixListener, SocketGuard)> {
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
     let listener = UnixListener::bind(&path)?;
-    let _socket = SocketGuard(path.clone());
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let socket = SocketGuard(path);
+    std::fs::set_permissions(&socket.0, std::fs::Permissions::from_mode(0o600))?;
+    Ok((listener, socket))
+}
+
+async fn serve(
+    root: PathBuf,
+    disk_tx: std::sync::mpsc::Sender<DiskJob>,
+    interactive_tx: std::sync::mpsc::Sender<DiskJob>,
+) -> Result<()> {
+    let (listener, _socket) = bind_socket(root.join("hub.sock"))?;
+    // Only the hub holds this socket. Its lock makes it the one daemon laptops register with.
+    let host_bridge = HostBridge::default();
+    let _host_socket = match bind_socket(root.join(host_bridge::SOCKET_NAME)) {
+        Ok((listener, guard)) => {
+            host_bridge.serve(listener);
+            Some(guard)
+        }
+        Err(error) => {
+            eprintln!("Host helper socket unavailable: {error:#}");
+            None
+        }
+    };
     let (events, mut event_rx) = mpsc::unbounded_channel();
     let mut daemon = Daemon::new(events.clone(), disk_tx, interactive_tx).await?;
     let clients: Clients = Arc::new(Mutex::new(HashMap::new()));
@@ -442,12 +460,15 @@ async fn serve(
                     }
                     Input::Disconnected(id) => {
                         disconnect(&clients, id, &mut daemon);
+                        host_bridge.disconnect(id);
                         if let Some(tasks) = pending.remove(&id) { for task in tasks { task.abort(); } }
                     }
                     Input::Line(id, line) => {
                         let Some(wire) = clients.lock().unwrap().get(&id).map(|c| c.tx.clone()) else { continue; };
                         if line.trim().is_empty() { continue; }
-                        if let Ok(control) = serde_json::from_str::<serde_json::Value>(&line)
+                        // Parsing a large reply twice would hold two copies of it.
+                        if line.contains("__hub_op")
+                            && let Ok(control) = serde_json::from_str::<serde_json::Value>(&line)
                             && let Some(op) = control["__hub_op"].as_str()
                         {
                             match op {
@@ -476,6 +497,11 @@ async fn serve(
                             Ok(request) => request,
                             Err(error) => { deliver(&clients, Some(id), ServerEvent::Error { code: "bad_request".into(), message: error.to_string() }); continue; }
                         };
+                        drop(line);
+                        if matches!(request, ClientRequest::HostHelperRegister { .. } | ClientRequest::HostHelperUnregister { .. } | ClientRequest::HostHelperReply { .. }) {
+                            host_bridge.handle(id, &wire, request);
+                            continue;
+                        }
                         let (reply, mut replies) = mpsc::unbounded_channel();
                         let targets = clients.clone();
                         let relay = tokio::spawn(async move {
@@ -549,6 +575,7 @@ async fn serve(
         }
     }
     clients.lock().unwrap().clear();
+    host_bridge.clear();
     drop(inputs);
     // In particular, flush the replacement acknowledgement before dropping the runtime.
     for mut task in connections {

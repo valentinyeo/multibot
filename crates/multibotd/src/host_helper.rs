@@ -61,6 +61,15 @@ impl HostHelper {
         }
     }
 
+    /// For the laptop's background bridge, which exists only to run these commands.
+    #[cfg(any(windows, test))]
+    pub(crate) fn new_enabled() -> Self {
+        Self {
+            enabled: true,
+            started: Instant::now(),
+        }
+    }
+
     /// Answers `id` from a thread of its own, because a shell command may run for two minutes and
     /// the shared disk lane serves session lists and search.
     #[cold]

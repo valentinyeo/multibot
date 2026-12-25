@@ -194,3 +194,38 @@ fn a_windows_shell_timeout_keeps_partial_output() {
     let error = daemon.ask("slow", slow).unwrap_err();
     assert!(error.contains("stopped after 15 seconds"), "{error}");
 }
+
+#[cfg(windows)]
+#[test]
+fn only_one_host_bridge_keeps_running() {
+    let data = std::env::temp_dir().join(format!("multibotd-host-bridge-{}", std::process::id()));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("settings.json"), r#"{"ssh_hosts":[]}"#).unwrap();
+    let start = || {
+        Command::new(env!("CARGO_BIN_EXE_multibotd"))
+            .arg("--host-bridge")
+            .env("MULTIBOT_DATA_DIR", &data)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut bridges = [start(), start()];
+    let deadline = std::time::Instant::now() + REPLY_TIMEOUT;
+    let stopped = loop {
+        let stopped = bridges
+            .iter_mut()
+            .position(|bridge| bridge.try_wait().unwrap().is_some());
+        if let Some(stopped) = stopped {
+            break stopped;
+        }
+        assert!(std::time::Instant::now() < deadline, "both bridges run");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(bridges[stopped].wait().unwrap().success());
+    std::thread::sleep(Duration::from_secs(1));
+    let running = &mut bridges[1 - stopped];
+    assert!(running.try_wait().unwrap().is_none());
+    running.kill().unwrap();
+    running.wait().unwrap();
+    let _ = std::fs::remove_dir_all(data);
+}
