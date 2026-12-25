@@ -263,7 +263,7 @@ impl ProcessManager {
         *self.test_agy_acp.lock().unwrap_or_else(|e| e.into_inner()) = force;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn set_test_codex_app_server(&self, force: Option<bool>) {
         *self
             .test_codex_app_server
@@ -568,7 +568,7 @@ impl ProcessManager {
     ///
     /// `busy` is about the turn, not about whether the process can take another message. A
     /// hosted `agy` keeps reading stdin after its turn ends and while background tools run.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn session_accepts_live_stdin(&self, session_id: &str) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard

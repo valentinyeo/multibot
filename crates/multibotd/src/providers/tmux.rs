@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub const SESSION_FORMAT: &str = "#{session_name}\t#{session_activity}\t#{pane_current_command}\t#{pane_current_path}\t#{session_attached}\t#{window_name}";
 
 #[cfg(any(unix, test))]

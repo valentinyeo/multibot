@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const AGY_CONV: &str = "aaaabbbb-0000-1111-2222-333344445555";
+#[cfg(unix)]
 const AGY_FORK: &str = "ccccdddd-0000-1111-2222-333344445555";
 const CODEX_THREAD: &str = "0199aaaa-bbbb-cccc-dddd-eeeeffff0000";
 
