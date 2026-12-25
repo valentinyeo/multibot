@@ -50,6 +50,8 @@ actions!(
         OpenHibernated,
         OpenDissolved,
         ToggleHibernateMode,
+        LauncherNextScope,
+        LauncherPrevScope,
         // Slice 3 — Workspaces & views (16 actions)
         ToggleFavorite,
         SnoozeWorkspace,
@@ -508,6 +510,7 @@ impl MultibotView {
                 return;
             }
             this.open_blank_draft_chat(window, cx);
+            this.open_draft_project_palette(window, cx);
         }))
         .on_action(cx.listener(|this, _: &DeleteSession, _, cx| {
             let keys = this.target_triage_session_keys();

@@ -209,12 +209,51 @@ impl MultibotView {
                 );
                 return;
             }
-            PaletteMode::DraftProjectPicker => {
-                self.close_palette();
+            PaletteMode::DraftProjectPicker { scope } => {
                 let PaletteRow::Command { id, .. } = row else {
+                    self.close_palette();
                     cx.notify();
                     return;
                 };
+                if id == launcher::DRAFT_GITHUB_EMPTY_ROW_ID {
+                    self.palette_state.mode = PaletteMode::DraftProjectPicker { scope };
+                    cx.notify();
+                    return;
+                }
+                if let Some(slug) = id.strip_prefix("pal-draft-github-repo:") {
+                    if let Some(entry) = self
+                        .merged_github_repos()
+                        .into_iter()
+                        .find(|entry| entry.repo.name_with_owner.trim().eq_ignore_ascii_case(slug))
+                    {
+                        let return_query =
+                            self.inputs.palette_input.read(cx).value().to_string();
+                        self.palette_state.mode = PaletteMode::DraftCloneTarget {
+                            repo: entry.repo,
+                            return_scope: scope,
+                            return_query,
+                        };
+                        self.palette_state.selected_index = 0;
+                        self.palette_state.scroll_handle.scroll_to_item(0);
+                        self.active_modal = ActiveModal::Palette;
+                        if let Some(window) = window {
+                            self.inputs.palette_input.update(cx, |input, cx| {
+                                input.set_value("", window, cx);
+                                input.set_placeholder(
+                                    launcher::DRAFT_CLONE_TARGET_PLACEHOLDER,
+                                    window,
+                                    cx,
+                                );
+                                input.focus(window, cx);
+                            });
+                        }
+                    } else {
+                        self.palette_state.mode = PaletteMode::DraftProjectPicker { scope };
+                    }
+                    cx.notify();
+                    return;
+                }
+                self.close_palette();
                 let chosen = if let Some((host, name)) = id
                     .strip_prefix("pal-draft-create-project:")
                     .and_then(|choice| serde_json::from_str::<(String, String)>(choice).ok())
@@ -240,6 +279,45 @@ impl MultibotView {
                     draft.open_picker = None;
                     self.selection.selected_session_host = Some(host);
                     self.request_draft_commands();
+                    true
+                } else {
+                    false
+                };
+                if chosen
+                    && self.chat_state.draft_session.is_some()
+                    && let Some(window) = window
+                {
+                    self.inputs
+                        .prompt_input
+                        .update(cx, |input, cx| input.focus(window, cx));
+                }
+                cx.notify();
+                return;
+            }
+            PaletteMode::DraftCloneTarget { .. } => {
+                self.close_palette();
+                let PaletteRow::Command { id, .. } = row else {
+                    cx.notify();
+                    return;
+                };
+                let chosen = if let Some((host, path)) = id
+                    .strip_prefix("pal-draft-clone-open:")
+                    .and_then(|choice| serde_json::from_str::<(String, String)>(choice).ok())
+                    && let Some(draft) = &mut self.chat_state.draft_session
+                {
+                    draft.host = host.clone();
+                    draft.cwd = Some(path);
+                    draft.open_picker = None;
+                    self.selection.selected_session_host = Some(host);
+                    self.request_draft_commands();
+                    true
+                } else if let Some((host, name, clone_url)) = id
+                    .strip_prefix("pal-draft-clone-target:")
+                    .and_then(|choice| {
+                        serde_json::from_str::<(String, String, String)>(choice).ok()
+                    })
+                {
+                    self.request_project_dir(host, name, Some(clone_url));
                     true
                 } else {
                     false

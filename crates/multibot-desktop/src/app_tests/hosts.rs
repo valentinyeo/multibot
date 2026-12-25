@@ -919,7 +919,7 @@ fn configured_host_targets_connect_remote_and_local_hosts_together() {
 fn localhost_appears_in_new_chat_pickers_alongside_remote_host_and_sessions_coexist(
     cx: &mut TestAppContext,
 ) {
-    use crate::palette::PaletteMode;
+    use crate::palette::{DraftLauncherScope, PaletteMode};
     use multibot_core::workspaces::PaletteRow;
 
     let mut settings = MultibotSettings::default();
@@ -1014,9 +1014,13 @@ fn localhost_appears_in_new_chat_pickers_alongside_remote_host_and_sessions_coex
                 .host,
             "localhost"
         );
-        window.click("draft-project-pill", cx);
-        window.render_frame(cx);
-        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::DraftProjectPicker);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        assert_eq!(
+            view.read(cx).palette_state.mode,
+            PaletteMode::DraftProjectPicker {
+                scope: DraftLauncherScope::All,
+            }
+        );
         let local_requests: Vec<_> = std::iter::from_fn(|| rx_local.try_recv().ok()).collect();
         assert!(
             local_requests
@@ -1045,7 +1049,7 @@ fn localhost_appears_in_new_chat_pickers_alongside_remote_host_and_sessions_coex
         assert!(
             draft_choices
                 .iter()
-                .any(|(_, chord, cwd)| chord == "localhost" && cwd.is_none()),
+                .any(|(_, chord, cwd)| chord == "This PC" && cwd.is_none()),
             "localhost host choice missing: {draft_choices:?}"
         );
         assert!(
@@ -1060,7 +1064,7 @@ fn localhost_appears_in_new_chat_pickers_alongside_remote_host_and_sessions_coex
                 PaletteRow::Command {
                     id, label, chord, ..
                 } if label == "local-app"
-                    && chord == "localhost · /home/valentin/projects/local-app" =>
+                    && chord == "This PC · /home/valentin/projects/local-app" =>
                 {
                     Some(id.clone())
                 }
@@ -1072,8 +1076,8 @@ fn localhost_appears_in_new_chat_pickers_alongside_remote_host_and_sessions_coex
             create_rows.iter().any(|row| matches!(
                 row,
                 PaletteRow::Command { label, chord, .. }
-                    if label == "Create folder “fresh-local-folder” on localhost"
-                        && chord == "localhost · ~/projects/fresh-local-folder"
+                    if label == "Create folder “fresh-local-folder” on This PC"
+                        && chord == "This PC · ~/projects/fresh-local-folder"
             )),
             "localhost must offer creating a new local folder: {create_rows:?}"
         );

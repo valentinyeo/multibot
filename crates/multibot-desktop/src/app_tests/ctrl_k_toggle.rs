@@ -208,6 +208,8 @@ fn ctrl_k_focuses_the_chat_a_new_draft_left(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.press("ctrl-t", cx);
         window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
     })
     .unwrap();
     assert!(view.read_with(cx, |v, _| v.chat_state.draft_session.is_some()));
@@ -235,6 +237,10 @@ fn cancelling_a_new_draft_keeps_the_earlier_ctrl_k_target(cx: &mut TestAppContex
     cx.update_window(handle, |_, window, cx| {
         window.press("ctrl-t", cx);
         window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::None);
         window.press("escape", cx);
         window.render_frame(cx);
     })

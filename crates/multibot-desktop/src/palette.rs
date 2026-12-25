@@ -4,9 +4,12 @@ mod catalog;
 mod commands;
 #[path = "hibernate_time.rs"]
 mod hibernate_time;
+#[path = "palette_launcher.rs"]
+mod launcher;
 #[path = "palette_project.rs"]
 mod project;
 
+pub(crate) use launcher::DraftLauncherScope;
 use hibernate_time::{HIBERNATE_INDEFINITE_ID, HIBERNATE_PRESETS, parse_hibernate_query};
 #[path = "shortcuts_modal.rs"]
 mod shortcuts_modal;
@@ -40,7 +43,7 @@ use multibot_core::workspaces::{
     rank_palette,
 };
 use multibot_keys::{ALL_CATEGORIES, by_category};
-use multibot_proto::{AgentKind, ClientRequest, PermissionLevel};
+use multibot_proto::{AgentKind, ClientRequest, GitHubRepoSummary, PermissionLevel};
 
 const PERMISSION_CHOICES: [(&str, &str, Option<PermissionLevel>, &str); 3] = [
     (
@@ -175,7 +178,14 @@ pub(crate) enum PaletteMode {
     TabContext {
         target_session_key: String,
     },
-    DraftProjectPicker,
+    DraftProjectPicker {
+        scope: DraftLauncherScope,
+    },
+    DraftCloneTarget {
+        repo: GitHubRepoSummary,
+        return_scope: DraftLauncherScope,
+        return_query: String,
+    },
     ProviderPicker,
     PermissionPicker,
     ServerShells,
@@ -346,9 +356,11 @@ impl MultibotView {
         }
         self.request_project_dirs();
         self.open_palette(window, cx);
-        self.palette_state.mode = PaletteMode::DraftProjectPicker;
+        self.palette_state.mode = PaletteMode::DraftProjectPicker {
+            scope: DraftLauncherScope::All,
+        };
         self.inputs.palette_input.update(cx, |input, cx| {
-            input.set_placeholder("Choose, create, or paste repo to clone…", window, cx);
+            input.set_placeholder(launcher::DRAFT_LAUNCHER_PLACEHOLDER, window, cx);
         });
     }
 
@@ -804,42 +816,11 @@ impl MultibotView {
                 }
                 return rows;
             }
-            PaletteMode::DraftProjectPicker => {
-                let raw = query.trim();
-                let query = raw.to_lowercase();
-                let choices = self.draft_project_choices();
-                let create_rows = self.draft_project_create_rows(raw, &choices);
-                return choices
-                    .into_iter()
-                    .filter_map(|(host, cwd)| {
-                        let label = cwd
-                            .as_deref()
-                            .map(project::folder_leaf)
-                            .unwrap_or("No project")
-                            .to_string();
-                        let id = format!(
-                            "pal-draft-project:{}",
-                            serde_json::to_string(&(&host, &cwd)).unwrap()
-                        );
-                        let detail = match cwd {
-                            Some(path) => format!("{host} · {path}"),
-                            None => host,
-                        };
-                        if !format!("{label} {detail}").to_lowercase().contains(&query) {
-                            return None;
-                        }
-                        Some(PaletteRow::Command {
-                            id,
-                            label,
-                            chord: detail,
-                            category: PaletteCategory::Sessions,
-                            destructive: false,
-                            match_rank: 0,
-                            frecency: 0,
-                        })
-                    })
-                    .chain(create_rows)
-                    .collect();
+            PaletteMode::DraftProjectPicker { scope } => {
+                return self.build_draft_project_picker_rows(scope, query);
+            }
+            PaletteMode::DraftCloneTarget { repo, .. } => {
+                return self.build_draft_clone_target_rows(repo, query);
             }
             PaletteMode::ProviderPicker => {
                 return self.provider_picker_rows(query);
@@ -1445,6 +1426,9 @@ impl MultibotView {
     ) -> bool {
         let query = self.inputs.palette_input.read(cx).value().to_string();
         if query.is_empty() {
+            if matches!(self.palette_state.mode, PaletteMode::DraftCloneTarget { .. }) {
+                return self.return_from_draft_clone_target(window, cx);
+            }
             let next = match &self.palette_state.mode {
                 PaletteMode::Global => return false,
                 // Free-text prompt modes stay open on an empty query so the user can
@@ -1456,11 +1440,12 @@ impl MultibotView {
                 | PaletteMode::Reminder { .. } => return false,
                 PaletteMode::ShellKillConfirm { .. } => PaletteMode::ServerShells,
                 PaletteMode::ManageWorkspaceFolders { .. } => PaletteMode::PickWorkspaceForFolders,
+                PaletteMode::DraftCloneTarget { .. } => unreachable!(),
                 PaletteMode::PickWorkspaceForFavicon { .. }
                 | PaletteMode::PickWorkspaceForFolders
                 | PaletteMode::Workspaces
                 | PaletteMode::TabContext { .. }
-                | PaletteMode::DraftProjectPicker
+                | PaletteMode::DraftProjectPicker { .. }
                 | PaletteMode::ProviderPicker
                 | PaletteMode::PermissionPicker
                 | PaletteMode::ServerShells
@@ -1498,6 +1483,21 @@ impl MultibotView {
         false
     }
 
+    fn handle_palette_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_modal_state.is_open() {
+            self.table_modal_state.close();
+            self.focus_active_surface_default(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.return_from_draft_clone_target(Some(window), cx) {
+            return;
+        }
+        self.close_palette();
+        self.focus_active_surface_default(window, cx);
+        cx.notify();
+    }
+
     fn handle_palette_capture_keydown(
         &mut self,
         ev: &KeyDownEvent,
@@ -1518,12 +1518,27 @@ impl MultibotView {
             return;
         }
 
-        if key == "tab" && matches!(self.palette_state.mode, PaletteMode::Reminder { .. }) {
-            self.palette_state.mode.toggle_wake_on_reply();
-            cx.stop_propagation();
-            window.prevent_default();
-            cx.notify();
-            return;
+        if key == "tab"
+            && !ev.keystroke.modifiers.control
+            && !ev.keystroke.modifiers.alt
+            && !ev.keystroke.modifiers.platform
+        {
+            if matches!(self.palette_state.mode, PaletteMode::Reminder { .. }) {
+                self.palette_state.mode.toggle_wake_on_reply();
+                cx.stop_propagation();
+                window.prevent_default();
+                cx.notify();
+                return;
+            }
+            if let PaletteMode::DraftProjectPicker { scope } = &self.palette_state.mode {
+                let hosts = self.connected_project_hosts();
+                let next =
+                    launcher::cycle_launcher_scope(scope, &hosts, ev.keystroke.modifiers.shift);
+                self.set_draft_launcher_scope(next, window, cx);
+                cx.stop_propagation();
+                window.prevent_default();
+                return;
+            }
         }
         match key.as_str() {
             "up" => {
@@ -1539,17 +1554,8 @@ impl MultibotView {
                 cx.stop_propagation();
             }
             "escape" => {
-                if self.table_modal_state.is_open() {
-                    self.table_modal_state.close();
-                    self.focus_active_surface_default(window, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                self.close_palette();
-                self.focus_active_surface_default(window, cx);
+                self.handle_palette_escape(window, cx);
                 cx.stop_propagation();
-                cx.notify();
             }
             "backspace" if self.palette_try_exit_submenu(Some(window), cx) => {
                 cx.stop_propagation();
@@ -1630,6 +1636,16 @@ impl MultibotView {
         let mut session_el_counter = 0usize;
         let mut ws_el_counter = 0usize;
 
+        let is_draft_launcher = matches!(
+            self.palette_state.mode,
+            PaletteMode::DraftProjectPicker { .. } | PaletteMode::DraftCloneTarget { .. }
+        );
+        let draft_scope = match &self.palette_state.mode {
+            PaletteMode::DraftProjectPicker { scope } => Some(scope.clone()),
+            _ => None,
+        };
+        let show_launcher_footer = is_draft_launcher && self.chat_state.draft_session.is_some();
+
         if rows.is_empty() {
             list = list.child(
                 div()
@@ -1637,7 +1653,11 @@ impl MultibotView {
                     .py_4()
                     .text_xs()
                     .text_color(theme::text_muted())
-                    .child("No matching sessions, commands, or workspaces."),
+                    .child(if is_draft_launcher {
+                        "No matching folders or GitHub repos."
+                    } else {
+                        "No matching sessions, commands, or workspaces."
+                    }),
             );
         } else {
             for row in rows {
@@ -1836,13 +1856,9 @@ impl MultibotView {
                                         .justify_between()
                                         .items_center()
                                         .gap_2()
-                                        .when(
-                                            matches!(
-                                                self.palette_state.mode,
-                                                PaletteMode::DraftProjectPicker
-                                            ),
-                                            |el| el.flex_col().items_start().gap_1(),
-                                        )
+                                        .when(is_draft_launcher, |el| {
+                                            el.flex_col().items_start().gap_1()
+                                        })
                                         .child(
                                             h_flex()
                                                 .flex_1()
@@ -1868,20 +1884,17 @@ impl MultibotView {
                                         .when(!chord_owned.is_empty(), |el| {
                                             el.child(
                                                 div()
-                                                    .when(
-                                                        !matches!(
-                                                            self.palette_state.mode,
-                                                            PaletteMode::DraftProjectPicker
-                                                        ),
-                                                        |el| {
-                                                            el.px_2()
-                                                                .py_0p5()
-                                                                .rounded(RADIUS_CHIP)
-                                                                .bg(theme::bg_hover())
-                                                        },
-                                                    )
+                                                    .when(!is_draft_launcher, |el| {
+                                                        el.px_2()
+                                                            .py_0p5()
+                                                            .rounded(RADIUS_CHIP)
+                                                            .bg(theme::bg_hover())
+                                                    })
                                                     .text_xs()
                                                     .text_color(theme::text_muted())
+                                                    .when(is_draft_launcher, |el| {
+                                                        el.w_full().min_w_0().truncate()
+                                                    })
                                                     .when(
                                                         matches!(
                                                             self.palette_state.mode,
@@ -2005,8 +2018,12 @@ impl MultibotView {
                     "Enter · Esc",
                 )
             }
-            PaletteMode::DraftProjectPicker => {
-                ("Choose, create, or paste repo to clone…".into(), "Up/Down · Enter · Esc")
+            PaletteMode::DraftProjectPicker { .. } => (
+                "Choose project or GitHub repo".into(),
+                "Tab scope · Enter · Esc",
+            ),
+            PaletteMode::DraftCloneTarget { repo, .. } => {
+                (repo.name_with_owner.clone(), "Enter · Esc back")
             }
             PaletteMode::MoveSessionToWorkspace { session_key } => {
                 let title = self
@@ -2185,16 +2202,7 @@ impl MultibotView {
                     .border_color(theme::border_subtle())
                     .occlude()
                     .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-                        if this.table_modal_state.is_open() {
-                            this.table_modal_state.close();
-                            this.focus_active_surface_default(window, cx);
-                            cx.notify();
-                            return;
-                        }
-
-                        this.close_palette();
-                        this.focus_active_surface_default(window, cx);
-                        cx.notify();
+                        this.handle_palette_escape(window, cx);
                     }))
                     .capture_action(cx.listener(|this, _: &input::MoveUp, _, cx| {
                         if this.table_modal_state.is_open() {
@@ -2216,12 +2224,43 @@ impl MultibotView {
                         matches!(self.palette_state.mode, PaletteMode::Reminder { .. }),
                         |el| el.key_context("HibernatePicker"),
                     )
+                    .when(
+                        matches!(
+                            self.palette_state.mode,
+                            PaletteMode::DraftProjectPicker { .. }
+                        ),
+                        |el| el.key_context("DraftProjectPicker"),
+                    )
                     .capture_action(cx.listener(
                         |this, _: &crate::app::ToggleHibernateMode, _, cx| {
                             if matches!(this.palette_state.mode, PaletteMode::Reminder { .. }) {
                                 this.palette_state.mode.toggle_wake_on_reply();
                                 cx.stop_propagation();
                                 cx.notify();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &crate::app::LauncherNextScope, window, cx| {
+                            if let PaletteMode::DraftProjectPicker { scope } =
+                                &this.palette_state.mode
+                            {
+                                let hosts = this.connected_project_hosts();
+                                let next = launcher::cycle_launcher_scope(scope, &hosts, false);
+                                this.set_draft_launcher_scope(next, window, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &crate::app::LauncherPrevScope, window, cx| {
+                            if let PaletteMode::DraftProjectPicker { scope } =
+                                &this.palette_state.mode
+                            {
+                                let hosts = this.connected_project_hosts();
+                                let next = launcher::cycle_launcher_scope(scope, &hosts, true);
+                                this.set_draft_launcher_scope(next, window, cx);
+                                cx.stop_propagation();
                             }
                         },
                     ))
@@ -2243,18 +2282,8 @@ impl MultibotView {
                         }
                     }))
                     .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
-                        if this.table_modal_state.is_open() {
-                            this.table_modal_state.close();
-                            this.focus_active_surface_default(window, cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-
-                        this.close_palette();
-                        this.focus_active_surface_default(window, cx);
+                        this.handle_palette_escape(window, cx);
                         cx.stop_propagation();
-                        cx.notify();
                     }))
                     .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         this.handle_palette_capture_keydown(ev, window, cx);
@@ -2357,7 +2386,13 @@ impl MultibotView {
                                     .appearance(false),
                             ),
                     )
-                    .child(list),
+                    .when_some(draft_scope, |el, scope| {
+                        el.child(self.render_draft_launcher_scope_bar(&scope, &query, cx))
+                    })
+                    .child(list)
+                    .when(show_launcher_footer, |el| {
+                        el.child(self.render_draft_launcher_footer(cx))
+                    }),
             )
     }
 }
