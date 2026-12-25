@@ -156,6 +156,14 @@ fn provider_picker_and_draft_harness_menu_show_cli_versions(cx: &mut TestAppCont
         for index in 0..expected.len() {
             assert!(window.find(format!("pal-provider-{index}")).visible());
         }
+        // A model picked in the composer has no row of its own, so its harness stays active.
+        view.update(cx, |v, cx| {
+            v.update_composer_options(|options| options.model = Some("opus".into()), cx);
+            assert!(v.provider_picker_rows("claude").iter().any(|row| matches!(
+                row,
+                PaletteRow::Command { chord, .. } if chord == "v2.1.358 · Active"
+            )));
+        });
         window.press("escape", cx);
 
         view.update(cx, |v, cx| {

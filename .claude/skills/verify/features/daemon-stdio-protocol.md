@@ -52,11 +52,11 @@ Preconditions:
 - **CLI versions.** Ask a fresh profile for its harnesses. Run:
 
   ```sh
-  printf '%s\n' '{"op":"list_harnesses"}' | HOME="$VERIFY_HOME" timeout 30 ~/.multibot/multibotd --stdio | grep -o '"cli_versions":.*'
+  { printf '%s\n' '{"op":"list_harnesses"}'; sleep 20; } | HOME="$VERIFY_HOME" timeout 30 ~/.multibot/multibotd --stdio | grep -o '"cli_versions":.*'
   cat "$VERIFY_HOME/.multibot/cli-versions-cache.json"
   ```
 
-  Expected: one `cli_versions` object naming each harness found on `PATH` with its `installed` version, plus `latest` for Codex and Pi when npm is reachable. The cache file holds the same versions. A second run answers from the cache in its only line. `MULTIBOT_DISABLE_CLI_VERSIONS=1` keeps the field absent on a fresh profile.
+  The `sleep` holds stdin open; the daemon exits at end of input and may drop the check. Expected: one `cli_versions` object naming each harness found on `PATH` with its `installed` version, plus `latest` for Codex and Pi when npm is reachable. The cache file holds the same versions. A second run answers from the cache in its only line. `MULTIBOT_DISABLE_CLI_VERSIONS=1` keeps the field absent on a fresh profile.
 
 - **Version.** Run:
 

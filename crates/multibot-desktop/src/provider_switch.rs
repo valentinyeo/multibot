@@ -125,45 +125,47 @@ impl MultibotView {
         cx.notify();
     }
 
-    /// Whether the open chat already runs on this provider and model.
-    fn is_active_harness(&self, choice: &HarnessChoice) -> bool {
-        self.selection
-            .selected_session
-            .as_ref()
-            .is_some_and(|session| session.agent == choice.agent)
-            && choice.model == self.active_composer_options().model
-    }
-
     pub(crate) fn provider_picker_rows(&self, query: &str) -> Vec<PaletteRow> {
         let query = query.to_lowercase();
-        self.provider_choices()
+        let choices = self.provider_choices();
+        let session_agent = self.selection.selected_session.as_ref().map(|s| s.agent);
+        let model = self.active_composer_options().model;
+        // A model without a row of its own belongs to its harness's plain row.
+        let model_has_row = choices
+            .iter()
+            .any(|choice| Some(choice.agent) == session_agent && choice.model == model);
+        choices
             .into_iter()
             .enumerate()
             .filter(|(_, choice)| choice.label.to_lowercase().contains(&query))
-            .map(|(index, choice)| PaletteRow::Command {
-                id: format!("pal-provider-{index}"),
-                chord: self
-                    .active_cli_version(choice.agent)
-                    .map(|version| version.label())
-                    .into_iter()
-                    .chain(
-                        self.is_active_harness(&choice)
-                            .then(|| "Active".to_string()),
-                    )
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-                label: choice.label,
-                category: PaletteCategory::Sessions,
-                destructive: false,
-                match_rank: 0,
-                frecency: 0,
+            .map(|(index, choice)| {
+                let active = Some(choice.agent) == session_agent
+                    && (choice.model == model || (choice.model.is_none() && !model_has_row));
+                PaletteRow::Command {
+                    id: format!("pal-provider-{index}"),
+                    chord: self
+                        .active_cli_version(choice.agent)
+                        .map(|version| version.label())
+                        .into_iter()
+                        .chain(active.then(|| "Active".to_string()))
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                    label: choice.label,
+                    category: PaletteCategory::Sessions,
+                    destructive: false,
+                    match_rank: 0,
+                    frecency: 0,
+                }
             })
             .collect()
     }
 
     pub(crate) fn request_harness_switch(&mut self, target: HarnessChoice, cx: &mut Context<Self>) {
+        let Some(session) = self.selection.selected_session.clone() else {
+            return;
+        };
         // Picking the provider and model already in use is a no-op in the picker.
-        if self.selection.selected_session.is_none() || self.is_active_harness(&target) {
+        if target.agent == session.agent && target.model == self.active_composer_options().model {
             return;
         }
         self.dispatch_harness_transition(
