@@ -11,6 +11,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use walkdir::WalkDir;
@@ -19,10 +20,27 @@ mod updates;
 use updates::*;
 
 pub const COALESCE_WINDOW: Duration = Duration::from_millis(5);
-pub const DIR_COALESCE_WINDOW: Duration = Duration::from_millis(8);
+/// Sidebar previews and working dots only. The open chat streams through its own session watcher.
+pub const DIR_COALESCE_WINDOW: Duration = Duration::from_millis(150);
 const MAX_DELTA_CHUNKS_PER_WAKEUP: usize = 64;
 
 pub type DiskJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Starts a thread that runs disk jobs in order until every sender is dropped.
+pub fn spawn_disk_lane(
+    thread: std::thread::Builder,
+) -> std::io::Result<(
+    std::sync::mpsc::Sender<DiskJob>,
+    std::thread::JoinHandle<()>,
+)> {
+    let (tx, rx) = std::sync::mpsc::channel::<DiskJob>();
+    let handle = thread.spawn(move || {
+        while let Ok(job) = rx.recv() {
+            job();
+        }
+    })?;
+    Ok((tx, handle))
+}
 
 struct ActiveSessionWatch {
     stop_tx: mpsc::Sender<()>,
@@ -80,6 +98,7 @@ pub struct WatchManager {
     out_tx: mpsc::UnboundedSender<ServerEvent>,
     process_mgr: Arc<ProcessManager>,
     disk_tx: Option<std::sync::mpsc::Sender<DiskJob>>,
+    interactive_tx: Option<std::sync::mpsc::Sender<DiskJob>>,
     sessions: HashMap<String, ActiveSessionWatch>,
     dir_watch: Option<ActiveDirWatch>,
     shell_task: Option<tokio::task::JoinHandle<()>>,
@@ -117,23 +136,27 @@ impl WatchManager {
             out_tx,
             process_mgr,
             disk_tx: None,
+            interactive_tx: None,
             sessions: HashMap::new(),
             dir_watch: None,
             shell_task: None,
         }
     }
 
-    pub fn with_disk_worker(
+    /// `interactive_tx` serves the watched chats; everything the sidebar needs goes to `disk_tx`.
+    pub fn with_disk_lanes(
         home: PathBuf,
         out_tx: mpsc::UnboundedSender<ServerEvent>,
         process_mgr: Arc<ProcessManager>,
         disk_tx: std::sync::mpsc::Sender<DiskJob>,
+        interactive_tx: std::sync::mpsc::Sender<DiskJob>,
     ) -> Self {
         Self {
             home,
             out_tx,
             process_mgr,
             disk_tx: Some(disk_tx),
+            interactive_tx: Some(interactive_tx),
             sessions: HashMap::new(),
             dir_watch: None,
             shell_task: None,
@@ -205,7 +228,7 @@ impl WatchManager {
         let history_home = self.home.clone();
         let path_for_read = source_path.clone();
         let read_id = session_id.clone();
-        let page = run_on_disk(self.disk_tx.as_ref(), move || {
+        let page = run_on_disk(self.interactive_tx.as_ref(), move || {
             crate::continuity::read_page(
                 &history_home,
                 &read_id,
@@ -243,6 +266,7 @@ impl WatchManager {
         let out_tx = self.out_tx.clone();
         let process_mgr = Arc::clone(&self.process_mgr);
         let disk_tx = self.disk_tx.clone();
+        let interactive_tx = self.interactive_tx.clone();
         let sid_task = session_id.clone();
 
         let task = tokio::spawn(async move {
@@ -250,6 +274,7 @@ impl WatchManager {
             let mut source_path = source_path;
             let mut consumed_offset = initial_offset;
             let mut last_probe = initial_probe;
+            let mut summary_queued = Arc::new(AtomicBool::new(false));
 
             loop {
                 tokio::select! {
@@ -288,6 +313,8 @@ impl WatchManager {
                             // Offsets from the mirror have no meaning in the native file.
                             consumed_offset = u64::MAX;
                             last_probe.clear();
+                            // A summary already queued describes the old file.
+                            summary_queued = Arc::default();
                         }
 
                         let home_c = home.clone();
@@ -298,9 +325,9 @@ impl WatchManager {
                         let mut off = consumed_offset;
                         let mut probe = last_probe.clone();
 
-                        let Some((new_off, new_probe, needs_more)) =
-                            run_on_disk(disk_tx.as_ref(), move || {
-                                let needs_more = process_file_update(
+                        let Some((new_off, new_probe, update)) =
+                            run_on_disk(interactive_tx.as_ref(), move || {
+                                let update = process_file_update(
                                     &home_c,
                                     &sid_c,
                                     &path_c,
@@ -310,7 +337,7 @@ impl WatchManager {
                                     &pm_c,
                                     &out_c,
                                 );
-                                (off, probe, needs_more)
+                                (off, probe, update)
                             })
                             .await
                         else {
@@ -318,7 +345,18 @@ impl WatchManager {
                         };
                         consumed_offset = new_off;
                         last_probe = new_probe;
-                        if needs_more {
+                        if update.changed {
+                            queue_session_updated(
+                                disk_tx.as_ref(),
+                                &summary_queued,
+                                &home,
+                                &source_path,
+                                agent,
+                                &process_mgr,
+                                &out_tx,
+                            );
+                        }
+                        if update.needs_more {
                             let _ = fs_tx_requeue.send(());
                         }
                     }
@@ -668,7 +706,7 @@ impl WatchManager {
     }
 
     /// Stops all active session and directory watchers and awaits their tasks so every
-    /// task drops its `disk_tx` and `out_tx` clones cleanly before shutdown.
+    /// task drops its lane and `out_tx` clones cleanly before shutdown.
     pub async fn shutdown(&mut self) {
         if let Some(task) = self.shell_task.take() {
             task.abort();

@@ -3,6 +3,7 @@ use crate::providers::{
     activity::is_oneshot_or_worker_claude_process, claude::is_subagent_transcript_path,
 };
 use serde_json::Value;
+use std::sync::atomic::Ordering;
 
 /// Upper bound on the live Claude records this daemon remembers across batches.
 const MAX_TRACKED_LIVE_CLAUDE_SESSIONS: usize = 500;
@@ -216,6 +217,14 @@ pub(super) fn is_ignored_read_event(kind: &EventKind) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct FileUpdate {
+    /// The transcript moved, so the chat's sidebar summary is stale.
+    pub changed: bool,
+    /// More complete lines are waiting than one wakeup may read.
+    pub needs_more: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn process_file_update(
     home: &Path,
@@ -226,13 +235,11 @@ pub(super) fn process_file_update(
     last_probe: &mut String,
     process_mgr: &Arc<ProcessManager>,
     out_tx: &mpsc::UnboundedSender<ServerEvent>,
-) -> bool {
+) -> FileUpdate {
+    let mut update = FileUpdate::default();
     if !path.is_file() {
-        return false;
+        return update;
     }
-
-    let mut did_append = false;
-    let mut needs_more = false;
 
     for chunk_idx in 0..MAX_DELTA_CHUNKS_PER_WAKEUP {
         let prev_offset = *consumed_offset;
@@ -269,9 +276,9 @@ pub(super) fn process_file_update(
                         probe_sha256: Some(page.probe_sha256),
                         todos: page.todos,
                     });
-                    emit_session_updated(home, path, agent, process_mgr, out_tx);
+                    update.changed = true;
                 }
-                return false;
+                return update;
             }
             DeltaRead::Appended {
                 mut messages,
@@ -283,7 +290,7 @@ pub(super) fn process_file_update(
             } => {
                 *consumed_offset = latest_offset;
                 *last_probe = probe_sha256.clone();
-                did_append = true;
+                update.changed = true;
 
                 let meta = path.metadata().ok();
                 let file_size = meta.as_ref().map(|m| m.len()).unwrap_or(latest_offset);
@@ -322,16 +329,48 @@ pub(super) fn process_file_update(
                     break;
                 }
                 if chunk_idx + 1 == MAX_DELTA_CHUNKS_PER_WAKEUP {
-                    needs_more = true;
+                    update.needs_more = true;
                 }
             }
         }
     }
 
-    if did_append {
-        emit_session_updated(home, path, agent, process_mgr, out_tx);
+    update
+}
+
+/// Refreshes the chat's sidebar row on the background lane.
+///
+/// The summary scans processes and legacy state under locks the background lane also takes, so
+/// running it on the chat lane would make the next reply wait for a session scan. While one is
+/// queued, later appends add nothing: it reads the transcript when it runs.
+pub(super) fn queue_session_updated(
+    disk_tx: Option<&std::sync::mpsc::Sender<DiskJob>>,
+    queued: &Arc<AtomicBool>,
+    home: &Path,
+    path: &Path,
+    agent: AgentKind,
+    process_mgr: &Arc<ProcessManager>,
+    out_tx: &mpsc::UnboundedSender<ServerEvent>,
+) {
+    if queued.swap(true, Ordering::AcqRel) {
+        return;
     }
-    needs_more
+    let queued = Arc::clone(queued);
+    let home = home.to_path_buf();
+    let path = path.to_path_buf();
+    let process_mgr = Arc::clone(process_mgr);
+    let out_tx = out_tx.clone();
+    let job: DiskJob = Box::new(move || {
+        // Cleared before reading, so an append during the read queues a fresh summary.
+        queued.swap(false, Ordering::AcqRel);
+        emit_session_updated(&home, &path, agent, &process_mgr, &out_tx);
+    });
+    match disk_tx {
+        Some(tx) => {
+            let _ = tx.send(job);
+        }
+        None => job(),
+    }
 }
 
 pub(super) fn emit_session_updated(
