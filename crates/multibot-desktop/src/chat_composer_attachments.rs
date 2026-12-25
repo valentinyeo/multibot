@@ -3,12 +3,27 @@ use crate::chat_view::{GalleryItem, ImageViewerState};
 use crate::icons::{self, lucide_icon};
 use crate::theme::{self, RADIUS_CHIP};
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, TestSupportExt,
+    AnyElement, Context, ImageSource, Img, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    TestSupportExt,
     base::TestTextExt,
     component::{h_flex, v_flex},
     div, img, px,
 };
+
+const TILE_RADIUS: Pixels = px(10.0);
+/// Concentric with the tile: its outer radius minus its 1px border.
+pub(crate) const TILE_IMAGE_RADIUS: Pixels = px(9.0);
+
+/// GPUI's `overflow_hidden` clips to a square, so the image rounds its own corners. The square
+/// aspect stops tall images growing past the tile, which would push their bottom corners out.
+fn tile_image(source: impl Into<ImageSource>) -> Img {
+    img(source)
+        .size_full()
+        .aspect_square()
+        .rounded(TILE_IMAGE_RADIUS)
+        .object_fit(gpui_kit::ObjectFit::Cover)
+}
 
 impl MultibotView {
     pub(crate) fn render_staged_attachments(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -41,7 +56,7 @@ impl MultibotView {
                 tile.w(px(48.0)).child(
                     div()
                         .size_full()
-                        .rounded(px(10.0))
+                        .rounded(TILE_RADIUS)
                         .bg(theme::bg_canvas())
                         .border_1()
                         .border_color(theme::attachment_border())
@@ -60,11 +75,7 @@ impl MultibotView {
                                 cx.notify();
                             }),
                         )
-                        .child(
-                            img(att.path.clone())
-                                .size_full()
-                                .object_fit(gpui_kit::ObjectFit::Cover),
-                        ),
+                        .child(tile_image(att.path.clone())),
                 )
             } else {
                 let extension = att
@@ -89,7 +100,7 @@ impl MultibotView {
                         .gap_2()
                         .pl_2p5()
                         .pr_3()
-                        .rounded(px(10.0))
+                        .rounded(TILE_RADIUS)
                         .bg(theme::bg_canvas())
                         .border_1()
                         .border_color(theme::attachment_border())
@@ -189,5 +200,74 @@ impl MultibotView {
             .w_full()
             .child(strip)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TILE_IMAGE_RADIUS, TILE_RADIUS, tile_image};
+    use gpui_kit::{
+        AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, Styled,
+        TestAppContext, TestSupportExt, Window, WindowOptions, base::test_support, div, px,
+        test::TestWindowExt,
+    };
+
+    struct Tile {
+        width: u32,
+        height: u32,
+    }
+
+    impl Render for Tile {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let source = test_support::sized_image_source(self.width, self.height);
+            div()
+                .size(px(48.0))
+                .border_1()
+                .border_color(crate::theme::attachment_border())
+                .rounded(TILE_RADIUS)
+                .overflow_hidden()
+                .child(
+                    tile_image(source(&"test.png".into()))
+                        .id("tile-image")
+                        .test_support(),
+                )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tile_image_fills_the_tile_for_every_image_shape(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        for (width, height) in [(100, 100), (200, 100), (100, 200)] {
+            let handle: gpui_kit::AnyWindowHandle = cx.update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+                    cx.new(|_| Tile { width, height })
+                })
+                .unwrap()
+                .0
+            });
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(
+                    window.find("tile-image").bounds().size,
+                    gpui_kit::size(px(46.0), px(46.0)),
+                    "{width}x{height}"
+                );
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn tile_image_rounds_every_corner() {
+        let mut image = tile_image("test.png");
+        let radii = &image.style().corner_radii;
+        for radius in [
+            radii.top_left,
+            radii.top_right,
+            radii.bottom_right,
+            radii.bottom_left,
+        ] {
+            assert_eq!(radius, Some(TILE_IMAGE_RADIUS.into()));
+        }
     }
 }

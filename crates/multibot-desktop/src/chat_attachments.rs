@@ -70,6 +70,16 @@ impl ImageCache for BoundedImageCache {
     }
 }
 
+/// Rounds its own corners because GPUI's `overflow_hidden` clips to a square. The pinned aspect
+/// keeps an EXIF-rotated photo, whose decoded shape differs from its header, inside the card.
+fn chat_image(source: impl Into<gpui_kit::ImageSource>, width: f32, height: f32) -> gpui_kit::Img {
+    img(source)
+        .w(px(width))
+        .h(px(height))
+        .aspect_ratio(width / height)
+        .rounded(RADIUS_ROW)
+}
+
 /// Fixed header dimensions let offscreen images skip decoding entirely.
 pub(crate) fn visible_chat_image(path: PathBuf, width: f32, height: f32) -> impl IntoElement {
     gpui_kit::canvas(
@@ -77,7 +87,7 @@ pub(crate) fn visible_chat_image(path: PathBuf, width: f32, height: f32) -> impl
             if !bounds.intersects(&window.content_mask().bounds) {
                 return None;
             }
-            let mut image = img(path).w(px(width)).h(px(height)).into_any_element();
+            let mut image = chat_image(path, width, height).into_any_element();
             image.layout_as_root(
                 bounds.size.map(gpui_kit::AvailableSpace::Definite),
                 window,
@@ -1387,6 +1397,22 @@ mod dimension_tests {
             assert_eq!(dimensions(&bytes), Some((width, height)), "{kind:?}");
             bytes.truncate(bytes.len() - 1);
             assert_eq!(dimensions(&bytes), None);
+        }
+    }
+
+    #[test]
+    fn chat_image_rounds_every_corner_and_keeps_the_card_shape() {
+        let mut image = chat_image("test.jpg", 320.0, 240.0);
+        let style = image.style();
+        assert_eq!(style.aspect_ratio, Some(320.0 / 240.0));
+        let radii = &style.corner_radii;
+        for radius in [
+            radii.top_left,
+            radii.top_right,
+            radii.bottom_right,
+            radii.bottom_left,
+        ] {
+            assert_eq!(radius, Some(RADIUS_ROW.into()));
         }
     }
 
