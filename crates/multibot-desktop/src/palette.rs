@@ -1433,11 +1433,13 @@ impl MultibotView {
                 PaletteMode::Global => return false,
                 // Free-text prompt modes stay open on an empty query so the user can
                 // clear the whole value (including a prefilled name) and type a new one.
-                // Escape still closes the palette.
+                // The Ctrl+T launcher stays open too: it is its own entry point, not a
+                // submenu of the global palette. Escape still closes the palette.
                 PaletteMode::CreateSessionGroup { .. }
                 | PaletteMode::RenameGroup { .. }
                 | PaletteMode::RenameWorkspace { .. }
-                | PaletteMode::Reminder { .. } => return false,
+                | PaletteMode::Reminder { .. }
+                | PaletteMode::DraftProjectPicker { .. } => return false,
                 PaletteMode::ShellKillConfirm { .. } => PaletteMode::ServerShells,
                 PaletteMode::ManageWorkspaceFolders { .. } => PaletteMode::PickWorkspaceForFolders,
                 PaletteMode::DraftCloneTarget { .. } => unreachable!(),
@@ -1445,7 +1447,6 @@ impl MultibotView {
                 | PaletteMode::PickWorkspaceForFolders
                 | PaletteMode::Workspaces
                 | PaletteMode::TabContext { .. }
-                | PaletteMode::DraftProjectPicker { .. }
                 | PaletteMode::ProviderPicker
                 | PaletteMode::PermissionPicker
                 | PaletteMode::ServerShells
