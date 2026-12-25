@@ -923,11 +923,21 @@ pub(crate) fn populate(
     populate_from_snapshot(sessions, metadata, active, &panes, snapshot);
     // Transcript reads must not hold the process snapshot other listings wait on.
     drop(cached);
-    let now_ms = crate::providers::now_ms();
-    for session in sessions {
-        crate::subworkers_native::append_active_native_subagents(
-            home, metadata, active, session, now_ms,
-        );
+    // Skip faulting cold native-subagent code pages when no live Claude/Antigravity session exists.
+    if sessions
+        .iter()
+        .any(|s| !s.archived && matches!(s.agent, AgentKind::Claude | AgentKind::Antigravity))
+    {
+        let now_ms = crate::providers::now_ms();
+        for session in sessions {
+            if !session.archived
+                && matches!(session.agent, AgentKind::Claude | AgentKind::Antigravity)
+            {
+                crate::subworkers_native::append_active_native_subagents(
+                    home, metadata, active, session, now_ms,
+                );
+            }
+        }
     }
 }
 
