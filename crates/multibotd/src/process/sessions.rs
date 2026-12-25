@@ -937,7 +937,7 @@ impl ProcessManager {
         if let Some(pid) = pid_opt
             && pid > 0
         {
-            platform::terminate_pid_graceful(pid, Duration::from_millis(200)).await;
+            platform::terminate_pid_after_grace(pid, Duration::from_millis(200)).await;
         }
     }
 

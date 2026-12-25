@@ -339,6 +339,7 @@ async fn multi_session_concurrent_watch_and_selective_unwatch() {
     )
     .unwrap();
     fa.flush().unwrap();
+    drop(fa);
 
     let ev_a = recv_matching(
         &mut rx,
@@ -361,6 +362,7 @@ async fn multi_session_concurrent_watch_and_selective_unwatch() {
     )
     .unwrap();
     fb.flush().unwrap();
+    drop(fb);
 
     let ev_b = recv_matching(
         &mut rx,
@@ -526,6 +528,7 @@ async fn new_chat_watches_missing_transcript_and_parent_until_first_message() {
     )
     .unwrap();
     file.flush().unwrap();
+    drop(file);
     let event = recv_matching(&mut rx, Duration::from_secs(2), |e| {
         matches!(e, ServerEvent::HistoryAppend { .. })
     })
@@ -580,6 +583,7 @@ async fn watch_session_skip_initial_history_streams_only_new_appends() {
     )
     .unwrap();
     file.flush().unwrap();
+    drop(file);
     let event = recv_matching(&mut rx, Duration::from_secs(2), |e| {
         matches!(e, ServerEvent::HistoryAppend { .. })
     })

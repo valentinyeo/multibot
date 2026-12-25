@@ -144,6 +144,48 @@ pub(crate) async fn terminate_pid_force_async(pid: u32) -> bool {
     }
 }
 
+/// Terminates `pid` for session stop (`SIGTERM`, waits `grace`, checks `kill -0`, then `SIGKILL`
+/// on Unix; `taskkill /PID <pid> /T /F` with `CREATE_NO_WINDOW` on Windows).
+pub(crate) async fn terminate_pid_after_grace(pid: u32, grace: Duration) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let pid_str = pid.to_string();
+        let _ = tokio::process::Command::new("kill")
+            .args(["-s", "TERM", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        tokio::time::sleep(grace).await;
+        let still_alive = tokio::process::Command::new("kill")
+            .args(["-0", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|status| status.success());
+        if still_alive {
+            let _ = tokio::process::Command::new("kill")
+                .args(["-s", "KILL", &pid_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = grace;
+        let _ = terminate_pid_force_async(pid).await;
+    }
+}
+
 /// Terminates `pid` gracefully (`SIGTERM`, polling `kill -0` up to `grace`, then `SIGKILL` on Unix;
 /// `taskkill /PID <pid> /T /F` with `CREATE_NO_WINDOW` on Windows).
 pub(crate) async fn terminate_pid_graceful(pid: u32, grace: Duration) {
