@@ -61,7 +61,12 @@ fn refresh_live_telemetry(
         .map(|&index| sessions[index].clone())
         .collect();
     let metadata = MetadataStore::load(home);
-    crate::subworkers::populate(&mut live, &metadata, &process.active_session_pids());
+    crate::subworkers::populate(
+        home,
+        &mut live,
+        &metadata,
+        &process.active_session_pids(),
+    );
     crate::board_pulse::populate(home, &mut live, &metadata);
     let mut changes = TelemetryChanges::default();
     for (index, updated) in live_indices.into_iter().zip(live) {

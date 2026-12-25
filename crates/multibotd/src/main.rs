@@ -20,6 +20,7 @@ mod server_workspaces;
 mod sessions;
 mod shell_watch;
 mod subworkers;
+mod subworkers_native;
 mod voice_turn;
 mod watcher;
 

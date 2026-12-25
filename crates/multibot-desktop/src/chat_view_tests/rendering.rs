@@ -1100,6 +1100,35 @@ fn live_subworkers_expand_without_tools_and_stop_idle_animation(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn native_subagents_without_a_pid_each_get_their_own_row(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "native-subagents".into(),
+                subworkers: ["Docs auditor", "Bug hunter"]
+                    .into_iter()
+                    .map(|label| multibot_proto::SubworkerInfo {
+                        label: label.into(),
+                        runtime: Some("claude".into()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("chat-live-activity", cx);
+        window.render_frame(cx);
+        let first = window.find("chat-subworker-native-0").bounds();
+        let second = window.find("chat-subworker-native-1").bounds();
+        assert!(first.bottom() <= second.top());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn live_activity_workers_and_many_tool_cards_keep_readable_height(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);
     cx.update_window(handle, |_, window, cx| {

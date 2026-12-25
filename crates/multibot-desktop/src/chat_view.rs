@@ -1188,7 +1188,7 @@ impl MultibotView {
                                 .text_color(theme::text_secondary()),
                         );
                     let now = now_unix_ms();
-                    for worker in subworkers {
+                    for (index, worker) in subworkers.iter().enumerate() {
                         let folder = worker
                             .cwd
                             .as_deref()
@@ -1213,9 +1213,15 @@ impl MultibotView {
                                 format!("{seconds}s")
                             }
                         });
+                        // In-process subagents all report pid 0, so the pid cannot tell them apart.
+                        let row_id = if worker.pid == 0 {
+                            format!("chat-subworker-native-{index}")
+                        } else {
+                            format!("chat-subworker-{}", worker.pid)
+                        };
                         workers = workers.child(
                             h_flex()
-                                .id(format!("chat-subworker-{}", worker.pid))
+                                .id(row_id)
                                 .test_support()
                                 .flex_shrink_0()
                                 .items_center()
