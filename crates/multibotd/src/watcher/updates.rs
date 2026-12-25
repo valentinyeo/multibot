@@ -407,6 +407,7 @@ pub(super) fn emit_session_updated(
         .unwrap_or_else(now_ms);
     let mut summary = summarize_session_by_agent(agent, path, mtime_ms, &ctx);
     crate::subworkers::populate(
+        home,
         std::slice::from_mut(&mut summary),
         &metadata,
         ctx.active_session_pids,

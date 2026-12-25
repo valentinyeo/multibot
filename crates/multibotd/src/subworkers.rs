@@ -247,7 +247,7 @@ fn word_char(c: char) -> bool {
 /// First `[A-Z][A-Z0-9]+-[0-9]+` key bounded by non-word characters.
 ///
 /// A plain ASCII scan, so listing sessions never compiles Unicode tables for `\b`.
-fn ticket(text: &str) -> Option<String> {
+pub(crate) fn ticket(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut cursor = 0;
     while let Some(offset) = bytes[cursor..].iter().position(|byte| byte.is_ascii_uppercase()) {
@@ -878,6 +878,7 @@ fn runtime_matches_agent(runtime: &str, agent: AgentKind) -> bool {
 }
 
 pub(crate) fn populate(
+    home: &Path,
     sessions: &mut [SessionSummary],
     metadata: &MetadataStore,
     active: &HashMap<String, u32>,
@@ -920,6 +921,14 @@ pub(crate) fn populate(
         }
     }
     populate_from_snapshot(sessions, metadata, active, &panes, snapshot);
+    // Transcript reads must not hold the process snapshot other listings wait on.
+    drop(cached);
+    let now_ms = crate::providers::now_ms();
+    for session in sessions {
+        crate::subworkers_native::append_active_native_subagents(
+            home, metadata, active, session, now_ms,
+        );
+    }
 }
 
 #[cfg(test)]
