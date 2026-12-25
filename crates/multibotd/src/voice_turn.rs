@@ -73,6 +73,8 @@ pub(crate) struct VoiceTurnCmd {
 }
 
 impl VoiceTurnCmd {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn custom(program: impl Into<PathBuf>, custom_args: Vec<String>) -> Self {
         Self {
             program: program.into(),
@@ -81,6 +83,8 @@ impl VoiceTurnCmd {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn args_for(&self, prompt: &str) -> Vec<String> {
         match self.harness {
             VoiceTurnHarness::Claude => build_claude_voice_args(prompt),
@@ -96,6 +100,8 @@ impl VoiceTurnCmd {
 
 /// Full argv for one Claude voice turn: print-only, Haiku, no saved session, no tools, and no
 /// CLAUDE.md, hooks, or MCP servers to load, which halves a cold turn.
+#[cold]
+#[inline(never)]
 pub(crate) fn build_claude_voice_args(prompt: &str) -> Vec<String> {
     vec![
         "--print".into(),
@@ -114,6 +120,8 @@ pub(crate) fn build_claude_voice_args(prompt: &str) -> Vec<String> {
 
 /// Argv for the warm Claude worker: the same stripped turn, reading one JSON user message per
 /// stdin line and answering with JSON lines on stdout.
+#[cold]
+#[inline(never)]
 pub(crate) fn build_claude_warm_voice_args() -> Vec<String> {
     vec![
         "--print".into(),
@@ -134,6 +142,8 @@ pub(crate) fn build_claude_warm_voice_args() -> Vec<String> {
 }
 
 /// Full argv for one Codex voice turn: one-shot exec, never waits on a git repo, plain output.
+#[cold]
+#[inline(never)]
 pub(crate) fn build_codex_voice_args(prompt: &str) -> Vec<String> {
     vec![
         "exec".into(),
