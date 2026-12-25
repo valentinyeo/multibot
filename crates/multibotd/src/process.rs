@@ -272,7 +272,7 @@ impl ProcessManager {
     }
 
     #[cfg(test)]
-    fn set_test_bin_override(&self, path: Option<PathBuf>) {
+    pub(crate) fn set_test_bin_override(&self, path: Option<PathBuf>) {
         *self
             .test_bin_override
             .lock()
@@ -576,6 +576,20 @@ impl ProcessManager {
             .get(session_id)
             .and_then(ActiveSlot::running)
             .is_some_and(|p| !p.interrupted && p.stdin_tx.is_some())
+    }
+
+    /// Whether an automated turn could start right now without queueing behind, or talking over,
+    /// a running turn, waiting prompts, an open approval or a chat paused on login or quota.
+    pub(crate) fn is_free_for_background_turn(&self, session_id: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !state.active.get(session_id).is_some_and(ActiveSlot::busy)
+            && !state.dispatching.contains_key(session_id)
+            && state.queues.get(session_id).is_none_or(VecDeque::is_empty)
+            && !state.permissions.keys().any(|(id, _)| id == session_id)
+            && state
+                .watchdogs
+                .get(session_id)
+                .is_none_or(|w| w.blocked_reason.is_none())
     }
 
     fn next_seq(&self) -> u64 {

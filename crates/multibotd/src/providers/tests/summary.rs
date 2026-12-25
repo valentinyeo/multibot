@@ -717,6 +717,10 @@ fn completed_verdicts_and_turn_origin_survive_tools_across_providers() {
                 "[Multibot heartbeat] check progress",
                 TurnOrigin::Background,
             ),
+            (
+                "[Multibot proactive] Scheduled check-in",
+                TurnOrigin::Background,
+            ),
             ("Work the problem out before answering", TurnOrigin::Human),
             ("Explain [Worker done] markers", TurnOrigin::Human),
             (

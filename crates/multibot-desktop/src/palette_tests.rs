@@ -2503,6 +2503,7 @@ fn palette_escape_clears_every_submode_before_ctrl_k(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         for mode in [
             PaletteMode::ProviderPicker, PaletteMode::PermissionPicker,
+            PaletteMode::ProactivePicker { session_key: "chat".into() },
             PaletteMode::DraftProjectPicker { scope: DraftLauncherScope::All },
             PaletteMode::ServerShells,
             PaletteMode::ShellKillConfirm { target: "shell".into() },
@@ -5359,6 +5360,250 @@ fn draft_launcher_displays_localhost_as_this_pc_in_scope_pills_and_rows(cx: &mut
                 .all(|(_, _, chord)| chord == "This PC" || chord.starts_with("This PC · ")),
             "localhost rows must display 'This PC': {rows:?}"
         );
+    })
+    .unwrap();
+}
+
+type ProactiveRequests = tokio::sync::mpsc::UnboundedReceiver<ClientRequest>;
+
+/// Selects one chat on a connected daemon and returns the requests the desktop sends it.
+fn select_proactive_chat(
+    view: &Entity<MultibotView>,
+    agent: AgentKind,
+    proactive: Option<multibot_proto::ProactiveConfig>,
+    cx: &mut gpui_kit::App,
+) -> ProactiveRequests {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    view.update(cx, |v, cx| {
+        let session = SessionSummary {
+            id: "bot".into(),
+            title: "Release chat".into(),
+            agent,
+            source_path: "/t/bot.jsonl".into(),
+            proactive,
+            ..Default::default()
+        };
+        v.connection.daemon_tx = Some(tx);
+        v.connection.sessions = vec![session.clone()];
+        v.selection.selected_session = Some(session);
+        cx.notify();
+    });
+    rx
+}
+
+fn proactive_on(goal: &str) -> multibot_proto::ProactiveConfig {
+    multibot_proto::ProactiveConfig {
+        enabled: true,
+        interval_mins: 60,
+        goal: goal.into(),
+        last_run_ms: Some(7),
+        next_run_ms: Some(8),
+    }
+}
+
+/// Every `SetSessionProactive` sent so far, as `(config, run_now)`.
+fn sent_proactive(
+    rx: &mut ProactiveRequests,
+) -> Vec<(Option<multibot_proto::ProactiveConfig>, bool)> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|request| match request {
+            ClientRequest::SetSessionProactive {
+                session_id,
+                source_path,
+                proactive,
+                run_now,
+                ..
+            } => {
+                assert_eq!(session_id, "bot");
+                assert_eq!(source_path.as_deref(), Some("/t/bot.jsonl"));
+                Some((proactive, run_now))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn command_rows(view: &MultibotView, query: &str) -> Vec<(String, String, String)> {
+    view.build_palette_rows(query, now_unix_ms())
+        .into_iter()
+        .filter_map(|row| match row {
+            PaletteRow::Command {
+                id, label, chord, ..
+            } => Some((id, label, chord)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn proactive_mode_is_found_by_every_name_and_enter_starts_hourly_check_ins(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        for agent in [AgentKind::Claude, AgentKind::Antigravity] {
+            let mut rx = select_proactive_chat(&view, agent, None, cx);
+            window.render_frame(cx);
+            for name in ["proactive", "grokbot", "dots", "duet"] {
+                assert!(
+                    command_rows(view.read(cx), name)
+                        .iter()
+                        .any(|(id, _, chord)| id == "pal-cmd-proactive-mode" && chord.is_empty()),
+                    "{name}"
+                );
+            }
+            window.press("ctrl-k", cx);
+            window.input("proactive", cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert!(matches!(
+                view.read(cx).palette_state.mode,
+                PaletteMode::ProactivePicker { .. }
+            ));
+            assert!(
+                sent_proactive(&mut rx).is_empty(),
+                "opening the picker must not change anything"
+            );
+            window.press("backspace", cx);
+            window.render_frame(cx);
+            assert!(matches!(
+                view.read(cx).palette_state.mode,
+                PaletteMode::ProactivePicker { .. }
+            ));
+            assert!(command_rows(view.read(cx), "off").is_empty());
+
+            window.press("enter", cx);
+            window.render_frame(cx);
+            let sent = sent_proactive(&mut rx);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            let (config, run_now) = &sent[0];
+            let config = config.as_ref().unwrap();
+            assert!(config.enabled && *run_now);
+            assert_eq!((config.interval_mins, config.goal.as_str()), (60, ""));
+            assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+            assert_eq!(
+                view.read(cx).notice.as_deref(),
+                Some("Proactive mode on (every 1h). Starting first check-in.")
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn proactive_picker_sends_the_typed_goal_with_the_chosen_cadence(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let mut rx = select_proactive_chat(&view, AgentKind::Claude, None, cx);
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.input("proactive", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        window.input("Watch PRs and check failing CI", cx);
+        window.render_frame(cx);
+        let rows = command_rows(view.read(cx), "Watch PRs and check failing CI");
+        assert_eq!(rows.len(), 4);
+        assert!(
+            rows.iter()
+                .all(|(_, label, _)| label.ends_with("Goal: Watch PRs and check failing CI"))
+        );
+        window.click("pal-proactive-30", cx);
+        window.render_frame(cx);
+        let sent = sent_proactive(&mut rx);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let config = sent[0].0.as_ref().unwrap();
+        assert_eq!(config.goal, "Watch PRs and check failing CI");
+        assert_eq!(config.interval_mins, 30);
+        assert!(sent[0].1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn enabled_proactive_chat_shows_its_state_and_can_run_now_or_turn_off(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        for goal in ["", "Watch CI"] {
+            for (pick, expected) in [
+                ("pal-proactive-run-now", Some(proactive_on(goal))),
+                ("pal-proactive-off", None),
+            ] {
+                let mut rx = select_proactive_chat(
+                    &view,
+                    AgentKind::Claude,
+                    Some(proactive_on(goal)),
+                    cx,
+                );
+                window.render_frame(cx);
+                assert!(
+                    command_rows(view.read(cx), "proactive")
+                        .iter()
+                        .any(|(id, _, chord)| id == "pal-cmd-proactive-mode" && chord == "On · 1h")
+                );
+                window.press("ctrl-k", cx);
+                window.input("proactive", cx);
+                window.press("enter", cx);
+                window.render_frame(cx);
+                assert_eq!(
+                    view.read(cx).inputs.palette_input.read(cx).value().as_ref(),
+                    goal
+                );
+                // The saved goal is prefilled and must not hide the controls.
+                let rows = command_rows(view.read(cx), goal);
+                let active: Vec<_> = rows
+                    .iter()
+                    .filter(|(_, _, chord)| chord == "Active")
+                    .map(|(id, _, _)| id.as_str())
+                    .collect();
+                assert_eq!(active, ["pal-proactive-60"]);
+                assert_eq!(rows.len(), 6);
+                window.click(pick, cx);
+                window.render_frame(cx);
+                let run_now = expected.is_some();
+                assert_eq!(sent_proactive(&mut rx), vec![(expected, run_now)]);
+                assert_eq!(view.read(cx).active_modal, ActiveModal::None);
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn proactive_mode_uses_the_tab_context_chat_and_refuses_shells(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        for (agent, refused) in [(AgentKind::Shell, true), (AgentKind::Codex, false)] {
+            let _rx = select_proactive_chat(&view, agent, None, cx);
+            view.update(cx, |v, cx| {
+                v.notice = None;
+                let session = v.connection.sessions[0].clone();
+                let key = v.session_key_for(&session);
+                v.selection.selected_session = None;
+                v.open_palette_tab_context(key.clone(), window, cx);
+                let row = v
+                    .build_palette_rows("proactive", now_unix_ms())
+                    .into_iter()
+                    .find(|row| {
+                        matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-proactive-mode")
+                    })
+                    .unwrap();
+                v.execute_palette_row(row, now_unix_ms(), Some(&mut *window), cx);
+                if refused {
+                    assert_eq!(
+                        v.notice.as_deref(),
+                        Some("Shell sessions cannot use proactive mode.")
+                    );
+                    assert_eq!(v.active_modal, ActiveModal::None);
+                } else {
+                    assert_eq!(
+                        v.palette_state.mode,
+                        PaletteMode::ProactivePicker { session_key: key }
+                    );
+                }
+            });
+        }
     })
     .unwrap();
 }

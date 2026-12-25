@@ -78,7 +78,7 @@ fn updated_at_ms(updated_at: f64) -> i64 {
 }
 
 /// A session id is only ever used to build a file name inside the pulse directory.
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && !id.contains('/')
         && !id.contains('\\')

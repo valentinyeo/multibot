@@ -616,6 +616,49 @@ pub struct BoardPulse {
     pub loop_every: String,
 }
 
+pub const PROACTIVE_MIN_INTERVAL_MINS: u32 = 5;
+pub const PROACTIVE_DEFAULT_INTERVAL_MINS: u32 = 60;
+pub const PROACTIVE_MAX_INTERVAL_MINS: u32 = 1440;
+pub const PROACTIVE_MAX_GOAL_BYTES: usize = 512;
+
+/// How often the daemon wakes a chat on its own, and what the chat should watch for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProactiveConfig {
+    pub enabled: bool,
+    pub interval_mins: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_ms: Option<i64>,
+}
+
+impl ProactiveConfig {
+    /// Brings values from the wire or disk into the supported range.
+    pub fn sanitized(mut self) -> Self {
+        self.interval_mins = self
+            .interval_mins
+            .clamp(PROACTIVE_MIN_INTERVAL_MINS, PROACTIVE_MAX_INTERVAL_MINS);
+        let trimmed = self.goal.trim();
+        let mut end = trimmed.len().min(PROACTIVE_MAX_GOAL_BYTES);
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.goal = trimmed[..end].trim_end().to_string();
+        self
+    }
+
+    /// Short cadence for labels: `Daily`, `4h` or `30m`.
+    pub fn cadence_label(&self) -> String {
+        match self.interval_mins {
+            1440 => "Daily".into(),
+            mins if mins > 0 && mins.is_multiple_of(60) => format!("{}h", mins / 60),
+            mins => format!("{mins}m"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -634,6 +677,9 @@ pub struct SessionSummary {
     /// Live board-pulse file the daemon read for this chat, when one exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_pulse: Option<BoardPulse>,
+    /// Proactive schedule the daemon keeps for this chat, when one was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proactive: Option<ProactiveConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_attached: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -699,6 +745,7 @@ impl Default for SessionSummary {
             working: false,
             subworkers: Vec::new(),
             board_pulse: None,
+            proactive: None,
             shell_attached: None,
             last_assistant_id: None,
             last_assistant_preview: None,
@@ -991,6 +1038,19 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_path: Option<String>,
         options: SessionOptions,
+    },
+    /// Enables, updates, or disables proactive mode on a session.
+    SetSessionProactive {
+        session_id: String,
+        agent: AgentKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_path: Option<String>,
+        /// `Some(config)` enables or updates proactive mode; `None` turns it off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proactive: Option<ProactiveConfig>,
+        /// When true and enabling, immediately runs a check-in if the session is idle.
+        #[serde(default)]
+        run_now: bool,
     },
     ArchiveSession {
         session_id: String,
@@ -1979,6 +2039,73 @@ mod tests {
         );
     }
 
+    fn proactive(interval_mins: u32, goal: &str) -> ProactiveConfig {
+        ProactiveConfig {
+            enabled: true,
+            interval_mins,
+            goal: goal.into(),
+            last_run_ms: None,
+            next_run_ms: None,
+        }
+    }
+
+    #[test]
+    fn proactive_config_is_clamped_trimmed_and_cut_on_a_char_boundary() {
+        assert_eq!(proactive(0, "").sanitized().interval_mins, 5);
+        assert_eq!(proactive(99_999, "").sanitized().interval_mins, 1440);
+        assert_eq!(proactive(30, "").sanitized().interval_mins, 30);
+        assert_eq!(proactive(30, "  Watch CI \n").sanitized().goal, "Watch CI");
+        // Each euro sign is 3 bytes, so 512 falls inside a character.
+        let long = proactive(30, &"€".repeat(300)).sanitized().goal;
+        assert_eq!(long, "€".repeat(170));
+    }
+
+    #[test]
+    fn proactive_cadence_labels_read_as_minutes_hours_or_daily() {
+        for (mins, label) in [
+            (5, "5m"),
+            (30, "30m"),
+            (60, "1h"),
+            (90, "90m"),
+            (240, "4h"),
+            (1440, "Daily"),
+        ] {
+            assert_eq!(proactive(mins, "").cadence_label(), label);
+        }
+    }
+
+    #[test]
+    fn proactive_is_backward_compatible_and_omitted_when_off() {
+        let legacy = r#"{"id":"old","agent":"claude","title":"Old","cwd":null,"source_path":"old.jsonl","updated_at_ms":0,"working":false}"#;
+        let mut session: SessionSummary = serde_json::from_str(legacy).unwrap();
+        assert_eq!(session.proactive, None);
+        assert!(
+            serde_json::to_value(&session)
+                .unwrap()
+                .get("proactive")
+                .is_none()
+        );
+        session.proactive = Some(proactive(60, "Watch CI"));
+        assert_eq!(
+            serde_json::from_value::<SessionSummary>(serde_json::to_value(&session).unwrap())
+                .unwrap(),
+            session
+        );
+        assert_eq!(
+            decode_line::<ClientRequest>(
+                r#"{"op":"set_session_proactive","session_id":"s1","agent":"claude"}"#
+            )
+            .unwrap(),
+            ClientRequest::SetSessionProactive {
+                session_id: "s1".into(),
+                agent: AgentKind::Claude,
+                source_path: None,
+                proactive: None,
+                run_now: false,
+            }
+        );
+    }
+
     #[test]
     fn board_pulse_is_backward_compatible_and_roundtrips() {
         let legacy = r#"{"id":"old","agent":"claude","title":"Old","cwd":null,"source_path":"old.jsonl","updated_at_ms":0,"working":false}"#;
@@ -2485,6 +2612,26 @@ mod tests {
                     permission: None,
                 },
             },
+            ClientRequest::SetSessionProactive {
+                session_id: "s1".into(),
+                agent: AgentKind::Claude,
+                source_path: Some("/p.jsonl".into()),
+                proactive: Some(ProactiveConfig {
+                    enabled: true,
+                    interval_mins: PROACTIVE_DEFAULT_INTERVAL_MINS,
+                    goal: "Watch failing CI".into(),
+                    last_run_ms: Some(1),
+                    next_run_ms: Some(2),
+                }),
+                run_now: true,
+            },
+            ClientRequest::SetSessionProactive {
+                session_id: "s1".into(),
+                agent: AgentKind::Claude,
+                source_path: None,
+                proactive: None,
+                run_now: false,
+            },
             ClientRequest::ArchiveSession {
                 session_id: "s1".into(),
                 agent: AgentKind::Claude,
@@ -2535,6 +2682,7 @@ mod tests {
             working: false,
             subworkers: Vec::new(),
             board_pulse: None,
+            proactive: None,
             shell_attached: None,
             last_assistant_id: Some("m-rich".into()),
             last_assistant_preview: Some("Summary".into()),

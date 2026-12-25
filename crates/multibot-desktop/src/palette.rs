@@ -6,6 +6,8 @@ mod commands;
 mod hibernate_time;
 #[path = "palette_launcher.rs"]
 mod launcher;
+#[path = "palette_proactive.rs"]
+mod proactive;
 #[path = "palette_project.rs"]
 mod project;
 
@@ -188,6 +190,9 @@ pub(crate) enum PaletteMode {
     },
     ProviderPicker,
     PermissionPicker,
+    ProactivePicker {
+        session_key: String,
+    },
     ServerShells,
     ShellKillConfirm {
         target: String,
@@ -848,6 +853,9 @@ impl MultibotView {
                     })
                     .collect();
             }
+            PaletteMode::ProactivePicker { session_key } => {
+                return self.proactive_picker_rows(session_key, query);
+            }
             PaletteMode::ShellKillConfirm { .. } => {
                 return [
                     ("pal-shell-kill-confirm", "End shell permanently", true),
@@ -1439,6 +1447,7 @@ impl MultibotView {
                 | PaletteMode::RenameGroup { .. }
                 | PaletteMode::RenameWorkspace { .. }
                 | PaletteMode::Reminder { .. }
+                | PaletteMode::ProactivePicker { .. }
                 | PaletteMode::DraftProjectPicker { .. } => return false,
                 PaletteMode::ShellKillConfirm { .. } => PaletteMode::ServerShells,
                 PaletteMode::ManageWorkspaceFolders { .. } => PaletteMode::PickWorkspaceForFolders,
@@ -1995,6 +2004,13 @@ impl MultibotView {
             PaletteMode::PermissionPicker => {
                 ("Permission mode".into(), "Up/Down · Enter · Backspace")
             }
+            PaletteMode::ProactivePicker { session_key } => (
+                match self.proactive_config(session_key) {
+                    Some(config) => format!("Proactive mode · On ({})", config.cadence_label()),
+                    None => "Proactive mode".into(),
+                },
+                "Type optional goal · Enter · Esc",
+            ),
             PaletteMode::ProviderPicker => (
                 "Switch provider / harness".into(),
                 "Up/Down · Enter · Backspace",
