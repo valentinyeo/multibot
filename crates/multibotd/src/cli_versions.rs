@@ -20,7 +20,9 @@ const LOCAL_TTL_MS: i64 = 30 * 60 * 1000;
 const UPSTREAM_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(3);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
-const OUTPUT_MAX_BYTES: u64 = 4 * 1024;
+const VERSION_MAX_BYTES: u64 = 4 * 1024;
+/// A package's tag list; Codex tags every platform build and already lists 18 KB.
+const TAGS_MAX_BYTES: u64 = 256 * 1024;
 
 const PROBED_AGENTS: [AgentKind; 4] = [
     AgentKind::Claude,
@@ -211,16 +213,27 @@ fn probe_installed_cli_versions(
         if let Some(name) = crate::process::agent_binary_name(agent)
             && let Some(bin) = crate::process::resolve_binary_with_path(home, path_var, name)
         {
-            found.insert(
-                agent,
-                run_for_version(&bin, home, &["--version"], LOCAL_TIMEOUT),
-            );
+            found.insert(agent, probe_version(&bin, home, LOCAL_TIMEOUT));
         }
     }
     found
 }
 
+#[cold]
+#[inline(never)]
+fn probe_version(bin: &Path, home: &Path, timeout: Duration) -> Option<String> {
+    run_and_parse(
+        bin,
+        home,
+        &["--version"],
+        timeout,
+        VERSION_MAX_BYTES,
+        parse_cli_version,
+    )
+}
+
 /// Newest published versions of the installed npm harnesses. Offline or without npm it is empty.
+/// `npm view` downloads the whole package history (24 MB for Codex), so this lists the tags.
 #[cold]
 #[inline(never)]
 fn probe_upstream_latest_versions(
@@ -234,8 +247,14 @@ fn probe_upstream_latest_versions(
     };
     for (agent, package) in NPM_PACKAGES {
         if installed.contains_key(&agent)
-            && let Some(version) =
-                run_for_version(&npm, home, &["view", package, "version"], UPSTREAM_TIMEOUT)
+            && let Some(version) = run_and_parse(
+                &npm,
+                home,
+                &["dist-tag", "ls", package],
+                UPSTREAM_TIMEOUT,
+                TAGS_MAX_BYTES,
+                parse_latest_tag,
+            )
         {
             latest.insert(agent, version);
         }
@@ -243,10 +262,26 @@ fn probe_upstream_latest_versions(
     latest
 }
 
+/// The version on the `latest: x.y.z` line of `npm dist-tag ls`.
+#[cold]
+#[inline(never)]
+fn parse_latest_tag(raw: &str) -> Option<String> {
+    raw.lines()
+        .find_map(|line| line.strip_prefix("latest: "))
+        .and_then(parse_cli_version)
+}
+
 /// Runs one short command and parses the version it prints. Failure or timeout gives `None`.
 #[cold]
 #[inline(never)]
-fn run_for_version(bin: &Path, home: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+fn run_and_parse(
+    bin: &Path,
+    home: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: u64,
+    parse: fn(&str) -> Option<String>,
+) -> Option<String> {
     let mut command = Command::new(bin);
     crate::process::platform::apply_no_window_std(&mut command);
     let mut child = command
@@ -259,8 +294,8 @@ fn run_for_version(bin: &Path, home: &Path, args: &[&str], timeout: Duration) ->
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    let stdout = read_bounded(child.stdout.take());
-    let stderr = read_bounded(child.stderr.take());
+    let stdout = read_bounded(child.stdout.take(), max_bytes);
+    let stderr = read_bounded(child.stderr.take(), max_bytes);
     let deadline = Instant::now() + timeout;
     let succeeded = loop {
         match child.try_wait() {
@@ -280,7 +315,7 @@ fn run_for_version(bin: &Path, home: &Path, args: &[&str], timeout: Duration) ->
     }
     [stdout, stderr].into_iter().flatten().find_map(|output| {
         let raw = output.recv_timeout(Duration::from_secs(1)).ok()?;
-        parse_cli_version(&String::from_utf8_lossy(&raw))
+        parse(&String::from_utf8_lossy(&raw))
     })
 }
 
@@ -288,7 +323,10 @@ fn run_for_version(bin: &Path, home: &Path, args: &[&str], timeout: Duration) ->
 /// can hold the pipe open long after the wrapper itself was killed.
 #[cold]
 #[inline(never)]
-fn read_bounded<R: Read + Send + 'static>(pipe: Option<R>) -> Option<Receiver<Vec<u8>>> {
+fn read_bounded<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_bytes: u64,
+) -> Option<Receiver<Vec<u8>>> {
     let pipe = pipe?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -296,7 +334,7 @@ fn read_bounded<R: Read + Send + 'static>(pipe: Option<R>) -> Option<Receiver<Ve
         .stack_size(64 * 1024)
         .spawn(move || {
             let mut raw = Vec::new();
-            let _ = pipe.take(OUTPUT_MAX_BYTES).read_to_end(&mut raw);
+            let _ = pipe.take(max_bytes).read_to_end(&mut raw);
             let _ = tx.send(raw);
         })
         .ok()?;
@@ -394,7 +432,12 @@ mod tests {
             "echo 'codex-cli 0.160.0'",
             "echo codex-cli 0.160.0",
         );
-        stub(&home, "npm", "echo 0.180.0", "echo 0.180.0");
+        stub(
+            &home,
+            "npm",
+            "echo 'alpha: 0.181.0-alpha.1'\necho 'latest: 0.180.0'",
+            "echo alpha: 0.181.0-alpha.1\r\necho latest: 0.180.0",
+        );
         let bin = home.join("bin");
         let now = UPSTREAM_TTL_MS * 2;
         let cache = refresh(
@@ -463,10 +506,7 @@ mod tests {
         let home = temp_home("hung");
         let bin = stub(&home, "claude", "sleep 5\necho 1.2.3", "");
         let started = Instant::now();
-        assert_eq!(
-            run_for_version(&bin, &home, &["--version"], Duration::from_millis(200)),
-            None
-        );
+        assert_eq!(probe_version(&bin, &home, Duration::from_millis(200)), None);
         assert!(started.elapsed() < Duration::from_secs(4));
         std::fs::remove_dir_all(home).unwrap();
     }
