@@ -251,19 +251,22 @@ async fn multibotd_stdio_full_wire_roundtrip() {
     .unwrap();
     f.flush().unwrap();
 
+    // The reply comes first; its sidebar summary follows from the background lane.
     let mut saw_append = false;
-    for _ in 0..4 {
+    loop {
         match next_ev(&mut reader).await {
             ServerEvent::HistoryAppend { messages, .. } => {
                 assert_eq!(messages[0].text, "Live inotify message");
                 saw_append = true;
+            }
+            ServerEvent::SessionUpdated { session } => {
+                assert!(saw_append, "summary arrived before the reply");
+                assert_eq!(session.id, "claude-s1");
                 break;
             }
-            ServerEvent::SessionUpdated { .. } => continue,
             other => panic!("unexpected event during live watch: {other:?}"),
         }
     }
-    assert!(saw_append);
 
     send_req(
         &mut stdin,
@@ -598,7 +601,7 @@ async fn multibotd_stdio_huge_base64_and_20mib_non_base64_stay_under_10mb_vmhwm(
     }
 
     let mut saw_live_b64 = false;
-    for _ in 0..6 {
+    loop {
         let (raw_ev, ev) = next_raw_and_ev(&mut reader).await;
         match ev {
             ServerEvent::HistoryAppend { messages, .. } => {
@@ -608,10 +611,10 @@ async fn multibotd_stdio_huge_base64_and_20mib_non_base64_stay_under_10mb_vmhwm(
                     .any(|m| m.id == "u-live-400k" && m.text.contains("[image omitted]"))
                 {
                     saw_live_b64 = true;
-                    break;
                 }
             }
-            ServerEvent::SessionUpdated { .. } => continue,
+            // The sidebar summary follows the reply from the background lane.
+            ServerEvent::SessionUpdated { .. } => break,
             other => panic!("unexpected event during live watch: {other:?}"),
         }
     }
@@ -1585,9 +1588,14 @@ done
         },
     )
     .await;
-    assert!(
-        matches!(next(&mut output).await, ServerEvent::Error { code, .. } if code == "read_history_failed")
-    );
+    let error = loop {
+        match next(&mut output).await {
+            // The archived chat's last sidebar summary may still be on its way.
+            ServerEvent::SessionUpdated { .. } => continue,
+            event => break event,
+        }
+    };
+    assert!(matches!(error, ServerEvent::Error { code, .. } if code == "read_history_failed"));
     drop(input);
     assert!(
         tokio::time::timeout(Duration::from_secs(5), child.wait())
