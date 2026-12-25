@@ -443,7 +443,21 @@ pub(crate) fn prompt_for_session(
 }
 
 /// Leaves only what the user typed, dropping a harness handover and voice call background.
+#[inline]
 pub(crate) fn strip_context(messages: &mut [ChatMessage]) {
+    if messages.iter().any(|m| {
+        m.text.starts_with('[')
+            || m.blocks
+                .iter()
+                .any(|b| matches!(b, MessageBlock::Text { text } if text.starts_with('[')))
+    }) {
+        strip_context_cold(messages);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn strip_context_cold(messages: &mut [ChatMessage]) {
     fn strip(text: &mut String) {
         if text.starts_with("[Multibot handover]\n")
             && let Some((_, body)) = text.split_once("\n[/Multibot handover]\n\n")

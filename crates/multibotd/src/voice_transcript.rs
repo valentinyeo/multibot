@@ -42,6 +42,8 @@ pub(crate) struct PendingFyi {
 }
 
 impl PendingFyi {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn attach(&self, text: &str) -> String {
         let calls: Vec<String> = self.calls.iter().map(|lines| lines.join("\n")).collect();
         format!(
@@ -118,6 +120,8 @@ fn read_pending(path: &Path) -> PendingFyi {
         .unwrap_or_default()
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn save(
     home: &Path,
     session_id: &str,
@@ -176,6 +180,7 @@ pub(crate) fn save(
 }
 
 /// Saves on the disk worker and answers the client. Touches no session and no agent.
+#[cold]
 #[inline(never)]
 pub(crate) fn save_in_background(
     home: &Path,
@@ -216,6 +221,7 @@ pub(crate) fn accepts_fyi(agent: AgentKind, text: &str) -> bool {
 }
 
 /// Removes and returns the calls waiting for `session_id`, so each is delivered only once.
+#[cold]
 #[inline(never)]
 pub(crate) fn take_pending_fyi(home: &Path, session_id: &str) -> Option<PendingFyi> {
     let path = session_dir(home, session_id)?.join(PENDING_FILE);
@@ -233,6 +239,7 @@ pub(crate) fn take_pending_fyi(home: &Path, session_id: &str) -> Option<PendingF
 }
 
 /// Puts calls back after the prompt carrying them was refused.
+#[cold]
 #[inline(never)]
 pub(crate) fn restore_pending_fyi(home: &Path, session_id: &str, mut fyi: PendingFyi) {
     let Some(path) = session_dir(home, session_id).map(|dir| dir.join(PENDING_FILE)) else {
