@@ -78,15 +78,37 @@ pub fn extract_and_verify_archive(
     expected_exe_sha256: &str,
     expected_daemon_sha256: &str,
 ) -> Result<(PathBuf, PathBuf)> {
-    extract_and_verify_archive_with_limit(
+    let (exe, daemon, _) = extract_and_verify_archive_with_optional_local_daemon_and_limit(
         zip_path,
         staging_dir,
         expected_exe_sha256,
         expected_daemon_sha256,
+        None,
+        MAX_UPDATE_ARCHIVE_BYTES,
+    )?;
+    Ok((exe, daemon))
+}
+
+/// Extracts the required `multibot.exe` and `multibotd-linux-x86_64` binaries plus an optional
+/// `multibotd.exe` when `expected_local_daemon_sha256` is provided.
+pub fn extract_and_verify_archive_with_optional_local_daemon(
+    zip_path: &Path,
+    staging_dir: &Path,
+    expected_exe_sha256: &str,
+    expected_daemon_sha256: &str,
+    expected_local_daemon_sha256: Option<&str>,
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>)> {
+    extract_and_verify_archive_with_optional_local_daemon_and_limit(
+        zip_path,
+        staging_dir,
+        expected_exe_sha256,
+        expected_daemon_sha256,
+        expected_local_daemon_sha256,
         MAX_UPDATE_ARCHIVE_BYTES,
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn extract_and_verify_archive_with_limit(
     zip_path: &Path,
     staging_dir: &Path,
@@ -94,11 +116,35 @@ pub(crate) fn extract_and_verify_archive_with_limit(
     expected_daemon_sha256: &str,
     max_uncompressed_bytes: u64,
 ) -> Result<(PathBuf, PathBuf)> {
+    let (exe, daemon, _) = extract_and_verify_archive_with_optional_local_daemon_and_limit(
+        zip_path,
+        staging_dir,
+        expected_exe_sha256,
+        expected_daemon_sha256,
+        None,
+        max_uncompressed_bytes,
+    )?;
+    Ok((exe, daemon))
+}
+
+pub(crate) fn extract_and_verify_archive_with_optional_local_daemon_and_limit(
+    zip_path: &Path,
+    staging_dir: &Path,
+    expected_exe_sha256: &str,
+    expected_daemon_sha256: &str,
+    expected_local_daemon_sha256: Option<&str>,
+    max_uncompressed_bytes: u64,
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>)> {
     if !is_valid_sha256_hex(expected_exe_sha256) {
         bail!("invalid expected multibot.exe SHA-256");
     }
     if !is_valid_sha256_hex(expected_daemon_sha256) {
         bail!("invalid expected multibotd-linux-x86_64 SHA-256");
+    }
+    if let Some(expected_local_daemon_sha256) = expected_local_daemon_sha256
+        && !is_valid_sha256_hex(expected_local_daemon_sha256)
+    {
+        bail!("invalid expected multibotd.exe SHA-256");
     }
 
     let zip_file = File::open(zip_path)
@@ -108,6 +154,8 @@ pub(crate) fn extract_and_verify_archive_with_limit(
     let mut total_uncompressed: u64 = 0;
     let mut exe_path: Option<PathBuf> = None;
     let mut daemon_path: Option<PathBuf> = None;
+    let mut local_daemon_path: Option<PathBuf> = None;
+    let mut local_daemon_seen = false;
     let mut extracted_guard = ExtractedFilesGuard::new();
 
     for i in 0..archive.len() {
@@ -157,8 +205,17 @@ pub(crate) fn extract_and_verify_archive_with_limit(
         }
         let (slot, expected_sha) = if raw_name == "multibot.exe" {
             (&mut exe_path, expected_exe_sha256)
-        } else {
+        } else if raw_name == "multibotd-linux-x86_64" {
             (&mut daemon_path, expected_daemon_sha256)
+        } else {
+            if local_daemon_seen {
+                bail!("duplicate allowlisted entry in zip archive: {raw_name}");
+            }
+            local_daemon_seen = true;
+            let Some(expected_local_sha) = expected_local_daemon_sha256 else {
+                continue;
+            };
+            (&mut local_daemon_path, expected_local_sha)
         };
         if slot.is_some() {
             bail!("duplicate allowlisted entry in zip archive: {raw_name}");
@@ -214,8 +271,13 @@ pub(crate) fn extract_and_verify_archive_with_limit(
     let exe = exe_path.context("update archive missing required file: multibot.exe")?;
     let daemon =
         daemon_path.context("update archive missing required file: multibotd-linux-x86_64")?;
+    let local_daemon = if expected_local_daemon_sha256.is_some() {
+        Some(local_daemon_path.context("update archive missing required file: multibotd.exe")?)
+    } else {
+        None
+    };
     extracted_guard.keep();
-    Ok((exe, daemon))
+    Ok((exe, daemon, local_daemon))
 }
 
 /// Downloads, SHA-256 verifies, and extracts `release` into a fresh staging directory under `updates_dir`.
@@ -278,6 +340,11 @@ impl UpdateClient {
         if !is_valid_sha256_hex(&release.asset.sha256)
             || !is_valid_sha256_hex(&release.asset.multibot_exe_sha256)
             || !is_valid_sha256_hex(&release.asset.multibotd_linux_x86_64_sha256)
+            || release
+                .asset
+                .multibotd_exe_sha256
+                .as_deref()
+                .is_some_and(|sha| !is_valid_sha256_hex(sha))
         {
             bail!("release asset contains invalid SHA-256 metadata");
         }
@@ -349,13 +416,15 @@ impl UpdateClient {
             verify_sha256_hex(&actual_zip_sha256, &release.asset.sha256, "archive zip")?;
         }
 
-        let (exe_path, daemon_path) = extract_and_verify_archive_with_limit(
-            &zip_path,
-            &staging_dir,
-            &release.asset.multibot_exe_sha256,
-            &release.asset.multibotd_linux_x86_64_sha256,
-            max_bytes,
-        )?;
+        let (exe_path, daemon_path, local_daemon_path) =
+            extract_and_verify_archive_with_optional_local_daemon_and_limit(
+                &zip_path,
+                &staging_dir,
+                &release.asset.multibot_exe_sha256,
+                &release.asset.multibotd_linux_x86_64_sha256,
+                release.asset.multibotd_exe_sha256.as_deref(),
+                max_bytes,
+            )?;
 
         let _ = fs::remove_file(&zip_path);
         guard.keep();
@@ -366,11 +435,17 @@ impl UpdateClient {
             staging_dir,
             multibot_exe_path: exe_path,
             multibotd_linux_path: daemon_path,
+            multibotd_exe_path: local_daemon_path,
             multibot_exe_sha256: release.asset.multibot_exe_sha256.to_ascii_lowercase(),
             multibotd_linux_x86_64_sha256: release
                 .asset
                 .multibotd_linux_x86_64_sha256
                 .to_ascii_lowercase(),
+            multibotd_exe_sha256: release
+                .asset
+                .multibotd_exe_sha256
+                .as_ref()
+                .map(|sha| sha.to_ascii_lowercase()),
             notes: release.notes.clone(),
         })
     }

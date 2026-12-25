@@ -289,6 +289,7 @@ fn make_valid_release_fixture(
             size_bytes: zip_bytes.len() as u64,
             multibot_exe_sha256: exe_sha,
             multibotd_linux_x86_64_sha256: daemon_sha,
+            multibotd_exe_sha256: None,
         },
     };
     let info = ReleaseInfo::from(manifest.clone());
@@ -314,6 +315,7 @@ fn release_manifest_serde_roundtrip() {
             size_bytes: 12_345_678,
             multibot_exe_sha256: "b".repeat(64),
             multibotd_linux_x86_64_sha256: "c".repeat(64),
+            multibotd_exe_sha256: None,
         },
     };
 
@@ -363,6 +365,8 @@ fn update_state_default_is_idle_and_platform_stub_works() {
         staged_exe: PathBuf::from("/tmp/updates/multibot.exe"),
         current_daemon: PathBuf::from("/tmp/install/multibotd-linux-x86_64"),
         staged_daemon: PathBuf::from("/tmp/updates/multibotd-linux-x86_64"),
+        current_local_daemon: None,
+        staged_local_daemon: None,
     };
     let outcome = platform.file_swapper().swap_binaries(&plan).unwrap();
     assert_eq!(
@@ -1353,6 +1357,7 @@ fn check_update_fails_closed_on_tampered_manifest() {
                 size_bytes: 100,
                 multibot_exe_sha256: valid_sha.clone(),
                 multibotd_linux_x86_64_sha256: valid_sha.clone(),
+                multibotd_exe_sha256: None,
             },
         },
         // Tag/version mismatch
@@ -1369,6 +1374,7 @@ fn check_update_fails_closed_on_tampered_manifest() {
                 size_bytes: 100,
                 multibot_exe_sha256: valid_sha.clone(),
                 multibotd_linux_x86_64_sha256: valid_sha.clone(),
+                multibotd_exe_sha256: None,
             },
         },
         // Disallowed host URL
@@ -1385,6 +1391,7 @@ fn check_update_fails_closed_on_tampered_manifest() {
                 size_bytes: 100,
                 multibot_exe_sha256: valid_sha.clone(),
                 multibotd_linux_x86_64_sha256: valid_sha.clone(),
+                multibotd_exe_sha256: None,
             },
         },
         // Invalid SHA-256 hex
@@ -1401,6 +1408,7 @@ fn check_update_fails_closed_on_tampered_manifest() {
                 size_bytes: 100,
                 multibot_exe_sha256: valid_sha.clone(),
                 multibotd_linux_x86_64_sha256: valid_sha.clone(),
+                multibotd_exe_sha256: None,
             },
         },
         // Empty manifest.tag must fail closed
@@ -1417,6 +1425,7 @@ fn check_update_fails_closed_on_tampered_manifest() {
                 size_bytes: 100,
                 multibot_exe_sha256: valid_sha.clone(),
                 multibotd_linux_x86_64_sha256: valid_sha.clone(),
+                multibotd_exe_sha256: None,
             },
         },
         // Whitespace-only manifest.tag must fail closed
@@ -1433,6 +1442,7 @@ fn check_update_fails_closed_on_tampered_manifest() {
                 size_bytes: 100,
                 multibot_exe_sha256: valid_sha.clone(),
                 multibotd_linux_x86_64_sha256: valid_sha,
+                multibotd_exe_sha256: None,
             },
         },
     ];
@@ -1644,6 +1654,7 @@ fn download_rejects_oversized_content_length_and_streaming_body() {
             size_bytes: 1024, // lies about size in metadata
             multibot_exe_sha256: sha.clone(),
             multibotd_linux_x86_64_sha256: sha.clone(),
+            multibotd_exe_sha256: None,
         },
     };
 
@@ -1692,6 +1703,7 @@ fn download_rejects_zip_sha256_mismatch_and_cleans_staging() {
             size_bytes: 13,
             multibot_exe_sha256: "e".repeat(64),
             multibotd_linux_x86_64_sha256: "d".repeat(64),
+            multibotd_exe_sha256: None,
         },
     };
 
@@ -1866,6 +1878,8 @@ fn default_file_swapper_swaps_both_binaries_and_creates_backups() {
         staged_exe,
         current_daemon: current_daemon.clone(),
         staged_daemon,
+        current_local_daemon: None,
+        staged_local_daemon: None,
     };
 
     let outcome = DefaultFileSwapper.swap_binaries(&plan).unwrap();
@@ -1905,6 +1919,8 @@ fn default_file_swapper_rolls_back_both_binaries_on_mid_swap_daemon_error() {
         staged_exe,
         current_daemon: current_daemon.clone(),
         staged_daemon,
+        current_local_daemon: None,
+        staged_local_daemon: None,
     };
 
     assert!(DefaultFileSwapper.swap_binaries(&plan).is_err());
@@ -1937,6 +1953,8 @@ fn default_file_swapper_explicit_rollback_restores_both_binaries() {
         staged_exe,
         current_daemon: current_daemon.clone(),
         staged_daemon,
+        current_local_daemon: None,
+        staged_local_daemon: None,
     };
 
     let outcome = DefaultFileSwapper.swap_binaries(&plan).unwrap();
@@ -1978,6 +1996,8 @@ fn swap_binaries_falls_back_to_unique_backup_when_default_old_is_occupied_and_ro
         staged_exe,
         current_daemon: current_daemon.clone(),
         staged_daemon,
+        current_local_daemon: None,
+        staged_local_daemon: None,
     };
 
     let outcome = DefaultFileSwapper.swap_binaries(&plan).unwrap();
@@ -2026,6 +2046,8 @@ fn swap_binaries_falls_back_to_unique_daemon_backup_when_default_daemon_old_is_o
         staged_exe,
         current_daemon: current_daemon.clone(),
         staged_daemon,
+        current_local_daemon: None,
+        staged_local_daemon: None,
     };
 
     let outcome = DefaultFileSwapper.swap_binaries(&plan).unwrap();
@@ -2149,6 +2171,8 @@ fn atomic_swapper_happy_path_and_toctou_hash_check() {
         multibot_exe_sha256: "0".repeat(64), // wrong hash -> TOCTOU must abort before touching live files
         multibotd_linux_x86_64_sha256: sha256_hex(b"new-daemon"),
         notes: vec![],
+        multibotd_exe_path: None,
+        multibotd_exe_sha256: None,
     };
 
     let platform = TestPlatform {
@@ -2275,6 +2299,8 @@ fn atomic_swapper_rolls_back_and_records_rejected_on_spawn_error_or_readiness_ti
             multibot_exe_sha256: sha256_hex(b"bad-exe"),
             multibotd_linux_x86_64_sha256: sha256_hex(b"bad-daemon"),
             notes: vec![],
+            multibotd_exe_path: None,
+            multibotd_exe_sha256: None,
         };
         let platform = TestPlatform {
             current_exe: current_exe.clone(),
@@ -2322,6 +2348,8 @@ fn atomic_swapper_rolls_back_and_records_rejected_on_spawn_error_or_readiness_ti
             multibot_exe_sha256: sha256_hex(b"hanging-exe"),
             multibotd_linux_x86_64_sha256: sha256_hex(b"hanging-daemon"),
             notes: vec![],
+            multibotd_exe_path: None,
+            multibotd_exe_sha256: None,
         };
         let platform = TestPlatform {
             current_exe: current_exe.clone(),
@@ -2785,6 +2813,8 @@ fn default_file_swapper_rejects_directory_at_current_daemon_without_renaming_to_
         staged_exe,
         current_daemon: current_daemon.clone(),
         staged_daemon,
+        current_local_daemon: None,
+        staged_local_daemon: None,
     };
 
     let err = DefaultFileSwapper.swap_binaries(&plan).unwrap_err();
@@ -2986,4 +3016,557 @@ fn zwsp_and_bom_duration_wording_are_rejected_without_disturbing_zwj_emoji_or_cl
     let filtered = filter_plain_english_notes(&raw);
     let expected: Vec<String> = clean_notes.iter().map(|s| (*s).to_string()).collect();
     assert_eq!(filtered, expected);
+}
+
+#[test]
+fn manifest_and_sha256sums_parse_optional_multibotd_exe_checksum() {
+    let zip_sha = "a".repeat(64);
+    let exe_sha = "b".repeat(64);
+    let daemon_sha = "c".repeat(64);
+    let local_daemon_sha = "d".repeat(64);
+    let make_manifest_json = |local: Option<&str>| {
+        let mut windows = serde_json::json!({
+            "asset_name": "multibot-windows-x64.zip",
+            "url": "https://github.com/valentinyeo/multibot/releases/download/v0.1.42/multibot-windows-x64.zip",
+            "sha256": zip_sha.as_str(),
+            "size_bytes": 123,
+            "multibot_exe_sha256": exe_sha.as_str(),
+            "multibotd_linux_x86_64_sha256": daemon_sha.as_str(),
+        });
+        if let Some(sha) = local {
+            windows["multibotd_exe_sha256"] = serde_json::json!(sha);
+        }
+        serde_json::json!({
+            "schema_version": 1,
+            "version": "0.1.42",
+            "tag": "v0.1.42",
+            "published_at": "2026-11-26T20:00:00Z",
+            "windows_x64": windows,
+        })
+        .to_string()
+    };
+
+    let without = parse_release_manifest(&make_manifest_json(None)).unwrap();
+    assert_eq!(without.windows_x64.multibotd_exe_sha256, None);
+    let with = parse_release_manifest(&make_manifest_json(Some(&local_daemon_sha))).unwrap();
+    assert_eq!(
+        with.windows_x64.multibotd_exe_sha256.as_deref(),
+        Some(local_daemon_sha.as_str())
+    );
+    let bad = parse_release_manifest(&make_manifest_json(Some("not-a-valid-sha"))).unwrap_err();
+    assert!(
+        bad.to_string().contains("multibotd_exe_sha256"),
+        "unexpected error: {bad}"
+    );
+
+    let sums_without = parse_sha256sums(&format!(
+        "{zip_sha}  multibot-windows-x64.zip\n{exe_sha}  multibot.exe\n{daemon_sha}  multibotd-linux-x86_64\n"
+    ))
+    .unwrap();
+    assert!(!sums_without.contains_key("multibotd.exe"));
+    let sums_with = parse_sha256sums(&format!(
+        "{zip_sha}  multibot-windows-x64.zip\n{exe_sha}  multibot.exe\n{daemon_sha}  multibotd-linux-x86_64\n{local_daemon_sha}  multibotd.exe\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        sums_with.get("multibotd.exe").map(String::as_str),
+        Some(local_daemon_sha.as_str())
+    );
+}
+
+#[test]
+fn check_update_sha256sums_path_reads_optional_multibotd_exe_for_x64_and_arm64() {
+    for target_arch in [TargetArch::X64, TargetArch::Arm64] {
+        for include_local in [false, true] {
+            let dir = TempTestDir::new("api-sums-local-daemon");
+            let zip_sha = "a".repeat(64);
+            let exe_sha = "b".repeat(64);
+            let daemon_sha = "c".repeat(64);
+            let local_sha = "d".repeat(64);
+            let zip_name = target_arch.zip_asset_name();
+            let sums_name = target_arch.sha256sums_asset_name();
+            let mut sums = format!(
+                "{zip_sha}  {zip_name}\n{exe_sha}  multibot.exe\n{daemon_sha}  multibotd-linux-x86_64\n"
+            );
+            if include_local {
+                sums.push_str(&format!("{local_sha}  multibotd.exe\n"));
+            }
+            let rel_holder = Arc::new(Mutex::new(String::new()));
+            let rel_srv = Arc::clone(&rel_holder);
+            let srv = MockHttpServer::start(move |req| match req.path.as_str() {
+                "/releases/latest" => MockResponse::ok_json(rel_srv.lock().unwrap().clone()),
+                "/assets/SHA256SUMS.txt" | "/assets/SHA256SUMS-arm64.txt" => {
+                    MockResponse::ok_bytes(sums.as_bytes().to_vec())
+                }
+                _ => MockResponse::status(404, "Not Found"),
+            });
+            *rel_holder.lock().unwrap() = serde_json::json!({
+                "tag_name": "v0.2.0",
+                "draft": false,
+                "prerelease": false,
+                "published_at": "2026-11-26T20:00:00Z",
+                "assets": [
+                    {
+                        "name": sums_name,
+                        "browser_download_url": srv.url(&format!("/assets/{sums_name}")),
+                        "size": 256
+                    },
+                    {
+                        "name": zip_name,
+                        "browser_download_url": srv.url(&format!("/assets/{zip_name}")),
+                        "size": 1024
+                    }
+                ]
+            })
+            .to_string();
+            let mut cfg =
+                UpdateClientConfig::for_endpoint(srv.url("/releases/latest"), "0.1.0", true)
+                    .unwrap();
+            cfg.target_arch = target_arch;
+            let client = UpdateClient::new(cfg);
+            let CheckOutcome::UpdateAvailable { release, .. } =
+                client.check_for_update(None, dir.path()).unwrap()
+            else {
+                panic!("expected update available");
+            };
+            assert_eq!(
+                release.asset.multibotd_exe_sha256.as_deref(),
+                include_local.then_some(local_sha.as_str())
+            );
+        }
+    }
+}
+
+#[test]
+fn extract_optional_local_daemon_verifies_hash_and_cleans_up_all_on_tamper() {
+    let dir = TempTestDir::new("extract-local-daemon");
+    let exe = b"MZ-optional-local-exe";
+    let daemon = b"\x7fELF-optional-local-daemon";
+    let local = b"MZ-multibotd-exe-payload";
+    let exe_sha = sha256_hex(exe);
+    let daemon_sha = sha256_hex(daemon);
+    let local_sha = sha256_hex(local);
+    let full_zip = dir.path().join("full.zip");
+    fs::write(
+        &full_zip,
+        make_zip_bytes(&[
+            ("multibot.exe", exe),
+            ("multibotd-linux-x86_64", daemon),
+            ("multibotd.exe", local),
+        ]),
+    )
+    .unwrap();
+
+    let ok_dir = dir.path().join("ok");
+    fs::create_dir_all(&ok_dir).unwrap();
+    let (exe_path, daemon_path, local_path) =
+        extract_and_verify_archive_with_optional_local_daemon(
+            &full_zip,
+            &ok_dir,
+            &exe_sha,
+            &daemon_sha,
+            Some(&local_sha),
+        )
+        .unwrap();
+    assert_eq!(fs::read(&exe_path).unwrap(), exe);
+    assert_eq!(fs::read(&daemon_path).unwrap(), daemon);
+    let local_path = local_path.expect("expected staged multibotd.exe path");
+    assert_eq!(fs::read(&local_path).unwrap(), local);
+
+    let tamper_dir = dir.path().join("tamper");
+    fs::create_dir_all(&tamper_dir).unwrap();
+    let err = extract_and_verify_archive_with_optional_local_daemon(
+        &full_zip,
+        &tamper_dir,
+        &exe_sha,
+        &daemon_sha,
+        Some(&"0".repeat(64)),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("SHA-256 mismatch") && err.to_string().contains("multibotd.exe"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read_dir(&tamper_dir).unwrap().count(),
+        0,
+        "tampered multibotd.exe must clean up all staged files"
+    );
+
+    let old_zip = dir.path().join("old.zip");
+    fs::write(
+        &old_zip,
+        make_zip_bytes(&[
+            ("multibot.exe", exe),
+            ("multibotd-linux-x86_64", daemon),
+        ]),
+    )
+    .unwrap();
+    let missing_dir = dir.path().join("missing");
+    fs::create_dir_all(&missing_dir).unwrap();
+    let err = extract_and_verify_archive_with_optional_local_daemon(
+        &old_zip,
+        &missing_dir,
+        &exe_sha,
+        &daemon_sha,
+        Some(&local_sha),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("multibotd.exe"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(fs::read_dir(&missing_dir).unwrap().count(), 0);
+
+    let old_dir = dir.path().join("old-ok");
+    fs::create_dir_all(&old_dir).unwrap();
+    let (_, _, local_none) = extract_and_verify_archive_with_optional_local_daemon(
+        &old_zip,
+        &old_dir,
+        &exe_sha,
+        &daemon_sha,
+        None,
+    )
+    .unwrap();
+    assert!(local_none.is_none());
+    assert_eq!(fs::read(old_dir.join("multibot.exe")).unwrap(), exe);
+    assert_eq!(
+        fs::read(old_dir.join("multibotd-linux-x86_64")).unwrap(),
+        daemon
+    );
+    assert!(!old_dir.join("multibotd.exe").exists());
+
+    let skip_dir = dir.path().join("skip-extra");
+    fs::create_dir_all(&skip_dir).unwrap();
+    let (_, _, local_skipped) = extract_and_verify_archive_with_optional_local_daemon(
+        &full_zip,
+        &skip_dir,
+        &exe_sha,
+        &daemon_sha,
+        None,
+    )
+    .unwrap();
+    assert!(local_skipped.is_none());
+    assert!(!skip_dir.join("multibotd.exe").exists());
+}
+
+#[test]
+fn download_and_stage_update_stages_optional_multibotd_exe() {
+    let dir = TempTestDir::new("download-local-daemon");
+    let exe = b"MZ-download-exe";
+    let daemon = b"\x7fELF-download-daemon";
+    let local = b"MZ-download-local-daemon";
+    let zip_bytes = make_deflated_zip_bytes(&[
+        ("multibot.exe", exe),
+        ("multibotd-linux-x86_64", daemon),
+        ("multibotd.exe", local),
+    ]);
+    let zip_sha = sha256_hex(&zip_bytes);
+    let exe_sha = sha256_hex(exe);
+    let daemon_sha = sha256_hex(daemon);
+    let local_sha = sha256_hex(local);
+    let zip_holder = Arc::new(Mutex::new(zip_bytes.clone()));
+    let zip_srv = Arc::clone(&zip_holder);
+    let srv = MockHttpServer::start(move |req| match req.path.as_str() {
+        "/download" => MockResponse::ok_bytes(zip_srv.lock().unwrap().clone()),
+        _ => MockResponse::status(404, "Not Found"),
+    });
+    let info = ReleaseInfo {
+        version: "0.2.0".into(),
+        tag: "v0.2.0".into(),
+        published_at: "2026-11-26T20:00:00Z".into(),
+        notes: vec![],
+        asset: WindowsAssetInfo {
+            asset_name: WINDOWS_ZIP_ASSET_NAME.into(),
+            url: srv.url("/download"),
+            sha256: zip_sha,
+            size_bytes: zip_bytes.len() as u64,
+            multibot_exe_sha256: exe_sha,
+            multibotd_linux_x86_64_sha256: daemon_sha,
+            multibotd_exe_sha256: Some(local_sha.clone()),
+        },
+    };
+    let client = UpdateClient::new(
+        UpdateClientConfig::for_endpoint(srv.url("/latest"), "0.1.0", true).unwrap(),
+    );
+    let staged = download_and_stage_update(&client, &info, dir.path(), |_, _| {}).unwrap();
+    assert_eq!(
+        staged.multibotd_exe_sha256.as_deref(),
+        Some(local_sha.as_str())
+    );
+    let local_path = staged.multibotd_exe_path.expect("missing staged path");
+    assert_eq!(fs::read(local_path).unwrap(), local);
+    assert_eq!(fs::read(staged.multibot_exe_path).unwrap(), exe);
+    assert_eq!(fs::read(staged.multibotd_linux_path).unwrap(), daemon);
+}
+
+#[test]
+fn default_file_swapper_replaces_optional_local_daemon_and_rolls_back() {
+    let dir = TempTestDir::new("swapper-local-daemon");
+    let install_dir = dir.path().join("install");
+    let stage_dir = dir.path().join("stage");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&stage_dir).unwrap();
+
+    let current_exe = install_dir.join("multibot.exe");
+    let current_daemon = install_dir.join("multibotd-linux-x86_64");
+    let current_local = install_dir.join("multibotd.exe");
+    let staged_exe = stage_dir.join("multibot.exe");
+    let staged_daemon = stage_dir.join("multibotd-linux-x86_64");
+    let staged_local = stage_dir.join("multibotd.exe");
+
+    fs::write(&current_exe, b"old-exe").unwrap();
+    fs::write(&current_daemon, b"old-daemon").unwrap();
+    fs::write(&current_local, b"old-local").unwrap();
+    fs::write(&staged_exe, b"new-exe").unwrap();
+    fs::write(&staged_daemon, b"new-daemon").unwrap();
+    fs::write(&staged_local, b"new-local").unwrap();
+
+    let plan = SwapPlan {
+        install_dir: install_dir.clone(),
+        current_exe: current_exe.clone(),
+        staged_exe,
+        current_daemon: current_daemon.clone(),
+        staged_daemon,
+        current_local_daemon: Some(current_local.clone()),
+        staged_local_daemon: Some(staged_local),
+    };
+
+    let outcome = DefaultFileSwapper.swap_binaries(&plan).unwrap();
+    assert_eq!(fs::read(&current_exe).unwrap(), b"new-exe");
+    assert_eq!(fs::read(&current_daemon).unwrap(), b"new-daemon");
+    assert_eq!(fs::read(&current_local).unwrap(), b"new-local");
+    let backup_local = outcome
+        .backup_local_daemon
+        .clone()
+        .expect("missing local daemon backup");
+    assert_eq!(fs::read(&backup_local).unwrap(), b"old-local");
+
+    DefaultFileSwapper.rollback(&plan, &outcome).unwrap();
+    assert_eq!(fs::read(&current_exe).unwrap(), b"old-exe");
+    assert_eq!(fs::read(&current_daemon).unwrap(), b"old-daemon");
+    assert_eq!(fs::read(&current_local).unwrap(), b"old-local");
+}
+
+#[test]
+fn default_file_swapper_installs_new_local_daemon_and_rollback_removes_it() {
+    let dir = TempTestDir::new("swapper-local-daemon-new");
+    let install_dir = dir.path().join("install");
+    let stage_dir = dir.path().join("stage");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&stage_dir).unwrap();
+
+    let current_exe = install_dir.join("multibot.exe");
+    let current_daemon = install_dir.join("multibotd-linux-x86_64");
+    let current_local = install_dir.join("multibotd.exe");
+    let staged_exe = stage_dir.join("multibot.exe");
+    let staged_daemon = stage_dir.join("multibotd-linux-x86_64");
+    let staged_local = stage_dir.join("multibotd.exe");
+
+    fs::write(&current_exe, b"old-exe").unwrap();
+    fs::write(&current_daemon, b"old-daemon").unwrap();
+    fs::write(&staged_exe, b"new-exe").unwrap();
+    fs::write(&staged_daemon, b"new-daemon").unwrap();
+    fs::write(&staged_local, b"new-local").unwrap();
+
+    let plan = SwapPlan {
+        install_dir,
+        current_exe: current_exe.clone(),
+        staged_exe,
+        current_daemon: current_daemon.clone(),
+        staged_daemon,
+        current_local_daemon: Some(current_local.clone()),
+        staged_local_daemon: Some(staged_local),
+    };
+
+    let outcome = DefaultFileSwapper.swap_binaries(&plan).unwrap();
+    assert!(outcome.backup_local_daemon.is_none());
+    assert_eq!(fs::read(&current_local).unwrap(), b"new-local");
+
+    DefaultFileSwapper.rollback(&plan, &outcome).unwrap();
+    assert_eq!(fs::read(&current_exe).unwrap(), b"old-exe");
+    assert_eq!(fs::read(&current_daemon).unwrap(), b"old-daemon");
+    assert!(!current_local.exists());
+}
+
+#[test]
+fn default_file_swapper_rolls_back_all_three_when_local_daemon_swap_fails() {
+    let dir = TempTestDir::new("swapper-local-daemon-fail");
+    let install_dir = dir.path().join("install");
+    let stage_dir = dir.path().join("stage");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&stage_dir).unwrap();
+
+    let current_exe = install_dir.join("multibot.exe");
+    let current_daemon = install_dir.join("multibotd-linux-x86_64");
+    let current_local = install_dir.join("multibotd.exe");
+    let staged_exe = stage_dir.join("multibot.exe");
+    let staged_daemon = stage_dir.join("multibotd-linux-x86_64");
+    let staged_local = stage_dir.join("multibotd.exe");
+
+    fs::write(&current_exe, b"original-exe").unwrap();
+    fs::write(&current_daemon, b"original-daemon").unwrap();
+    fs::write(&current_local, b"original-local").unwrap();
+    fs::write(&staged_exe, b"new-exe").unwrap();
+    fs::write(&staged_daemon, b"new-daemon").unwrap();
+    fs::write(&staged_local, b"new-local").unwrap();
+    fs::create_dir_all(install_dir.join("multibotd.exe.tmp/nonempty")).unwrap();
+
+    let plan = SwapPlan {
+        install_dir,
+        current_exe: current_exe.clone(),
+        staged_exe,
+        current_daemon: current_daemon.clone(),
+        staged_daemon,
+        current_local_daemon: Some(current_local.clone()),
+        staged_local_daemon: Some(staged_local),
+    };
+
+    assert!(DefaultFileSwapper.swap_binaries(&plan).is_err());
+    assert_eq!(fs::read(&current_exe).unwrap(), b"original-exe");
+    assert_eq!(fs::read(&current_daemon).unwrap(), b"original-daemon");
+    assert_eq!(fs::read(&current_local).unwrap(), b"original-local");
+}
+
+#[test]
+fn atomic_swapper_stages_and_rolls_back_optional_local_daemon() {
+    let dir = TempTestDir::new("atomic-local-daemon");
+    let install_dir = dir.path().join("install");
+    let updates_dir = dir.path().join("updates");
+    let staging_dir = updates_dir.join("staging-0.2.0");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&staging_dir).unwrap();
+
+    let current_exe = install_dir.join("multibot.exe");
+    let current_daemon = install_dir.join("multibotd-linux-x86_64");
+    let current_local = install_dir.join("multibotd.exe");
+    let staged_exe = staging_dir.join("multibot.exe");
+    let staged_daemon = staging_dir.join("multibotd-linux-x86_64");
+    let staged_local = staging_dir.join("multibotd.exe");
+
+    fs::write(&current_exe, b"old-exe").unwrap();
+    fs::write(&current_daemon, b"old-daemon").unwrap();
+    fs::write(&current_local, b"old-local").unwrap();
+    fs::write(&staged_exe, b"new-exe").unwrap();
+    fs::write(&staged_daemon, b"new-daemon").unwrap();
+    fs::write(&staged_local, b"new-local").unwrap();
+
+    let mut staged = StagedUpdate {
+        version: "0.2.0".into(),
+        tag: "v0.2.0".into(),
+        staging_dir: staging_dir.clone(),
+        multibot_exe_path: staged_exe,
+        multibotd_linux_path: staged_daemon,
+        multibotd_exe_path: Some(staged_local),
+        multibot_exe_sha256: sha256_hex(b"new-exe"),
+        multibotd_linux_x86_64_sha256: sha256_hex(b"new-daemon"),
+        multibotd_exe_sha256: Some(sha256_hex(b"new-local")),
+        notes: vec![],
+    };
+    let platform = TestPlatform {
+        current_exe: current_exe.clone(),
+        updates_dir: updates_dir.clone(),
+        preserved_args: vec!["--gpu=software".into()],
+        swapper: DefaultFileSwapper,
+        launcher: MockLauncher::ok(4242, true),
+    };
+
+    let mut tampered = staged.clone();
+    tampered.multibotd_exe_sha256 = Some("0".repeat(64));
+    assert!(
+        AtomicSwapper::new(500)
+            .apply_staged_update(&platform, &tampered)
+            .is_err()
+    );
+    assert_eq!(fs::read(&current_exe).unwrap(), b"old-exe");
+    assert_eq!(fs::read(&current_daemon).unwrap(), b"old-daemon");
+    assert_eq!(fs::read(&current_local).unwrap(), b"old-local");
+
+    let result = AtomicSwapper::new(500)
+        .apply_staged_update(&platform, &staged)
+        .unwrap();
+    assert_eq!(result.launched_pid, 4242);
+    assert_eq!(fs::read(&current_exe).unwrap(), b"new-exe");
+    assert_eq!(fs::read(&current_daemon).unwrap(), b"new-daemon");
+    assert_eq!(fs::read(&current_local).unwrap(), b"new-local");
+    let backup_local = result
+        .outcome
+        .backup_local_daemon
+        .expect("missing local daemon backup");
+    assert_eq!(fs::read(&backup_local).unwrap(), b"old-local");
+
+    let dir2 = TempTestDir::new("atomic-local-daemon-rollback");
+    let install_dir2 = dir2.path().join("install");
+    let updates_dir2 = dir2.path().join("updates");
+    let staging_dir2 = updates_dir2.join("staging-0.2.1");
+    fs::create_dir_all(&install_dir2).unwrap();
+    fs::create_dir_all(&staging_dir2).unwrap();
+    let exe2 = install_dir2.join("multibot.exe");
+    let daemon2 = install_dir2.join("multibotd-linux-x86_64");
+    let local2 = install_dir2.join("multibotd.exe");
+    let staged_exe2 = staging_dir2.join("multibot.exe");
+    let staged_daemon2 = staging_dir2.join("multibotd-linux-x86_64");
+    let staged_local2 = staging_dir2.join("multibotd.exe");
+    fs::write(&exe2, b"good-exe").unwrap();
+    fs::write(&daemon2, b"good-daemon").unwrap();
+    fs::write(&local2, b"good-local").unwrap();
+    fs::write(&staged_exe2, b"hanging-exe").unwrap();
+    fs::write(&staged_daemon2, b"hanging-daemon").unwrap();
+    fs::write(&staged_local2, b"hanging-local").unwrap();
+    let staged2 = StagedUpdate {
+        version: "0.2.1".into(),
+        tag: "v0.2.1".into(),
+        staging_dir: staging_dir2,
+        multibot_exe_path: staged_exe2,
+        multibotd_linux_path: staged_daemon2,
+        multibotd_exe_path: Some(staged_local2),
+        multibot_exe_sha256: sha256_hex(b"hanging-exe"),
+        multibotd_linux_x86_64_sha256: sha256_hex(b"hanging-daemon"),
+        multibotd_exe_sha256: Some(sha256_hex(b"hanging-local")),
+        notes: vec![],
+    };
+    let platform2 = TestPlatform {
+        current_exe: exe2.clone(),
+        updates_dir: updates_dir2.clone(),
+        preserved_args: vec![],
+        swapper: DefaultFileSwapper,
+        launcher: MockLauncher::ok(777, false),
+    };
+    assert!(
+        AtomicSwapper::new(200)
+            .apply_staged_update(&platform2, &staged2)
+            .is_err()
+    );
+    assert_eq!(fs::read(&exe2).unwrap(), b"good-exe");
+    assert_eq!(fs::read(&daemon2).unwrap(), b"good-daemon");
+    assert_eq!(fs::read(&local2).unwrap(), b"good-local");
+}
+
+#[test]
+fn cleanup_removes_stale_local_daemon_artifacts_and_preserves_live_local_daemon() {
+    let dir = TempTestDir::new("cleanup-local-daemon");
+    let exe_dir = dir.path().join("install");
+    let updates_dir = dir.path().join("updates");
+    fs::create_dir_all(&exe_dir).unwrap();
+    fs::create_dir_all(&updates_dir).unwrap();
+
+    fs::write(exe_dir.join("multibotd.exe"), b"live-local").unwrap();
+    let stale = [
+        "multibotd.exe.old",
+        "multibotd.exe.tmp",
+        "multibotd.exe.failed",
+        "multibotd.exe.old.12345",
+        "multibotd.exe.tmp.12345",
+        "multibotd.exe.failed.12345",
+    ];
+    for name in stale {
+        fs::write(exe_dir.join(name), b"stale").unwrap();
+    }
+
+    let removed = cleanup_old_update_artifacts(&exe_dir, &updates_dir).unwrap();
+    assert!(removed >= stale.len(), "expected at least {} removals", stale.len());
+    for name in stale {
+        assert!(!exe_dir.join(name).exists(), "{name} should be removed");
+    }
+    assert_eq!(fs::read(exe_dir.join("multibotd.exe")).unwrap(), b"live-local");
 }

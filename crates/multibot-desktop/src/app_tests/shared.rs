@@ -67,6 +67,7 @@ fn shared_update_ui_dismissal_preserves_sibling_settings(cx: &mut TestAppContext
                     size_bytes: 1024,
                     multibot_exe_sha256: "b".repeat(64),
                     multibotd_linux_x86_64_sha256: "c".repeat(64),
+                    multibotd_exe_sha256: None,
                 },
             };
             v.update_ui

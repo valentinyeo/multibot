@@ -14,7 +14,11 @@ pub const MAX_METADATA_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum number of HTTP redirects followed per request.
 pub const MAX_REDIRECT_HOPS: usize = 5;
 /// Strict allowlist of files permitted to be extracted from `multibot-windows-x64.zip`.
-pub const ALLOWED_ZIP_FILES: [&str; 2] = ["multibot.exe", "multibotd-linux-x86_64"];
+pub const ALLOWED_ZIP_FILES: [&str; 3] = [
+    "multibot.exe",
+    "multibotd-linux-x86_64",
+    "multibotd.exe",
+];
 /// Environment variable used by tests / local staging to override the GitHub Releases API endpoint.
 pub const ENV_UPDATE_URL: &str = "MULTIBOT_UPDATE_URL";
 

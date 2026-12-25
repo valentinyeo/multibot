@@ -16,7 +16,10 @@ pub use client::{
     WINDOWS_ARM64_ZIP_ASSET_NAME, WINDOWS_ZIP_ASSET_NAME, default_http_agent, download_http_agent,
     parse_rate_limit_backoff, parse_release_manifest, parse_sha256sums,
 };
-pub use download::{download_and_stage_update, extract_and_verify_archive};
+pub use download::{
+    download_and_stage_update, extract_and_verify_archive,
+    extract_and_verify_archive_with_optional_local_daemon,
+};
 pub use notes::{
     COLLAPSED_NOTES_LIMIT, MAX_STORED_NOTES, accumulate_release_notes,
     contains_forbidden_duration_wording, filter_plain_english_notes, has_forbidden_control_or_bidi,
@@ -54,6 +57,8 @@ pub struct WindowsAssetInfo {
     pub size_bytes: u64,
     pub multibot_exe_sha256: String,
     pub multibotd_linux_x86_64_sha256: String,
+    #[serde(default)]
+    pub multibotd_exe_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,8 +102,12 @@ pub struct StagedUpdate {
     pub staging_dir: PathBuf,
     pub multibot_exe_path: PathBuf,
     pub multibotd_linux_path: PathBuf,
+    #[serde(default)]
+    pub multibotd_exe_path: Option<PathBuf>,
     pub multibot_exe_sha256: String,
     pub multibotd_linux_x86_64_sha256: String,
+    #[serde(default)]
+    pub multibotd_exe_sha256: Option<String>,
     #[serde(default)]
     pub notes: Vec<String>,
 }
@@ -110,12 +119,15 @@ pub struct SwapPlan {
     pub staged_exe: PathBuf,
     pub current_daemon: PathBuf,
     pub staged_daemon: PathBuf,
+    pub current_local_daemon: Option<PathBuf>,
+    pub staged_local_daemon: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwapOutcome {
     pub backup_exe: PathBuf,
     pub backup_daemon: Option<PathBuf>,
+    pub backup_local_daemon: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -169,9 +181,15 @@ impl FileSwapper for StubFileSwapper {
     fn swap_binaries(&self, plan: &SwapPlan) -> Result<SwapOutcome> {
         let backup_exe = plan.current_exe.with_extension("exe.old");
         let backup_daemon = Some(plan.current_daemon.with_extension("old"));
+        let backup_local_daemon = plan.current_local_daemon.as_ref().map(|path| {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(".old");
+            PathBuf::from(os)
+        });
         Ok(SwapOutcome {
             backup_exe,
             backup_daemon,
+            backup_local_daemon,
         })
     }
 
