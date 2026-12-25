@@ -90,8 +90,8 @@ use multibot_core::{
 };
 use multibot_gpu::{GpuRuntimeReport, read_gpu_report_file};
 use multibot_proto::{
-    AgentKind, BoardPulse, ChatMessage, ClientRequest, MessageRole, SearchHit, ServerEvent,
-    SessionSummary,
+    AgentKind, BoardPulse, ChatMessage, ClientRequest, GitHubRepoSummary, MessageRole, SearchHit,
+    ServerEvent, SessionSummary,
 };
 use multibot_updater::{
     AtomicSwapper, CheckOutcome, DEFAULT_POLL_INTERVAL, DefaultFileSwapper, DefaultProcessLauncher,
@@ -645,6 +645,7 @@ impl MultibotView {
                 host_sessions: cx.global::<SharedAppStore>().host_sessions.clone(),
                 host_project_dirs: HashMap::new(),
                 host_project_remotes: HashMap::new(),
+                host_github_repos: HashMap::new(),
                 host_txs: cx
                     .global::<SharedAppStore>()
                     .host_connections

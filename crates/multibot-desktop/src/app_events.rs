@@ -172,6 +172,7 @@ impl MultibotView {
             ServerEvent::ProjectDirs {
                 directories,
                 git_remotes,
+                github_repos,
             } => {
                 self.connection
                     .host_project_dirs
@@ -179,6 +180,9 @@ impl MultibotView {
                 self.connection
                     .host_project_remotes
                     .insert(host_label.into(), git_remotes);
+                self.connection
+                    .host_github_repos
+                    .insert(host_label.into(), github_repos);
                 changed = self.active_modal == ActiveModal::Palette
                     && matches!(
                         self.palette_state.mode,

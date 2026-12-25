@@ -53,6 +53,7 @@ impl MultibotView {
                 ServerEvent::ProjectDirs {
                     directories,
                     git_remotes,
+                    github_repos,
                 } => {
                     self.connection
                         .host_project_dirs
@@ -60,6 +61,9 @@ impl MultibotView {
                     self.connection
                         .host_project_remotes
                         .insert(event_host.clone(), git_remotes);
+                    self.connection
+                        .host_github_repos
+                        .insert(event_host.clone(), github_repos);
                 }
                 ServerEvent::PermissionRequest { .. } | ServerEvent::PermissionResolved { .. } => {
                     cx.global_mut::<SharedAppStore>()

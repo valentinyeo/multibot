@@ -34,8 +34,12 @@ use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 use watcher::{DiskJob, WatchManager};
+
+/// At most one background `gh api` refresh runs across concurrent project dir requests.
+static GITHUB_REPOS_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 fn main() -> Result<()> {
     #[cfg(unix)]
@@ -369,15 +373,47 @@ impl Daemon {
             ClientRequest::ListProjectDirs => {
                 let home = home.clone();
                 let tx = out_tx.clone();
+                let runtime = tokio::runtime::Handle::current();
                 let _ = disk_tx.send(Box::new(move || {
                     let (directories, git_remotes) =
                         project_dirs::list_project_dirs_with_remotes(&home);
+                    let (cached_repos, is_fresh) =
+                        project_dirs::load_cached_github_repos(&home, now_ms());
                     let _ = tx.send(ServerEvent::ProjectDirs {
-                        directories,
-                        git_remotes,
+                        directories: directories.clone(),
+                        git_remotes: git_remotes.clone(),
+                        github_repos: cached_repos.clone(),
+                    });
+                    if is_fresh
+                        || !project_dirs::has_gh_auth_config(&home)
+                        || GITHUB_REPOS_REFRESH_IN_FLIGHT
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                    {
+                        return;
+                    }
+                    let home = home.clone();
+                    let tx = tx.clone();
+                    runtime.spawn(async move {
+                        let fetched = tokio::task::spawn_blocking(move || {
+                            project_dirs::fetch_github_repos(&home)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        GITHUB_REPOS_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+                        if let Some(repos) = fetched
+                            && repos != cached_repos
+                        {
+                            let _ = tx.send(ServerEvent::ProjectDirs {
+                                directories,
+                                git_remotes,
+                                github_repos: repos,
+                            });
+                        }
                     });
                 }));
-            }
+            },
             ClientRequest::CreateProjectDir { name, clone_url } => {
                 let home_job = home.clone();
                 let home_refresh = home.clone();
@@ -400,13 +436,18 @@ impl Daemon {
                                 cloned: outcome.cloned,
                             });
                             let refreshed = tokio::task::spawn_blocking(move || {
-                                project_dirs::list_project_dirs_with_remotes(&home_refresh)
+                                let (directories, git_remotes) =
+                                    project_dirs::list_project_dirs_with_remotes(&home_refresh);
+                                let (github_repos, _) =
+                                    project_dirs::load_cached_github_repos(&home_refresh, now_ms());
+                                (directories, git_remotes, github_repos)
                             })
                             .await
                             .unwrap_or_default();
                             let _ = tx.send(ServerEvent::ProjectDirs {
                                 directories: refreshed.0,
                                 git_remotes: refreshed.1,
+                                github_repos: refreshed.2,
                             });
                         }
                         Ok(Err(message)) => {
