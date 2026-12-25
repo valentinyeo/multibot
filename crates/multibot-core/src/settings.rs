@@ -1,12 +1,15 @@
 use anyhow::Result;
 use multibot_gpu::GpuPreference;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CHAT_FONT_SIZE_PT: u16 = 14;
 pub const MIN_CHAT_FONT_SIZE_PT: u16 = 10;
 pub const MAX_CHAT_FONT_SIZE_PT: u16 = 28;
 pub const DEFAULT_UI_SCALE_PCT: u16 = 100;
+pub const MAX_SLASH_COMMAND_USAGE: usize = 200;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,6 +117,30 @@ impl SshHostConfig {
     }
 }
 
+/// How often, and when last, a slash command or skill was used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommandUsage {
+    pub count: u32,
+    pub last_used_ms: i64,
+}
+
+/// Ranks commands by use count, with a bounded boost for recent use.
+///
+/// The boost at most doubles a count, so one fresh use never beats a real habit.
+pub fn slash_command_frecency_score(usage: &SlashCommandUsage, now_ms: i64) -> u64 {
+    let age_ms = now_ms.saturating_sub(usage.last_used_ms);
+    let recency = if age_ms <= DAY_MS {
+        200
+    } else if age_ms <= 7 * DAY_MS {
+        150
+    } else if age_ms <= 30 * DAY_MS {
+        115
+    } else {
+        100
+    };
+    u64::from(usage.count) * recency
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MultibotSettings {
     #[serde(default)]
@@ -150,6 +177,9 @@ pub struct MultibotSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub theme: ThemePreference,
+    /// Slash command and skill use counts, keyed by lowercase name without `/` or `$`.
+    #[serde(default)]
+    pub slash_command_usage: BTreeMap<String, SlashCommandUsage>,
 }
 
 impl Default for MultibotSettings {
@@ -171,6 +201,7 @@ impl Default for MultibotSettings {
             last_update_etag: None,
             auto_check_updates: true,
             theme: ThemePreference::Night,
+            slash_command_usage: BTreeMap::new(),
         }
     }
 }
@@ -270,12 +301,50 @@ impl MultibotSettings {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        // Use counts save on ordinary sends, so an interrupted write must keep the old file.
+        crate::workspaces::atomic_write_json(path, self)
+    }
+
+    /// Counts one use of a slash command or skill, keeping the map at
+    /// [`MAX_SLASH_COMMAND_USAGE`] entries by dropping the lowest frecency.
+    pub fn record_slash_command_use(&mut self, name: &str, now_ms: i64) {
+        let key = name
+            .trim()
+            .trim_start_matches(['/', '$'])
+            .to_ascii_lowercase();
+        if key.is_empty() {
+            return;
         }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        let usage = self
+            .slash_command_usage
+            .entry(key.clone())
+            .or_insert(SlashCommandUsage {
+                count: 0,
+                last_used_ms: now_ms,
+            });
+        usage.count = usage.count.saturating_add(1);
+        usage.last_used_ms = now_ms;
+
+        if self.slash_command_usage.len() <= MAX_SLASH_COMMAND_USAGE {
+            return;
+        }
+        // The command just used always stays, or a full map could never learn a new one.
+        let mut ranked: Vec<_> = self
+            .slash_command_usage
+            .iter()
+            .map(|(name, usage)| {
+                (
+                    *name == key,
+                    slash_command_frecency_score(usage, now_ms),
+                    usage.last_used_ms,
+                    name.clone(),
+                )
+            })
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, _, _, name) in ranked.drain(MAX_SLASH_COMMAND_USAGE..) {
+            self.slash_command_usage.remove(&name);
+        }
     }
 
     pub fn merge_hosts(&mut self, incoming: Vec<SshHostConfig>) -> usize {
@@ -421,6 +490,76 @@ mod tests {
             assert_eq!(MultibotSettings::load_from(&path).unwrap().theme, pref);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn slash_command_usage_defaults_empty_and_survives_a_reload() {
+        let legacy: MultibotSettings = serde_json::from_str(r#"{"sidebar_mode":"open"}"#).unwrap();
+        assert!(legacy.slash_command_usage.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("multibot-slash-usage-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let mut settings = MultibotSettings::default();
+        for name in ["/Poteto-Mode", " $poteto-mode ", "poteto-mode"] {
+            settings.record_slash_command_use(name, 42);
+        }
+        settings.record_slash_command_use(" / ", 42);
+        settings.save_to(&path).unwrap();
+        let loaded = MultibotSettings::load_from(&path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            loaded.slash_command_usage,
+            BTreeMap::from([(
+                "poteto-mode".to_string(),
+                SlashCommandUsage {
+                    count: 3,
+                    last_used_ms: 42
+                }
+            )])
+        );
+    }
+
+    #[test]
+    fn slash_command_usage_prunes_to_the_strongest_entries() {
+        let mut settings = MultibotSettings::default();
+        for name in 0..MAX_SLASH_COMMAND_USAGE {
+            settings.record_slash_command_use(&format!("habit-{name}"), 0);
+            settings.record_slash_command_use(&format!("habit-{name}"), 0);
+        }
+        settings
+            .slash_command_usage
+            .get_mut("habit-7")
+            .unwrap()
+            .count = 1;
+        settings.record_slash_command_use("newcomer", 0);
+        assert_eq!(settings.slash_command_usage.len(), MAX_SLASH_COMMAND_USAGE);
+        assert!(!settings.slash_command_usage.contains_key("habit-7"));
+
+        // Every other entry now outranks a single use, yet a new command still gets in.
+        settings.record_slash_command_use("newcomer", 0);
+        settings.record_slash_command_use("latest", 0);
+        assert_eq!(settings.slash_command_usage.len(), MAX_SLASH_COMMAND_USAGE);
+        assert!(settings.slash_command_usage.contains_key("latest"));
+    }
+
+    #[test]
+    fn slash_command_frecency_puts_habit_before_a_single_recent_use() {
+        let now = 1_000 * DAY_MS;
+        let score = |count, age_days: i64| {
+            slash_command_frecency_score(
+                &SlashCommandUsage {
+                    count,
+                    last_used_ms: now - age_days * DAY_MS,
+                },
+                now,
+            )
+        };
+        assert!(score(10, 6) > score(1, 0));
+        assert!(score(10, 365) > score(1, 0));
+        for (recent, older) in [(0, 6), (6, 29), (29, 365)] {
+            assert!(score(3, recent) > score(3, older));
+        }
+        assert_eq!(score(0, 0), 0);
     }
 
     #[test]

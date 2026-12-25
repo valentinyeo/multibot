@@ -979,3 +979,32 @@ fn draft_session_command_browser_shows_draft_harness_commands(cx: &mut TestAppCo
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn draft_session_first_message_counts_its_slash_command(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.connection.daemon_tx = Some(tx);
+            seed_draft_sessions(v, AgentKind::Antigravity);
+        });
+        window.render_frame(cx);
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.input("/plan the release", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            next_non_command_request(&mut rx),
+            Some(ClientRequest::SpawnSession { .. })
+        ));
+        assert_eq!(
+            view.read(cx).settings.slash_command_usage["plan"].count,
+            1
+        );
+    })
+    .unwrap();
+}

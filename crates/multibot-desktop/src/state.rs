@@ -145,7 +145,7 @@ pub(crate) struct PaletteEntry {
 }
 
 /// Compares all user-visible fields of [`MultibotSettings`], ignoring background-only HTTP ETag
-/// caching metadata (`last_update_etag`) so silent background ETag updates never trigger spurious
+/// caching metadata (`last_update_etag`) and slash command use counts, so neither triggers spurious
 /// sibling window redraws (`cx.notify()`).
 pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) -> bool {
     let MultibotSettings {
@@ -165,6 +165,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         last_update_etag: _,
         auto_check_updates: a_auto,
         theme: a_theme,
+        slash_command_usage: _,
     } = a;
     let MultibotSettings {
         browser_split_ratio: b_split,
@@ -183,6 +184,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         last_update_etag: _,
         auto_check_updates: b_auto,
         theme: b_theme,
+        slash_command_usage: _,
     } = b;
     a_split == b_split
         && a_computer_split == b_computer_split

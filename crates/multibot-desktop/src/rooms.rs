@@ -601,6 +601,7 @@ impl MultibotView {
             .is_ok()
         });
         if sent {
+            self.record_sent_slash_commands(self.active_composer_agent(), cx);
             self.inputs
                 .prompt_input
                 .update(cx, |input, cx| input.set_value("", window, cx));

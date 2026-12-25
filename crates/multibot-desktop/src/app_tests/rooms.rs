@@ -1704,6 +1704,8 @@ fn room_composer_autocompletes_skills_alongside_mentions(cx: &mut TestAppContext
         let v = view.read(cx);
         assert!(v.inputs.prompt_input.read(cx).value().is_empty());
         assert!(!v.slash_picker_state.is_open());
+        // One use for the pick, one for the send.
+        assert_eq!(v.settings.slash_command_usage["valentin-mode"].count, 2);
     })
     .unwrap();
     let requests = drain(&mut rx);

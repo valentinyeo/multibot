@@ -391,6 +391,11 @@ impl MultibotView {
             ..Default::default()
         };
 
+        let slash_picker_state = SlashPickerState {
+            usage: settings.slash_command_usage.clone(),
+            ..Default::default()
+        };
+
         let mut update_ui = UpdateUiState {
             last_release: update_last_release,
             ..Default::default()
@@ -624,7 +629,7 @@ impl MultibotView {
             chat_state,
             chat_messages,
             update_ui,
-            slash_picker_state: SlashPickerState::default(),
+            slash_picker_state,
             mention_picker_state: Default::default(),
             table_modal_state: TableModalState::default(),
             terminal: TerminalPaneState::default(),
