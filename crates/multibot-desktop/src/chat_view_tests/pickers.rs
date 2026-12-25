@@ -1093,7 +1093,7 @@ fn session_mentions_show_delivery_feedback_without_normal_send_notices(cx: &mut 
                 queue_id: None, client_request_id: None,
                 session_id: "postbox".into(), detail: "cross_session: dispatched agy".into(),
             }, false, cx);
-            assert_eq!(v.notice.as_deref(), Some("Sent to Postbox."));
+            assert!(v.notice.is_none());
             v.handle_daemon_server_event_with_hint("host-b", ServerEvent::Error {
                 code: "cross_session_failed".into(), message: "postbox: session busy".into(),
             }, false, cx);
