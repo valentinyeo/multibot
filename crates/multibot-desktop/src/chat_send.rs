@@ -1122,6 +1122,8 @@ impl MultibotView {
             return;
         }
 
+        self.record_sent_slash_commands(session.agent, cx);
+
         // Intercept `/rename <new title>` locally for every harness, so the rename goes to
         // `multibotd` (which mirrors it natively) instead of the CLI's own slash handler.
         if let Some(new_title) = rename_title_from_input(&trimmed) {
@@ -1281,6 +1283,7 @@ impl MultibotView {
         let cwd = self.resolve_draft_cwd(draft);
         let workspace_id = draft.workspace_id.clone();
         if self.spawn_new_session(agent, cwd, None, prompt, cx) {
+            self.record_sent_slash_commands(agent, cx);
             // The draft's workspace wins over the live sidebar scope.
             self.selection.pending_spawn_workspace_id = workspace_id;
             self.chat_state.last_draft_agent = Some(agent);

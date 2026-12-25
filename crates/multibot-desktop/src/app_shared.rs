@@ -249,6 +249,7 @@ impl MultibotView {
             }
             let visible_changed = !settings_visible_eq(&self.settings, &next_settings);
             self.settings = next_settings;
+            self.slash_picker_state.usage = self.settings.slash_command_usage.clone();
             #[cfg(any(windows, test))]
             if !self.browser.browser_split_dragging {
                 self.browser.model.split_ratio = self

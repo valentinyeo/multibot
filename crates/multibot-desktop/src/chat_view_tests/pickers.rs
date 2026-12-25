@@ -1183,3 +1183,102 @@ fn composer_pickers_overlay_the_chat_without_moving_it(cx: &mut TestAppContext) 
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn slash_usage_counts_sends_and_picks_and_survives_a_restart(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("multibot-slash-habit-{}", std::process::id()));
+    let path = dir.join("settings.json");
+    let commands: Vec<_> = ["pstack:poteto-help", "pstack:poteto-mode"]
+        .into_iter()
+        .map(|name| multibot_proto::SlashCommandItem {
+            name: name.into(),
+            description: String::new(),
+            trigger: "/".into(),
+            source: "plugin_skill".into(),
+            opens_in_terminal: false,
+        })
+        .collect();
+    let count = |v: &MultibotView, name: &str| {
+        v.settings
+            .slash_command_usage
+            .get(name)
+            .map_or(0, |usage| usage.count)
+    };
+    let first_row = |v: &MultibotView| v.slash_picker_state.filtered[0].name.clone();
+
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.update_ui.settings_path_override = Some(path.clone());
+            v.connection.daemon_tx = Some(tx);
+            v.selection.selected_session = Some(SessionSummary {
+                id: "slash-habit".into(),
+                agent: AgentKind::Claude,
+                ..Default::default()
+            });
+            v.slash_picker_state
+                .set_daemon_commands(AgentKind::Claude, commands.clone());
+            for _ in 0..3 {
+                v.inputs.prompt_input.update(cx, |input, cx| {
+                    input.set_value("/poteto-mode fix /tmp", window, cx)
+                });
+                v.send_current_prompt(window, cx);
+            }
+            assert_eq!(count(v, "poteto-mode"), 3);
+            assert_eq!(v.settings.slash_command_usage.len(), 1);
+
+            // Quoting a message that names a command is not using it.
+            v.quote_snippet("run /plan first".into(), window, cx);
+            v.send_current_prompt(window, cx);
+            assert_eq!(count(v, "plan"), 0);
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
+        window.render_frame(cx);
+
+        // One keyboard pick of the other skill counts once and does not take over the top row.
+        for key in ["/", "p", "o", "t", "down", "enter"] {
+            window.press(key, cx);
+            window.render_frame(cx);
+        }
+        assert_eq!(count(view.read(cx), "poteto-help"), 1);
+        view.update(cx, |v, cx| {
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        for key in ["/", "p", "o", "t"] {
+            window.press(key, cx);
+            window.render_frame(cx);
+        }
+        assert_eq!(first_row(view.read(cx)), "pstack:poteto-mode");
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).inputs.prompt_input.read(cx).value().as_ref(),
+            "/pstack:poteto-mode "
+        );
+    })
+    .unwrap();
+
+    let saved = multibot_core::MultibotSettings::load_from(&path).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(saved.slash_command_usage["poteto-mode"].count, 4);
+    assert_eq!(saved.slash_command_usage["poteto-help"].count, 1);
+
+    // A fresh process starts from the saved file.
+    cx.update(|cx| cx.set_global(SharedAppStore::new(saved)));
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, _| {
+            v.slash_picker_state
+                .set_daemon_commands(AgentKind::Claude, commands);
+            v.slash_picker_state
+                .sync_from_composer("/pot", 4, AgentKind::Claude);
+            assert_eq!(first_row(v), "pstack:poteto-mode");
+        });
+    })
+    .unwrap();
+}
