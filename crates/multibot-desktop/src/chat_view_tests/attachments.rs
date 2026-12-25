@@ -308,6 +308,17 @@ fn composer_shows_image_thumbnails_inside_box_preview_and_remove(cx: &mut TestAp
             assert!(bounds.left() > strip.left() && bounds.right() < strip.right());
             assert!(bounds.top() > strip.top() && bounds.bottom() < strip.bottom());
         }
+        let scale = window.scale_factor();
+        let tile_size = window.find("staged-att-0").bounds().size.scale(scale);
+        let image_radius = crate::chat_composer_attachments::TILE_IMAGE_RADIUS.scale(scale);
+        assert!(
+            window.painted_quads().into_iter().any(|q| {
+                q.bounds.size == tile_size
+                    && q.border_widths.left > gpui_kit::ScaledPixels::default()
+                    && q.corner_radii.top_left - q.border_widths.left == image_radius
+            }),
+            "the image corners must follow the inner edge of the painted tile border"
+        );
         let file = window.find("staged-att-2").bounds();
         assert_eq!(file.size.height, px(48.0));
         assert!(file.size.width <= px(190.0));
