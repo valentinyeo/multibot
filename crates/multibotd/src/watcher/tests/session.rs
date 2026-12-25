@@ -439,6 +439,7 @@ async fn watcher_handles_partial_line_and_atomic_rename_rotation() {
     // Finish line with '\n' -> emits cleanly
     f.write_all(b" complete\"}}\n").unwrap();
     f.flush().unwrap();
+    drop(f);
 
     let ev = recv_matching(&mut rx, Duration::from_secs(2), |e| {
         matches!(e, ServerEvent::HistoryAppend { .. })

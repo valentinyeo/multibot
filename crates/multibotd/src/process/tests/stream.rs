@@ -161,8 +161,9 @@ fn hosted_stream_stops_mirroring_messages_as_soon_as_native_exists() {
             .get("hosted")
             .unwrap()
             .source_path
-            .as_deref(),
-        native.to_str()
+            .as_deref()
+            .map(Path::new),
+        Some(native.as_path())
     );
     fs::remove_dir_all(home).unwrap();
 }

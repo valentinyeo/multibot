@@ -76,7 +76,9 @@ fn feedback_writes_one_jsonl_entry_and_rejects_an_empty_summary() {
     let env = bare_env(&home);
     let outcome = run(&request("Rename did not stick", Some("it reverted")), &env).unwrap();
     assert!(
-        outcome.message.contains("multibot/feedback.jsonl"),
+        outcome
+            .message
+            .contains(&feedback_log(&home).display().to_string()),
         "{outcome:?}"
     );
     assert!(
@@ -197,7 +199,11 @@ fn feedback_still_records_when_the_board_filing_fails() {
         outcome.message.contains("board filing failed"),
         "{outcome:?}"
     );
-    assert!(outcome.message.contains("multibot/feedback.jsonl"));
+    assert!(
+        outcome
+            .message
+            .contains(&feedback_log(&home).display().to_string())
+    );
     assert!(!outcome.message.contains("secret"));
     assert_eq!(read_log(&home).len(), 1);
     std::fs::remove_dir_all(home).unwrap();

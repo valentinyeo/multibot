@@ -75,7 +75,7 @@ fn directory_root_scan_and_session_emitter_skip_claude_subagents() {
         &mut HashSet::new(),
         true,
     );
-    assert_eq!(discovered, vec![normal]);
+    assert_eq!(discovered, vec![fs::canonicalize(&normal).unwrap()]);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let pm = ProcessManager::new(home.clone(), tx.clone());
     for path in hidden {
