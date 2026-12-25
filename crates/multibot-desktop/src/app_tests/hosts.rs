@@ -1036,7 +1036,7 @@ fn localhost_appears_in_new_chat_pickers_alongside_remote_host_and_sessions_coex
                 PaletteRow::Command { id, label, chord, .. } => id
                     .strip_prefix("pal-draft-project:")
                     .and_then(|choice| serde_json::from_str::<(String, Option<String>)>(choice).ok())
-                    .map(|(host, cwd)| (label.clone(), chord.clone(), cwd)),
+                    .map(|(_host, cwd)| (label.clone(), chord.clone(), cwd)),
                 _ => None,
             })
             .collect();
@@ -1075,7 +1075,7 @@ fn localhost_appears_in_new_chat_pickers_alongside_remote_host_and_sessions_coex
             )),
             "localhost must offer creating a new local folder: {create_rows:?}"
         );
-        window.click(local_folder_row.as_str(), cx);
+        window.click(local_folder_row.clone(), cx);
         window.render_frame(cx);
         {
             let draft = view.read(cx).chat_state.draft_session.as_ref().unwrap();
