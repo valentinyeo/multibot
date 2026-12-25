@@ -1585,6 +1585,7 @@ mod tests {
             cohere_api_key: "cohere-key".into(),
             language: "en".into(),
             speed: VoiceSpeed::S150,
+            ..Default::default()
         };
         let url = speak_url(&cohere).unwrap();
         assert!(url.contains("speed=1.5"));
