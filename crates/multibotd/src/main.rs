@@ -1173,12 +1173,7 @@ impl Daemon {
             // The hub answers these itself. A daemon without one has no socket for agents to call.
             ClientRequest::HostHelperRegister { .. }
             | ClientRequest::HostHelperUnregister { .. }
-            | ClientRequest::HostHelperReply { .. } => {
-                let _ = out_tx.send(ServerEvent::Error {
-                    code: "host_bridge_unavailable".into(),
-                    message: "This daemon runs without the shared hub".into(),
-                });
-            }
+            | ClientRequest::HostHelperReply { .. } => refuse_host_bridge(&out_tx),
         }
     }
 
@@ -1237,6 +1232,15 @@ fn save_peers_cold(
     if let Err(error) = peers::PeerRegistry::save(home, self_name, peers) {
         eprintln!("Cannot save peer hosts: {error:#}");
     }
+}
+
+#[cold]
+#[inline(never)]
+fn refuse_host_bridge(out_tx: &mpsc::UnboundedSender<ServerEvent>) {
+    let _ = out_tx.send(ServerEvent::Error {
+        code: "host_bridge_unavailable".into(),
+        message: "This daemon runs without the shared hub".into(),
+    });
 }
 
 fn read_hostname() -> String {

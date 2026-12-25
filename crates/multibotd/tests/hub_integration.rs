@@ -869,7 +869,7 @@ fn peak_kib(pid: u64) -> u64 {
     peak.trim().trim_end_matches(" kB").parse().unwrap()
 }
 
-/// Two laptops deliver a reply of the largest size at once while the hub stays in its budget.
+/// Screenshots of the largest size, asked for at once, keep the hub in its budget.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn large_host_helper_replies_keep_the_hub_under_ten_megabytes() {
@@ -911,9 +911,17 @@ async fn large_host_helper_replies_keep_the_hub_under_ten_megabytes() {
         host_helper(&home, &["screenshot", "--machine", "a"]),
         host_helper(&home, &["screenshot", "--machine", "b"]),
         async {
-            let to_a = a.event("host_helper_call").await;
-            let to_b = b.event("host_helper_call").await;
-            tokio::join!(a.send(reply(&to_a["id"])), b.send(reply(&to_b["id"])));
+            // The hub lets them through one after the other, in either order.
+            tokio::join!(
+                async {
+                    let call = a.event("host_helper_call").await;
+                    a.send(reply(&call["id"])).await;
+                },
+                async {
+                    let call = b.event("host_helper_call").await;
+                    b.send(reply(&call["id"])).await;
+                }
+            );
         }
     );
     for (ok, answer) in [first, second] {

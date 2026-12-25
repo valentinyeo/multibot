@@ -86,6 +86,24 @@ opt-level = "z"
 [profile.dev.package.serde]
 opt-level = "z"
 
+[profile.dev.package.serde_core]
+opt-level = "z"
+
+[profile.dev.package.itoa]
+opt-level = "z"
+
+[profile.dev.package.zmij]
+opt-level = "z"
+
+[profile.dev.package.signal-hook-registry]
+opt-level = "z"
+
+[profile.dev.package.same-file]
+opt-level = "z"
+
+[profile.dev.package.iana-time-zone]
+opt-level = "z"
+
 [profile.dev.package.aho-corasick]
 opt-level = "z"
 

@@ -26,7 +26,8 @@ pub(crate) const SOCKET_NAME: &str = "host-helper.sock";
 
 /// Room for a full clipboard, escaped as JSON.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
-const MAX_CALLS: usize = 8;
+/// Each call can bring back a reply of up to 1 MiB, and the hub has 10 MB for everything.
+const MAX_CALLS: usize = 4;
 /// More than `MAX_CALLS`, so a busy hub still lists machines and can say that it is busy.
 const MAX_CALLERS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -173,14 +174,19 @@ impl State {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct HostBridge(Arc<Mutex<State>>);
+pub(crate) struct HostBridge {
+    state: Arc<Mutex<State>>,
+    /// Held from asking for a screenshot until its caller has it. Screenshots are the replies that
+    /// come close to the size limit, so the hub carries one at a time.
+    screenshot: Arc<tokio::sync::Mutex<()>>,
+}
 
 impl HostBridge {
     /// Adds or removes a machine of `client`. `wire` leads to that laptop.
     #[cold]
     #[inline(never)]
     pub(crate) fn handle(&self, client: u64, wire: &mpsc::Sender<String>, request: ClientRequest) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         match request {
             ClientRequest::HostHelperRegister {
                 machine,
@@ -228,7 +234,7 @@ impl HostBridge {
             Ok(head) if head.op == "host_helper_reply" => head.id,
             _ => return Some(line),
         };
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if state
             .pending
             .get(&id)
@@ -243,14 +249,14 @@ impl HostBridge {
     #[cold]
     #[inline(never)]
     pub(crate) fn disconnect(&self, client: u64) {
-        self.0.lock().unwrap().remove(client, None);
+        self.state.lock().unwrap().remove(client, None);
     }
 
     /// Lets go of every connection, so the hub can close them.
     #[cold]
     #[inline(never)]
     pub(crate) fn clear(&self) {
-        *self.0.lock().unwrap() = State::default();
+        *self.state.lock().unwrap() = State::default();
     }
 
     /// Answers `multibotd host-helper` callers until the runtime ends.
@@ -281,11 +287,22 @@ impl HostBridge {
     async fn answer(&self, stream: UnixStream) -> Result<()> {
         let (reader, mut writer) = stream.into_split();
         let line = tokio::time::timeout(IO_TIMEOUT, read_line(reader, MAX_REQUEST_BYTES)).await??;
+        // Declared before the answer, so the next screenshot starts once this one left memory.
+        let mut turn = None;
         let answer = match serde_json::from_str(&line) {
             Ok(LocalRequest::Machines) => Ok(serde_json::to_string(&self.machines()?)?),
             Ok(LocalRequest::Call { machine, command }) => {
-                let limit = call_timeout(&command);
-                self.call(machine.as_deref(), command, limit).await
+                let screenshot = command == HostHelperCommand::Screenshot;
+                if screenshot {
+                    let wait = tokio::time::timeout(IO_TIMEOUT, self.screenshot.lock());
+                    turn = wait.await.ok();
+                }
+                if screenshot && turn.is_none() {
+                    Err("Another screenshot is still on its way; retry shortly".into())
+                } else {
+                    let limit = call_timeout(&command);
+                    self.call(machine.as_deref(), command, limit).await
+                }
             }
             Err(error) => Err(format!("Unreadable request: {error}")),
         };
@@ -302,7 +319,7 @@ impl HostBridge {
     }
 
     fn machines(&self) -> Result<Answer> {
-        let state = self.0.lock().unwrap();
+        let state = self.state.lock().unwrap();
         let machines: Vec<_> = state
             .machines()
             .into_values()
@@ -324,7 +341,7 @@ impl HostBridge {
     ) -> Result<String, String> {
         let (id, machine, answer) = self.send_call(wanted, command)?;
         let outcome = tokio::time::timeout(limit, answer).await;
-        self.0.lock().unwrap().pending.remove(&id);
+        self.state.lock().unwrap().pending.remove(&id);
         match outcome {
             Ok(Ok(answer)) => Ok(answer),
             Ok(Err(_)) => Err(format!("{machine} disconnected before it answered")),
@@ -340,7 +357,7 @@ impl HostBridge {
         wanted: Option<&str>,
         command: HostHelperCommand,
     ) -> Result<(String, String, oneshot::Receiver<String>), String> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if state.pending.len() >= MAX_CALLS {
             return Err("The host helper is busy; retry shortly".into());
         }
@@ -450,7 +467,7 @@ async fn ask(socket: &Path, request: &LocalRequest) -> Result<Answer> {
     let limit = match request {
         LocalRequest::Machines => Duration::ZERO,
         LocalRequest::Call { command, .. } => call_timeout(command),
-    } + 2 * IO_TIMEOUT;
+    } + 3 * IO_TIMEOUT;
     let exchange = async {
         let (reader, mut writer) = stream.into_split();
         writer.write_all(line.as_bytes()).await?;
@@ -604,7 +621,7 @@ mod tests {
     }
 
     fn resolved(bridge: &HostBridge, wanted: Option<&str>) -> Result<u64, String> {
-        let state = bridge.0.lock().unwrap();
+        let state = bridge.state.lock().unwrap();
         state.resolve(wanted).map(|registration| registration.client)
     }
 
@@ -675,7 +692,7 @@ mod tests {
         let answer = async {
             let id = call_id(&mut laptop).await;
             assert_eq!(bridge.take_reply(2, reply(&id)), None);
-            assert_eq!(bridge.0.lock().unwrap().pending.len(), 1);
+            assert_eq!(bridge.state.lock().unwrap().pending.len(), 1);
             assert_eq!(bridge.take_reply(1, reply(&id)), None);
         };
         let (answer, ()) = tokio::join!(call, answer);
@@ -691,7 +708,7 @@ mod tests {
         let prompt = json!({"op": "send_prompt", "text": "host_helper_reply"}).to_string();
         assert_eq!(bridge.take_reply(1, prompt.clone()), Some(prompt));
         assert!(other.try_recv().is_err());
-        assert!(bridge.0.lock().unwrap().pending.is_empty());
+        assert!(bridge.state.lock().unwrap().pending.is_empty());
     }
 
     #[tokio::test]
@@ -702,7 +719,7 @@ mod tests {
             .call(None, HostHelperCommand::Status, Duration::from_millis(20))
             .await;
         assert!(silent.unwrap_err().contains("did not answer"));
-        assert!(bridge.0.lock().unwrap().pending.is_empty());
+        assert!(bridge.state.lock().unwrap().pending.is_empty());
         call_id(&mut laptop).await;
 
         let call = bridge.call(None, HostHelperCommand::Status, LONG);
