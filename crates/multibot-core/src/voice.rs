@@ -92,6 +92,45 @@ impl VoiceTurnPace {
     }
 }
 
+/// The model that answers live voice calls.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceAgentModel {
+    #[default]
+    OpusMedium,
+    SonnetLow,
+}
+
+impl VoiceAgentModel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpusMedium => "Opus 5.6 Medium",
+            Self::SonnetLow => "Sonnet 5.6 Low",
+        }
+    }
+
+    pub fn model_flag(self) -> &'static str {
+        match self {
+            Self::OpusMedium => "opus",
+            Self::SonnetLow => "sonnet",
+        }
+    }
+
+    pub fn effort_flag(self) -> &'static str {
+        match self {
+            Self::OpusMedium => "medium",
+            Self::SonnetLow => "low",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::OpusMedium => Self::SonnetLow,
+            Self::SonnetLow => Self::OpusMedium,
+        }
+    }
+}
+
 const COHERE_LANGUAGE_CODES: [&str; 14] = [
     "en", "fr", "de", "es", "pt", "it", "nl", "pl", "el", "ar", "ko", "ja", "vi", "zh",
 ];
@@ -107,6 +146,8 @@ pub struct VoiceSettings {
     pub speed: VoiceSpeed,
     #[serde(default)]
     pub turn_pace: VoiceTurnPace,
+    #[serde(default)]
+    pub agent_model: VoiceAgentModel,
 }
 
 impl std::fmt::Debug for VoiceSettings {
@@ -118,6 +159,7 @@ impl std::fmt::Debug for VoiceSettings {
             .field("language", &self.language)
             .field("speed", &self.speed)
             .field("turn_pace", &self.turn_pace)
+            .field("agent_model", &self.agent_model)
             .finish()
     }
 }
@@ -131,6 +173,7 @@ impl Default for VoiceSettings {
             language: "multi".into(),
             speed: VoiceSpeed::S100,
             turn_pace: VoiceTurnPace::Balanced,
+            agent_model: VoiceAgentModel::OpusMedium,
         }
     }
 }
@@ -1211,6 +1254,33 @@ mod tests {
         let round_trip: VoiceSettings =
             serde_json::from_str(&serde_json::to_string(&patient).unwrap()).unwrap();
         assert_eq!(round_trip, patient);
+    }
+
+    #[test]
+    fn voice_agent_model_cycles_and_defaults_legacy_settings() {
+        let opus = VoiceAgentModel::OpusMedium;
+        let sonnet = VoiceAgentModel::SonnetLow;
+        assert_eq!(
+            (opus.label(), opus.model_flag(), opus.effort_flag()),
+            ("Opus 5.6 Medium", "opus", "medium")
+        );
+        assert_eq!(
+            (sonnet.label(), sonnet.model_flag(), sonnet.effort_flag()),
+            ("Sonnet 5.6 Low", "sonnet", "low")
+        );
+        assert_eq!(opus.next(), sonnet);
+        assert_eq!(sonnet.next(), opus);
+
+        let legacy: VoiceSettings =
+            serde_json::from_str(r#"{"api_key":"legacy-key","language":"de"}"#).unwrap();
+        assert_eq!(legacy.agent_model, opus);
+        let saved = VoiceSettings {
+            agent_model: sonnet,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(json.contains(r#""agent_model":"sonnet_low""#), "{json}");
+        assert_eq!(serde_json::from_str::<VoiceSettings>(&json).unwrap(), saved);
     }
 
     #[test]
