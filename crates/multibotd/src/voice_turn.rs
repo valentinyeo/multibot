@@ -18,9 +18,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-/// Hard ceiling on one voice turn. Voice answers must feel instant, and the child is killed
-/// when the deadline passes.
-pub(crate) const VOICE_TURN_TIMEOUT: Duration = Duration::from_secs(25);
+/// Hard ceiling on one voice turn, long enough for a lookup across several files. The child is
+/// killed when the deadline passes.
+pub(crate) const VOICE_TURN_TIMEOUT: Duration = Duration::from_secs(35);
 /// Longest accepted voice prompt, in bytes.
 pub(crate) const VOICE_TURN_MAX_PROMPT_BYTES: usize = 32 * 1024;
 /// Longest spoken reply kept in memory and sent back over the wire, in bytes.
@@ -55,6 +55,53 @@ const VOICE_WARM_MAX_TURNS: u32 = 6;
 /// are skipped through their newline.
 const VOICE_WARM_MAX_LINE_BYTES: usize = 256 * 1024;
 
+/// Built-in Claude tools a voice turn may use. Never add a tool that writes or runs commands.
+const VOICE_READ_ONLY_TOOLS: &str = "Read,Grep,Glob";
+const DEFAULT_VOICE_MODEL: &str = "opus";
+const DEFAULT_VOICE_EFFORT: &str = "medium";
+
+/// Where and how one voice turn runs. `model` and `effort` are always one of our own literals, so
+/// a client string can never reach an agent's argument list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VoiceTurnOptions {
+    cwd: PathBuf,
+    model: &'static str,
+    effort: &'static str,
+}
+
+impl VoiceTurnOptions {
+    /// Resolves untrusted request fields. An unusable `cwd` falls back to `home`, and an unknown
+    /// or missing model or effort falls back to its default.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn resolve(
+        home: &Path,
+        cwd: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Self {
+        Self {
+            cwd: cwd
+                .map(Path::new)
+                .filter(|path| path.is_absolute() && path.is_dir())
+                .unwrap_or(home)
+                .to_path_buf(),
+            model: match model {
+                Some("opus") => "opus",
+                Some("sonnet") => "sonnet",
+                Some("haiku") => "haiku",
+                _ => DEFAULT_VOICE_MODEL,
+            },
+            effort: match effort {
+                Some("low") => "low",
+                Some("medium") => "medium",
+                Some("high") => "high",
+                _ => DEFAULT_VOICE_EFFORT,
+            },
+        }
+    }
+}
+
 /// Which agent answers the voice turn. The variant decides the argument list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VoiceTurnHarness {
@@ -85,9 +132,11 @@ impl VoiceTurnCmd {
 
     #[cold]
     #[inline(never)]
-    fn args_for(&self, prompt: &str) -> Vec<String> {
+    fn args_for(&self, prompt: &str, options: &VoiceTurnOptions) -> Vec<String> {
         match self.harness {
-            VoiceTurnHarness::Claude => build_claude_voice_args(prompt),
+            VoiceTurnHarness::Claude => {
+                build_claude_voice_args(prompt, options.model, options.effort)
+            }
             VoiceTurnHarness::Codex => build_codex_voice_args(prompt),
             VoiceTurnHarness::Custom => {
                 let mut args = self.custom_args.clone();
@@ -98,18 +147,20 @@ impl VoiceTurnCmd {
     }
 }
 
-/// Full argv for one Claude voice turn: print-only, Haiku, no saved session, no tools, and no
+/// Full argv for one Claude voice turn: print-only, no saved session, read-only tools, and no
 /// CLAUDE.md, hooks, or MCP servers to load, which halves a cold turn.
 #[cold]
 #[inline(never)]
-pub(crate) fn build_claude_voice_args(prompt: &str) -> Vec<String> {
+pub(crate) fn build_claude_voice_args(prompt: &str, model: &str, effort: &str) -> Vec<String> {
     vec![
         "--print".into(),
         "--model".into(),
-        "haiku".into(),
+        model.into(),
+        "--effort".into(),
+        effort.into(),
         "--no-session-persistence".into(),
         "--tools".into(),
-        String::new(),
+        VOICE_READ_ONLY_TOOLS.into(),
         "--setting-sources".into(),
         String::new(),
         "--strict-mcp-config".into(),
@@ -122,7 +173,7 @@ pub(crate) fn build_claude_voice_args(prompt: &str) -> Vec<String> {
 /// stdin line and answering with JSON lines on stdout.
 #[cold]
 #[inline(never)]
-pub(crate) fn build_claude_warm_voice_args() -> Vec<String> {
+pub(crate) fn build_claude_warm_voice_args(model: &str, effort: &str) -> Vec<String> {
     vec![
         "--print".into(),
         "--output-format".into(),
@@ -131,10 +182,12 @@ pub(crate) fn build_claude_warm_voice_args() -> Vec<String> {
         "--input-format".into(),
         "stream-json".into(),
         "--model".into(),
-        "haiku".into(),
+        model.into(),
+        "--effort".into(),
+        effort.into(),
         "--no-session-persistence".into(),
         "--tools".into(),
-        String::new(),
+        VOICE_READ_ONLY_TOOLS.into(),
         "--setting-sources".into(),
         String::new(),
         "--strict-mcp-config".into(),
@@ -142,6 +195,7 @@ pub(crate) fn build_claude_warm_voice_args() -> Vec<String> {
 }
 
 /// Full argv for one Codex voice turn: one-shot exec, never waits on a git repo, plain output.
+/// The sandbox flag keeps it read-only whatever the host's Codex config allows.
 #[cold]
 #[inline(never)]
 pub(crate) fn build_codex_voice_args(prompt: &str) -> Vec<String> {
@@ -150,6 +204,8 @@ pub(crate) fn build_codex_voice_args(prompt: &str) -> Vec<String> {
         "--skip-git-repo-check".into(),
         "--color".into(),
         "never".into(),
+        "--sandbox".into(),
+        "read-only".into(),
         prompt.into(),
     ]
 }
@@ -380,10 +436,12 @@ async fn read_capped_line<R: AsyncBufRead + Unpin>(
     }
 }
 
-/// The program and argv a warm worker was started with.
+/// The program, argv, and folder a warm worker was started with. The argv carries the model and
+/// effort, so a change to any of them replaces the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WarmSpec {
     program: PathBuf,
+    cwd: PathBuf,
     args: Vec<String>,
 }
 
@@ -415,6 +473,7 @@ impl WarmWorker {
         crate::process::platform::apply_no_window(&mut command);
         let mut child = command
             .args(&spec.args)
+            .current_dir(&spec.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Never piped: an unread stderr pipe would fill and hang the worker.
@@ -525,6 +584,7 @@ impl VoiceTurnPool {
     pub(crate) async fn run_voice_turn(
         &self,
         home: &Path,
+        options: &VoiceTurnOptions,
         target: &str,
         prompt: &str,
     ) -> Result<String, String> {
@@ -533,8 +593,14 @@ impl VoiceTurnPool {
         if candidates.is_empty() {
             return Err(NO_VOICE_TURN_AGENT.to_string());
         }
-        self.run_voice_turn_with_candidates(&candidates, target, prompt, VOICE_TURN_TIMEOUT)
-            .await
+        self.run_voice_turn_with_candidates(
+            &candidates,
+            options,
+            target,
+            prompt,
+            VOICE_TURN_TIMEOUT,
+        )
+        .await
     }
 
     /// Tries candidates in order. An auth or start failure on the primary falls back to the next
@@ -544,6 +610,7 @@ impl VoiceTurnPool {
     async fn run_voice_turn_with_candidates(
         &self,
         candidates: &[VoiceTurnCmd],
+        options: &VoiceTurnOptions,
         target: &str,
         prompt: &str,
         timeout: Duration,
@@ -552,7 +619,10 @@ impl VoiceTurnPool {
             return Err(NO_VOICE_TURN_AGENT.to_string());
         };
         let started = Instant::now();
-        let primary_error = match self.run_candidate(primary, target, prompt, timeout).await {
+        let primary_error = match self
+            .run_candidate(primary, options, target, prompt, timeout)
+            .await
+        {
             Ok(reply) => return Ok(reply),
             Err(message) => message,
         };
@@ -570,7 +640,7 @@ impl VoiceTurnPool {
                 break;
             }
             match self
-                .run_candidate(fallback, target, prompt, remaining)
+                .run_candidate(fallback, options, target, prompt, remaining)
                 .await
             {
                 Ok(reply) => return Ok(reply),
@@ -591,16 +661,18 @@ impl VoiceTurnPool {
     async fn run_candidate(
         &self,
         cmd: &VoiceTurnCmd,
+        options: &VoiceTurnOptions,
         target: &str,
         prompt: &str,
         timeout: Duration,
     ) -> Result<String, String> {
         if cmd.harness != VoiceTurnHarness::Claude {
-            return run_voice_turn_with_command(cmd, prompt, timeout).await;
+            return run_voice_turn_with_command(cmd, options, prompt, timeout).await;
         }
         let spec = WarmSpec {
             program: cmd.program.clone(),
-            args: build_claude_warm_voice_args(),
+            cwd: options.cwd.clone(),
+            args: build_claude_warm_voice_args(options.model, options.effort),
         };
         let started = Instant::now();
         match self.run_warm(&spec, target, prompt, timeout).await {
@@ -609,7 +681,7 @@ impl VoiceTurnPool {
             // A busy or broken warm worker never blocks the call: answer one-shot instead.
             Err(WarmFailure::Busy | WarmFailure::Unavailable) => {
                 let remaining = timeout.saturating_sub(started.elapsed());
-                run_voice_turn_with_command(cmd, prompt, remaining).await
+                run_voice_turn_with_command(cmd, options, prompt, remaining).await
             }
         }
     }
@@ -739,10 +811,11 @@ fn should_fall_back(message: &str) -> bool {
 #[inline(never)]
 async fn run_voice_turn_with_command(
     cmd: &VoiceTurnCmd,
+    options: &VoiceTurnOptions,
     prompt: &str,
     timeout: Duration,
 ) -> Result<String, String> {
-    match tokio::time::timeout(timeout, execute_voice_turn(cmd, prompt)).await {
+    match tokio::time::timeout(timeout, execute_voice_turn(cmd, options, prompt)).await {
         Ok(result) => result,
         Err(_) => Err(format!(
             "Voice turn timed out after {} seconds.",
@@ -753,11 +826,16 @@ async fn run_voice_turn_with_command(
 
 #[cold]
 #[inline(never)]
-async fn execute_voice_turn(cmd: &VoiceTurnCmd, prompt: &str) -> Result<String, String> {
+async fn execute_voice_turn(
+    cmd: &VoiceTurnCmd,
+    options: &VoiceTurnOptions,
+    prompt: &str,
+) -> Result<String, String> {
     let mut command = tokio::process::Command::new(&cmd.program);
     crate::process::platform::apply_no_window(&mut command);
     command
-        .args(cmd.args_for(prompt))
+        .args(cmd.args_for(prompt, options))
+        .current_dir(&options.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -830,6 +908,43 @@ mod tests {
         home
     }
 
+    fn default_options() -> VoiceTurnOptions {
+        VoiceTurnOptions::resolve(&std::env::temp_dir(), None, None, None)
+    }
+
+    #[test]
+    fn options_allowlist_model_and_effort_and_fall_back_to_opus_medium() {
+        let home = temp_home("options");
+        let resolve = |model, effort| {
+            let options = VoiceTurnOptions::resolve(&home, None, model, effort);
+            (options.model, options.effort)
+        };
+        assert_eq!(resolve(None, None), ("opus", "medium"));
+        assert_eq!(resolve(Some("sonnet"), Some("low")), ("sonnet", "low"));
+        assert_eq!(resolve(Some("haiku"), Some("high")), ("haiku", "high"));
+        for bad in ["", "OPUS", "opus --tools Bash", "--dangerously-skip-permissions", "max"] {
+            assert_eq!(resolve(Some(bad), Some(bad)), ("opus", "medium"), "{bad}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn options_use_only_an_existing_absolute_folder_and_fall_back_to_home() {
+        let home = temp_home("options-cwd");
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = home.join("file");
+        std::fs::write(&file, "x").unwrap();
+        let resolve = |cwd: Option<&str>| VoiceTurnOptions::resolve(&home, cwd, None, None).cwd;
+        assert_eq!(resolve(project.to_str()), project);
+        assert_eq!(resolve(None), home);
+        assert_eq!(resolve(Some("")), home);
+        assert_eq!(resolve(Some(".")), home);
+        assert_eq!(resolve(file.to_str()), home);
+        assert_eq!(resolve(home.join("missing").to_str()), home);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     #[test]
     fn validate_prompt_rejects_empty_and_oversized_prompts() {
         assert!(validate_prompt("   \n\t ").is_err());
@@ -843,16 +958,17 @@ mod tests {
     }
 
     #[test]
-    fn claude_args_are_print_only_haiku_without_session_or_tools() {
-        let args = build_claude_voice_args("hello there");
+    fn claude_args_are_print_only_read_only_opus_without_session() {
+        let args = build_claude_voice_args("hello there", "opus", "medium");
         let has_pair = |flag: &str, value: &str| {
             args.windows(2)
                 .any(|pair| pair[0] == flag && pair[1] == value)
         };
         assert!(args.contains(&"--print".to_string()));
-        assert!(has_pair("--model", "haiku"));
+        assert!(has_pair("--model", "opus"));
+        assert!(has_pair("--effort", "medium"));
         assert!(args.contains(&"--no-session-persistence".to_string()));
-        assert!(has_pair("--tools", ""));
+        assert!(has_pair("--tools", "Read,Grep,Glob"));
         assert!(has_pair("--setting-sources", ""));
         assert!(args.contains(&"--strict-mcp-config".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("hello there"));
@@ -867,8 +983,8 @@ mod tests {
     }
 
     #[test]
-    fn warm_claude_args_stream_json_both_ways_without_settings_tools_or_mcp() {
-        let args = build_claude_warm_voice_args();
+    fn warm_claude_args_stream_json_both_ways_with_read_only_tools() {
+        let args = build_claude_warm_voice_args("opus", "medium");
         let has_pair = |flag: &str, value: &str| {
             args.windows(2)
                 .any(|pair| pair[0] == flag && pair[1] == value)
@@ -877,9 +993,10 @@ mod tests {
         assert!(has_pair("--input-format", "stream-json"));
         assert!(has_pair("--output-format", "stream-json"));
         assert!(args.contains(&"--verbose".to_string()));
-        assert!(has_pair("--model", "haiku"));
+        assert!(has_pair("--model", "opus"));
+        assert!(has_pair("--effort", "medium"));
         assert!(args.contains(&"--no-session-persistence".to_string()));
-        assert!(has_pair("--tools", ""));
+        assert!(has_pair("--tools", "Read,Grep,Glob"));
         assert!(has_pair("--setting-sources", ""));
         assert!(args.contains(&"--strict-mcp-config".to_string()));
         assert!(!args.contains(&"--".to_string()));
@@ -982,7 +1099,7 @@ mod tests {
     #[test]
     fn claude_args_keep_the_prompt_after_the_separator_for_leading_dashes_and_spaces() {
         for prompt in ["--tools evil", "   spaced  ", "-x"] {
-            let args = build_claude_voice_args(prompt);
+            let args = build_claude_voice_args(prompt, "opus", "medium");
             let separator = args
                 .iter()
                 .position(|arg| arg == "--")
@@ -1004,6 +1121,9 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|pair| pair[0] == "--color" && pair[1] == "never"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--sandbox" && pair[1] == "read-only"));
         assert_eq!(args.last().map(String::as_str), Some("hello there"));
     }
 
@@ -1049,7 +1169,7 @@ mod tests {
             PathBuf::from("/usr/local/bin/fast-voice")
         );
         assert_eq!(
-            overridden[0].args_for("ping"),
+            overridden[0].args_for("ping", &default_options()),
             vec!["--flag".to_string(), "ping".to_string()]
         );
         std::fs::remove_dir_all(&home).unwrap();
@@ -1069,7 +1189,7 @@ mod tests {
         assert_eq!(selected.program, PathBuf::from("/usr/local/bin/fast-voice"));
         assert_eq!(selected.harness, VoiceTurnHarness::Custom);
         assert_eq!(
-            selected.args_for("ping"),
+            selected.args_for("ping", &default_options()),
             vec!["--flag".to_string(), "ping".to_string()]
         );
         std::fs::remove_dir_all(&home).unwrap();
@@ -1133,7 +1253,7 @@ mod tests {
                 "printf '  All set, option two is sent.  '".into(),
             ],
         );
-        let reply = run_voice_turn_with_command(&cmd, "ignored", Duration::from_secs(5))
+        let reply = run_voice_turn_with_command(&cmd, &default_options(), "ignored", Duration::from_secs(5))
             .await
             .unwrap();
         assert_eq!(reply, "All set, option two is sent.");
@@ -1142,7 +1262,7 @@ mod tests {
             "/bin/sh",
             vec!["-c".into(), "yes 'voice turn output line' | head -c 200000".into()],
         );
-        let reply = run_voice_turn_with_command(&noisy, "ignored", Duration::from_secs(5))
+        let reply = run_voice_turn_with_command(&noisy, &default_options(), "ignored", Duration::from_secs(5))
             .await
             .unwrap();
         assert!(reply.len() <= VOICE_TURN_MAX_OUTPUT_BYTES);
@@ -1156,7 +1276,7 @@ mod tests {
             "/bin/sh",
             vec!["-c".into(), "printf 'model unavailable' >&2; exit 3".into()],
         );
-        let err = run_voice_turn_with_command(&cmd, "ignored", Duration::from_secs(5))
+        let err = run_voice_turn_with_command(&cmd, &default_options(), "ignored", Duration::from_secs(5))
             .await
             .unwrap_err();
         assert!(err.contains("model unavailable"), "{err}");
@@ -1168,7 +1288,7 @@ mod tests {
     async fn run_voice_turn_with_command_deadline_kills_child() {
         let cmd = VoiceTurnCmd::custom("/bin/sh", vec!["-c".into(), "sleep 5".into()]);
         let started = std::time::Instant::now();
-        let err = run_voice_turn_with_command(&cmd, "ignored", Duration::from_millis(100))
+        let err = run_voice_turn_with_command(&cmd, &default_options(), "ignored", Duration::from_millis(100))
             .await
             .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
@@ -1184,6 +1304,7 @@ mod tests {
                 harness: VoiceTurnHarness::Claude,
                 custom_args: Vec::new(),
             },
+            &default_options(),
             "hello",
             Duration::from_millis(500),
         )
@@ -1208,6 +1329,7 @@ while IFS= read -r line; do
 done"#;
         WarmSpec {
             program: PathBuf::from("/bin/sh"),
+            cwd: std::env::temp_dir(),
             args: vec![
                 "-c".into(),
                 SCRIPT.into(),
@@ -1285,6 +1407,58 @@ done"#;
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn warm_pool_recycles_the_child_when_folder_model_or_effort_changes() {
+        let home = temp_home("recycle").canonicalize().unwrap();
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let program = home.join("claude");
+        write_fake_script(
+            &program,
+            r#"while IFS= read -r line; do
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"%s in %s"}\n' "$$" "$(pwd -P)"
+done"#,
+        );
+        let claude = [VoiceTurnCmd {
+            program,
+            harness: VoiceTurnHarness::Claude,
+            custom_args: Vec::new(),
+        }];
+        let pool = VoiceTurnPool::default();
+        let project_str = project.to_str();
+        let mut previous = String::new();
+        for (cwd, model, effort, folder) in [
+            (None, "opus", "medium", &home),
+            (project_str, "opus", "medium", &project),
+            (project_str, "sonnet", "medium", &project),
+            (project_str, "sonnet", "low", &project),
+        ] {
+            let options = VoiceTurnOptions::resolve(&home, cwd, Some(model), Some(effort));
+            let mut replies = Vec::new();
+            for _ in 0..2 {
+                let reply = pool
+                    .run_voice_turn_with_candidates(
+                        &claude,
+                        &options,
+                        "s1",
+                        "hello",
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap();
+                replies.push(reply);
+            }
+            let pid = pool.warm_pid().await.expect("warm worker kept");
+            assert_eq!(replies[0], format!("{pid} in {}", folder.display()));
+            assert_eq!(replies[1], replies[0], "same options reuse the child");
+            assert_ne!(replies[0], previous, "changed options replace the child");
+            previous = replies.swap_remove(0);
+        }
+        pool.shutdown().await;
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn warm_pool_reaps_the_child_after_idle_ttl() {
         let pool = VoiceTurnPool::with_idle_ttl(Duration::from_millis(100));
         let spec = mock_warm_spec(0);
@@ -1300,6 +1474,7 @@ done"#;
         let pool = VoiceTurnPool::default();
         let spec = WarmSpec {
             program: PathBuf::from("/bin/sh"),
+            cwd: std::env::temp_dir(),
             args: vec!["-c".into(), "while IFS= read -r line; do :; done".into()],
         };
         let started = std::time::Instant::now();
@@ -1320,6 +1495,7 @@ done"#;
         let pool = VoiceTurnPool::default();
         let spec = WarmSpec {
             program: PathBuf::from("/bin/sh"),
+            cwd: std::env::temp_dir(),
             args: vec![
                 "-c".into(),
                 r#"while IFS= read -r line; do printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}'; done"#.into(),
@@ -1391,7 +1567,13 @@ done"#;
         let codex = fake_codex_cmd(&home.join("codex"), "Fallback answer");
         let pool = VoiceTurnPool::default();
         let reply = pool
-            .run_voice_turn_with_candidates(&[claude, codex], "s1", "hello", Duration::from_secs(5))
+            .run_voice_turn_with_candidates(
+                &[claude, codex],
+                &default_options(),
+                "s1",
+                "hello",
+                Duration::from_secs(5),
+            )
             .await
             .unwrap();
         assert_eq!(reply, "Fallback answer");
@@ -1416,7 +1598,13 @@ done"#;
         let codex = fake_codex_cmd(&home.join("codex"), "Fallback answer");
         let pool = VoiceTurnPool::default();
         let reply = pool
-            .run_voice_turn_with_candidates(&[missing, codex], "s1", "hello", Duration::from_secs(5))
+            .run_voice_turn_with_candidates(
+                &[missing, codex],
+                &default_options(),
+                "s1",
+                "hello",
+                Duration::from_secs(5),
+            )
             .await
             .unwrap();
         assert_eq!(reply, "Fallback answer");
@@ -1434,6 +1622,7 @@ done"#;
         let err = pool
             .run_voice_turn_with_candidates(
                 &[overloaded, codex],
+                &default_options(),
                 "s1",
                 "hello",
                 Duration::from_secs(5),
@@ -1452,6 +1641,7 @@ done"#;
         let err = pool
             .run_voice_turn_with_candidates(
                 &[auth_failure],
+                &default_options(),
                 "s1",
                 "hello",
                 Duration::from_secs(5),
@@ -1467,7 +1657,13 @@ done"#;
             custom_args: Vec::new(),
         };
         let err = pool
-            .run_voice_turn_with_candidates(&[missing], "s1", "hello", Duration::from_secs(5))
+            .run_voice_turn_with_candidates(
+                &[missing],
+                &default_options(),
+                "s1",
+                "hello",
+                Duration::from_secs(5),
+            )
             .await
             .unwrap_err();
         assert!(err.contains("Failed to start voice turn agent"), "{err}");
@@ -1482,6 +1678,7 @@ done"#;
         let pool = VoiceTurnPool::default();
         let missing = WarmSpec {
             program: PathBuf::from("/nonexistent/multibot-voice-agent"),
+            cwd: std::env::temp_dir(),
             args: Vec::new(),
         };
         assert!(matches!(
@@ -1491,6 +1688,7 @@ done"#;
         ));
         let quits = WarmSpec {
             program: PathBuf::from("/bin/sh"),
+            cwd: std::env::temp_dir(),
             args: vec!["-c".into(), "exit 0".into()],
         };
         assert!(matches!(

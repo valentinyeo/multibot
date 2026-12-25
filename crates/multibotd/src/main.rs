@@ -1126,15 +1126,24 @@ impl Daemon {
                 request_id,
                 target_session_id,
                 prompt,
+                cwd,
+                model,
+                effort,
             } => {
-                // Detached so a 25-second agent turn never blocks the request loop for other
+                // Detached so a slow agent turn never blocks the request loop for other
                 // clients of the shared hub or the stdio bridge.
                 let home_c = home.clone();
                 let tx = out_tx.clone();
                 let pool = voice_pool.clone();
                 tokio::spawn(async move {
+                    let options = voice_turn::VoiceTurnOptions::resolve(
+                        &home_c,
+                        cwd.as_deref(),
+                        model.as_deref(),
+                        effort.as_deref(),
+                    );
                     let result = pool
-                        .run_voice_turn(&home_c, &target_session_id, &prompt)
+                        .run_voice_turn(&home_c, &options, &target_session_id, &prompt)
                         .await;
                     let (reply, error) = match result {
                         Ok(reply) => (reply, None),

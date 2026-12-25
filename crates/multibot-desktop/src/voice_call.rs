@@ -528,11 +528,16 @@ impl MultibotView {
             "voice-{}",
             NEXT_VOICE_REQUEST.fetch_add(1, Ordering::Relaxed)
         );
+        let cwd = target.as_ref().and_then(|(_, session)| session.cwd.clone());
+        let agent_model = self.settings.voice.agent_model;
         let sent = self.tx_for_host(&host).is_some_and(|tx| {
             tx.send(ClientRequest::VoiceTurn {
                 request_id: request_id.clone(),
                 target_session_id: target_id,
                 prompt,
+                cwd,
+                model: Some(agent_model.model_flag().to_string()),
+                effort: Some(agent_model.effort_flag().to_string()),
             })
             .is_ok()
         });
@@ -826,6 +831,11 @@ impl MultibotView {
         self.settings.voice.turn_pace = pace;
         self.voice_call
             .send_audio(CallAudioCommand::SetTurnPace(pace));
+        self.save_voice_call_settings(cx);
+    }
+
+    pub(crate) fn cycle_voice_call_model(&mut self, cx: &mut Context<Self>) {
+        self.settings.voice.agent_model = self.settings.voice.agent_model.next();
         self.save_voice_call_settings(cx);
     }
 
