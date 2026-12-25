@@ -58,8 +58,8 @@ jobs:
       - name: Put clang on PATH (ring needs it for ARM64)
         shell: pwsh
         run: '"C:\Program Files\LLVM\bin" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append'
-      - name: Build ARM64 multibot.exe (same iGPU-locked DXGI patch)
-        run: cargo build --release --target aarch64-pc-windows-msvc -p multibot-desktop
+      - name: Build ARM64 multibot.exe and multibotd.exe (same iGPU-locked DXGI patch)
+        run: cargo build --release --target aarch64-pc-windows-msvc -p multibot-desktop -p multibotd
       - name: Package with the release's multibotd, verify ARM64, upload
         shell: pwsh
         env:
@@ -73,12 +73,16 @@ jobs:
           Expand-Archive dist/x64/multibot-windows-x64.zip -DestinationPath dist/x64/unz
           Copy-Item dist/x64/unz/multibotd-linux-x86_64 dist/stage/
           Copy-Item "target/$env:TARGET/release/multibot.exe" dist/stage/
-          $m = Get-PEMachine dist/stage/multibot.exe
-          if ($m -ne 0xAA64) { throw "multibot.exe is not ARM64 (machine 0x$('{0:X}' -f $m))" }
+          Copy-Item "target/$env:TARGET/release/multibotd.exe" dist/stage/
+          foreach ($bin in @("dist/stage/multibot.exe", "dist/stage/multibotd.exe")) {
+            $m = Get-PEMachine $bin
+            if ($m -ne 0xAA64) { throw "$bin is not ARM64 (machine 0x$('{0:X}' -f $m))" }
+          }
           $zip = "dist/multibot-windows-arm64.zip"
           Compress-Archive -Path dist/stage/* -DestinationPath $zip -Force
           $zipHash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
           $exeHash = (Get-FileHash -Algorithm SHA256 dist/stage/multibot.exe).Hash.ToLowerInvariant()
-          [IO.File]::WriteAllText((Join-Path (Get-Location) "dist/SHA256SUMS-arm64.txt"), "$zipHash  multibot-windows-arm64.zip`n$exeHash  multibot.exe`n", (New-Object Text.UTF8Encoding($false)))
+          $localDaemonHash = (Get-FileHash -Algorithm SHA256 dist/stage/multibotd.exe).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path (Get-Location) "dist/SHA256SUMS-arm64.txt"), "$zipHash  multibot-windows-arm64.zip`n$exeHash  multibot.exe`n$localDaemonHash  multibotd.exe`n", (New-Object Text.UTF8Encoding($false)))
           gh release upload $env:RELEASE_TAG $zip dist/SHA256SUMS-arm64.txt --repo $env:GITHUB_REPOSITORY --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

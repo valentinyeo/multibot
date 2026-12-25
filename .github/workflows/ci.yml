@@ -240,17 +240,20 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
-      - name: Stage and verify multibot.exe binary
+      - name: Stage and verify multibot.exe and multibotd.exe binaries
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/multibot.exe dist/multibot.exe
-          if (-not (Test-Path dist/multibot.exe)) {
-            throw "dist/multibot.exe was not created"
-          }
-          if ((Get-Item dist/multibot.exe).Length -le 0) {
-            throw "dist/multibot.exe is empty"
+          Copy-Item target/release/multibotd.exe dist/multibotd.exe
+          foreach ($bin in @("dist/multibot.exe", "dist/multibotd.exe")) {
+            if (-not (Test-Path $bin)) {
+              throw "$bin was not created"
+            }
+            if ((Get-Item $bin).Length -le 0) {
+              throw "$bin is empty"
+            }
           }
           Get-ChildItem dist
 
@@ -302,6 +305,13 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: multibotd-windows-exe
+          path: dist/multibotd.exe
+          retention-days: 1
+          if-no-files-found: error
+
   package:
     name: Package & Verify Release Assets
     needs: [prepare, linux, windows]
@@ -324,6 +334,12 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: multibot-windows-exe
+          path: bundle
+
+      - name: Download multibotd.exe
+        uses: actions/download-artifact@v8
+        with:
+          name: multibotd-windows-exe
           path: bundle
 
       - name: Build per-user Windows setup installer
@@ -497,6 +513,7 @@ jobs:
 
           exe_path = bundle_dir / "multibot.exe"
           daemon_path = bundle_dir / "multibotd-linux-x86_64"
+          local_daemon_path = bundle_dir / "multibotd.exe"
 
           def validate_pe64_amd64(path: pathlib.Path) -> None:
               if not path.is_file():
@@ -541,6 +558,7 @@ jobs:
                   sys.exit(f"{path} failed ELF EM_X86_64 check: got 0x{machine:04x}")
 
           validate_pe64_amd64(exe_path)
+          validate_pe64_amd64(local_daemon_path)
           validate_elf64_x86_64(daemon_path)
           installer_name = "Multibot-Setup-x64.exe"
           installer_path = release_dir / installer_name
@@ -550,6 +568,7 @@ jobs:
 
           exe_sha = sha256_file(exe_path)
           daemon_sha = sha256_file(daemon_path)
+          local_daemon_sha = sha256_file(local_daemon_path)
 
           zip_name = "multibot-windows-x64.zip"
           zip_path = release_dir / zip_name
@@ -558,6 +577,7 @@ jobs:
               for src, arcname, mode in [
                   (exe_path, "multibot.exe", 0o100644),
                   (daemon_path, "multibotd-linux-x86_64", 0o100755),
+                  (local_daemon_path, "multibotd.exe", 0o100755),
               ]:
                   zi = zipfile.ZipInfo(filename=arcname, date_time=fixed_dt)
                   zi.compress_type = zipfile.ZIP_DEFLATED
@@ -575,13 +595,15 @@ jobs:
               if bad is not None:
                   sys.exit(f"Corrupted zip entry: {bad}")
               names = set(zf.namelist())
-              expected_names = {"multibot.exe", "multibotd-linux-x86_64"}
+              expected_names = {"multibot.exe", "multibotd-linux-x86_64", "multibotd.exe"}
               if names != expected_names:
                   sys.exit(f"Unexpected zip entries: {names!r}")
               if hashlib.sha256(zf.read("multibot.exe")).hexdigest() != exe_sha:
                   sys.exit("Extracted multibot.exe SHA-256 mismatch")
               if hashlib.sha256(zf.read("multibotd-linux-x86_64")).hexdigest() != daemon_sha:
                   sys.exit("Extracted multibotd-linux-x86_64 SHA-256 mismatch")
+              if hashlib.sha256(zf.read("multibotd.exe")).hexdigest() != local_daemon_sha:
+                  sys.exit("Extracted multibotd.exe SHA-256 mismatch")
 
           zip_sha = sha256_file(zip_path)
 
@@ -589,6 +611,7 @@ jobs:
               f"{zip_sha}  {zip_name}\n"
               f"{exe_sha}  multibot.exe\n"
               f"{daemon_sha}  multibotd-linux-x86_64\n"
+              f"{local_daemon_sha}  multibotd.exe\n"
               f"{installer_sha}  {installer_name}\n"
           )
           (release_dir / "SHA256SUMS.txt").write_text(sums_text, encoding="utf-8")
@@ -608,6 +631,7 @@ jobs:
                   "size_bytes": zip_size,
                   "multibot_exe_sha256": exe_sha,
                   "multibotd_linux_x86_64_sha256": daemon_sha,
+                  "multibotd_exe_sha256": local_daemon_sha,
               },
           }
           manifest_path = release_dir / "update-manifest.json"
@@ -623,7 +647,7 @@ jobs:
           assert win["asset_name"] == zip_name
           assert win["url"].startswith("https://github.com/")
           assert isinstance(win["size_bytes"], int) and win["size_bytes"] > 0
-          for k in ("sha256", "multibot_exe_sha256", "multibotd_linux_x86_64_sha256"):
+          for k in ("sha256", "multibot_exe_sha256", "multibotd_linux_x86_64_sha256", "multibotd_exe_sha256"):
               assert HEX64_RE.match(win[k]), f"invalid sha256 for {k}"
           for n in parsed["notes"]:
               assert not has_forbidden_control_or_bidi(n) and "```" not in n
