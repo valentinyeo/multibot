@@ -73,6 +73,8 @@ pub(crate) struct VoiceTurnCmd {
 }
 
 impl VoiceTurnCmd {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn custom(program: impl Into<PathBuf>, custom_args: Vec<String>) -> Self {
         Self {
             program: program.into(),
@@ -81,6 +83,8 @@ impl VoiceTurnCmd {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn args_for(&self, prompt: &str) -> Vec<String> {
         match self.harness {
             VoiceTurnHarness::Claude => build_claude_voice_args(prompt),
@@ -96,6 +100,8 @@ impl VoiceTurnCmd {
 
 /// Full argv for one Claude voice turn: print-only, Haiku, no saved session, no tools, and no
 /// CLAUDE.md, hooks, or MCP servers to load, which halves a cold turn.
+#[cold]
+#[inline(never)]
 pub(crate) fn build_claude_voice_args(prompt: &str) -> Vec<String> {
     vec![
         "--print".into(),
@@ -114,6 +120,8 @@ pub(crate) fn build_claude_voice_args(prompt: &str) -> Vec<String> {
 
 /// Argv for the warm Claude worker: the same stripped turn, reading one JSON user message per
 /// stdin line and answering with JSON lines on stdout.
+#[cold]
+#[inline(never)]
 pub(crate) fn build_claude_warm_voice_args() -> Vec<String> {
     vec![
         "--print".into(),
@@ -134,6 +142,8 @@ pub(crate) fn build_claude_warm_voice_args() -> Vec<String> {
 }
 
 /// Full argv for one Codex voice turn: one-shot exec, never waits on a git repo, plain output.
+#[cold]
+#[inline(never)]
 pub(crate) fn build_codex_voice_args(prompt: &str) -> Vec<String> {
     vec![
         "exec".into(),
@@ -159,12 +169,16 @@ fn select_voice_turn_command_in(
 ///
 /// `MULTIBOT_VOICE_TURN_CMD` returns only the custom command, so an explicit override never falls
 /// back silently. Otherwise installed agents appear in preference order: `claude`, then `codex`.
+#[cold]
+#[inline(never)]
 pub(crate) fn select_voice_turn_commands(home: &Path) -> Vec<VoiceTurnCmd> {
     let override_cmd = std::env::var("MULTIBOT_VOICE_TURN_CMD").ok();
     let path_var = std::env::var_os("PATH");
     select_voice_turn_commands_in(home, override_cmd.as_deref(), path_var.as_deref())
 }
 
+#[cold]
+#[inline(never)]
 fn select_voice_turn_commands_in(
     home: &Path,
     override_cmd: Option<&str>,
@@ -198,10 +212,14 @@ fn select_voice_turn_commands_in(
     commands
 }
 
+#[cold]
+#[inline(never)]
 fn resolve_voice_binary(home: &Path, path_var: Option<&OsStr>, name: &str) -> Option<PathBuf> {
     crate::process::resolve_binary_with_path(home, path_var, name)
 }
 
+#[cold]
+#[inline(never)]
 fn validate_prompt(prompt: &str) -> Result<(), String> {
     if prompt.trim().is_empty() {
         return Err("Voice turn prompt is empty.".into());
@@ -216,6 +234,8 @@ fn validate_prompt(prompt: &str) -> Result<(), String> {
 }
 
 /// Shortens `text` to at most `max_bytes`, never splitting a UTF-8 character.
+#[cold]
+#[inline(never)]
 fn trim_to_boundary(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
@@ -228,6 +248,8 @@ fn trim_to_boundary(text: &str, max_bytes: usize) -> &str {
 }
 
 /// Trims, lossily decodes, and caps agent output for a bounded reply or error detail.
+#[cold]
+#[inline(never)]
 fn sanitize_output(raw: &[u8], max_bytes: usize) -> String {
     let text = String::from_utf8_lossy(raw);
     trim_to_boundary(text.trim(), max_bytes)
@@ -243,6 +265,8 @@ enum StreamLine {
     Other,
 }
 
+#[cold]
+#[inline(never)]
 fn parse_claude_stream_json_line(line: &str) -> StreamLine {
     let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
         return StreamLine::Other;
@@ -284,6 +308,8 @@ fn parse_claude_stream_json_line(line: &str) -> StreamLine {
 
 /// Turns a finished `result` line into the spoken reply, falling back to the assistant text
 /// when Claude leaves `result` empty.
+#[cold]
+#[inline(never)]
 fn finish_stream_reply(result: &str, assistant: &str, is_error: bool) -> Result<String, String> {
     if is_error {
         let detail = sanitize_output(result.as_bytes(), VOICE_TURN_MAX_STDERR_BYTES);
@@ -313,6 +339,8 @@ enum LineRead {
 
 /// Reads one newline-terminated line into `buf`, holding at most `cap` bytes. A longer line is
 /// consumed through its newline and reported as `TooLong` so the stream stays in sync.
+#[cold]
+#[inline(never)]
 async fn read_capped_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
@@ -380,6 +408,8 @@ struct WarmWorker {
 impl WarmWorker {
     /// Starts a worker. `None` sends the turn down the one-shot path, which reports why the
     /// agent could not start.
+    #[cold]
+    #[inline(never)]
     fn spawn(spec: &WarmSpec, target: &str) -> Option<Self> {
         let mut command = tokio::process::Command::new(&spec.program);
         crate::process::platform::apply_no_window(&mut command);
@@ -405,6 +435,8 @@ impl WarmWorker {
     }
 
     /// Sends one user message and reads JSON lines until its `result` line arrives.
+    #[cold]
+    #[inline(never)]
     async fn exchange(&mut self, prompt: &str) -> Result<String, TurnFailure> {
         let mut message = serde_json::json!({
             "type": "user",
@@ -441,6 +473,8 @@ impl WarmWorker {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     async fn kill(mut self) {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
@@ -486,6 +520,8 @@ impl Default for VoiceTurnPool {
 impl VoiceTurnPool {
     /// Runs one isolated voice turn for the call pinned to `target` and returns its plain
     /// spoken reply.
+    #[cold]
+    #[inline(never)]
     pub(crate) async fn run_voice_turn(
         &self,
         home: &Path,
@@ -503,6 +539,8 @@ impl VoiceTurnPool {
 
     /// Tries candidates in order. An auth or start failure on the primary falls back to the next
     /// candidate while more than one second of the turn budget remains.
+    #[cold]
+    #[inline(never)]
     async fn run_voice_turn_with_candidates(
         &self,
         candidates: &[VoiceTurnCmd],
@@ -548,6 +586,8 @@ impl VoiceTurnPool {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     async fn run_candidate(
         &self,
         cmd: &VoiceTurnCmd,
@@ -574,6 +614,8 @@ impl VoiceTurnPool {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     async fn run_warm(
         &self,
         spec: &WarmSpec,
@@ -629,6 +671,8 @@ impl VoiceTurnPool {
 
     /// Returns the worker to the pool, replacing it once it has answered
     /// `VOICE_WARM_MAX_TURNS`, and arms the idle timer.
+    #[cold]
+    #[inline(never)]
     async fn keep(&self, state: &mut PoolState, worker: WarmWorker) {
         state.worker = if worker.turns >= VOICE_WARM_MAX_TURNS {
             let (spec, target) = (worker.spec.clone(), worker.target.clone());
@@ -679,6 +723,8 @@ impl VoiceTurnPool {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn should_fall_back(message: &str) -> bool {
     if message.contains(VOICE_START_FAILURE) {
         return true;
@@ -689,6 +735,8 @@ fn should_fall_back(message: &str) -> bool {
         .any(|marker| lower.contains(*marker))
 }
 
+#[cold]
+#[inline(never)]
 async fn run_voice_turn_with_command(
     cmd: &VoiceTurnCmd,
     prompt: &str,
@@ -703,6 +751,8 @@ async fn run_voice_turn_with_command(
     }
 }
 
+#[cold]
+#[inline(never)]
 async fn execute_voice_turn(cmd: &VoiceTurnCmd, prompt: &str) -> Result<String, String> {
     let mut command = tokio::process::Command::new(&cmd.program);
     crate::process::platform::apply_no_window(&mut command);
@@ -749,6 +799,8 @@ async fn execute_voice_turn(cmd: &VoiceTurnCmd, prompt: &str) -> Result<String, 
 
 /// Reads at most `limit` bytes into memory and discards the rest so the child never blocks on a
 /// full pipe. Keeps daemon RSS bounded even when an agent streams a huge transcript.
+#[cold]
+#[inline(never)]
 async fn read_capped<R: AsyncRead + Unpin>(
     reader: Option<R>,
     limit: usize,

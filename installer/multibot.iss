@@ -38,6 +38,7 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
 [Files]
 Source: "{#SourceDir}\multibot.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\multibotd-linux-x86_64"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\multibotd.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Multibot"; Filename: "{app}\multibot.exe"; WorkingDir: "{app}"; IconFilename: "{app}\multibot.exe"; IconIndex: 0; AppUserModelID: "Multibot.Desktop"
