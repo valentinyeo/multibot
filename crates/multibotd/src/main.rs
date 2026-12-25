@@ -23,6 +23,7 @@ mod sessions;
 mod shell_watch;
 mod subworkers;
 mod subworkers_native;
+mod voice_transcript;
 mod voice_turn;
 mod watcher;
 
@@ -639,7 +640,9 @@ impl Daemon {
                 // A person typing through any device counts as human activity for `Frequent`,
                 // whichever host it reaches. Automated cross-session and cron turns replayed
                 // through this same request never count.
-                if providers::classify_user_turn(&text) == multibot_proto::TurnOrigin::Human {
+                let human =
+                    providers::classify_user_turn(&text) == multibot_proto::TurnOrigin::Human;
+                if human {
                     let home = home.clone();
                     let session = session_id.clone();
                     let ts_ms = now_ms();
@@ -651,6 +654,15 @@ impl Daemon {
                         }
                     }));
                 }
+                let pending_fyi = if human && voice_transcript::accepts_fyi(agent, &text) {
+                    voice_transcript::take_pending_fyi(home, &session_id)
+                } else {
+                    None
+                };
+                let prompt_text = match &pending_fyi {
+                    Some(fyi) => fyi.attach(&text),
+                    None => text.clone(),
+                };
                 let result = async {
                     match sessions
                         .forward_user_operation(
@@ -658,7 +670,7 @@ impl Daemon {
                             sessions::UserOperation::UserSend {
                                 session_id: session_id.clone(),
                                 agent,
-                                text: text.clone(),
+                                text: prompt_text.clone(),
                                 cwd: cwd.clone(),
                                 options: options.clone(),
                                 client_request_id: client_request_id.clone(),
@@ -676,7 +688,7 @@ impl Daemon {
                                     &session_id,
                                     agent,
                                     cwd.as_deref(),
-                                    &text,
+                                    &prompt_text,
                                     options,
                                     None,
                                 )
@@ -704,6 +716,9 @@ impl Daemon {
                         });
                     }
                     Err(err) => {
+                        if let Some(fyi) = pending_fyi {
+                            voice_transcript::restore_pending_fyi(home, &session_id, fyi);
+                        }
                         let _ = out_tx.send(ServerEvent::Error {
                             code: "send_failed".into(),
                             message: format!("Failed to send prompt: {err:#}"),
@@ -1190,6 +1205,18 @@ impl Daemon {
             ClientRequest::HostHelper { id, command } => {
                 host_helper.dispatch(id, command, hostname, out_tx);
             }
+            ClientRequest::SaveVoiceTranscript {
+                session_id,
+                session_title,
+                turns,
+            } => voice_transcript::save_in_background(
+                home,
+                disk_tx,
+                &out_tx,
+                session_id,
+                session_title,
+                turns,
+            ),
         }
     }
 

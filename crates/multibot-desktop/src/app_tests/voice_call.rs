@@ -891,3 +891,150 @@ fn wait_reply_stays_silent_and_joins_the_next_words(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn hanging_up_saves_the_transcript_once_and_never_prompts(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let mut fixture = start_call_with_sessions(&view, cx);
+        view.update(cx, |v, cx| {
+            v.handle_voice_call_utterance("Is the release live?", cx)
+        });
+        let (request_id, _, _) =
+            voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
+        view.update(cx, |v, cx| {
+            v.handle_bridge_event(reply(&request_id, "Yes, it is live."), cx)
+        });
+        drain_requests(&mut fixture.rx);
+
+        window.render_frame(cx);
+        window.click("voice-call-hangup-btn", cx);
+        view.update(cx, |v, cx| v.end_voice_call(cx));
+        let requests = drain_requests(&mut fixture.rx);
+        let saved: Vec<_> = requests
+            .iter()
+            .filter_map(|request| match request {
+                ClientRequest::SaveVoiceTranscript {
+                    session_id,
+                    session_title,
+                    turns,
+                } => Some((session_id.as_str(), session_title.as_str(), turns)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(saved.len(), 1);
+        let (session_id, session_title, turns) = saved[0];
+        assert_eq!((session_id, session_title), ("call-alpha", "Alpha"));
+        let turns: Vec<_> = turns
+            .iter()
+            .map(|turn| (turn.role.as_str(), turn.text.as_str()))
+            .collect();
+        assert_eq!(
+            turns,
+            [
+                ("user", "Is the release live?"),
+                ("assistant", "Yes, it is live.")
+            ]
+        );
+        assert!(!requests.iter().any(|request| matches!(
+            request,
+            ClientRequest::SendPrompt { .. } | ClientRequest::SteerSession { .. }
+        )));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn hanging_up_a_call_without_user_turns_saves_nothing(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _window, cx| {
+        let mut fixture = start_call_with_sessions(&view, cx);
+        drain_requests(&mut fixture.rx);
+        view.update(cx, |v, cx| v.end_voice_call(cx));
+        assert!(
+            !drain_requests(&mut fixture.rx)
+                .iter()
+                .any(|request| matches!(request, ClientRequest::SaveVoiceTranscript { .. }))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_disconnected_hang_up_says_the_transcript_was_not_saved(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _window, cx| {
+        let _fixture = start_call_with_sessions(&view, cx);
+        view.update(cx, |v, cx| {
+            v.handle_voice_call_utterance("Is the release live?", cx);
+            v.connection.daemon_tx = None;
+            v.end_voice_call(cx);
+        });
+        let notice = view.read(cx).notice.clone().unwrap_or_default();
+        assert!(notice.contains("Could not save the voice call"), "{notice}");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn saved_transcript_shows_one_quiet_line_until_the_next_message(cx: &mut TestAppContext) {
+    fn receipt_text(window: &gpui_kit::Window) -> Option<String> {
+        let path = window.try_find("voice-transcript-receipt")?.path().to_vec();
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .find(|text| text.path().starts_with(&path))
+            .map(|text| text.text().to_string())
+    }
+    let saved = |session_id: &str, turn_count| {
+        UiBridgeEvent::Server(ServerEvent::VoiceTranscriptSaved {
+            session_id: session_id.into(),
+            transcript_id: "vc-1".into(),
+            turn_count,
+            saved_at_ms: 42,
+        })
+    };
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let fixture = start_call_with_sessions(&view, cx);
+        view.update(cx, |v, cx| {
+            v.main_surface = crate::state::MainSurface::Chat;
+            v.history.messages = vec![ChatMessage {
+                id: "earlier".into(),
+                role: MessageRole::User,
+                text: "Earlier message".into(),
+                ..Default::default()
+            }];
+            v.end_voice_call(cx);
+            v.handle_bridge_event(saved("call-beta", 9), cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("voice-transcript-receipt").is_none());
+
+        view.update(cx, |v, cx| {
+            v.handle_bridge_event(saved("call-alpha", 3), cx)
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            receipt_text(window).as_deref(),
+            Some("Main chat received voice call transcript (3 turns)")
+        );
+        assert_eq!(view.read(cx).history.messages.len(), 1);
+
+        view.update(cx, |v, cx| {
+            v.dispatch_text_prompt_for_session(
+                "local",
+                fixture.alpha.clone(),
+                "Ship it".into(),
+                None,
+                false,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("voice-transcript-receipt").is_none());
+    })
+    .unwrap();
+}

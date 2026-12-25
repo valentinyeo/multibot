@@ -305,6 +305,7 @@ impl MultibotView {
                 };
                 let full_text = item
                     .text
+                    .map(|text| multibot_proto::strip_voice_transcript_fyi(&text).to_string())
                     .filter(|text| !text.trim().is_empty())
                     .unwrap_or_else(|| preview.clone());
                 QueuedTrayRow {

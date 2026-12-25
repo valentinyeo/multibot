@@ -1317,6 +1317,32 @@ impl MultibotView {
             );
         }
 
+        if let Some(session) = &self.selection.selected_session
+            && let Some(turns) = self
+                .chat_state
+                .voice_transcript_receipts
+                .get(&(self.active_session_host().to_string(), session.id.clone()))
+        {
+            has_footer = true;
+            footer = footer.child(
+                div()
+                    .id("voice-transcript-receipt")
+                    .test_support()
+                    .w_full()
+                    .when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0)))
+                    .mx_auto()
+                    .px_2()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .truncate()
+                    .child(format!(
+                        "Main chat received voice call transcript ({turns} {})",
+                        if *turns == 1 { "turn" } else { "turns" }
+                    )),
+            );
+        }
+
         let geometry_view = cx.entity().downgrade();
         let pointer_view = geometry_view.clone();
         let geometry = gpui_kit::canvas(
