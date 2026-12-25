@@ -865,3 +865,276 @@ fn background_session_updates_skip_noops_and_wait_for_composer_quiet(cx: &mut Te
         "active session updates must not wait"
     );
 }
+
+#[test]
+fn configured_host_targets_connect_remote_and_local_hosts_together() {
+    let remote = multibot_core::SshHostConfig {
+        name: "vps".into(),
+        hostname: "vps.example.invalid".into(),
+        user: "ubuntu".into(),
+        port: 22,
+        identity_file: None,
+    };
+    let settings = MultibotSettings {
+        ssh_hosts: vec![remote.clone()],
+        ..Default::default()
+    };
+    let local_bin = PathBuf::from("/opt/multibot/multibotd");
+    let targets = MultibotView::configured_host_targets(&settings, Some(local_bin.clone()), None);
+    assert_eq!(
+        targets,
+        vec![
+            (
+                "localhost".into(),
+                DaemonTarget::LocalBinary(local_bin.clone()),
+            ),
+            (
+                "vps".into(),
+                DaemonTarget::RemoteSsh {
+                    host: remote.clone(),
+                    bundled_linux_binary: None,
+                },
+            ),
+        ]
+    );
+
+    let remote_only = MultibotView::configured_host_targets(&settings, None, None);
+    assert_eq!(remote_only.len(), 1);
+    assert!(
+        matches!(&remote_only[0], (label, DaemonTarget::RemoteSsh { .. }) if label.as_str() == "vps")
+    );
+
+    let disabled = MultibotSettings {
+        enable_local_host: false,
+        ..settings
+    };
+    let targets = MultibotView::configured_host_targets(&disabled, Some(local_bin), None);
+    assert_eq!(targets.len(), 1);
+    assert!(
+        matches!(&targets[0], (label, DaemonTarget::RemoteSsh { .. }) if label.as_str() == "vps")
+    );
+}
+
+#[gpui_kit::test]
+fn localhost_appears_in_new_chat_pickers_alongside_remote_host_and_sessions_coexist(
+    cx: &mut TestAppContext,
+) {
+    use crate::palette::PaletteMode;
+    use multibot_core::workspaces::PaletteRow;
+
+    let mut settings = MultibotSettings::default();
+    settings.ssh_hosts.push(multibot_core::SshHostConfig {
+        name: "vps".into(),
+        hostname: "vps.example.invalid".into(),
+        user: "ubuntu".into(),
+        port: 22,
+        identity_file: None,
+    });
+    let (handle, view) = open_test_view_with_settings(cx, settings, WindowOptions::default());
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    let (mut rx_local, _shutdown_local) = cx.update(|cx| install_test_host(cx, "localhost"));
+    let (mut rx_remote, _shutdown_remote) = cx.update(|cx| install_test_host(cx, "vps"));
+    let local_session = make_session("local-chat", AgentKind::Claude, "Local chat", false);
+    let remote_session = make_session("remote-chat", AgentKind::Codex, "Remote chat", false);
+    cx.update(|cx| {
+        for (host, session) in [
+            ("localhost", local_session.clone()),
+            ("vps", remote_session.clone()),
+        ] {
+            assert!(MultibotView::apply_host_bridge_event_to_app(
+                host,
+                1,
+                UiBridgeEvent::Server(ServerEvent::Sessions {
+                    sessions: vec![session],
+                }),
+                &rt,
+                cx,
+            ));
+        }
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.host_sessions.len(), 2);
+        assert!(
+            store
+                .host_sessions
+                .iter()
+                .any(|(host, s)| host == "localhost" && s.id == local_session.id)
+        );
+        assert!(
+            store
+                .host_sessions
+                .iter()
+                .any(|(host, s)| host == "vps" && s.id == remote_session.id)
+        );
+        assert_eq!(store.connection_status, "2/2 hosts · 2 sessions");
+    });
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            v.selection.selected_session = Some(local_session.clone());
+            v.selection.selected_session_host = Some("localhost".into());
+            assert_eq!(v.active_session_host(), "localhost");
+            assert!(v.connection.host_txs.contains_key("localhost"));
+            assert!(v.connection.host_txs.contains_key("vps"));
+            v.handle_daemon_server_event_with_hint(
+                "localhost",
+                ServerEvent::ProjectDirs {
+                    directories: vec!["/home/valentin/projects/local-app".into()],
+                    git_remotes: Default::default(),
+                },
+                false,
+                cx,
+            );
+            v.handle_daemon_server_event_with_hint(
+                "vps",
+                ServerEvent::ProjectDirs {
+                    directories: vec!["/srv/vps-app".into()],
+                    git_remotes: Default::default(),
+                },
+                false,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .chat_state
+                .draft_session
+                .as_ref()
+                .unwrap()
+                .host,
+            "localhost"
+        );
+        window.click("draft-project-pill", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).palette_state.mode, PaletteMode::DraftProjectPicker);
+        let local_requests: Vec<_> = std::iter::from_fn(|| rx_local.try_recv().ok()).collect();
+        assert!(
+            local_requests
+                .iter()
+                .any(|req| matches!(req, ClientRequest::ListProjectDirs)),
+            "localhost must be asked for project folders"
+        );
+        let remote_requests: Vec<_> = std::iter::from_fn(|| rx_remote.try_recv().ok()).collect();
+        assert!(
+            remote_requests
+                .iter()
+                .any(|req| matches!(req, ClientRequest::ListProjectDirs)),
+            "remote host must still be asked for project folders"
+        );
+        let rows = view.read(cx).build_palette_rows("", now_unix_ms());
+        let draft_choices: Vec<(String, String, Option<String>)> = rows
+            .iter()
+            .filter_map(|row| match row {
+                PaletteRow::Command { id, label, chord, .. } => id
+                    .strip_prefix("pal-draft-project:")
+                    .and_then(|choice| serde_json::from_str::<(String, Option<String>)>(choice).ok())
+                    .map(|(_host, cwd)| (label.clone(), chord.clone(), cwd)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            draft_choices
+                .iter()
+                .any(|(_, chord, cwd)| chord == "localhost" && cwd.is_none()),
+            "localhost host choice missing: {draft_choices:?}"
+        );
+        assert!(
+            draft_choices
+                .iter()
+                .any(|(_, chord, cwd)| chord == "vps" && cwd.is_none()),
+            "vps host choice missing: {draft_choices:?}"
+        );
+        let local_folder_row = rows
+            .iter()
+            .find_map(|row| match row {
+                PaletteRow::Command {
+                    id, label, chord, ..
+                } if label == "local-app"
+                    && chord == "localhost · /home/valentin/projects/local-app" =>
+                {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .expect("localhost project folder row missing");
+        let create_rows = view.read(cx).build_palette_rows("fresh-local-folder", now_unix_ms());
+        assert!(
+            create_rows.iter().any(|row| matches!(
+                row,
+                PaletteRow::Command { label, chord, .. }
+                    if label == "Create folder “fresh-local-folder” on localhost"
+                        && chord == "localhost · ~/projects/fresh-local-folder"
+            )),
+            "localhost must offer creating a new local folder: {create_rows:?}"
+        );
+        window.click(local_folder_row.clone(), cx);
+        window.render_frame(cx);
+        {
+            let draft = view.read(cx).chat_state.draft_session.as_ref().unwrap();
+            assert_eq!(draft.host, "localhost");
+            assert_eq!(
+                draft.cwd.as_deref(),
+                Some("/home/valentin/projects/local-app")
+            );
+        }
+        window.click("prompt-input", cx);
+        window.input("hello local", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let local_spawns: Vec<_> = std::iter::from_fn(|| rx_local.try_recv().ok())
+            .filter_map(|req| match req {
+                ClientRequest::SpawnSession {
+                    agent,
+                    cwd,
+                    initial_prompt,
+                    ..
+                } => Some((agent, cwd, initial_prompt)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            local_spawns,
+            vec![(
+                AgentKind::Claude,
+                "/home/valentin/projects/local-app".to_string(),
+                Some("hello local".to_string()),
+            )]
+        );
+        let remote_spawns = std::iter::from_fn(|| rx_remote.try_recv().ok())
+            .filter(|req| matches!(req, ClientRequest::SpawnSession { .. }))
+            .count();
+        assert_eq!(remote_spawns, 0);
+
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        window.input("new claude", cx);
+        window.render_frame(cx);
+        window.click("pal-cmd-spawn-claude", cx);
+        window.render_frame(cx);
+        let mode = view.read(cx).palette_state.mode.clone();
+        assert!(
+            matches!(mode, PaletteMode::HostPicker(_)),
+            "expected new-session host picker, got {mode:?}"
+        );
+        let picker_rows = view.read(cx).build_palette_rows("", now_unix_ms());
+        assert!(matches!(
+            &picker_rows[0],
+            PaletteRow::Command { label, chord, .. } if label == "localhost" && chord == "Current"
+        ));
+        assert!(matches!(
+            &picker_rows[1],
+            PaletteRow::Command { label, .. } if label == "vps"
+        ));
+        assert!(window.try_find("pal-spawn-host-0").is_some());
+        assert!(window.try_find("pal-spawn-host-1").is_some());
+    })
+    .unwrap();
+}

@@ -28,7 +28,7 @@ impl SharedAppStore {
                         host: host.clone(),
                         bundled_linux_binary: MultibotView::find_bundled_linux_daemon(),
                     }
-                } else if label == "localhost" && self.settings.ssh_hosts.is_empty() {
+                } else if label == "localhost" && self.settings.enable_local_host {
                     let Some(bin) = MultibotView::find_local_daemon() else {
                         continue;
                     };

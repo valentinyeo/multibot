@@ -154,6 +154,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         voice: a_voice,
         gpu: a_gpu,
         ssh_hosts: a_hosts,
+        enable_local_host: a_local,
         selected_host: a_sel,
         sidebar_mode: a_sb,
         shell_fullscreen: a_full,
@@ -171,6 +172,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         voice: b_voice,
         gpu: b_gpu,
         ssh_hosts: b_hosts,
+        enable_local_host: b_local,
         selected_host: b_sel,
         sidebar_mode: b_sb,
         shell_fullscreen: b_full,
@@ -187,6 +189,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         && a_voice == b_voice
         && a_gpu == b_gpu
         && a_hosts == b_hosts
+        && a_local == b_local
         && a_sel == b_sel
         && a_sb == b_sb
         && a_full == b_full
