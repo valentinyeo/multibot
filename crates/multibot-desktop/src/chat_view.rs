@@ -1335,11 +1335,15 @@ impl MultibotView {
                     .py_1p5()
                     .text_xs()
                     .text_color(theme::text_muted())
-                    .truncate()
-                    .child(format!(
-                        "Main chat received voice call transcript ({turns} {})",
-                        if *turns == 1 { "turn" } else { "turns" }
-                    )),
+                    .child(
+                        Label::new(format!(
+                            "Main chat received voice call transcript ({turns} {})",
+                            if *turns == 1 { "turn" } else { "turns" }
+                        ))
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .truncate(),
+                    ),
             );
         }
 
