@@ -1,15 +1,26 @@
 use super::*;
 
+type PtyWriter = Mutex<Box<dyn Write + Send>>;
+
+fn write_to_pty(writer: &PtyWriter, bytes: &[u8]) {
+    if let Ok(mut writer) = writer.lock() {
+        let _ = writer.write_all(bytes);
+        let _ = writer.flush();
+    }
+}
+
 pub(crate) struct TerminalSession {
     pub target: TerminalTarget,
     /// The exact program/argv this session started, kept for the header and tests.
     pub command: TerminalCommand,
     pub(super) state: Arc<Mutex<TerminalEmulator>>,
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<PtyWriter>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     killer: Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     reader_stop: Arc<AtomicBool>,
+    /// Set by the reader thread once the PTY is closed, before its final wake.
+    pub(super) reader_eof: Arc<AtomicBool>,
     /// Bytes read from the PTY so far; tests assert this rises after real output.
     #[cfg(test)]
     bytes_seen: Arc<AtomicU64>,
@@ -47,11 +58,14 @@ impl TerminalSession {
             .master
             .try_clone_reader()
             .context("cloning PTY reader")?;
-        let writer = pair.master.take_writer().context("taking PTY writer")?;
+        let writer: Arc<PtyWriter> = Arc::new(Mutex::new(
+            pair.master.take_writer().context("taking PTY writer")?,
+        ));
         let killer = child.clone_killer();
 
         let state = Arc::new(Mutex::new(TerminalEmulator::new(size)));
         let reader_stop = Arc::new(AtomicBool::new(false));
+        let reader_eof = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
         let bytes_seen = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
@@ -59,6 +73,9 @@ impl TerminalSession {
 
         let thread_state = state.clone();
         let thread_stop = reader_stop.clone();
+        let thread_eof = reader_eof.clone();
+        // Weak, so dropping the session still closes the PTY input right away.
+        let thread_writer: Weak<PtyWriter> = Arc::downgrade(&writer);
         #[cfg(test)]
         let thread_bytes = bytes_seen.clone();
         #[cfg(test)]
@@ -77,8 +94,15 @@ impl TerminalSession {
                         Ok(n) => {
                             #[cfg(test)]
                             thread_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                            if let Ok(mut emulator) = thread_state.lock() {
-                                emulator.advance(&buffer[..n]);
+                            // The emulator lock ends here, before the writer lock is taken.
+                            let replies = thread_state
+                                .lock()
+                                .map(|mut emulator| emulator.advance(&buffer[..n]))
+                                .unwrap_or_default();
+                            if !replies.is_empty()
+                                && let Some(writer) = thread_writer.upgrade()
+                            {
+                                write_to_pty(&writer, replies.concat().as_bytes());
                             }
                             // Exactly one wake-up per read batch: demand-driven, no timer.
                             // GPUI's headless test scheduler refuses foreground wakes
@@ -92,7 +116,7 @@ impl TerminalSession {
                         Err(_) => break,
                     }
                 }
-                #[cfg(test)]
+                thread_eof.store(true, Ordering::Release);
                 #[cfg(test)]
                 local_gen.fetch_add(1, Ordering::Relaxed);
                 // A closed PTY is an event too: wake once so the pane can report the exit.
@@ -113,6 +137,7 @@ impl TerminalSession {
             child,
             killer: Some(killer),
             reader_stop,
+            reader_eof,
             #[cfg(test)]
             bytes_seen,
             #[cfg(test)]
@@ -127,8 +152,7 @@ impl TerminalSession {
         if bytes.is_empty() || self.exited {
             return;
         }
-        let _ = self.writer.write_all(bytes);
-        let _ = self.writer.flush();
+        write_to_pty(&self.writer, bytes);
     }
 
     pub(crate) fn resize(&mut self, size: TerminalSize) {
@@ -198,20 +222,15 @@ impl TerminalSession {
         }
     }
 
-    /// True once the child exited and the reader thread has drained the PTY.
+    /// True once the child exited or the PTY closed. The PTY can close a moment before the
+    /// child is reaped, and no later wake would come to notice the exit.
     pub(crate) fn poll_exited(&mut self) -> bool {
         if self.exited {
             return true;
         }
-        let exited = match self.child.try_wait() {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(_) => true,
-        };
-        if exited {
-            self.exited = true;
-        }
-        exited
+        self.exited =
+            self.reader_eof.load(Ordering::Acquire) || !matches!(self.child.try_wait(), Ok(None));
+        self.exited
     }
 
     #[cfg(test)]

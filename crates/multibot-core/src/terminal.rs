@@ -84,6 +84,8 @@ pub fn build_ssh_pty_args(host: &SshHostConfig, cwd: Option<&str>) -> Result<Vec
     let mut args: Vec<String> = vec![
         "-tt".to_string(),
         "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+        "-o".to_string(),
         "ServerAliveInterval=15".to_string(),
         "-o".to_string(),
         "ServerAliveCountMax=3".to_string(),

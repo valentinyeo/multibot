@@ -69,6 +69,11 @@ fn ssh_pty_argv_uses_dash_dash_port_and_validated_identity_file() {
     assert!(args.contains(&"--".to_string()));
     let dash = args.iter().position(|arg| arg == "--").unwrap();
     assert_eq!(args[dash + 1], "ubuntu@10.0.0.5");
+    assert!(
+        args[..dash]
+            .windows(2)
+            .any(|pair| pair == ["-o", "StrictHostKeyChecking=accept-new"])
+    );
     assert!(args.contains(&"-p".to_string()));
     assert!(args.contains(&"2222".to_string()));
     assert!(!args.contains(&"-i".to_string()));

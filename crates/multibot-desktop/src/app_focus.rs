@@ -161,6 +161,15 @@ impl MultibotView {
                         .read(cx)
                         .focus_handle(cx)
                         .is_focused(window)))
+            // The room panel does not mount the terminal pane.
+            || (self.main_surface == MainSurface::Chat
+                && self.rooms.open.is_none()
+                && self.terminal.is_open()
+                && self
+                    .terminal
+                    .focus_handle
+                    .as_ref()
+                    .is_some_and(|fh| fh.is_focused(window)))
             || (self.main_surface == MainSurface::Settings
                 && self.focus.settings_focus_handle.is_focused(window))
             || (self.main_surface == MainSurface::Settings

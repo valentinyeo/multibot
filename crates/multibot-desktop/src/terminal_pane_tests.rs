@@ -24,7 +24,11 @@ fn emulator_with(bytes: &[u8]) -> TerminalEmulator {
 #[test]
 fn ssh_command_uses_ssh_program_and_local_command_uses_login_shell() {
     let ssh = TerminalCommand::for_target(Some(&host("vps", None)), Some("/srv")).unwrap();
-    assert_eq!(ssh.program, "ssh");
+    // Windows may resolve this to a full path when PATH omits OpenSSH.
+    assert_eq!(
+        std::path::Path::new(&ssh.program).file_stem(),
+        Some(std::ffi::OsStr::new("ssh"))
+    );
     assert!(ssh.cwd.is_none());
 
     let local = TerminalCommand::for_target(None, Some("/srv")).unwrap();
@@ -74,6 +78,16 @@ fn vt_tracks_cursor_after_escapes() {
     emulator.advance(b"\x1b[2;1H");
     let screen = emulator.snapshot();
     assert_eq!(screen.cursor, Some((1, 0)));
+}
+
+#[test]
+fn cursor_position_and_device_queries_are_answered() {
+    let mut emulator = TerminalEmulator::new(TerminalSize::new(40, 6));
+    assert_eq!(emulator.advance(b"\x1b[6n"), ["\x1b[1;1R"]);
+    // Each reply is handed out once, and plain output owes nothing.
+    assert!(emulator.advance(b"hi").is_empty());
+    assert_eq!(emulator.advance(b"\x1b[6n"), ["\x1b[1;3R"]);
+    assert_eq!(emulator.advance(b"\x1b[c").len(), 1);
 }
 
 #[test]
@@ -233,29 +247,49 @@ fn terminal_urls_span_color_changes_and_soft_wrapped_rows() {
     assert!(screen.row_links(2).is_empty());
 }
 
+struct ScreenGrid {
+    screen: TerminalScreen,
+    view: gpui_kit::Entity<crate::app::MultibotView>,
+}
+
+impl gpui_kit::Render for ScreenGrid {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        render_screen(&self.screen, "monospace".into(), self.view.downgrade())
+    }
+}
+
+#[gpui_kit::test]
+fn blank_grid_draws_the_cursor_unless_the_shell_hides_it(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+    let (_, view) = crate::app::tests::open_test_view_with_entity(cx);
+    for (bytes, visible) in [(&b""[..], true), (b"\x1b[?25l", false)] {
+        let screen = emulator_with(bytes).snapshot();
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| ScreenGrid {
+                    screen,
+                    view: view.clone(),
+                })
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.try_find("terminal-cursor").is_some(), visible);
+        })
+        .unwrap();
+    }
+}
+
 #[gpui_kit::test]
 fn terminal_url_requires_ctrl_click_and_opens_exact_url(cx: &mut TestAppContext) {
     use gpui_kit::test::TestWindowExt;
-    struct LinkGrid {
-        screen: TerminalScreen,
-        view: gpui_kit::Entity<crate::app::MultibotView>,
-    }
-    impl gpui_kit::Render for LinkGrid {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            render_screen(
-                &self.screen,
-                "monospace".into(),
-                None,
-                self.view.downgrade(),
-            )
-        }
-    }
     let (_, view) = crate::app::tests::open_test_view_with_entity(cx);
     let mut emulator = TerminalEmulator::new(TerminalSize::new(60, 4));
     emulator.advance(b"visit https://example.com/a_(b)).,;\r\nhttp://example.org/?a=1&b=2");
     let (handle, _) = cx.update(|cx| {
         gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
-            cx.new(|_| LinkGrid {
+            cx.new(|_| ScreenGrid {
                 screen: emulator.snapshot(),
                 view: view.clone(),
             })
@@ -341,17 +375,14 @@ fn closing_a_spawned_session_reaps_the_child_process(cx: &mut TestAppContext) {
     let size = TerminalSize::new(60, 10);
     let mut session = spawn_stub_session(cx, size).expect("stub PTY must start on this host");
     assert!(!session.poll_exited() || session.poll_exited());
-    // Wait for real output from the child, proving the reader thread parsed bytes.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while session.read_bytes() == 0 && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let screen = session.snapshot();
+    // Wait for real output from the child, proving the reader thread parsed bytes. On
+    // Windows this also proves ConPTY got its startup cursor reply: it prints nothing before.
+    let text = wait_for_text(&session, "stub-ok");
     assert!(
-        screen.to_text().contains("stub-ok"),
-        "expected stub output in grid, got: {:?}",
-        screen.to_text()
+        text.contains("stub-ok"),
+        "expected stub output in grid, got: {text:?}"
     );
+    assert!(session.read_bytes() > 0);
     // Recording output lets a reconnect replay it into a fresh grid.
     assert!(session.generation() >= 1);
     drop(session);
@@ -377,6 +408,77 @@ fn pasted_text_is_wrapped_when_bracketed_paste_is_enabled(cx: &mut TestAppContex
             session.paste_bytes(text),
             format!("\x1b[200~{normalised}\x1b[201~").as_bytes()
         );
+    }
+}
+
+/// A child that blocks until its cursor query is answered, like Windows ConPTY does.
+#[cfg(unix)]
+#[test]
+fn a_child_waiting_for_its_cursor_reply_is_unblocked() {
+    let _guard = test_pty_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let session = TerminalSession::spawn_command(
+        TerminalTarget::Local { cwd: None },
+        TerminalCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "stty -icanon -echo; printf '\\033[6n'; \
+                 dd bs=1 count=6 >/dev/null 2>&1; echo reply-ok; sleep 30"
+                    .into(),
+            ],
+            cwd: None,
+        },
+        TerminalSize::new(40, 6),
+        None,
+    )
+    .expect("PTY must start");
+    let text = wait_for_text(&session, "reply-ok");
+    assert!(
+        text.contains("reply-ok"),
+        "child never got a reply: {text:?}"
+    );
+}
+
+#[test]
+fn a_closed_pty_counts_as_exited_before_the_child_is_reaped() {
+    let _guard = test_pty_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut session = TerminalSession::spawn_command(
+        TerminalTarget::Local { cwd: None },
+        long_lived_command(),
+        TerminalSize::new(40, 6),
+        None,
+    )
+    .expect("PTY must start");
+    assert!(!session.poll_exited());
+    session.reader_eof.store(true, Ordering::Release);
+    assert!(session.poll_exited());
+}
+
+fn wait_for_text(session: &TerminalSession, needle: &str) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let text = session.snapshot().to_text();
+        if text.contains(needle) || std::time::Instant::now() >= deadline {
+            return text;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn long_lived_command() -> TerminalCommand {
+    let (program, args) = if cfg!(windows) {
+        ("cmd.exe", ["/C", "ping -n 30 127.0.0.1 >NUL"])
+    } else {
+        ("/bin/sh", ["-c", "sleep 30"])
+    };
+    TerminalCommand {
+        program: program.into(),
+        args: args.map(String::from).to_vec(),
+        cwd: None,
     }
 }
 
