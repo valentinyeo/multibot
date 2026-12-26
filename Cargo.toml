@@ -62,69 +62,113 @@ overflow-checks = false
 
 [profile.dev.package.anyhow]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.tokio]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.notify]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.chrono]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.walkdir]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.regex-automata]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.regex-syntax]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.serde_json]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.regex]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.serde]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.serde_core]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.itoa]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.zmij]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.signal-hook-registry]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.same-file]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.iana-time-zone]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.aho-corasick]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.memchr]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.mio]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.base64]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.bytes]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.inotify]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.sha2]
 opt-level = 3
