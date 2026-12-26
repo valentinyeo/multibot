@@ -70,6 +70,7 @@ impl Drop for Process {
 struct VisibleShell {
     hwnd: usize,
     pid: u32,
+    bracketed_paste: bool,
     shortcuts: tokio::sync::mpsc::UnboundedSender<gpui_kit::Keystroke>,
     urls: std::sync::mpsc::Sender<ConsoleClick>,
     pastes: std::sync::mpsc::Sender<ConsolePaste>,
@@ -82,6 +83,7 @@ struct ConsolePaste {
     hwnd: usize,
     pid: u32,
     parent: usize,
+    bracketed_paste: bool,
 }
 
 struct ConsoleResize {
@@ -299,6 +301,7 @@ impl NativeHost {
                     VisibleShell {
                         hwnd: 0,
                         pid: 0,
+                        bracketed_paste: false,
                         shortcuts,
                         urls,
                         pastes: host.pastes.clone(),
@@ -366,6 +369,7 @@ pub(super) struct EmbeddedShellHandle {
     pub(super) generation: u64,
     hwnd: usize,
     pid: u32,
+    bracketed_paste: bool,
     parent: usize,
     visible: bool,
     rect: Option<ShellViewportRect>,
@@ -432,6 +436,7 @@ impl EmbeddedShellHandle {
                     if let Some(shell) = visible.get_mut(&parent) {
                         shell.hwnd = self.hwnd;
                         shell.pid = self.pid;
+                        shell.bracketed_paste = self.bracketed_paste;
                     }
                 });
             }
@@ -599,6 +604,7 @@ pub(super) fn spawn(
             generation: 0,
             hwnd: hwnd as usize,
             pid: info.dwProcessId,
+            bracketed_paste: spec.bracketed_paste,
             parent,
             visible: false,
             rect: None,

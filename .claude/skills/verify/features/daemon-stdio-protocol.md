@@ -151,8 +151,8 @@ Preconditions:
 - **Shell without a project.** Start a Shell on a private tmux server, then end it. Run:
 
   ```sh
-  printf '%s\n' '{"op":"spawn_session","agent":"shell","cwd":"~"}' | HOME="$VERIFY_HOME" TMUX_TMPDIR="$VERIFY_HOME" timeout 5 env -u TMUX ~/.multibot/multibotd --stdio
-  TMUX_TMPDIR="$VERIFY_HOME" env -u TMUX tmux kill-server
+  printf '%s\n' '{"op":"spawn_session","agent":"shell","cwd":"~"}' | HOME="${VERIFY_HOME:?}" TMUX_TMPDIR="${VERIFY_HOME:?}" MULTIBOT_DISABLE_HUB=1 timeout 5 env -u TMUX ~/.multibot/multibotd --stdio
+  TMUX_TMPDIR="${VERIFY_HOME:?}" env -u TMUX tmux kill-session -t "=<id from session_spawned>"
   ```
 
   Expected: a `session_spawned` line whose `cwd` is `$VERIFY_HOME`. Version `0.1.875` and older answer `invalid_cwd`.

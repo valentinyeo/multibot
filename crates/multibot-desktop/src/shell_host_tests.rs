@@ -349,7 +349,7 @@ fn console_paste_encodes_urls_multiline_empty_and_bounded_utf16_chunks() {
         ("", ""),
     ] {
         let input: Vec<_> = text.encode_utf16().collect();
-        let chunks: Vec<_> = console_paste_chunks(&input).collect();
+        let chunks: Vec<_> = console_paste_chunks(&input, true).collect();
         assert!(chunks.iter().all(|chunk| chunk.len() <= 128));
         assert_eq!(chunks.concat(), expected.encode_utf16().collect::<Vec<_>>());
         if text.is_empty() {
@@ -357,10 +357,19 @@ fn console_paste_encodes_urls_multiline_empty_and_bounded_utf16_chunks() {
         }
     }
     let input: Vec<_> = "😀x".repeat(200).encode_utf16().collect();
-    let chunks: Vec<_> = console_paste_chunks(&input).collect();
+    let chunks: Vec<_> = console_paste_chunks(&input, true).collect();
     assert!(chunks.len() > 1);
     assert!(chunks.iter().all(|chunk| chunk.len() <= 128));
     assert_eq!(chunks.concat(), input);
+}
+
+#[test]
+fn console_paste_into_a_local_shell_has_no_paste_markers() {
+    let input: Vec<_> = "one\r\ntwo\nthree".encode_utf16().collect();
+    let pasted = console_paste_chunks(&input, false)
+        .collect::<Vec<_>>()
+        .concat();
+    assert_eq!(String::from_utf16(&pasted).unwrap(), "one\rtwo\rthree");
 }
 
 #[test]
@@ -516,6 +525,7 @@ fn local_windows_launch_uses_the_chosen_program_and_folder() {
 
     let homeless = ShellLaunchSpec::for_local_windows("cmd", None).unwrap();
     assert_eq!(homeless.cwd, None);
+    assert!([&pwsh, &cmd].iter().all(|spec| !spec.bracketed_paste));
     assert!(ShellLaunchSpec::for_local_windows("bash", None).is_err());
 }
 
@@ -637,6 +647,7 @@ fn launch_is_exact_quoted_and_uses_host_identity() {
     );
     assert!(spec.args.windows(2).any(|w| w == ["-p", "2222"]));
     assert_eq!(spec.args[spec.args.len() - 2], "valentin@example.com");
+    assert!(spec.bracketed_paste);
     for session in ["bad\nname", "../bad", "bad\\name", ""] {
         assert!(ShellLaunchSpec::from_host_and_session(&host, "mb-client_1", session).is_err());
     }

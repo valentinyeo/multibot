@@ -65,8 +65,11 @@ fn console_url_at_cell(cells: &[u16], cols: usize, row: usize, col: usize) -> Op
 }
 
 #[cfg(any(windows, test))]
-fn console_paste_chunks(text: &[u16]) -> impl Iterator<Item = Vec<u16>> + '_ {
-    let multiline = text.iter().any(|&c| c == 13 || c == 10);
+fn console_paste_chunks(
+    text: &[u16],
+    bracketed_paste: bool,
+) -> impl Iterator<Item = Vec<u16>> + '_ {
+    let bracketed = bracketed_paste && text.iter().any(|&c| c == 13 || c == 10);
     let mut input = text.iter().copied().peekable();
     let normalized = std::iter::from_fn(move || {
         let c = input.next()?;
@@ -75,12 +78,12 @@ fn console_paste_chunks(text: &[u16]) -> impl Iterator<Item = Vec<u16>> + '_ {
         }
         Some(if c == 10 { 13 } else { c })
     });
-    let prefix: &[u16] = if multiline {
+    let prefix: &[u16] = if bracketed {
         &[27, 91, 50, 48, 48, 126]
     } else {
         &[]
     };
-    let suffix: &[u16] = if multiline {
+    let suffix: &[u16] = if bracketed {
         &[27, 91, 50, 48, 49, 126]
     } else {
         &[]
@@ -110,6 +113,8 @@ pub struct ShellLaunchSpec {
     pub args: Vec<String>,
     /// Starting folder of a local shell; an SSH shell already starts where its tmux session does.
     pub cwd: Option<String>,
+    /// A remote shell understands paste markers; `cmd` and PowerShell would type them out.
+    pub bracketed_paste: bool,
 }
 
 /// PowerShell 7 from `PATH` or its standard install folder, else the PowerShell Windows ships.
@@ -148,6 +153,7 @@ impl ShellLaunchSpec {
             program,
             args,
             cwd: cwd.map(Into::into),
+            bracketed_paste: false,
         })
     }
 
@@ -195,6 +201,7 @@ impl ShellLaunchSpec {
                 .into_owned(),
             args,
             cwd: None,
+            bracketed_paste: true,
         })
     }
 }

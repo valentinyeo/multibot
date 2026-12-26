@@ -58,6 +58,7 @@ pub(super) unsafe extern "system" fn keyboard_hook(
                                     hwnd: shell.hwnd,
                                     pid: shell.pid,
                                     parent,
+                                    bracketed_paste: shell.bracketed_paste,
                                 })
                                 .is_ok()
                         }
@@ -282,7 +283,7 @@ pub(super) fn paste_clipboard_to_console(paste: ConsolePaste) -> Result<()> {
                 write_console_keys(input, &[27], 0x1B)?;
                 std::thread::sleep(std::time::Duration::from_millis(30));
             }
-            for chunk in console_paste_chunks(&text) {
+            for chunk in console_paste_chunks(&text, paste.bracketed_paste) {
                 write_console_keys(input, &chunk, 0xE7)?; // VK_PACKET
             }
             Ok(())
