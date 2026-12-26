@@ -95,6 +95,9 @@ fn main() -> Result<()> {
         if std::env::args().any(|a| a == "--hub") {
             return hub::run();
         }
+        if std::env::args().any(|a| a == hub::ENSURE_FLAG) {
+            return hub::ensure_running();
+        }
         if std::env::var("MULTIBOT_DISABLE_HUB").as_deref() != Ok("1") {
             match hub::connect() {
                 Ok(stream) => return hub::bridge(stream),

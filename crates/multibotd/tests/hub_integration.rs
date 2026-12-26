@@ -327,19 +327,25 @@ async fn replies_are_private_but_renames_and_archives_reach_all_subscribers() {
     wait_stopped(&home).await;
 }
 
-#[tokio::test]
-async fn a_different_binary_replaces_an_idle_hub_without_interrupting_busy_work() {
+/// A runnable daemon whose hash differs from the one under test.
+fn old_binary(home: &Home) -> PathBuf {
     use std::io::Write;
-    let home = Home::new();
-    let old_binary = home.0.join("old-multibotd");
-    fs::copy(env!("CARGO_BIN_EXE_multibotd"), &old_binary).unwrap();
+    let path = home.0.join("old-multibotd");
+    fs::copy(env!("CARGO_BIN_EXE_multibotd"), &path).unwrap();
     // An ELF trailer changes the deployed hash while keeping a runnable old daemon.
     fs::OpenOptions::new()
         .append(true)
-        .open(&old_binary)
+        .open(&path)
         .unwrap()
         .write_all(b"old-deployment")
         .unwrap();
+    path
+}
+
+#[tokio::test]
+async fn a_different_binary_replaces_an_idle_hub_without_interrupting_busy_work() {
+    let home = Home::new();
+    let old_binary = old_binary(&home);
     let fake = home.0.join(".local/bin/agy");
     fs::write(
         &fake,
@@ -401,16 +407,8 @@ assert sys.stdin.read() == ''
 
 #[tokio::test]
 async fn a_different_binary_replaces_a_hub_with_an_idle_persistent_chat() {
-    use std::io::Write;
     let home = Home::new();
-    let old_binary = home.0.join("old-multibotd");
-    fs::copy(env!("CARGO_BIN_EXE_multibotd"), &old_binary).unwrap();
-    fs::OpenOptions::new()
-        .append(true)
-        .open(&old_binary)
-        .unwrap()
-        .write_all(b"old-deployment")
-        .unwrap();
+    let old_binary = old_binary(&home);
     let fake = home.0.join(".local/bin/agy");
     fs::write(
         &fake,
@@ -482,6 +480,127 @@ assert sys.stdin.read() == ''
     assert_eq!(fs::read_to_string(&history).unwrap(), transcript);
     old.close().await;
     replacement.close().await;
+    wait_stopped(&home).await;
+}
+
+/// The turns the fake agent ran, as `[prompt, daemon binary that started it]`.
+async fn turns_once(home: &Home, count: usize) -> Vec<[String; 2]> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let log = fs::read_to_string(home.0.join("turns")).unwrap_or_default();
+            if log.lines().count() >= count {
+                return log
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the agent never ran {count} turns"))
+}
+
+/// An upgrade while a turn runs: the old hub starts nothing new, leaves once that turn ends, and
+/// the installed hub sends the waiting prompt with no client connected.
+#[tokio::test]
+async fn a_retiring_hub_hands_waiting_prompts_to_the_installed_one() {
+    use std::io::{BufRead, Write};
+    let home = Home::new();
+    let old_binary = old_binary(&home);
+    // The desktop installs an upgrade by moving this link to the new versioned file.
+    fs::create_dir_all(home.0.join(".multibot")).unwrap();
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_multibotd"),
+        home.0.join(".multibot/multibotd"),
+    )
+    .unwrap();
+    let fake = home.0.join(".local/bin/agy");
+    fs::write(
+        &fake,
+        r#"#!/usr/bin/python3
+import json, os, sys
+home = os.environ['HOME']
+text = json.loads(sys.stdin.readline())['message']['content']
+with open(os.path.join(home, 'turns'), 'a') as turns:
+    turns.write(json.dumps([text, os.environ['MULTIBOT_BIN']]) + '\n')
+if text == 'Hold the old hub':
+    with open(os.path.join(home, 'gate')) as gate:
+        gate.readline()
+print('{"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"DONE","text_delta":"reply"}}', flush=True)
+print('{"event":"result","result":{"status":"SUCCESS"}}', flush=True)
+assert sys.stdin.read() == ''
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(fake, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(home.0.join("gate"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut old = Client::start_binary(&home, &old_binary);
+    let before = old.hello().await;
+    old.send(json!({"op":"spawn_session","agent":"antigravity","cwd":home.0}))
+        .await;
+    let idle = old.event("session_spawned").await["session"].clone();
+    let idle = idle["id"].as_str().unwrap();
+    old.send(json!({"op":"spawn_session","agent":"antigravity","cwd":home.0,"initial_prompt":"Hold the old hub"}))
+        .await;
+    old.event("session_spawned").await;
+    turns_once(&home, 1).await;
+
+    let mut upgrade =
+        std::os::unix::net::UnixStream::connect(home.0.join(".multibot/hub.sock")).unwrap();
+    writeln!(
+        upgrade,
+        "{}",
+        json!({"__hub_op":"handshake","binary_hash":"new-binary"})
+    )
+    .unwrap();
+    let mut reply = String::new();
+    std::io::BufReader::new(&upgrade)
+        .read_line(&mut reply)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap()["busy"],
+        true
+    );
+    drop(upgrade);
+
+    old.send(json!({"op":"send_prompt","session_id":idle,"agent":"antigravity","cwd":home.0,"text":"Run after the upgrade"}))
+        .await;
+    let accepted = old.event("send_accepted").await;
+    assert!(accepted["queue_id"].is_string(), "{accepted}");
+    assert_eq!(accepted["detail"], "hub upgrading; queued for new daemon");
+    let queue = home.0.join(format!(".multibot/queues/{idle}.json"));
+    assert!(queue.is_file());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(old.hello().await["pid"], before["pid"]);
+    assert_eq!(
+        turns_once(&home, 1).await.len(),
+        1,
+        "a retiring hub must not start a turn, even in an idle chat"
+    );
+
+    old.close().await;
+    let gate = home.0.join("gate");
+    tokio::task::spawn_blocking(move || fs::write(gate, "go\n").unwrap())
+        .await
+        .unwrap();
+    let turns = turns_once(&home, 2).await;
+    let installed = fs::canonicalize(env!("CARGO_BIN_EXE_multibotd")).unwrap();
+    assert_ne!(turns[0][1], installed.to_str().unwrap());
+    assert_eq!(
+        turns[1],
+        [
+            "Run after the upgrade".to_string(),
+            installed.to_str().unwrap().to_string()
+        ]
+    );
+    assert!(!queue.exists());
     wait_stopped(&home).await;
 }
 

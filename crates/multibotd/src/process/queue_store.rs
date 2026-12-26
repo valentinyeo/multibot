@@ -37,6 +37,7 @@ fn queue_path(home: &Path, session_id: &str) -> Option<PathBuf> {
 /// Writes `queue` to disk, or deletes the file when the queue has nothing left.
 pub(super) fn save(home: &Path, session_id: &str, queue: &VecDeque<QueuedPrompt>) -> Result<()> {
     let Some(path) = queue_path(home, session_id) else {
+        anyhow::ensure!(queue.is_empty(), "session id cannot name a queue file");
         return Ok(());
     };
     with_file_lock(&path, || {
