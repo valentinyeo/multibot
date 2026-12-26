@@ -1122,3 +1122,199 @@ fn discover_paths_skips_system_generated_steps_chunks_and_media() {
     assert_eq!(paths[0].0, full);
     let _ = fs::remove_dir_all(&dir);
 }
+
+const OMITTED_CONVERSATION: &str = "b2896a5e-d440-4435-9751-8ff03c7091f4";
+
+/// A home whose native conversation lacks a prompt `agy` accepted.
+struct OmittedPromptHome {
+    dir: PathBuf,
+    transcript: PathBuf,
+}
+
+impl OmittedPromptHome {
+    fn new(tag: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("multibotd-agy-omitted-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let logs = dir
+            .join(".gemini/antigravity-cli/brain")
+            .join(OMITTED_CONVERSATION)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let transcript = logs.join("transcript_full.jsonl");
+        Self { dir, transcript }
+    }
+
+    fn row(&self, step: u64, time: &str, user: bool, text: &str) {
+        let (kind, content) = if user {
+            ("USER_INPUT", format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>"))
+        } else {
+            ("PLANNER_RESPONSE", text.to_string())
+        };
+        append_history_record(
+            &self.transcript,
+            &json!({"step_index":step, "type":kind, "status":"DONE",
+                "created_at":format!("2026-12-26T{time}Z"), "content":content}),
+        )
+        .unwrap();
+    }
+
+    fn delivered(&self, id: &str, time: &str, text: &str) {
+        let ts = parse_iso_ms(&format!("2026-12-26T{time}Z")).unwrap();
+        append_delivered_prompt(&self.dir, OMITTED_CONVERSATION, id, ts, text).unwrap();
+    }
+
+    fn page(&self, before: Option<u64>) -> crate::providers::HistoryPage {
+        crate::continuity::read_page(
+            &self.dir,
+            OMITTED_CONVERSATION,
+            AgentKind::Antigravity,
+            &self.transcript,
+            before,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn texts(&self) -> Vec<String> {
+        texts(&self.page(None).messages)
+    }
+}
+
+impl Drop for OmittedPromptHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn texts(messages: &[ChatMessage]) -> Vec<String> {
+    messages.iter().map(|m| m.text.clone()).collect()
+}
+
+/// Conversation `b2896a5e`: step 669 committed in the same second as step 670 and never
+/// reached `transcript_full.jsonl`.
+#[test]
+fn omitted_same_second_prompt_is_restored_above_the_one_that_overtook_it() {
+    let home = OmittedPromptHome::new("same-second");
+    home.row(668, "14:45:36", true, "judge my setup");
+    home.delivered("d-668", "14:45:36.100", "judge my setup");
+    home.delivered("d-669", "14:45:44.350", "have we closed ssh?");
+    // Nothing newer proves the omission yet: the native row may still be on its way.
+    assert_eq!(home.texts(), ["judge my setup"]);
+
+    home.row(670, "14:45:44", true, "port 22h?");
+    home.row(671, "14:45:44", false, "Checking");
+    home.delivered("d-670", "14:45:44.800", "port 22h?");
+    let page = home.page(None);
+    assert_eq!(
+        texts(&page.messages),
+        ["judge my setup", "have we closed ssh?", "port 22h?", "Checking"]
+    );
+    let restored = &page.messages[1];
+    assert_eq!(restored.id, "d-669");
+    assert_eq!(restored.role, MessageRole::User);
+    assert_eq!(restored.source_byte_range, None);
+    assert_eq!(page.oldest_offset, 0);
+    assert_eq!(page.latest_offset, home.transcript.metadata().unwrap().len());
+}
+
+#[test]
+fn echoed_prompt_is_not_repeated() {
+    let home = OmittedPromptHome::new("echoed");
+    home.row(668, "14:45:36", true, "judge my setup");
+    home.row(669, "14:45:44", true, "have we closed ssh?");
+    home.row(670, "14:45:44", true, "port 22h?");
+    home.delivered("d-669", "14:45:44.350", "have we closed ssh?");
+    home.delivered("d-670", "14:45:44.800", "port 22h?");
+    assert_eq!(
+        home.texts(),
+        ["judge my setup", "have we closed ssh?", "port 22h?"]
+    );
+}
+
+/// Conversation `8fafc1cc`: `y` was sent twice and only the second one was written.
+#[test]
+fn one_echo_of_a_repeated_prompt_restores_the_missing_one() {
+    let home = OmittedPromptHome::new("repeated");
+    home.row(646, "22:08:53", false, "Shall I?");
+    home.row(648, "22:09:03", true, "Does that mean 3%?");
+    home.row(649, "22:09:04", true, "y");
+    home.delivered("d-647", "22:09:03.100", "y");
+    home.delivered("d-648", "22:09:03.600", "Does that mean 3%?");
+    home.delivered("d-649", "22:09:04.200", "y");
+    let page = home.page(None);
+    assert_eq!(
+        texts(&page.messages),
+        ["Shall I?", "y", "Does that mean 3%?", "y"]
+    );
+    assert_eq!(page.messages[1].id, "d-647");
+}
+
+/// The page that holds the overtaking row shows the prompt, and no other page does.
+#[test]
+fn omitted_prompt_appears_on_exactly_one_page() {
+    use crate::providers::read_history_page;
+    let home = OmittedPromptHome::new("paged");
+    home.row(667, "14:45:30", true, "first");
+    home.row(668, "14:45:44", true, "judge my setup");
+    let boundary = home.transcript.metadata().unwrap().len();
+    home.row(670, "14:45:44", true, "port 22h?");
+    home.delivered("d-667", "14:45:30.100", "first");
+    home.delivered("d-668", "14:45:44.050", "judge my setup");
+    home.delivered("d-669", "14:45:44.350", "have we closed ssh?");
+    home.delivered("d-670", "14:45:44.800", "port 22h?");
+
+    assert_eq!(
+        texts(&home.page(Some(boundary)).messages),
+        ["first", "judge my setup"]
+    );
+    let source = &home.transcript;
+    let mut newer = read_history_page(AgentKind::Antigravity, source, None, None, Some(1), None)
+        .unwrap();
+    assert_eq!(newer.oldest_offset, boundary);
+    merge_delivered_prompts(&home.dir, source, boundary, &mut newer.messages);
+    assert_eq!(texts(&newer.messages), ["have we closed ssh?", "port 22h?"]);
+}
+
+#[test]
+fn delivered_prompt_record_matches_what_the_chat_shows() {
+    let home = OmittedPromptHome::new("record");
+    let long = "word ".repeat(10_000);
+    home.delivered(
+        "d-1",
+        "14:45:44.100",
+        "[Multibot handover]\n{\"turns\":[]}\n[/Multibot handover]\n\ncarry on",
+    );
+    home.delivered("d-2", "14:45:45.100", &long);
+    home.delivered("d-3", "14:45:46.100", "  ");
+    let path = delivered_prompts_path(&home.dir, OMITTED_CONVERSATION);
+    assert!(path.starts_with(home.dir.join(".multibot/history")));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let prompts = read_delivered_prompts(&home.dir, OMITTED_CONVERSATION, i64::MIN..=i64::MAX);
+    assert_eq!(prompts.len(), 2, "an empty prompt is not recorded");
+    assert_eq!(prompts[0].text, "carry on");
+    assert!(prompts[1].text.chars().count() < long.len());
+
+    // A shortened record still recognises its full native row.
+    home.row(1, "14:45:44", true, "carry on");
+    home.row(2, "14:45:45", true, &long);
+    home.row(3, "14:45:46", true, "next");
+    assert_eq!(home.texts().len(), 3);
+    assert!(read_delivered_prompts(&home.dir, "other", i64::MIN..=i64::MAX).is_empty());
+}
+
+#[test]
+fn delivered_prompt_record_is_not_listed_as_a_chat() {
+    let home = OmittedPromptHome::new("discovery");
+    home.row(668, "14:45:36", true, "judge my setup");
+    home.delivered("d-668", "14:45:36.100", "judge my setup");
+    let sessions = discover_all_sessions(&home.dir, 10);
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0].id, OMITTED_CONVERSATION);
+}

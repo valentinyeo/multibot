@@ -307,6 +307,14 @@ pub(super) fn process_file_update(
                 let handover = crate::continuity::load(home, session_id).ok().flatten();
                 let base = handover.as_ref().map_or(0, |h| h.previous_end);
                 crate::continuity::strip_context(&mut messages);
+                if agent == AgentKind::Antigravity {
+                    crate::providers::antigravity::merge_delivered_prompts(
+                        home,
+                        path,
+                        prev_offset,
+                        &mut messages,
+                    );
+                }
                 for message in &mut messages {
                     if let Some((start, end)) = message.source_byte_range {
                         message.source_byte_range = Some((start + base, end + base));
@@ -556,6 +564,9 @@ pub(super) fn classify_agent_for_path(
     path: &Path,
     roots: &[(PathBuf, AgentKind)],
 ) -> Option<AgentKind> {
+    if crate::providers::antigravity::is_delivered_prompts_path(path) {
+        return None;
+    }
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     for (root, agent) in roots {
         if canon.starts_with(root) {
