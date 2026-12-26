@@ -387,9 +387,15 @@ pub fn brain_conversation_id(path: &Path) -> Option<String> {
 }
 
 mod acp;
+mod delivered;
 mod parser;
 mod stream;
 pub use acp::AgyAcpAccumulator;
+pub use delivered::{
+    append_delivered_prompt, is_delivered_prompts_path, merge_delivered_prompts,
+};
+#[cfg(test)]
+pub use delivered::{delivered_prompts_path, read_delivered_prompts};
 pub use stream::{AgyStreamAccumulator, AgyStreamOutput};
 
 fn extract_agy_tool_diff(tool_name: &str, params: &Value) -> Option<DiffBlock> {
@@ -550,6 +556,7 @@ impl AgentProvider for AntigravityProvider {
             for entry in walker.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                    || is_delivered_prompts_path(path)
                     || full_transcript_sibling(path).is_some()
                 {
                     continue;

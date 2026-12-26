@@ -12,8 +12,10 @@ const ACP_CONV: &str = "aaaabbbb-0000-1111-2222-333344445555";
 ///   `live reply`; the new turn then stays open for the background work instead.
 /// - A prompt mentioning `hold` stays open until `session/cancel` answers it `cancelled`.
 /// - A prompt mentioning `stubborn` is never answered, not even after `session/cancel`.
+/// - A prompt mentioning `reject` is answered with a JSON-RPC error.
 /// - Any other prompt is answered `live reply` and ends its turn.
 /// - While `<log>.slow` exists, `session/new` takes 2 s, like a cold boot.
+/// - While `<log>.closed` exists, `session/new` is answered with a JSON-RPC error.
 #[cfg(unix)]
 struct FakeAcp {
     bin: PathBuf,
@@ -53,6 +55,10 @@ while IFS= read -r line; do
     *'"method":"session/new"'*)
       [ -f "$log.slow" ] && sleep 2
       update '{"sessionUpdate":"available_commands_update","availableCommands":[]}'
+      if [ -f "$log.closed" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"cannot open"}}\n' "$id"
+        continue
+      fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$conv" ;;
     *'"method":"session/resume"'*|*'"method":"session/set_model"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
@@ -63,6 +69,8 @@ while IFS= read -r line; do
       fi ;;
     *'"method":"session/prompt"'*hold*)
       held=$id ;;
+    *'"method":"session/prompt"'*reject*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"prompt rejected"}}\n' "$id" ;;
     *'"method":"session/prompt"'*stubborn*)
       ;;
     *'"method":"session/prompt"'*background*)
@@ -627,6 +635,106 @@ async fn acp_steer_after_turn_ended_sends_no_cancel() {
     assert!(!process.interrupted);
     drop(state);
     fs::remove_dir_all(home).unwrap();
+}
+
+/// Gives the fake's conversation the transcript a real `agy` would be writing.
+#[cfg(unix)]
+fn seed_native_transcript(home: &Path) {
+    let logs = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(ACP_CONV)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("transcript_full.jsonl"), "").unwrap();
+}
+
+#[cfg(unix)]
+fn delivered_texts(home: &Path) -> Vec<String> {
+    crate::providers::antigravity::read_delivered_prompts(home, ACP_CONV, i64::MIN..=i64::MAX)
+        .into_iter()
+        .map(|prompt| prompt.text)
+        .collect()
+}
+
+#[cfg(unix)]
+async fn send_acp(mgr: &Arc<ProcessManager>, home: &Path, sid: &str, text: &str) {
+    mgr.send_prompt(sid, AgentKind::Antigravity, home.to_str(), text, None, None)
+        .await
+        .unwrap();
+}
+
+/// Force Send answers the open prompt `cancelled` after `agy` committed it, so it is recorded
+/// just like the forced prompt whose turn ends normally.
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_records_cancelled_and_finished_prompts_as_delivered() {
+    let home = temp_home("acp-delivered");
+    let fake = fake_acp_agy(&home);
+    seed_native_transcript(&home);
+    let (mgr, _rx) = acp_manager(&home, &fake.bin);
+    let sid = "acp-delivered";
+
+    send_acp(&mgr, &home, sid, "please hold").await;
+    wait_for_log_line(&fake.log, "please hold").await;
+    assert!(
+        delivered_texts(&home).is_empty(),
+        "nothing shows agy accepted the prompt yet"
+    );
+    steer(&mgr, &home, sid, "urgent steer").await;
+    wait_for_log_line(&fake.log, "urgent steer").await;
+    wait_until_idle(&mgr, sid).await;
+    assert_eq!(delivered_texts(&home), ["please hold", "urgent steer"]);
+    mgr.stop_session(sid).await;
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// A reply proves delivery while background work still holds the turn open.
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_records_a_prompt_once_its_reply_starts() {
+    let home = temp_home("acp-delivered-open");
+    let fake = fake_acp_agy(&home);
+    seed_native_transcript(&home);
+    let (mgr, _rx) = acp_manager(&home, &fake.bin);
+    let sid = "acp-delivered-open";
+
+    send_acp(&mgr, &home, sid, "start a background job").await;
+    wait_until_idle(&mgr, sid).await;
+    assert!(!fake.release.exists());
+    assert_eq!(delivered_texts(&home), ["start a background job"]);
+    fs::write(&fake.release, "").unwrap();
+    mgr.stop_session(sid).await;
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// A failed send must keep showing as failed, and a hosted history already has its user row.
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_never_records_failed_or_hosted_prompts() {
+    let home = temp_home("acp-undelivered");
+    let fake = fake_acp_agy(&home);
+    let (mgr, _rx) = acp_manager(&home, &fake.bin);
+
+    send_acp(&mgr, &home, "acp-hosted-only", "hello").await;
+    wait_for_log_line(&fake.log, "hello").await;
+    wait_until_idle(&mgr, "acp-hosted-only").await;
+    assert!(delivered_texts(&home).is_empty(), "hosted prompt recorded");
+
+    seed_native_transcript(&home);
+    send_acp(&mgr, &home, "acp-rejected", "reject this").await;
+    wait_for_log_line(&fake.log, "reject this").await;
+    wait_until_idle(&mgr, "acp-rejected").await;
+    assert!(delivered_texts(&home).is_empty(), "rejected prompt recorded");
+
+    fs::write(home.join("fake-agy-acp.log.closed"), "").unwrap();
+    send_acp(&mgr, &home, "acp-unopened", "never opened").await;
+    // The handshake failed, so the prompt went out again over stream-json.
+    wait_for_log_line(&fake.log, "never opened").await;
+    assert!(delivered_texts(&home).is_empty(), "unopened prompt recorded");
+    for sid in ["acp-hosted-only", "acp-rejected", "acp-unopened"] {
+        mgr.stop_session(sid).await;
+    }
+    let _ = fs::remove_dir_all(&home);
 }
 
 /// An `agy` without a working `acp` subcommand falls back to stream-json for the same prompt,

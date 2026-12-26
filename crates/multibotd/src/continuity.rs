@@ -485,6 +485,20 @@ fn strip_context_cold(messages: &mut [ChatMessage]) {
     }
 }
 
+/// Turns a page read from `source` into what the chat shows. Runs before the page's offsets are
+/// shifted, because Antigravity's omitted prompts are looked up by position in `source`.
+fn clean_messages(home: &Path, agent: AgentKind, source: &Path, page: &mut HistoryPage) {
+    strip_context(&mut page.messages);
+    if agent == AgentKind::Antigravity {
+        crate::providers::antigravity::merge_delivered_prompts(
+            home,
+            source,
+            page.oldest_offset,
+            &mut page.messages,
+        );
+    }
+}
+
 // Offsets are the concatenation of frozen source segments and the active native transcript.
 // The watcher still consumes native offsets; only its outgoing offsets include this prefix.
 #[allow(clippy::too_many_arguments)]
@@ -526,7 +540,7 @@ fn read_segment(
     let handover = load(home, id)?;
     let Some(handover) = handover else {
         let mut page = read_history_page(agent, source, before, max_bytes, tail, probe)?;
-        strip_context(&mut page.messages);
+        clean_messages(home, agent, source, &mut page);
         return Ok(page);
     };
     let base = handover.previous_end;
@@ -549,7 +563,7 @@ fn read_segment(
         tail,
         probe,
     )?;
-    strip_context(&mut page.messages);
+    clean_messages(home, agent, source, &mut page);
     for message in &mut page.messages {
         if let Some((start, end)) = message.source_byte_range {
             message.source_byte_range = Some((start + base, end + base));
@@ -625,7 +639,7 @@ fn read_frozen_segment(
         tail,
         probe,
     )?;
-    strip_context(&mut page.messages);
+    clean_messages(home, segment.agent, source, &mut page);
     for message in &mut page.messages {
         if let Some((start_byte, end_byte)) = message.source_byte_range {
             message.source_byte_range = Some((start_byte + start, end_byte + start));

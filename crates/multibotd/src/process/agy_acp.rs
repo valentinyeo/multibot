@@ -18,7 +18,9 @@ use super::rpc::{
     rpc_error, rpc_notification, rpc_request, rpc_result, support, switch, terminate,
 };
 use super::*;
-use crate::providers::antigravity::AgyAcpAccumulator;
+use crate::providers::antigravity::{
+    AgyAcpAccumulator, append_delivered_prompt, native_brain_transcript,
+};
 use serde_json::Value;
 use std::sync::OnceLock;
 use tokio::process::{ChildStdin, ChildStdout};
@@ -394,6 +396,25 @@ pub(super) async fn fork_conversation(
     result
 }
 
+/// The open `session/prompt`.
+struct InFlightPrompt {
+    rpc_id: u64,
+    sent_at_ms: i64,
+    /// The prompt until it is recorded as delivered.
+    unrecorded: Option<String>,
+    answering: bool,
+}
+
+/// Whether an update shows the agent working on a turn, not just reporting session state.
+#[cold]
+#[inline(never)]
+fn is_turn_output(update: &Value) -> bool {
+    matches!(
+        update.get("sessionUpdate").and_then(Value::as_str),
+        Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call")
+    )
+}
+
 struct AcpLaunch {
     session_id: String,
     pid: u32,
@@ -585,14 +606,20 @@ impl ProcessManager {
         let mut last_error = None;
         let mut cancel_by: Option<Instant> = None;
         let mut cancel_ignored = false;
+        let sent_at_ms = now_ms();
         // The handshake is done once `session/prompt` goes out, so the prompt is delivered.
         let mut in_flight = match link
             .send_request("session/prompt", prompt_params(&session, &launch.text))
             .await
         {
-            Ok(id) => {
+            Ok(rpc_id) => {
                 self.prompt_delivered(sid, pid);
-                Some(id)
+                Some(InFlightPrompt {
+                    rpc_id,
+                    sent_at_ms,
+                    unrecorded: Some(launch.text.clone()),
+                    answering: false,
+                })
             }
             Err(err) => {
                 last_error = Some(format!("{err:#}"));
@@ -605,6 +632,13 @@ impl ProcessManager {
                     let Some(value) = incoming else { break };
                     match parse_incoming(&value) {
                         Incoming::Update(update) => {
+                            if let Some(prompt) = &mut in_flight
+                                && !prompt.answering
+                                && is_turn_output(&update)
+                            {
+                                prompt.answering = true;
+                                self.record_accepted_prompt(&session, prompt);
+                            }
                             let mut replied = false;
                             for out in acc.feed_update(&update, Some(now_ms())) {
                                 replied |= matches!(out, AgyStreamOutput::AssistantMessage(_));
@@ -614,8 +648,16 @@ impl ProcessManager {
                                 self.acp_reply_landed(sid, pid);
                             }
                         }
-                        Incoming::Response { id, result } if in_flight == Some(id) => {
-                            in_flight = None;
+                        Incoming::Response { id, result }
+                            if in_flight.as_ref().is_some_and(|p| p.rpc_id == id) =>
+                        {
+                            // A cancelled turn is recorded too: `agy` had already committed its
+                            // prompt. This runs before the drain below sends the next one.
+                            if let Some(mut prompt) = in_flight.take()
+                                && result.is_ok()
+                            {
+                                self.record_accepted_prompt(&session, &mut prompt);
+                            }
                             cancel_by = None;
                             let (stop_reason, failure) = match result {
                                 Ok(done) => (
@@ -652,14 +694,20 @@ impl ProcessManager {
                             if let Some(out) = acc.flush(Some(now_ms())) {
                                 self.apply_acp_output(&launch, out);
                             }
+                            let sent_at_ms = now_ms();
                             // A turn still open for background work ends with its own
                             // `end_turn`, which no longer matches `in_flight` and is dropped.
                             match link
                                 .send_request("session/prompt", prompt_params(&session, &text))
                                 .await
                             {
-                                Ok(id) => {
-                                    in_flight = Some(id);
+                                Ok(rpc_id) => {
+                                    in_flight = Some(InFlightPrompt {
+                                        rpc_id,
+                                        sent_at_ms,
+                                        unrecorded: Some(text),
+                                        answering: false,
+                                    });
                                     self.prompt_delivered(sid, pid);
                                 }
                                 Err(err) => {
@@ -718,6 +766,25 @@ impl ProcessManager {
             .and_then(|joined| joined.ok())
             .flatten();
         last_error.or(reader_error)
+    }
+
+    /// Notes a prompt `agy` accepted, because its own transcript can leave one out. A chat with
+    /// no native transcript yet reads the hosted history, which already has the user's row.
+    #[cold]
+    #[inline(never)]
+    fn record_accepted_prompt(&self, conversation: &str, prompt: &mut InFlightPrompt) {
+        if native_brain_transcript(&self.home, conversation).is_none() {
+            return;
+        }
+        let Some(text) = prompt.unrecorded.take() else {
+            return;
+        };
+        let id = format!("agy-delivered-{}-{}", prompt.sent_at_ms, self.next_seq());
+        if let Err(err) =
+            append_delivered_prompt(&self.home, conversation, &id, prompt.sent_at_ms, &text)
+        {
+            eprintln!("failed to record the delivered Antigravity prompt {id}: {err:#}");
+        }
     }
 
     #[cold]

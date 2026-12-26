@@ -117,6 +117,84 @@ async fn antigravity_cached_compact_watch_upgrades_when_full_transcript_appears(
     }
 }
 
+/// `agy` answers two prompts sent in the same second but writes only the newer one. The live
+/// append carries both, and the record itself never looks like a chat to the directory watcher.
+#[tokio::test]
+async fn antigravity_live_append_restores_an_omitted_prompt_once() {
+    use crate::providers::antigravity::{
+        append_delivered_prompt, append_history_record, delivered_prompts_path,
+    };
+    use serde_json::json;
+    let home = temp_home("agy-omitted-live");
+    let cid = "b2896a5e-d440-4435-9751-8ff03c7091f4";
+    let full = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(cid)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    let row = |kind: &str, time: &str, content: &str| {
+        append_history_record(
+            &full,
+            &json!({"type":kind, "status":"DONE", "content":content,
+                "created_at":format!("2026-12-26T{time}Z")}),
+        )
+        .unwrap();
+    };
+    let sent = |id: &str, time: &str, text: &str| {
+        let ts = crate::providers::parse_iso_ms(&format!("2026-12-26T{time}Z")).unwrap();
+        append_delivered_prompt(&home, cid, id, ts, text).unwrap();
+    };
+    row("USER_INPUT", "14:45:36", "judge my setup");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pm = ProcessManager::new(home.clone(), tx.clone());
+    let mut wm = WatchManager::new(home.clone(), tx, pm);
+    wm.watch_session(
+        wm.out_tx.clone(),
+        cid.into(),
+        full.clone(),
+        AgentKind::Antigravity,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(rx.recv().await, Some(ServerEvent::History { messages, .. }) if messages.len() == 1)
+    );
+
+    let mut appended = Vec::new();
+    sent("d-669", "14:45:44.350", "have we closed ssh?");
+    for (kind, time, content) in [
+        ("USER_INPUT", "14:45:44", "port 22h?"),
+        ("PLANNER_RESPONSE", "14:45:44", "Checking"),
+        ("USER_INPUT", "14:45:50", "thanks"),
+    ] {
+        row(kind, time, content);
+        let event = recv_matching(&mut rx, Duration::from_secs(3), |ev| {
+            matches!(ev, ServerEvent::HistoryAppend { messages, .. }
+                if messages.iter().any(|m| m.text == content))
+        })
+        .await;
+        let Some(ServerEvent::HistoryAppend { messages, .. }) = event else {
+            panic!("{content} was never appended");
+        };
+        appended.extend(messages.into_iter().map(|m| m.text));
+    }
+    assert_eq!(
+        appended,
+        ["have we closed ssh?", "port 22h?", "Checking", "thanks"]
+    );
+
+    let roots = [(
+        fs::canonicalize(home.join(".multibot/history")).unwrap(),
+        AgentKind::Antigravity,
+    )];
+    assert_eq!(
+        classify_agent_for_path(&delivered_prompts_path(&home, cid), &roots),
+        None
+    );
+    wm.shutdown().await;
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test]
 async fn antigravity_mirror_recovers_native_replies_and_watches_native_appends() {
     use crate::providers::antigravity::{append_history_record, hosted_history_path};
