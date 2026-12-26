@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_BROWSER_RESULT_BYTES: usize = 2 * 1024 * 1024;
+/// Largest `HostHelperReply` line a laptop may send. The hub holds a reply in memory on its way to
+/// the caller and has to stay under 10 MB.
+pub const MAX_HOST_HELPER_REPLY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -97,13 +100,19 @@ pub enum HostHelperCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         set: Option<String>,
     },
-    /// Captures the primary screen as a base64 PNG.
+    /// Captures the primary screen as a base64 PNG, or as a JPEG, smaller if needed, when
+    /// the PNG is too large to send. `width` and `height` are those of the image.
     Screenshot,
     Notify {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
+}
+
+/// The form machine names are stored and compared in, so `VALP1GEN7` and `valp1gen7` are the same.
+pub fn normalize_machine_name(name: &str) -> String {
+    name.trim().to_lowercase()
 }
 
 /// Build version embedded at compile time via `MULTIBOT_BUILD_VERSION` (injected by CI for
@@ -1108,6 +1117,26 @@ pub enum ClientRequest {
         id: String,
         command: HostHelperCommand,
     },
+    /// Offers this connection's machine to agents on the daemon's host, which reach it with
+    /// `multibotd host-helper`. Lasts until the connection closes or unregisters.
+    HostHelperRegister {
+        machine: String,
+        os: String,
+        arch: String,
+        daemon_version: String,
+    },
+    HostHelperUnregister {
+        machine: String,
+    },
+    /// Answers the `HostHelperCall` with the same `id`.
+    HostHelperReply {
+        id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// Archives a finished voice call and holds it for the session's next human prompt. Never
     /// starts, wakes or steers an agent turn.
     SaveVoiceTranscript {
@@ -1348,6 +1377,12 @@ pub enum ServerEvent {
         data: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// Asks a registered machine to run `command`. Sent only to the connection that registered it.
+    HostHelperCall {
+        id: String,
+        machine: String,
+        command: HostHelperCommand,
     },
     Error {
         code: String,
@@ -3146,6 +3181,72 @@ mod host_helper_tests {
         let line = encode_line(&refused).unwrap();
         assert!(!line.contains("data"));
         assert_eq!(decode_line::<ServerEvent>(&line).unwrap(), refused);
+    }
+
+    #[test]
+    fn bridge_messages_roundtrip() {
+        let requests = [
+            (
+                ClientRequest::HostHelperRegister {
+                    machine: "valp1gen7".into(),
+                    os: "windows".into(),
+                    arch: "x86_64".into(),
+                    daemon_version: "0.1.9".into(),
+                },
+                json!({"op": "host_helper_register", "machine": "valp1gen7", "os": "windows",
+                    "arch": "x86_64", "daemon_version": "0.1.9"}),
+            ),
+            (
+                ClientRequest::HostHelperUnregister {
+                    machine: "valp1gen7".into(),
+                },
+                json!({"op": "host_helper_unregister", "machine": "valp1gen7"}),
+            ),
+            (
+                ClientRequest::HostHelperReply {
+                    id: "c1".into(),
+                    ok: true,
+                    data: Some(json!({"pid": 7})),
+                    error: None,
+                },
+                json!({"op": "host_helper_reply", "id": "c1", "ok": true, "data": {"pid": 7}}),
+            ),
+            (
+                ClientRequest::HostHelperReply {
+                    id: "c2".into(),
+                    ok: false,
+                    data: None,
+                    error: Some("no".into()),
+                },
+                json!({"op": "host_helper_reply", "id": "c2", "ok": false, "error": "no"}),
+            ),
+        ];
+        for (request, wire) in requests {
+            let line = encode_line(&request).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                wire
+            );
+            assert_eq!(decode_line::<ClientRequest>(&line).unwrap(), request);
+        }
+
+        let call = ServerEvent::HostHelperCall {
+            id: "c1".into(),
+            machine: "valp1gen7".into(),
+            command: HostHelperCommand::Status,
+        };
+        let line = encode_line(&call).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            json!({"event": "host_helper_call", "id": "c1", "machine": "valp1gen7",
+                "command": {"cmd": "status"}})
+        );
+        assert_eq!(decode_line::<ServerEvent>(&line).unwrap(), call);
+    }
+
+    #[test]
+    fn machine_names_compare_without_case_or_padding() {
+        assert_eq!(normalize_machine_name(" VALP1GEN7\r\n"), "valp1gen7");
     }
 }
 

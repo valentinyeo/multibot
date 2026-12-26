@@ -171,31 +171,43 @@ struct Scheduler {
 
 pub(crate) struct ProactiveManager {
     scheduler: Arc<Scheduler>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+#[cold]
+#[inline(never)]
+fn load_and_repair(home: &Path) -> HashMap<String, ProactiveConfig> {
+    let now = now_ms();
+    let mut configs = load_all(home);
+    for (id, config) in configs.iter_mut().filter(|(_, config)| config.enabled) {
+        // Covers a missing time and one a wrong clock pushed too far out. Written back,
+        // because `claim` trusts the file.
+        let repaired = edit(home, id, |stored| {
+            let latest = now.saturating_add(interval_ms(stored));
+            let wrong = stored.next_run_ms.is_none_or(|due| due > latest);
+            if wrong {
+                stored.next_run_ms = Some(latest);
+            }
+            wrong
+        });
+        match repaired {
+            Ok(Some((stored, _))) => *config = stored,
+            Ok(None) => config.enabled = false,
+            Err(err) => eprintln!("failed to check proactive schedule for {id}: {err:#}"),
+        }
+    }
+    configs
 }
 
 impl ProactiveManager {
-    /// Loads saved schedules and starts the one task that sleeps until the next is due.
+    /// Loads saved schedules and starts the scheduler task lazily once any schedule is enabled.
     pub(crate) fn new(home: PathBuf, process_mgr: Arc<ProcessManager>, sessions: Sessions) -> Self {
-        let now = now_ms();
-        let mut configs = load_all(&home);
-        for (id, config) in configs.iter_mut().filter(|(_, config)| config.enabled) {
-            // Covers a missing time and one a wrong clock pushed too far out. Written back,
-            // because `claim` trusts the file.
-            let repaired = edit(&home, id, |stored| {
-                let latest = now.saturating_add(interval_ms(stored));
-                let wrong = stored.next_run_ms.is_none_or(|due| due > latest);
-                if wrong {
-                    stored.next_run_ms = Some(latest);
-                }
-                wrong
-            });
-            match repaired {
-                Ok(Some((stored, _))) => *config = stored,
-                Ok(None) => config.enabled = false,
-                Err(err) => eprintln!("failed to check proactive schedule for {id}: {err:#}"),
-            }
-        }
+        let configs = if home.join(DIR).is_dir() {
+            load_and_repair(&home)
+        } else {
+            HashMap::new()
+        };
+        let has_enabled = configs.values().any(|config| config.enabled);
         let scheduler = Arc::new(Scheduler {
             home,
             process_mgr,
@@ -203,10 +215,22 @@ impl ProactiveManager {
             configs: Mutex::new(configs),
             wake: Notify::new(),
         });
-        let task = tokio::spawn(Arc::clone(&scheduler).run());
-        Self {
+        let manager = Self {
             scheduler,
-            task: Some(task),
+            task: Mutex::new(None),
+        };
+        if has_enabled {
+            manager.ensure_task_started();
+        }
+        manager
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_task_started(&self) {
+        let mut slot = self.task.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(tokio::spawn(Arc::clone(&self.scheduler).run()));
         }
     }
 
@@ -240,13 +264,17 @@ impl ProactiveManager {
             );
             return;
         }
-        let kickoff = run_now && proactive.as_ref().is_some_and(|config| config.enabled);
+        let enabled = proactive.as_ref().is_some_and(|config| config.enabled);
+        let kickoff = run_now && enabled;
         if let Err(err) = self.scheduler.store(&session_id, proactive) {
             fail(
                 "proactive_failed",
                 format!("Failed to save proactive mode: {err:#}"),
             );
             return;
+        }
+        if enabled {
+            self.ensure_task_started();
         }
         self.scheduler.wake.notify_one();
 
@@ -282,7 +310,8 @@ impl ProactiveManager {
     }
 
     pub(crate) async fn shutdown(&mut self) {
-        if let Some(task) = self.task.take() {
+        let task = self.task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(task) = task {
             task.abort();
             let _ = task.await;
         }
@@ -294,6 +323,8 @@ impl Scheduler {
         self.configs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cold]
+    #[inline(never)]
     async fn run(self: Arc<Self>) {
         loop {
             let next_due = self

@@ -741,3 +741,199 @@ async fn a_draining_client_does_not_freeze_the_others() {
     staying.close().await;
     wait_stopped(&home).await;
 }
+
+fn register(machine: &str) -> Value {
+    json!({"op":"host_helper_register","machine":machine,"os":"windows","arch":"x86_64","daemon_version":"0.1.9"})
+}
+
+/// Runs `multibotd host-helper` and returns its exit success and the JSON it printed.
+async fn host_helper(home: &Home, args: &[&str]) -> (bool, Value) {
+    let output = Command::new(env!("CARGO_BIN_EXE_multibotd"))
+        .arg("host-helper")
+        .args(args)
+        .env("HOME", &home.0)
+        .output()
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+    (output.status.success(), json)
+}
+
+/// The hub handles one client's lines in order, so a pong proves the lines before it took effect.
+async fn settle(client: &mut Client) {
+    client.send(json!({"op":"ping","nonce":9})).await;
+    client.event("pong").await;
+}
+
+#[tokio::test]
+async fn a_host_helper_call_reaches_only_the_laptop_that_registered() {
+    let home = Home::new();
+    assert_eq!(host_helper(&home, &["machines"]).await, (true, json!([])));
+
+    let (mut laptop, mut desktop) = (Client::start(&home), Client::start(&home));
+    laptop.hello().await;
+    desktop.hello().await;
+    desktop.send(json!({"op":"watch_directory"})).await;
+    let (ok, refused) = host_helper(&home, &["status"]).await;
+    assert!(!ok);
+    assert!(refused["error"].as_str().unwrap().contains("No laptop"));
+
+    laptop.send(register("VALP1GEN7")).await;
+    settle(&mut laptop).await;
+    let (_, machines) = host_helper(&home, &["machines"]).await;
+    assert_eq!(machines.as_array().unwrap().len(), 1);
+    assert_eq!(machines[0]["machine"], "valp1gen7");
+    assert_eq!(machines[0]["os"], "windows");
+    assert!(machines[0]["connected_at_ms"].as_i64().unwrap() > 0);
+    let socket = home.0.join(".multibot/host-helper.sock");
+    assert_eq!(
+        fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let shell = ["shell", "--machine", "valp1", "Get-Date"];
+    let (answer, ()) = tokio::join!(host_helper(&home, &shell), async {
+        let call = laptop.event("host_helper_call").await;
+        assert_eq!(call["machine"], "valp1gen7");
+        assert_eq!(call["command"], json!({"cmd":"shell","command":"Get-Date"}));
+        laptop
+            .send(json!({"op":"host_helper_reply","id":call["id"],"ok":true,"data":{"stdout":"now"}}))
+            .await;
+    });
+    assert_eq!(
+        answer,
+        (true, json!({"ok":true,"data":{"stdout":"now"},"error":null}))
+    );
+
+    let (answer, ()) = tokio::join!(host_helper(&home, &["exec", r#"{"cmd":"status"}"#]), async {
+        let call = laptop.event("host_helper_call").await;
+        laptop
+            .send(json!({"op":"host_helper_reply","id":call["id"],"ok":false,"error":"broken"}))
+            .await;
+    });
+    assert_eq!(
+        answer,
+        (false, json!({"ok":false,"data":null,"error":"broken"}))
+    );
+
+    let (ok, unknown) = host_helper(&home, &["status", "--machine", "other"]).await;
+    assert!(!ok);
+    assert!(unknown["error"].as_str().unwrap().contains("valp1gen7"));
+
+    desktop.send(json!({"op":"ping","nonce":1})).await;
+    loop {
+        let line = desktop.output.next_line().await.unwrap().unwrap();
+        assert!(!line.contains("host_helper_call"), "{line}");
+        if line.contains("\"pong\"") {
+            break;
+        }
+    }
+    laptop.close().await;
+    desktop.close().await;
+    wait_stopped(&home).await;
+    assert!(!socket.exists());
+}
+
+#[tokio::test]
+async fn a_reconnected_laptop_survives_the_end_of_its_old_connection() {
+    let home = Home::new();
+    let (mut old, mut new) = (Client::start(&home), Client::start(&home));
+    for client in [&mut old, &mut new] {
+        client.hello().await;
+        client.send(register("laptop")).await;
+        settle(client).await;
+    }
+    // `close` fails unless the hub releases a registered client promptly.
+    old.close().await;
+    let (_, machines) = host_helper(&home, &["machines"]).await;
+    assert_eq!(machines.as_array().unwrap().len(), 1);
+
+    let ((ok, answer), ()) = tokio::join!(host_helper(&home, &["status"]), async {
+        new.event("host_helper_call").await;
+        new.close().await;
+    });
+    assert!(!ok);
+    assert!(answer["error"].as_str().unwrap().contains("disconnected"));
+    wait_stopped(&home).await;
+}
+
+/// Peak memory of `pid` since its start, in KiB.
+#[cfg(target_os = "linux")]
+fn peak_kib(pid: u64) -> u64 {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let peak = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .unwrap();
+    peak.trim().trim_end_matches(" kB").parse().unwrap()
+}
+
+/// Screenshots of the largest size, asked for at once, keep the hub in its budget.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn large_host_helper_replies_keep_the_hub_under_ten_megabytes() {
+    let home = Home::new();
+    let (mut a, mut b) = (Client::start(&home), Client::start(&home));
+    let hub = a.hello().await["pid"].as_u64().unwrap();
+    b.hello().await;
+    let image = "A".repeat(multibot_proto::MAX_HOST_HELPER_REPLY_BYTES - 1024);
+    let reply = |id: &Value| {
+        json!({"op":"host_helper_reply","id":id,"ok":true,"data":{"data_base64":image}})
+    };
+    a.send(register("a")).await;
+    settle(&mut a).await;
+    b.send(register("b")).await;
+    settle(&mut b).await;
+    let idle = peak_kib(hub);
+
+    let ((ok, _), ()) = tokio::join!(
+        host_helper(&home, &["screenshot", "--machine", "a"]),
+        async {
+            let call = a.event("host_helper_call").await;
+            a.send(json!({"op":"host_helper_reply","id":call["id"],"ok":true})).await;
+        }
+    );
+    assert!(ok);
+    let small = peak_kib(hub);
+
+    let ((ok, _), ()) = tokio::join!(
+        host_helper(&home, &["screenshot", "--machine", "a"]),
+        async {
+            let call = a.event("host_helper_call").await;
+            a.send(reply(&call["id"])).await;
+        }
+    );
+    assert!(ok);
+    let one = peak_kib(hub);
+
+    let (first, second, ()) = tokio::join!(
+        host_helper(&home, &["screenshot", "--machine", "a"]),
+        host_helper(&home, &["screenshot", "--machine", "b"]),
+        async {
+            // The hub lets them through one after the other, in either order.
+            tokio::join!(
+                async {
+                    let call = a.event("host_helper_call").await;
+                    a.send(reply(&call["id"])).await;
+                },
+                async {
+                    let call = b.event("host_helper_call").await;
+                    b.send(reply(&call["id"])).await;
+                }
+            );
+        }
+    );
+    for (ok, answer) in [first, second] {
+        assert!(ok);
+        assert_eq!(answer["data"]["data_base64"], image);
+    }
+    let two = peak_kib(hub);
+    assert!(
+        two < 10 * 1024,
+        "hub peak KiB: idle {idle}, small reply {small}, one large {one}, two large {two}"
+    );
+    a.close().await;
+    b.close().await;
+    wait_stopped(&home).await;
+}

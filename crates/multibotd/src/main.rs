@@ -8,6 +8,10 @@ mod computer_browser;
 mod continuity;
 mod crash;
 mod feedback;
+#[cfg(unix)]
+mod host_bridge;
+#[cfg(any(windows, test))]
+mod host_bridge_client;
 mod host_helper;
 #[cfg(unix)]
 mod hub;
@@ -65,6 +69,13 @@ fn main() -> Result<()> {
             if args.first().is_some_and(|arg| arg == "browser") {
                 return browser_bridge::cli(&args[1..]);
             }
+            if args.first().is_some_and(|arg| arg == "host-helper") {
+                return host_bridge::cli(&args[1..]);
+            }
+        }
+        #[cfg(windows)]
+        if args.first().is_some_and(|arg| arg == "--host-bridge") {
+            return host_bridge_client::run();
         }
         // Feedback is recorded on every host, including one without a session socket.
         if args.first().is_some_and(|arg| arg == "feedback") {
@@ -1116,6 +1127,10 @@ impl Daemon {
             ClientRequest::HostHelper { id, command } => {
                 host_helper.dispatch(id, command, hostname, out_tx);
             }
+            // The hub answers these itself. A daemon without one has no socket for agents to call.
+            ClientRequest::HostHelperRegister { .. }
+            | ClientRequest::HostHelperUnregister { .. }
+            | ClientRequest::HostHelperReply { .. } => refuse_host_bridge(&out_tx),
             ClientRequest::SaveVoiceTranscript {
                 session_id,
                 session_title,
@@ -1295,6 +1310,15 @@ fn save_peers_cold(
     if let Err(error) = peers::PeerRegistry::save(home, self_name, peers) {
         eprintln!("Cannot save peer hosts: {error:#}");
     }
+}
+
+#[cold]
+#[inline(never)]
+fn refuse_host_bridge(out_tx: &mpsc::UnboundedSender<ServerEvent>) {
+    let _ = out_tx.send(ServerEvent::Error {
+        code: "host_bridge_unavailable".into(),
+        message: "This daemon runs without the shared hub".into(),
+    });
 }
 
 fn read_hostname() -> String {

@@ -8,6 +8,7 @@ The daemon speaks JSON lines in both directions. A client sends one request obje
 - `stdio-bad-request` an unknown operation returns a structured `error` line naming the rejected variant, and the process keeps serving.
 - `stdio-cli-versions` `{"op":"list_harnesses"}` answers at once, then a second `harnesses` line carries `cli_versions` once the background check finishes.
 - `stdio-host-helper` `host_helper` requests are refused by default and answered once the daemon is started with `--enable-host-helper`.
+- `stdio-host-bridge` a client that sends `host_helper_register` becomes reachable through `multibotd host-helper`, until its connection ends.
 - `stdio-project-dirs` `list_project_dirs` finds `~/projects`, `~/Documents/GitHub`, `~/GitHub`, and `~/source/repos`, and `MULTIBOT_PROJECTS_DIR` adds a folder and receives new projects.
 - `stdio-proactive` `set_session_proactive` saves, updates and removes a chat's proactive schedule.
 - `stdio-version` the binary reports the version it was built from.
@@ -70,6 +71,29 @@ Preconditions:
   ```
 
   Expected: the first run prints `"event":"host_helper_result"` with `"ok":false` and `host helper is disabled on this daemon`. The second prints `"ok":true` with `hostname`, `os`, `daemon_version`, `pid`, and `uptime_secs`. A shared hub that is already running keeps the setting it started with, so the drive turns the hub off.
+
+<<<<<<< HEAD
+- **Host bridge.** Play the laptop on a disposable hub, then call it the way an agent does. Run:
+
+  ```sh
+  mkfifo "$VERIFY_HOME/laptop"
+  HOME="$VERIFY_HOME" MULTIBOT_HUB_IDLE_MS=2000 ~/.multibot/multibotd --stdio <"$VERIFY_HOME/laptop" >"$VERIFY_HOME/calls" &
+  exec 9>"$VERIFY_HOME/laptop"
+  echo '{"op":"host_helper_register","machine":"PROOF","os":"windows","arch":"x86_64","daemon_version":"0"}' >&9
+  sleep 1
+  HOME="$VERIFY_HOME" ~/.multibot/multibotd host-helper machines
+  HOME="$VERIFY_HOME" ~/.multibot/multibotd host-helper status --machine proof >"$VERIFY_HOME/answer" &
+  CALLER=$!
+  sleep 1
+  ID=$(grep -o '"host_helper_call","id":"[^"]*' "$VERIFY_HOME/calls" | cut -d'"' -f6)
+  echo "{\"op\":\"host_helper_reply\",\"id\":\"$ID\",\"ok\":true,\"data\":{\"pid\":7}}" >&9
+  wait "$CALLER"; echo "exit $?"; cat "$VERIFY_HOME/answer"
+  exec 9>&-
+  sleep 1
+  HOME="$VERIFY_HOME" ~/.multibot/multibotd host-helper machines
+  ```
+
+  Expected: one machine named `proof`, then `exit 0` with `{"ok":true,"data":{"pid":7},"error":null}`, then `[]` once the laptop's input closed.
 
 - **Project folders.** List, then create, with a chosen projects folder. Run:
 

@@ -28,7 +28,8 @@ OutputBaseFilename=Multibot-Setup-x64
 ; Binaries are already built; avoid recompressing them on the release critical path.
 Compression=none
 SolidCompression=no
-CloseApplications=yes
+; The background bridge (multibotd.exe --host-bridge) has no window to close politely.
+CloseApplications=force
 RestartApplications=no
 WizardStyle=modern
 
@@ -43,6 +44,10 @@ Source: "{#SourceDir}\multibotd.exe"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\Multibot"; Filename: "{app}\multibot.exe"; WorkingDir: "{app}"; IconFilename: "{app}\multibot.exe"; IconIndex: 0; AppUserModelID: "Multibot.Desktop"
 Name: "{autodesktop}\Multibot"; Filename: "{app}\multibot.exe"; WorkingDir: "{app}"; IconFilename: "{app}\multibot.exe"; IconIndex: 0; AppUserModelID: "Multibot.Desktop"; Tasks: desktopicon
+
+[UninstallRun]
+; The background bridge outlives the app, and it would keep answering servers after an uninstall.
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM multibotd.exe"; Flags: runhidden; RunOnceId: "StopMultibotd"
 
 [Run]
 Filename: "{app}\multibot.exe"; Description: "Launch Multibot"; Flags: nowait postinstall skipifsilent

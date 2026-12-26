@@ -13,6 +13,9 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 const MAX_PROCESS_LIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SCREENSHOT_BASE64_BYTES: usize = 16 * 1024 * 1024;
+/// Larger screenshots are compressed further, because base64 adds a third and a reply through a
+/// server has to fit `multibot_proto::MAX_HOST_HELPER_REPLY_BYTES`.
+const MAX_IMAGE_BYTES: usize = 750_000;
 const MAX_ERROR_CHARS: usize = 2_000;
 
 /// Keeps progress records off stderr and makes redirected output UTF-8.
@@ -47,11 +50,20 @@ $bounds=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $bitmap=New-Object System.Drawing.Bitmap $bounds.Width,$bounds.Height
 $graphics=[System.Drawing.Graphics]::FromImage($bitmap)
 $graphics.CopyFromScreen($bounds.Location,[System.Drawing.Point]::Empty,$bounds.Size)
-$png=New-Object System.IO.MemoryStream
-$bitmap.Save($png,[System.Drawing.Imaging.ImageFormat]::Png)
+$image=New-Object System.IO.MemoryStream
+$media='image/png'
+$bitmap.Save($image,[System.Drawing.Imaging.ImageFormat]::Png)
+while ($image.Length -gt [int]$payload) {
+  if ($media -eq 'image/jpeg') {
+    $bitmap=New-Object System.Drawing.Bitmap $bitmap,([int]($bitmap.Width*0.75)),([int]($bitmap.Height*0.75))
+  }
+  $media='image/jpeg'
+  $image.SetLength(0)
+  $bitmap.Save($image,[System.Drawing.Imaging.ImageFormat]::Jpeg)
+}
 [Console]::Out.Write((ConvertTo-Json -Compress -InputObject @{
-  width=$bounds.Width; height=$bounds.Height; media_type='image/png'
-  data_base64=[Convert]::ToBase64String($png.ToArray()) }))
+  width=$bitmap.Width; height=$bitmap.Height; media_type=$media
+  data_base64=[Convert]::ToBase64String($image.ToArray()) }))
 "#;
 
 /// Windows drops the balloon with its owner, so the process stays for a few seconds.
@@ -128,9 +140,10 @@ fn run_script(script: &str, payload: Option<&str>, max_bytes: usize) -> Result<R
 /// Parses JSON a built-in script printed. Cut-off JSON is an error, never a partial answer.
 fn run_json_script<T: serde::de::DeserializeOwned>(
     script: &str,
+    payload: Option<&str>,
     max_bytes: usize,
 ) -> Result<T, String> {
-    let output = run_script(script, None, max_bytes)?;
+    let output = run_script(script, payload, max_bytes)?;
     if output.stdout.truncated {
         return Err(format!("The result is larger than {max_bytes} bytes"));
     }
@@ -146,7 +159,7 @@ pub(super) fn ps(
     name: Option<&str>,
 ) -> Result<Value, String> {
     let sort = PsSort::parse(sort)?;
-    let rows: Vec<ProcessRow> = run_json_script(PS_SCRIPT, MAX_PROCESS_LIST_BYTES)?;
+    let rows: Vec<ProcessRow> = run_json_script(PS_SCRIPT, None, MAX_PROCESS_LIST_BYTES)?;
     Ok(json!({ "processes": select_processes(rows, sort, limit, name) }))
 }
 
@@ -172,7 +185,11 @@ pub(super) fn clip(set: Option<&str>) -> Result<Value, String> {
 #[cold]
 #[inline(never)]
 pub(super) fn screenshot() -> Result<Value, String> {
-    run_json_script(SCREENSHOT_SCRIPT, MAX_SCREENSHOT_BASE64_BYTES)
+    run_json_script(
+        SCREENSHOT_SCRIPT,
+        Some(&MAX_IMAGE_BYTES.to_string()),
+        MAX_SCREENSHOT_BASE64_BYTES,
+    )
 }
 
 #[cold]

@@ -73,6 +73,7 @@ impl MultibotView {
                 }
                 ServerEvent::CrashRecorded { .. }
                 | ServerEvent::HostHelperResult { .. }
+                | ServerEvent::HostHelperCall { .. }
                 | ServerEvent::RepoFavicon { .. }
                 | ServerEvent::Unknown => {}
                 ServerEvent::VoiceTurnReply {

@@ -238,6 +238,26 @@ fn app_icon_is_valid_ico_with_multiple_sizes() {
     assert!(sizes.contains(&(256, 256)));
 }
 
+/// Starts the background bridge that lets agents on the user's servers reach this laptop. It
+/// outlives this window, follows the settings by itself, and exits at once if one already runs.
+#[cfg(windows)]
+fn start_host_bridge() {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let Some(daemon) = MultibotView::find_local_daemon() else {
+        return;
+    };
+    let _ = Command::new(daemon)
+        .arg("--host-bridge")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS)
+        .spawn();
+}
+
 fn startup_window_bounds(bounds: Bounds<Pixels>) -> WindowBounds {
     WindowBounds::Maximized(bounds)
 }
@@ -278,6 +298,11 @@ fn main() {
         && let Some(exe_dir) = exe.parent()
     {
         let _ = cleanup_old_update_artifacts(exe_dir, &MultibotSettings::updates_dir());
+    }
+
+    #[cfg(windows)]
+    if !smoke_test {
+        start_host_bridge();
     }
 
     let settings = if smoke_test {
