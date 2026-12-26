@@ -576,6 +576,46 @@ impl Default for VoiceTurnPool {
     }
 }
 
+/// Detaches a voice turn onto its own task and initializes the warm pool only on first use,
+/// keeping `voice_turn` pages and allocations off non-voice daemon runs.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_in_pool(
+    slot: &mut Option<VoiceTurnPool>,
+    home: &Path,
+    out_tx: tokio::sync::mpsc::UnboundedSender<multibot_proto::ServerEvent>,
+    request_id: String,
+    target_session_id: String,
+    prompt: String,
+    cwd: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+) {
+    let pool = slot.get_or_insert_with(VoiceTurnPool::default).clone();
+    let home_c = home.to_path_buf();
+    tokio::spawn(async move {
+        let options = VoiceTurnOptions::resolve(
+            &home_c,
+            cwd.as_deref(),
+            model.as_deref(),
+            effort.as_deref(),
+        );
+        let result = pool
+            .run_voice_turn(&home_c, &options, &target_session_id, &prompt)
+            .await;
+        let (reply, error) = match result {
+            Ok(reply) => (reply, None),
+            Err(message) => (String::new(), Some(message)),
+        };
+        let _ = out_tx.send(multibot_proto::ServerEvent::VoiceTurnReply {
+            request_id,
+            reply,
+            error,
+        });
+    });
+}
+
 impl VoiceTurnPool {
     /// Runs one isolated voice turn for the call pinned to `target` and returns its plain
     /// spoken reply.

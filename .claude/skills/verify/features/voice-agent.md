@@ -11,6 +11,7 @@ A user can start a live voice call from anywhere in Multibot Desktop with `Ctrl+
 - `voice-turn-read-only` optional `cwd`, `model` (`opus`, `sonnet`, `haiku`) and `effort` (`low`, `medium`, `high`) fields pick where and how the agent reads. Missing or unknown values fall back to the home folder, `opus` and `medium`. The agent can read and search files but never write or run commands.
 - `voice-call-turn-taking` a thinking pause does not end the user's turn. Call settings -> `Turn pause` cycles `Balanced`, `Patient`, `Snappy`. A fragment that stops on a word like "and" is held and joined with the next words, or sent after 2.2 seconds of silence. A lone "um" is ignored, and a `[[WAIT]]` reply keeps the call listening without speaking.
 - `voice-call-model` the call settings popover has a `Voice brain` button that switches between `Opus 5.6 Medium` and `Sonnet 5.6 Low`, and the choice survives a restart.
+- `voice-transcript-save` an isolated daemon accepts `save_voice_transcript`, writes `~/.multibot/voice-calls/<session_id>/<saved_at_ms>-<transcript_id>.jsonl` plus `pending-fyi.json`, returns one `voice_transcript_saved` line, and starts no agent. The next human `send_prompt` carries the transcript once.
 - `voice-call-desktop` on Windows (`laptop1`), starting a voice call (`Ctrl+K` -> `Start / End Voice Call` or `Alt+Shift+V`) mounts the floating pill, keeps 0% NVIDIA GPU (`last-gpu.txt`), and leaves zero idle background work after hang-up.
 
 ## How to get to it (user POV)
@@ -47,6 +48,16 @@ Preconditions:
   ```
 
   Expected: one `voice_turn_reply` line for `request_id` `v2` with `"error":"Voice turn prompt is empty."`, no panic on stderr, and the process still exits `0` cleanly.
+
+- **Silent transcript save.** Run:
+
+  ```sh
+  printf '%s\n' '{"op":"save_voice_transcript","session_id":"s1","session_title":"T","turns":[{"role":"user","text":"hello"}]}' | \
+    MULTIBOT_DISABLE_HUB=1 HOME="$VERIFY_HOME" timeout 5 ~/.multibot/multibotd --stdio
+  ls "$VERIFY_HOME/.multibot/voice-calls/s1"
+  ```
+
+  Expected: one `voice_transcript_saved` line with `"turn_count":1`, no `send_accepted` or `prompt_status`, and one `.jsonl` file next to `pending-fyi.json`.
 
 - **Live daemon memory budget.** A voice turn must not grow the daemon past its budget. Run:
 

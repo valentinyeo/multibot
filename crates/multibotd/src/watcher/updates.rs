@@ -306,9 +306,7 @@ pub(super) fn process_file_update(
                 );
                 let handover = crate::continuity::load(home, session_id).ok().flatten();
                 let base = handover.as_ref().map_or(0, |h| h.previous_end);
-                if handover.is_some() {
-                    crate::continuity::strip_context(&mut messages);
-                }
+                crate::continuity::strip_context(&mut messages);
                 for message in &mut messages {
                     if let Some((start, end)) = message.source_byte_range {
                         message.source_byte_range = Some((start + base, end + base));

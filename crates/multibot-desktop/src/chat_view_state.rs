@@ -600,6 +600,9 @@ pub(crate) struct ChatViewState {
     pub markdown_parse_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub awaiting_reply_sessions: HashMap<String, AwaitingReply>,
     pub turn_notices: HashMap<String, String>,
+    /// Turns in the voice call transcript a session received, keyed by host and session id.
+    /// Kept until the user's next message there, which carries the transcript to the agent.
+    pub voice_transcript_receipts: HashMap<(String, String), usize>,
     pub image_fetch_state: HashMap<String, ImageFetchState>,
     pub file_fetch_state: HashMap<String, ImageFetchState>,
     /// Fingerprint of `history.messages` at the last attachment sync; `None` forces a resync.
@@ -707,6 +710,7 @@ impl Default for ChatViewState {
             markdown_parse_count: Default::default(),
             awaiting_reply_sessions: HashMap::new(),
             turn_notices: HashMap::new(),
+            voice_transcript_receipts: HashMap::new(),
             image_fetch_state: HashMap::new(),
             file_fetch_state: HashMap::new(),
             attachment_history_sig: None,

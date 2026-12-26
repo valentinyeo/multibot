@@ -9,7 +9,9 @@ use multibot_core::voice_call::{
     strip_echo_prefix, synthesize_speech_streaming, transcript_echoes_spoken_text,
 };
 use multibot_core::workspaces::canonical_session_key;
-use multibot_proto::{AgentKind, ClientRequest, MessageRole, SessionSummary};
+use multibot_proto::{
+    AgentKind, ClientRequest, MessageRole, SessionSummary, VoiceTranscriptEntry,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -300,7 +302,65 @@ impl MultibotView {
     }
 
     pub(crate) fn end_voice_call(&mut self, cx: &mut Context<Self>) {
+        self.save_voice_call_transcript();
         self.voice_call.hang_up();
+        cx.notify();
+    }
+
+    /// Hands the finished call to its session's host, which archives it and holds it for the
+    /// user's next message. It is not a prompt, so the agent never replies to it.
+    pub(crate) fn save_voice_call_transcript(&mut self) {
+        let call = &self.voice_call;
+        if call.summary_posted || !call.has_user_turns() {
+            return;
+        }
+        let Some(session_id) = call.target_session_id.clone() else {
+            return;
+        };
+        let host = call
+            .target_host
+            .clone()
+            .unwrap_or_else(|| self.current_host_label().to_string());
+        let request = ClientRequest::SaveVoiceTranscript {
+            session_id,
+            session_title: call.target_session_title.clone(),
+            turns: call
+                .turns
+                .iter()
+                .map(|turn| VoiceTranscriptEntry {
+                    role: match turn.role {
+                        VoiceTurnRole::User => "user",
+                        VoiceTurnRole::Agent => "assistant",
+                        VoiceTurnRole::System => "system",
+                    }
+                    .into(),
+                    text: turn.text.clone(),
+                    session_title: turn.session_title.clone(),
+                })
+                .collect(),
+        };
+        if self
+            .tx_for_host(&host)
+            .is_some_and(|tx| tx.send(request).is_ok())
+        {
+            self.voice_call.summary_posted = true;
+        } else {
+            self.notice = Some(format!(
+                "Could not save the voice call transcript: not connected to {host}."
+            ));
+        }
+    }
+
+    pub(crate) fn on_voice_transcript_saved(
+        &mut self,
+        host: &str,
+        session_id: String,
+        turn_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_state
+            .voice_transcript_receipts
+            .insert((host.to_string(), session_id), turn_count);
         cx.notify();
     }
 
