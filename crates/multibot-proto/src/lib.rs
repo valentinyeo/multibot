@@ -42,6 +42,15 @@ pub enum BrowserCommand {
     },
 }
 
+/// One screenshot attached to a `VoiceTurn`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceTurnImage {
+    pub media_type: String,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserTarget {
     pub target_id: String,
@@ -1110,6 +1119,9 @@ pub enum ClientRequest {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        /// Screenshots from the main chat the voice agent can look at, newest first.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<VoiceTurnImage>,
     },
     /// Runs one host diagnostic. The daemon refuses it unless it was started with
     /// `--enable-host-helper` or `MULTIBOT_ENABLE_HOST_HELPER=1`.
@@ -2740,6 +2752,11 @@ mod tests {
                 cwd: Some("/repo".into()),
                 model: Some("opus".into()),
                 effort: Some("medium".into()),
+                images: vec![VoiceTurnImage {
+                    media_type: "image/png".into(),
+                    data_base64: "iVBORw0KGgo=".into(),
+                    label: None,
+                }],
             },
         ];
         for req in requests {
@@ -2942,9 +2959,10 @@ mod tests {
             cwd: None,
             model: None,
             effort: None,
+            images: Vec::new(),
         };
         let line = encode_line(&request).unwrap();
-        for field in ["cwd", "model", "effort"] {
+        for field in ["cwd", "model", "effort", "images"] {
             assert!(!line.contains(field), "{field} must be omitted: {line}");
         }
         let decoded: ClientRequest = decode_line(&line).unwrap();
@@ -2962,8 +2980,22 @@ mod tests {
             cwd: Some("/repo".into()),
             model: Some("sonnet".into()),
             effort: Some("low".into()),
+            images: vec![
+                VoiceTurnImage {
+                    media_type: "image/png".into(),
+                    data_base64: "iVBORw0KGgo=".into(),
+                    label: Some("screenshot pasted in composer".into()),
+                },
+                VoiceTurnImage {
+                    media_type: "image/jpeg".into(),
+                    data_base64: "/9j/".into(),
+                    label: None,
+                },
+            ],
         };
-        let decoded: ClientRequest = decode_line(&encode_line(&with_options).unwrap()).unwrap();
+        let line = encode_line(&with_options).unwrap();
+        assert_eq!(line.matches("\"label\"").count(), 1, "{line}");
+        let decoded: ClientRequest = decode_line(&line).unwrap();
         assert_eq!(decoded, with_options);
 
         let ok = ServerEvent::VoiceTurnReply {

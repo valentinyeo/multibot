@@ -1,17 +1,26 @@
 use crate::app::MultibotView;
+use crate::chat_view::{
+    ImageFetchState, fetch_remote_image, image_cache_path, image_ext_from_url, message_image_urls,
+    message_uploaded_files, read_image_dimensions, remote_image_url_allowed,
+};
 use crate::voice_audio::{CallAudioCommand, CallAudioEvent, VoiceCallAudio};
 use gpui_kit::{Context, ScrollHandle, Task};
 use multibot_core::cache::CacheKey;
 use multibot_core::voice_call::{
+    MAX_VOICE_IMAGE_RAW_BYTES, MAX_VOICE_IMAGE_TOTAL_RAW_BYTES, MAX_VOICE_TURN_IMAGES,
     VoiceCallAction, VoiceCallPhase, VoiceCallTurn, VoiceSessionContext, VoiceTurnRole,
-    build_voice_agent_prompt, format_call_handoff, is_pure_filler_utterance,
-    looks_incomplete_utterance, parse_voice_agent_reply, speak_url, stitch_utterances,
-    strip_echo_prefix, synthesize_speech_streaming, transcript_echoes_spoken_text,
+    build_voice_agent_prompt, encode_voice_turn_image, format_call_handoff,
+    is_pure_filler_utterance, looks_incomplete_utterance, parse_voice_agent_reply, speak_url,
+    stitch_utterances, strip_echo_prefix, synthesize_speech_streaming,
+    transcript_echoes_spoken_text,
 };
 use multibot_core::workspaces::canonical_session_key;
 use multibot_proto::{
-    AgentKind, ClientRequest, MessageRole, SessionSummary, VoiceTranscriptEntry,
+    AgentKind, ChatMessage, ClientRequest, MessageBlock, MessageRole, SessionSummary,
+    VoiceTranscriptEntry, VoiceTurnImage,
 };
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -23,6 +32,10 @@ const OTHER_SESSIONS: usize = 12;
 const PROMPT_HISTORY_TURNS: usize = 20;
 /// How long an unfinished fragment waits for more speech before it is sent as it is.
 const HOLD_FLUSH: Duration = Duration::from_millis(2_200);
+/// How long a spoken turn waits for its screenshots before it goes out with those that loaded.
+const IMAGE_LOAD_BUDGET: Duration = Duration::from_secs(4);
+/// Claude rejects the whole turn when an image is larger than this on either side.
+const MAX_IMAGE_SIDE_PX: u32 = 8_000;
 
 // Every window sees every daemon reply, so request ids are unique across windows.
 static NEXT_VOICE_REQUEST: AtomicU64 = AtomicU64::new(1);
@@ -61,6 +74,74 @@ pub(crate) struct VoiceCallState {
     tts_task: Option<Task<()>>,
     /// Set to stop the speech download of the reply in flight at its next chunk.
     tts_cancel: Option<Arc<AtomicBool>>,
+}
+
+/// A screenshot the voice agent may look at.
+struct VoiceImageCandidate {
+    label: String,
+    /// The local copy, or where the download of `url` is cached.
+    path: PathBuf,
+    url: Option<String>,
+}
+
+/// One voice turn, captured when the user spoke so that nothing changes under it while its
+/// screenshots load.
+struct OutgoingVoiceTurn {
+    host: String,
+    cwd: Option<String>,
+    model: &'static str,
+    effort: &'static str,
+    context: VoiceSessionContext,
+    others: Vec<VoiceSessionContext>,
+    history: Vec<VoiceCallTurn>,
+    utterance: String,
+}
+
+fn message_shows_image(message: &ChatMessage) -> bool {
+    message
+        .blocks
+        .iter()
+        .any(|block| matches!(block, MessageBlock::Image { .. }))
+        || !message_image_urls(message).is_empty()
+        || message_uploaded_files(message)
+            .iter()
+            .any(|file| file.is_image)
+}
+
+/// Reads one screenshot, downloading it into the image cache first when needed. Blocking.
+fn load_voice_image(candidate: VoiceImageCandidate) -> Option<VoiceTurnImage> {
+    if !candidate.path.is_file() {
+        fetch_remote_image(candidate.url.as_deref()?, &candidate.path).ok()?;
+    }
+    let size = std::fs::metadata(&candidate.path).ok()?.len();
+    if size > MAX_VOICE_IMAGE_RAW_BYTES as u64 {
+        return None;
+    }
+    if read_image_dimensions(&candidate.path)
+        .is_some_and(|(width, height)| width.max(height) > MAX_IMAGE_SIDE_PX)
+    {
+        return None;
+    }
+    let bytes = std::fs::read(&candidate.path).ok()?;
+    encode_voice_turn_image(&bytes, Some(candidate.label))
+}
+
+/// Puts loaded screenshots back in candidate order and drops those over the total size.
+fn fit_voice_images(mut loaded: Vec<(usize, VoiceTurnImage)>) -> Vec<VoiceTurnImage> {
+    loaded.sort_by_key(|(index, _)| *index);
+    let mut total = 0;
+    loaded
+        .into_iter()
+        .filter_map(|(_, image)| {
+            // The padded size, so the daemon's base64 limit accepts whatever passes here.
+            let size = image.data_base64.len() / 4 * 3;
+            if total + size > MAX_VOICE_IMAGE_TOTAL_RAW_BYTES {
+                return None;
+            }
+            total += size;
+            Some(image)
+        })
+        .collect()
 }
 
 /// What the speech download hands the call, one message per chunk.
@@ -576,37 +657,127 @@ impl MultibotView {
                 working: false,
                 unread: false,
                 recent_messages: Vec::new(),
+                attached_images: Vec::new(),
             },
         };
+        let candidates = target.as_ref().map_or_else(Vec::new, |(host, session)| {
+            self.voice_image_candidates(host, session)
+        });
         let others = self.voice_other_sessions(&host, &target_id);
         let turns = &self.voice_call.turns;
-        let history = &turns[turn_index.saturating_sub(PROMPT_HISTORY_TURNS)..turn_index];
-        let prompt =
-            build_voice_agent_prompt(&context, &others, history, &turns[turn_index].text);
+        let agent_model = self.settings.voice.agent_model;
+        let turn = OutgoingVoiceTurn {
+            host,
+            cwd: target.and_then(|(_, session)| session.cwd),
+            model: agent_model.model_flag(),
+            effort: agent_model.effort_flag(),
+            context,
+            others,
+            history: turns[turn_index.saturating_sub(PROMPT_HISTORY_TURNS)..turn_index].to_vec(),
+            utterance: turns[turn_index].text.clone(),
+        };
         self.voice_call.request_seq += 1;
+        if candidates.is_empty() {
+            self.send_voice_turn(turn, Vec::new(), cx);
+        } else {
+            self.load_images_then_send_voice_turn(turn, candidates, cx);
+        }
+    }
+
+    /// Loads screenshots off the UI thread, then sends the turn unless the user hung up,
+    /// barged in, or said something newer meanwhile.
+    fn load_images_then_send_voice_turn(
+        &mut self,
+        turn: OutgoingVoiceTurn,
+        candidates: Vec<VoiceImageCandidate>,
+        cx: &mut Context<Self>,
+    ) {
+        let seq = self.voice_call.request_seq;
+        self.voice_call.phase.start_thinking();
+        cx.notify();
+        let (image_tx, mut image_rx) = tokio::sync::mpsc::unbounded_channel();
+        let loads: Vec<Task<()>> = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let image_tx = image_tx.clone();
+                cx.background_executor().spawn(async move {
+                    if let Some(image) = load_voice_image(candidate) {
+                        let _ = image_tx.send((index, image));
+                    }
+                })
+            })
+            .collect();
+        // The channel closes once every load is done.
+        drop(image_tx);
+        let deadline = cx.background_executor().timer(IMAGE_LOAD_BUDGET);
+        cx.spawn(async move |this, cx| {
+            let _loads = loads;
+            let mut loaded = Vec::new();
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    biased;
+                    image = image_rx.recv() => match image {
+                        Some(image) => loaded.push(image),
+                        None => break,
+                    },
+                    _ = &mut deadline => break,
+                }
+            }
+            let images = fit_voice_images(loaded);
+            let _ = this.update(cx, |view, cx| {
+                if view.voice_call.request_seq == seq
+                    && view.voice_call.phase == VoiceCallPhase::Thinking
+                {
+                    view.send_voice_turn(turn, images, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn send_voice_turn(
+        &mut self,
+        mut turn: OutgoingVoiceTurn,
+        images: Vec<VoiceTurnImage>,
+        cx: &mut Context<Self>,
+    ) {
+        turn.context.attached_images = images
+            .iter()
+            .filter_map(|image| image.label.clone())
+            .collect();
+        let prompt =
+            build_voice_agent_prompt(&turn.context, &turn.others, &turn.history, &turn.utterance);
         let request_id = format!(
             "voice-{}",
             NEXT_VOICE_REQUEST.fetch_add(1, Ordering::Relaxed)
         );
-        let cwd = target.as_ref().and_then(|(_, session)| session.cwd.clone());
-        let agent_model = self.settings.voice.agent_model;
-        let sent = self.tx_for_host(&host).is_some_and(|tx| {
+        let sent = self.tx_for_host(&turn.host).is_some_and(|tx| {
             tx.send(ClientRequest::VoiceTurn {
                 request_id: request_id.clone(),
-                target_session_id: target_id,
+                target_session_id: turn.context.id,
                 prompt,
-                cwd,
-                model: Some(agent_model.model_flag().to_string()),
-                effort: Some(agent_model.effort_flag().to_string()),
+                cwd: turn.cwd,
+                model: Some(turn.model.to_string()),
+                effort: Some(turn.effort.to_string()),
+                images,
             })
             .is_ok()
         });
+        let call = &mut self.voice_call;
         if sent {
-            self.voice_call.pending_request_id = Some(request_id);
-            self.voice_call.phase.start_thinking();
+            call.pending_request_id = Some(request_id);
+            call.phase.start_thinking();
         } else {
-            self.voice_call
-                .push_turn(VoiceTurnRole::System, format!("Not connected to {host}."));
+            call.push_turn(
+                VoiceTurnRole::System,
+                format!("Not connected to {}.", turn.host),
+            );
+            // A turn that waited for its screenshots is already shown as thinking.
+            if call.phase == VoiceCallPhase::Thinking {
+                call.phase = VoiceCallPhase::Listening;
+            }
         }
         cx.notify();
     }
@@ -783,14 +954,16 @@ impl MultibotView {
         }
     }
 
-    fn voice_session_context(&self, host: &str, session: &SessionSummary) -> VoiceSessionContext {
-        let key = canonical_session_key(host, session.agent, &session.id);
-        let selected = self
-            .selection
+    fn is_selected_chat(&self, host: &str, session: &SessionSummary) -> bool {
+        self.selection
             .selected_session
             .as_ref()
-            .is_some_and(|s| s.id == session.id && self.active_session_host() == host);
-        let messages = if selected {
+            .is_some_and(|s| s.id == session.id && self.active_session_host() == host)
+    }
+
+    /// The last few things the user and the agent said or showed in a chat, newest first.
+    fn voice_recent_messages(&self, host: &str, session: &SessionSummary) -> Vec<&ChatMessage> {
+        let messages = if self.is_selected_chat(host, session) {
             self.history.messages.as_slice()
         } else {
             self.history
@@ -798,20 +971,117 @@ impl MultibotView {
                 .get(&CacheKey::new(host, session.agent, session.id.clone()))
                 .map_or(&[][..], |cached| cached.messages.as_slice())
         };
-        let mut recent_messages: Vec<(String, String)> = messages
+        messages
             .iter()
             .rev()
-            .filter(|message| !message.text.trim().is_empty())
-            .filter_map(|message| {
-                let role = match message.role {
-                    MessageRole::User => "user",
-                    MessageRole::Assistant => "assistant",
-                    MessageRole::System | MessageRole::Tool => return None,
-                };
-                let text: String = message.text.chars().take(RECENT_MESSAGE_CHARS).collect();
-                Some((role.to_string(), text))
+            .filter(|message| {
+                matches!(message.role, MessageRole::User | MessageRole::Assistant)
+                    && (!message.text.trim().is_empty() || message_shows_image(message))
             })
             .take(RECENT_MESSAGES)
+            .collect()
+    }
+
+    /// The newest screenshots in the composer and the recent messages of the call's chat.
+    fn voice_image_candidates(
+        &self,
+        host: &str,
+        session: &SessionSummary,
+    ) -> Vec<VoiceImageCandidate> {
+        let mut found: Vec<VoiceImageCandidate> = Vec::new();
+        if self.is_selected_chat(host, session) {
+            let staged = self.chat_state.pending_attachments.iter().rev();
+            found.extend(staged.filter(|staged| staged.is_image).map(|staged| {
+                VoiceImageCandidate {
+                    label: "screenshot pasted in composer".into(),
+                    path: staged.path.clone(),
+                    url: None,
+                }
+            }));
+        }
+        for message in self.voice_recent_messages(host, session) {
+            let label = match message.role {
+                MessageRole::User => "screenshot from a recent user message",
+                _ => "screenshot from a recent assistant message",
+            };
+            for block in &message.blocks {
+                let MessageBlock::Image {
+                    url, local_path, ..
+                } = block
+                else {
+                    continue;
+                };
+                let local = local_path
+                    .as_deref()
+                    .and_then(|path| self.cached_explicit_image_path(path));
+                found.extend(match local {
+                    Some(path) => Some(VoiceImageCandidate {
+                        label: label.into(),
+                        path,
+                        url: None,
+                    }),
+                    None => url
+                        .as_deref()
+                        .and_then(|url| self.remote_voice_image(url, label)),
+                });
+            }
+            found.extend(
+                message_image_urls(message)
+                    .iter()
+                    .filter_map(|url| self.remote_voice_image(url, label)),
+            );
+            found.extend(
+                message_uploaded_files(message)
+                    .iter()
+                    .filter(|file| file.is_image)
+                    .filter_map(|file| self.cached_uploaded_file(file))
+                    .map(|file| VoiceImageCandidate {
+                        label: label.into(),
+                        path: file.local_path,
+                        url: None,
+                    }),
+            );
+        }
+        let mut seen = HashSet::new();
+        found.retain(|candidate| seen.insert(candidate.path.clone()));
+        found.truncate(MAX_VOICE_TURN_IMAGES);
+        found
+    }
+
+    /// A linked image, unless it is not cached and may not or could not be downloaded.
+    fn remote_voice_image(&self, url: &str, label: &str) -> Option<VoiceImageCandidate> {
+        let failed = self.chat_state.image_fetch_state.get(url) == Some(&ImageFetchState::Failed);
+        let path = match self.cached_remote_image_path(url) {
+            Some(path) => path,
+            None if remote_image_url_allowed(url) && !failed => {
+                image_cache_path(url, image_ext_from_url(url))
+            }
+            None => return None,
+        };
+        Some(VoiceImageCandidate {
+            label: label.into(),
+            path,
+            url: Some(url.to_string()),
+        })
+    }
+
+    fn voice_session_context(&self, host: &str, session: &SessionSummary) -> VoiceSessionContext {
+        let key = canonical_session_key(host, session.agent, &session.id);
+        let mut recent_messages: Vec<(String, String)> = self
+            .voice_recent_messages(host, session)
+            .into_iter()
+            .map(|message| {
+                let role = match message.role {
+                    MessageRole::User => "user",
+                    _ => "assistant",
+                };
+                let text = if message.text.trim().is_empty() {
+                    "[screenshot]".to_string()
+                } else {
+                    message.text.chars().take(RECENT_MESSAGE_CHARS).collect()
+                };
+                (role.to_string(), text)
+            })
             .collect();
         recent_messages.reverse();
         if recent_messages.is_empty()
@@ -831,6 +1101,7 @@ impl MultibotView {
                 .workspace_store
                 .is_session_unread(&key, session),
             recent_messages,
+            attached_images: Vec::new(),
         }
     }
 
@@ -854,6 +1125,7 @@ impl MultibotView {
                     working: input.summary.working,
                     unread,
                     recent_messages: Vec::new(),
+                    attached_images: Vec::new(),
                 };
                 (input.summary.updated_at_ms, context)
             })

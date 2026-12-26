@@ -1038,3 +1038,193 @@ fn saved_transcript_shows_one_quiet_line_until_the_next_message(cx: &mut TestApp
     })
     .unwrap();
 }
+
+const SCREENSHOT_SECTION: &str = "Attached screenshots from the main chat";
+
+/// Bytes the image sniffer accepts as a PNG, different for every `name`.
+fn png_bytes(name: &str) -> Vec<u8> {
+    [&b"\x89PNG\r\n\x1a\n"[..], name.as_bytes()].concat()
+}
+
+fn encoded_png(name: &str) -> String {
+    multibot_core::voice_call::encode_voice_turn_image(&png_bytes(name), None)
+        .expect("valid png")
+        .data_base64
+}
+
+/// The prompt and the encoded screenshots of the one voice turn in `requests`.
+fn voice_turn_images(requests: Vec<ClientRequest>) -> (String, Vec<String>) {
+    let mut turns = requests.into_iter().filter_map(|request| match request {
+        ClientRequest::VoiceTurn { prompt, images, .. } => {
+            assert!(images.iter().all(|image| image.media_type == "image/png"));
+            let data = images.into_iter().map(|image| image.data_base64).collect();
+            Some((prompt, data))
+        }
+        _ => None,
+    });
+    let turn = turns.next().expect("voice turn sent");
+    assert!(turns.next().is_none(), "exactly one voice turn is sent");
+    turn
+}
+
+fn stage_screenshot(view: &mut MultibotView, path: &std::path::Path) {
+    view.chat_state
+        .pending_attachments
+        .push(crate::chat_view::StagedAttachment {
+            path: path.to_path_buf(),
+            is_image: true,
+            size_bytes: 1,
+            inserted_token: String::new(),
+        });
+}
+
+#[gpui_kit::test]
+fn a_screenshot_staged_in_the_composer_goes_with_the_voice_turn(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pasted.png");
+    std::fs::write(&path, png_bytes("staged")).unwrap();
+    let (handle, view) = open_test_view_with_entity(cx);
+    let mut rx = cx
+        .update_window(handle, |_, _window, cx| {
+            let mut fixture = start_call_with_sessions(&view, cx);
+            drain_requests(&mut fixture.rx);
+            view.update(cx, |v, _| stage_screenshot(v, &path));
+            say(&view, "What does this screenshot show", cx);
+            assert_eq!(view.read(cx).voice_call.phase, VoiceCallPhase::Thinking);
+            fixture.rx
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (prompt, images) = voice_turn_images(drain_requests(&mut rx));
+    assert_eq!(images, [encoded_png("staged")]);
+    assert!(prompt.contains(SCREENSHOT_SECTION));
+    assert!(prompt.contains("screenshot pasted in composer"));
+    assert!(prompt.contains("User: What does this screenshot show\nAssistant:"));
+    cx.update_window(handle, |_, _window, cx| {
+        assert!(view.read(cx).voice_call.pending_request_id.is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn screenshots_in_recent_chat_messages_go_with_the_voice_turn(cx: &mut TestAppContext) {
+    use crate::chat_view::{image_cache_path, image_ext_from_url, write_image_cache_atomically};
+    use multibot_proto::{ChatMessage, MessageBlock, MessageRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.png");
+    std::fs::write(&path, png_bytes("block")).unwrap();
+    let url = format!(
+        "https://screencast2.com/voice-vision-{}.png",
+        std::process::id()
+    );
+    let cached = image_cache_path(&url, image_ext_from_url(&url));
+    write_image_cache_atomically(&cached, &png_bytes("linked")).unwrap();
+
+    let (handle, view) = open_test_view_with_entity(cx);
+    let mut rx = cx
+        .update_window(handle, |_, _window, cx| {
+            let mut fixture = start_call_with_sessions(&view, cx);
+            drain_requests(&mut fixture.rx);
+            view.update(cx, |v, _| {
+                v.history.messages = vec![
+                    ChatMessage {
+                        id: "m1".into(),
+                        role: MessageRole::User,
+                        blocks: vec![MessageBlock::Image {
+                            url: None,
+                            local_path: Some(path.to_string_lossy().into_owned()),
+                            alt: String::new(),
+                        }],
+                        ..Default::default()
+                    },
+                    ChatMessage {
+                        id: "m2".into(),
+                        role: MessageRole::User,
+                        text: format!("Compare it with {url}"),
+                        ..Default::default()
+                    },
+                ];
+            });
+            say(&view, "Which one looks better", cx);
+            fixture.rx
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let _ = std::fs::remove_file(&cached);
+    let (prompt, images) = voice_turn_images(drain_requests(&mut rx));
+    assert_eq!(
+        images,
+        [encoded_png("linked"), encoded_png("block")],
+        "newest message first"
+    );
+    assert!(prompt.contains(SCREENSHOT_SECTION));
+    assert!(prompt.contains("- user: [screenshot]\n"));
+}
+
+#[gpui_kit::test]
+fn a_voice_turn_without_screenshots_is_sent_at_once(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _window, cx| {
+        let mut fixture = start_call_with_sessions(&view, cx);
+        drain_requests(&mut fixture.rx);
+        say(&view, "What is Alpha doing right now", cx);
+        let (prompt, images) = voice_turn_images(drain_requests(&mut fixture.rx));
+        assert!(images.is_empty());
+        assert!(!prompt.contains(SCREENSHOT_SECTION));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_screenshot_too_tall_for_claude_is_left_out_of_the_voice_turn(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tall.png");
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(100_u32.to_be_bytes());
+    png.extend(8_001_u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    std::fs::write(&path, png).unwrap();
+    assert_eq!(
+        crate::chat_view::read_image_dimensions(&path),
+        Some((100, 8_001))
+    );
+    let (handle, view) = open_test_view_with_entity(cx);
+    let mut rx = cx
+        .update_window(handle, |_, _window, cx| {
+            let mut fixture = start_call_with_sessions(&view, cx);
+            drain_requests(&mut fixture.rx);
+            view.update(cx, |v, _| stage_screenshot(v, &path));
+            say(&view, "What does this screenshot show", cx);
+            fixture.rx
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (prompt, images) = voice_turn_images(drain_requests(&mut rx));
+    assert!(images.is_empty());
+    assert!(!prompt.contains(SCREENSHOT_SECTION));
+}
+
+#[gpui_kit::test]
+fn barging_in_while_a_screenshot_loads_cancels_the_turn(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pasted.png");
+    std::fs::write(&path, png_bytes("cancelled")).unwrap();
+    let (handle, view) = open_test_view_with_entity(cx);
+    let mut rx = cx
+        .update_window(handle, |_, _window, cx| {
+            let mut fixture = start_call_with_sessions(&view, cx);
+            drain_requests(&mut fixture.rx);
+            view.update(cx, |v, _| stage_screenshot(v, &path));
+            say(&view, "What does this screenshot show", cx);
+            view.update(cx, |v, cx| v.handle_voice_call_barge_in(cx));
+            fixture.rx
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(voice_turn_request(&drain_requests(&mut rx)).is_none());
+    cx.update_window(handle, |_, _window, cx| {
+        assert_eq!(view.read(cx).voice_call.phase, VoiceCallPhase::Listening);
+    })
+    .unwrap();
+}

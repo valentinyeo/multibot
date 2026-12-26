@@ -1113,6 +1113,7 @@ impl Daemon {
                 cwd,
                 model,
                 effort,
+                images,
             } => voice_turn::spawn_in_pool(
                 voice_pool,
                 home,
@@ -1123,6 +1124,7 @@ impl Daemon {
                 cwd,
                 model,
                 effort,
+                images,
             ),
             ClientRequest::HostHelper { id, command } => {
                 host_helper.dispatch(id, command, hostname, out_tx);

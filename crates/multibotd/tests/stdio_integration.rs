@@ -3228,3 +3228,66 @@ async fn a_voice_transcript_stays_silent_until_the_next_accepted_human_prompt() 
     daemon.stop().await;
     fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test]
+async fn a_voice_turn_delivers_its_screenshot_to_claude_within_the_memory_budget() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("voice-images");
+    let bins = home.join(".local/bin");
+    fs::create_dir_all(&bins).unwrap();
+    let claude = bins.join("claude");
+    fs::write(
+        &claude,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"media_type":"image/png","data":"iVBORw0KGgoA'*) seen=image ;;
+    *) seen=text ;;
+  esac
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"saw %s"}\n' "$seen"
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut daemon = FeatureDaemon::start(&home).await;
+    let screenshot = multibot_proto::VoiceTurnImage {
+        media_type: "image/png".into(),
+        data_base64: format!("iVBORw0KGgo{}", "A".repeat(128 * 1024 + 1)),
+        label: Some("screenshot pasted in composer".into()),
+    };
+    for (id, images, expected) in [
+        ("with-image", vec![screenshot], "saw image"),
+        ("without-image", Vec::new(), "saw text"),
+    ] {
+        daemon
+            .send(ClientRequest::VoiceTurn {
+                request_id: id.into(),
+                target_session_id: "s1".into(),
+                prompt: "What is on screen?".into(),
+                cwd: None,
+                model: None,
+                effort: None,
+                images,
+            })
+            .await;
+        loop {
+            if let ServerEvent::VoiceTurnReply {
+                request_id,
+                reply,
+                error,
+            } = daemon.next().await
+            {
+                assert_eq!(error, None);
+                assert_eq!((request_id.as_str(), reply.as_str()), (id, expected));
+                break;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(peak) = read_proc_vm_hwm_kib(daemon.child.id().unwrap()) {
+        assert!(peak < 10 * 1024, "daemon peak {peak} KiB exceeds 10 MiB");
+    }
+    daemon.stop().await;
+    fs::remove_dir_all(home).unwrap();
+}

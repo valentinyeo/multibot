@@ -1,5 +1,7 @@
 use crate::voice::{VoiceSettings, VoiceTurnPace};
 use anyhow::{Result, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use multibot_proto::VoiceTurnImage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Read;
@@ -15,6 +17,12 @@ pub const CALL_SILENCE_END_MS: u32 = 1_200;
 pub const CALL_EXTENDED_SPEECH_MS: u32 = 3_000;
 pub const CALL_MIN_SPEECH_MS: u32 = 240;
 pub const CALL_MAX_UTTERANCE_MS: u32 = 30_000;
+/// Most screenshots one voice turn carries.
+pub const MAX_VOICE_TURN_IMAGES: usize = 2;
+/// Largest single screenshot sent with a voice turn, before base64.
+pub const MAX_VOICE_IMAGE_RAW_BYTES: usize = 2 * 1024 * 1024;
+/// Largest total of all screenshots in one voice turn, before base64.
+pub const MAX_VOICE_IMAGE_TOTAL_RAW_BYTES: usize = 3 * 1024 * 1024;
 
 const SPEECH_MAX_CHARS: usize = 600;
 const MAX_TTS_BYTES: u64 = 4 * 1024 * 1024;
@@ -147,6 +155,32 @@ pub struct VoiceSessionContext {
     pub working: bool,
     pub unread: bool,
     pub recent_messages: Vec<(String, String)>,
+    /// Labels of the screenshots sent with this turn, in the order they are attached.
+    pub attached_images: Vec<String>,
+}
+
+/// Prepares image bytes for a voice turn. `None` when they are empty, over
+/// `MAX_VOICE_IMAGE_RAW_BYTES`, or not a PNG, JPEG, GIF, or WebP.
+pub fn encode_voice_turn_image(bytes: &[u8], label: Option<String>) -> Option<VoiceTurnImage> {
+    if bytes.len() > MAX_VOICE_IMAGE_RAW_BYTES {
+        return None;
+    }
+    let media_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else {
+        return None;
+    };
+    Some(VoiceTurnImage {
+        media_type: media_type.into(),
+        data_base64: STANDARD.encode(bytes),
+        label,
+    })
 }
 
 fn session_status(session: &VoiceSessionContext) -> &'static str {
@@ -169,7 +203,8 @@ pub fn build_voice_agent_prompt(
     prompt.push_str("Reply in 1-3 short plain spoken sentences.\n");
     prompt.push_str("Do not use markdown, bullet lists, file paths, or code blocks.\n");
     prompt.push_str("You have strictly read-only file and search tools (Read, Grep, Glob) in the target session's project folder.\n");
-    prompt.push_str("Use them to inspect files, code, docs, or configs and answer questions yourself instead of handing them off.\n\n");
+    prompt.push_str("Use them to inspect files, code, docs, or configs and answer questions yourself instead of handing them off.\n");
+    prompt.push_str("When screenshots from the main chat are attached, look at them directly and answer questions about what they show.\n\n");
     prompt.push_str(&format!(
         "Target session: \"{}\" (id: {}) - {}.\n",
         target.title.trim(),
@@ -184,6 +219,12 @@ pub fn build_voice_agent_prompt(
             prompt.push_str(&format!("- {}: {}\n", role.trim(), text.trim()));
         }
         prompt.push('\n');
+    }
+    if !target.attached_images.is_empty() {
+        prompt.push_str(&format!(
+            "Attached screenshots from the main chat (shown in order above): {}.\n\n",
+            target.attached_images.join("; ")
+        ));
     }
     if other_sessions.is_empty() {
         prompt.push_str("Other sessions: none.\n\n");
@@ -1434,6 +1475,7 @@ mod tests {
             working: true,
             unread: false,
             recent_messages: vec![("User".into(), "Ship the fix?".into())],
+            attached_images: Vec::new(),
         };
         let other = VoiceSessionContext {
             id: "sess-2".into(),
@@ -1441,6 +1483,7 @@ mod tests {
             working: false,
             unread: true,
             recent_messages: Vec::new(),
+            attached_images: Vec::new(),
         };
         let history = vec![VoiceCallTurn {
             role: VoiceTurnRole::User,
@@ -1472,6 +1515,7 @@ mod tests {
                 working: false,
                 unread: false,
                 recent_messages: Vec::new(),
+                attached_images: Vec::new(),
             },
             &[],
             &[],
@@ -1480,6 +1524,57 @@ mod tests {
         assert!(empty_prompt.contains("Recent messages in target session: none."));
         assert!(empty_prompt.contains("Other sessions: none."));
         assert!(empty_prompt.contains("Call history: none."));
+    }
+
+    #[test]
+    fn prompt_lists_attached_screenshots_only_when_there_are_some() {
+        const SECTION: &str = "Attached screenshots from the main chat";
+        let mut target = VoiceSessionContext {
+            id: "sess-1".into(),
+            title: "Release train".into(),
+            working: false,
+            unread: false,
+            recent_messages: Vec::new(),
+            attached_images: Vec::new(),
+        };
+        let prompt = build_voice_agent_prompt(&target, &[], &[], "What is on screen?");
+        assert!(prompt.contains("look at them directly"));
+        assert!(!prompt.contains(SECTION));
+
+        target.attached_images = vec!["pasted.png".into(), "login page".into()];
+        let prompt = build_voice_agent_prompt(&target, &[], &[], "What is on screen?");
+        assert!(prompt.contains(
+            "Attached screenshots from the main chat (shown in order above): pasted.png; login page."
+        ));
+    }
+
+    #[test]
+    fn voice_images_are_sniffed_encoded_and_bounded() {
+        let accepted: [(&[u8], &str, &str); 5] = [
+            (b"\x89PNG\r\n\x1a\n", "image/png", "iVBORw0KGgo="),
+            (b"\xff\xd8\xff", "image/jpeg", "/9j/"),
+            (b"GIF87a", "image/gif", "R0lGODdh"),
+            (b"GIF89a", "image/gif", "R0lGODlh"),
+            (b"RIFF\0\0\0\0WEBP", "image/webp", "UklGRgAAAABXRUJQ"),
+        ];
+        for (bytes, media_type, data) in accepted {
+            assert_eq!(
+                encode_voice_turn_image(bytes, Some("shot".into())),
+                Some(VoiceTurnImage {
+                    media_type: media_type.into(),
+                    data_base64: data.into(),
+                    label: Some("shot".into()),
+                })
+            );
+        }
+        for bytes in [&b""[..], b"<html>", b"RIFF\0\0\0\0WAVE", b"RIFF"] {
+            assert_eq!(encode_voice_turn_image(bytes, None), None);
+        }
+        let mut large = b"\xff\xd8\xff".to_vec();
+        large.resize(MAX_VOICE_IMAGE_RAW_BYTES, 0);
+        assert!(encode_voice_turn_image(&large, None).is_some());
+        large.push(0);
+        assert_eq!(encode_voice_turn_image(&large, None), None);
     }
 
     #[test]
