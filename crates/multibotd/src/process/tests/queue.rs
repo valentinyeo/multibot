@@ -806,7 +806,7 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
         .status()
         .await
         .unwrap();
-    fs::remove_dir_all(home).unwrap();
+    remove_home_when_idle(mgr, home).await;
 }
 
 #[tokio::test]

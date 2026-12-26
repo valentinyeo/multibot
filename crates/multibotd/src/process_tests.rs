@@ -101,6 +101,28 @@ async fn wait_for_log_line(log: &Path, needle: &str) -> String {
     );
 }
 
+/// Deletes the test home once nothing can write to it any more.
+///
+/// The reaper frees the session slot and reports `working: false` before it saves the queue, so
+/// an idle session can still recreate `.multibot/queues` under a running `remove_dir_all`. Every
+/// task that writes to the home owns an `Arc` of the manager until it is done, so the last write
+/// has landed once the test holds the only one.
+#[cfg(unix)]
+async fn remove_home_when_idle(mgr: Arc<ProcessManager>, home: PathBuf) {
+    mgr.shutdown().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while Arc::strong_count(&mgr) > 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} references to the manager are still held; not removing {}",
+            Arc::strong_count(&mgr) - 1,
+            home.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
 /// Waits until the `agy` host reports the reply landed with (`want_awaiting`)
 /// or without (`!want_awaiting`) the turn still open for background work.
 #[cfg(unix)]
