@@ -33,11 +33,15 @@ const HOME_PROJECT_ROOTS: [(&str, bool); 10] = [
 ];
 
 /// The projects folder set by the desktop app through `MULTIBOT_PROJECTS_DIR`, if usable.
+#[cold]
+#[inline(never)]
 fn configured_projects_root(home: &Path) -> Option<PathBuf> {
     parse_projects_root(&std::env::var("MULTIBOT_PROJECTS_DIR").ok()?, home)
 }
 
 /// Expands a leading `~` and rejects anything that is still not a full path.
+#[cold]
+#[inline(never)]
 fn parse_projects_root(raw: &str, home: &Path) -> Option<PathBuf> {
     let raw = raw.trim();
     let path = if raw == "~" {
@@ -52,14 +56,20 @@ fn parse_projects_root(raw: &str, home: &Path) -> Option<PathBuf> {
 }
 
 /// Where new and cloned projects land: the configured folder, else `~/projects`.
+#[cold]
+#[inline(never)]
 fn default_projects_root(home: &Path) -> PathBuf {
     configured_projects_root(home).unwrap_or_else(|| home.join("projects"))
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn list_project_dirs(home: &Path) -> Vec<String> {
     list_project_dirs_from(home, configured_projects_root(home).as_deref())
 }
 
+#[cold]
+#[inline(never)]
 fn list_project_dirs_from(home: &Path, configured: Option<&Path>) -> Vec<String> {
     let configured = configured.filter(|root| root.is_dir());
     let configured_real = configured.and_then(|root| root.canonicalize().ok());
@@ -90,6 +100,8 @@ fn list_project_dirs_from(home: &Path, configured: Option<&Path>) -> Vec<String>
     directories.into_iter().collect()
 }
 
+#[cold]
+#[inline(never)]
 fn scan_project_root(
     root: &Path,
     any_folder: bool,
@@ -212,6 +224,8 @@ pub(crate) fn github_ssh_to_https(url: &str) -> Option<String> {
 }
 
 /// Origin URL straight from `.git/config`, with no subprocess, so listing stays cheap.
+#[cold]
+#[inline(never)]
 pub(crate) fn read_git_origin_url(dir: &Path) -> Option<String> {
     let config = dir.join(".git").join("config");
     let meta = std::fs::metadata(&config).ok()?;
@@ -246,6 +260,8 @@ pub(crate) fn read_git_origin_url(dir: &Path) -> Option<String> {
     None
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn list_project_dirs_with_remotes(
     home: &Path,
 ) -> (Vec<String>, BTreeMap<String, String>) {
@@ -505,6 +521,8 @@ fn run_gh_repos_api(gh: &Path) -> Option<Vec<u8>> {
     Some(raw)
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn create_or_clone_project_dir(
     home: &Path,
     name: &str,
@@ -513,6 +531,8 @@ pub(crate) fn create_or_clone_project_dir(
     create_or_clone_in(&default_projects_root(home), name, clone_url)
 }
 
+#[cold]
+#[inline(never)]
 fn create_or_clone_in(
     projects: &Path,
     name: &str,
