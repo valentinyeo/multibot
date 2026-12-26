@@ -929,7 +929,7 @@ pub enum ClientRequest {
         limit: Option<usize>,
     },
     ListProjectDirs,
-    /// Create `~/projects/<name>` on the daemon host, optionally cloning a git URL into it.
+    /// Create `<name>` in the daemon host's projects folder, optionally cloning a git URL into it.
     CreateProjectDir {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

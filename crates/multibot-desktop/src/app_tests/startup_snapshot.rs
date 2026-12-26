@@ -120,7 +120,7 @@ fn startup_snapshot_chat_and_rooms_are_ready_before_connection_and_reconcile(
         let generation = MultibotView::connect_host_on_app(
             rt.clone(),
             HOST.into(),
-            DaemonTarget::LocalBinary("/unused-in-headless-tests".into()),
+            DaemonTarget::local("/unused-in-headless-tests".into(), &MultibotSettings::default()),
             true,
             cx,
         );

@@ -594,6 +594,23 @@ fn global_shortcuts_survive_unmounted_child_focus_transitions_and_inbox_buttons_
         window.press("escape", cx);
         window.render_frame(cx);
 
+        // Same for the local projects folder field on the same tab.
+        window.press("ctrl-,", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.inputs
+                .local_projects_dir_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+        });
+        window.render_frame(cx);
+        window.press("ctrl-,", cx);
+        window.render_frame(cx);
+        window.press("ctrl-k", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+        window.press("escape", cx);
+        window.render_frame(cx);
+
         // 3. F2 -> Esc -> Ctrl+Shift+B (collapse sidebar) -> Ctrl+K
         window.press("f2", cx);
         window.render_frame(cx);

@@ -71,7 +71,7 @@ fn install_test_host(
         label.into(),
         HostConnectionState {
             host_label: label.into(),
-            target: DaemonTarget::LocalBinary("/unused-in-headless-tests".into()),
+            target: DaemonTarget::local("/unused-in-headless-tests".into(), &MultibotSettings::default()),
             status: "Connected".into(),
             connected: true,
             manually_disconnected: false,

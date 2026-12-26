@@ -14,7 +14,7 @@ impl MultibotView {
         if settings.enable_local_host
             && let Some(bin) = local_daemon
         {
-            targets.push(("localhost".to_string(), DaemonTarget::LocalBinary(bin)));
+            targets.push(("localhost".to_string(), DaemonTarget::local(bin, settings)));
         }
         targets.extend(settings.ssh_hosts.iter().cloned().map(|host| {
             (
@@ -265,6 +265,10 @@ impl MultibotView {
                         limit: Some(SESSION_LIST_LIMIT),
                     });
                     let _ = conn.send(ClientRequest::ListRooms);
+                    // Saving a new projects folder restarts this daemon, so relist right away.
+                    if label == "localhost" {
+                        let _ = conn.send(ClientRequest::ListProjectDirs);
+                    }
 
                     loop {
                         tokio::select! {

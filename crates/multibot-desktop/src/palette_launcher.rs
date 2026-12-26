@@ -677,7 +677,7 @@ impl MultibotView {
             }
             let display = host_display_label(host);
             let label = format!("Clone to {display}");
-            let chord = format!("{display} · ~/projects/{repo_name}");
+            let chord = format!("{display} · {}", self.project_target_label(host, repo_name));
             let haystack = format!("{label} {host} {display} {chord}");
             if matches_all_tokens(&haystack, &tokens) {
                 let id = format!(

@@ -93,6 +93,13 @@ impl MultibotView {
         }
     }
 
+    /// The text fields on the Settings Hosts tab.
+    pub(crate) fn host_settings_input_focused(&self, window: &Window, cx: &App) -> bool {
+        [&self.inputs.host_input, &self.inputs.local_projects_dir_input]
+            .into_iter()
+            .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     /// Returns `true` when focus is currently on one of the known view-owned `FocusHandle`s
     /// whose subtree is mounted in the current render state.
     pub(crate) fn is_focused_on_mounted_known_handle(&self, window: &Window, cx: &App) -> bool {
@@ -158,12 +165,7 @@ impl MultibotView {
                 && self.focus.settings_focus_handle.is_focused(window))
             || (self.main_surface == MainSurface::Settings
                 && self.settings_tab == crate::settings::SettingsTab::Hosts
-                && self
-                    .inputs
-                    .host_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window))
+                && self.host_settings_input_focused(window, cx))
             || (self.settings_workspace_inputs_mounted()
                 && self.settings_workspace_input_focused(window, cx))
             || (self.is_sidebar_inline_edit_mounted()
@@ -342,12 +344,7 @@ impl MultibotView {
                 && self.focus.settings_focus_handle.is_focused(window))
             || ((self.main_surface != MainSurface::Settings
                 || self.settings_tab != crate::settings::SettingsTab::Hosts)
-                && self
-                    .inputs
-                    .host_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window))
+                && self.host_settings_input_focused(window, cx))
             || (!self.settings_workspace_inputs_mounted()
                 && self.settings_workspace_input_focused(window, cx))
             || ((self.sidebar_state.mode != SidebarMode::Open || !self.sidebar_rendered())

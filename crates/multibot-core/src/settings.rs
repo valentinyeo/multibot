@@ -157,6 +157,9 @@ pub struct MultibotSettings {
     /// Connect the bundled local `multibotd` as the `localhost` host alongside SSH hosts.
     #[serde(default = "default_true")]
     pub enable_local_host: bool,
+    /// Folder on this PC that holds the user's projects. `None` keeps the built-in locations.
+    #[serde(default)]
+    pub local_projects_dir: Option<String>,
     #[serde(default)]
     pub selected_host: Option<String>,
     #[serde(default)]
@@ -191,6 +194,7 @@ impl Default for MultibotSettings {
             gpu: GpuPreference::default(),
             ssh_hosts: Vec::new(),
             enable_local_host: true,
+            local_projects_dir: None,
             selected_host: None,
             sidebar_mode: SidebarMode::Open,
             shell_fullscreen: false,
@@ -206,7 +210,42 @@ impl Default for MultibotSettings {
     }
 }
 
+/// Cleans up a typed projects folder. Blank means the default; a partial path is an error because
+/// the daemon would ignore it.
+pub fn normalize_local_projects_dir(raw: &str) -> Result<Option<String>> {
+    // Windows "Copy as path" wraps the path in quotes.
+    let dir = raw.trim().trim_matches('"').trim();
+    if dir.is_empty() {
+        return Ok(None);
+    }
+    let under_home = dir == "~" || dir.starts_with("~/") || dir.starts_with("~\\");
+    if dir.chars().any(char::is_control) || !(under_home || Path::new(dir).is_absolute()) {
+        anyhow::bail!("Use a full folder path, for example ~/Documents/GitHub.");
+    }
+    Ok(Some(dir.to_string()))
+}
+
+fn shorten_home(dir: &str, home: Option<&Path>) -> String {
+    let Some(rest) = home.and_then(|home| Path::new(dir).strip_prefix(home).ok()) else {
+        return dir.to_string();
+    };
+    std::iter::once("~".into())
+        .chain(rest.iter().map(|part| part.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 impl MultibotSettings {
+    /// Where a new project called `name` lands on this PC, shortened with `~` for display.
+    pub fn local_project_label(&self, name: &str) -> String {
+        let root = match self.local_projects_dir.as_deref() {
+            Some(dir) => shorten_home(dir, dirs::home_dir().as_deref()),
+            None => "~/projects".to_string(),
+        };
+        let separator = if root.contains('\\') { '\\' } else { '/' };
+        format!("{}{separator}{name}", root.trim_end_matches(['/', '\\']))
+    }
+
     /// Root for new app data, isolated from the legacy app and its imports.
     pub fn config_dir() -> PathBuf {
         #[cfg(windows)]
@@ -413,6 +452,66 @@ mod tests {
         settings.save_to(&path).unwrap();
         assert!(!MultibotSettings::load_from(&path).unwrap().enable_local_host);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_projects_dir_defaults_to_none_and_roundtrips() {
+        let legacy: MultibotSettings =
+            serde_json::from_str(r#"{"enable_local_host":true}"#).unwrap();
+        assert_eq!(legacy.local_projects_dir, None);
+
+        let settings = MultibotSettings {
+            local_projects_dir: Some(r"C:\Users\v\Documents\GitHub".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MultibotSettings>(&json).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn typed_projects_folder_is_cleaned_up_or_refused() {
+        for blank in ["", "   ", "\"\""] {
+            assert_eq!(normalize_local_projects_dir(blank).unwrap(), None);
+        }
+        let absolute = std::env::temp_dir().to_string_lossy().into_owned();
+        for (raw, dir) in [
+            ("  ~/Documents/GitHub ".to_string(), "~/Documents/GitHub"),
+            (format!("\"{absolute}\""), absolute.as_str()),
+        ] {
+            assert_eq!(
+                normalize_local_projects_dir(&raw).unwrap().as_deref(),
+                Some(dir)
+            );
+        }
+        for bad in ["projects", "../projects", "~other/projects"] {
+            assert!(normalize_local_projects_dir(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn local_project_label_shows_the_chosen_folder() {
+        let label = |dir: Option<&str>| {
+            MultibotSettings {
+                local_projects_dir: dir.map(str::to_string),
+                ..Default::default()
+            }
+            .local_project_label("app")
+        };
+        assert_eq!(label(None), "~/projects/app");
+        assert_eq!(label(Some("~/Documents/GitHub/")), "~/Documents/GitHub/app");
+        assert_eq!(label(Some(r"D:\repos")), r"D:\repos\app");
+
+        let home = std::env::temp_dir().join("someone");
+        let nested = home.join("Documents").join("GitHub");
+        assert_eq!(
+            shorten_home(&nested.to_string_lossy(), Some(&home)),
+            "~/Documents/GitHub"
+        );
+        assert_eq!(shorten_home("/srv/code", Some(&home)), "/srv/code");
+        assert_eq!(shorten_home("/srv/code", None), "/srv/code");
     }
 
     #[test]

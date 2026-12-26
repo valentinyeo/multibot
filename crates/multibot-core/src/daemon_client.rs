@@ -2,7 +2,7 @@ use crate::daemon_deploy::{
     REMOTE_DAEMON_DIR, REMOTE_DAEMON_SYMLINK, needs_remote_upgrade, remote_versioned_binary_name,
     sha256_prefix_12,
 };
-use crate::settings::SshHostConfig;
+use crate::settings::{MultibotSettings, SshHostConfig};
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, write::GzEncoder};
 use multibot_proto::{
@@ -28,12 +28,26 @@ pub const HELLO_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonTarget {
-    LocalBinary(PathBuf),
+    LocalBinary {
+        binary: PathBuf,
+        /// Passed to the daemon as `MULTIBOT_PROJECTS_DIR`.
+        projects_dir: Option<String>,
+    },
     RemoteSsh {
         host: SshHostConfig,
         /// Optional local `multibotd-linux-x86_64` binary to auto-upload if missing or outdated on VPS.
         bundled_linux_binary: Option<PathBuf>,
     },
+}
+
+impl DaemonTarget {
+    /// The daemon on this PC, started with the user's local settings.
+    pub fn local(binary: PathBuf, settings: &MultibotSettings) -> Self {
+        Self::LocalBinary {
+            binary,
+            projects_dir: settings.local_projects_dir.clone(),
+        }
+    }
 }
 
 pub struct DaemonConnection {
@@ -46,8 +60,11 @@ pub struct DaemonConnection {
 impl DaemonConnection {
     pub async fn connect(target: DaemonTarget) -> Result<Self> {
         match target {
-            DaemonTarget::LocalBinary(path) => {
-                let child = spawn_local(&path)?;
+            DaemonTarget::LocalBinary {
+                binary,
+                projects_dir,
+            } => {
+                let child = spawn_local(&binary, projects_dir.as_deref())?;
                 Self::from_child(child)
             }
             DaemonTarget::RemoteSsh {
@@ -689,16 +706,25 @@ fn apply_no_window(#[allow(unused_variables)] cmd: &mut Command) {
     }
 }
 
-fn spawn_local(path: &Path) -> Result<Child> {
+fn spawn_local(path: &Path, projects_dir: Option<&str>) -> Result<Child> {
+    local_daemon_command(path, projects_dir)
+        .spawn()
+        .with_context(|| format!("spawning local multibotd at {}", path.display()))
+}
+
+fn local_daemon_command(path: &Path, projects_dir: Option<&str>) -> Command {
     let mut cmd = Command::new(path);
     cmd.arg("--stdio")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    match projects_dir {
+        Some(dir) => cmd.env("MULTIBOT_PROJECTS_DIR", dir),
+        None => cmd.env_remove("MULTIBOT_PROJECTS_DIR"),
+    };
     apply_no_window(&mut cmd);
-    cmd.spawn()
-        .with_context(|| format!("spawning local multibotd at {}", path.display()))
+    cmd
 }
 
 /// Raw stderr bytes kept from an SSH child before summarizing it for an error message.
@@ -1103,6 +1129,20 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn local_daemon_receives_the_projects_folder_only_when_set() {
+        for dir in [Some("~/Documents/GitHub"), None] {
+            let command = local_daemon_command(Path::new("multibotd"), dir);
+            let value = command
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "MULTIBOT_PROJECTS_DIR")
+                .map(|(_, value)| value);
+            // `Some(None)` is an explicit removal of an inherited variable.
+            assert_eq!(value, Some(dir.map(std::ffi::OsStr::new)));
+        }
     }
 
     #[test]

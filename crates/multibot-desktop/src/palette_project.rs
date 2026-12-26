@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-/// A folder name the daemon accepts under `~/projects`: never a path, never a flag.
+/// A folder name the daemon accepts in its projects folder: never a path, never a flag.
 pub(crate) fn is_valid_new_project_name(name: &str) -> bool {
     (1..=128).contains(&name.len())
         && name
@@ -95,7 +95,7 @@ fn project_row(id: String, label: String, chord: String) -> PaletteRow {
     }
 }
 
-fn clone_row(host: &str, folder: &str, url: &str, label: String) -> PaletteRow {
+fn clone_row(host: &str, folder: &str, url: &str, label: String, target: String) -> PaletteRow {
     let display = super::launcher::host_display_label(host);
     project_row(
         format!(
@@ -103,11 +103,20 @@ fn clone_row(host: &str, folder: &str, url: &str, label: String) -> PaletteRow {
             serde_json::to_string(&(host, folder, url)).unwrap()
         ),
         label,
-        format!("{display} · ~/projects/{folder}"),
+        format!("{display} · {target}"),
     )
 }
 
 impl MultibotView {
+    /// Where `host` puts a new project called `name`, as shown under create and clone rows.
+    pub(super) fn project_target_label(&self, host: &str, name: &str) -> String {
+        if host.eq_ignore_ascii_case("localhost") {
+            self.settings.local_project_label(name)
+        } else {
+            format!("~/projects/{name}")
+        }
+    }
+
     /// Connected servers, with the draft's own server first so it is the top create target.
     pub(crate) fn connected_project_hosts(&self) -> Vec<String> {
         let mut hosts: Vec<_> = self
@@ -157,7 +166,8 @@ impl MultibotView {
             .filter(|host| !has_folder(host.as_str(), folder.as_str()))
             .map(|host| {
                 let display = super::launcher::host_display_label(host);
-                clone_row(host, &folder, &url, format!("Clone {raw} onto {display}"))
+                let label = format!("Clone {raw} onto {display}");
+                clone_row(host, &folder, &url, label, self.project_target_label(host, &folder))
             })
             .collect()
     }
@@ -210,6 +220,7 @@ impl MultibotView {
                         folder,
                         url,
                         format!("Clone {folder} onto {display}"),
+                        self.project_target_label(host, folder),
                     ));
                 }
             }
@@ -226,7 +237,7 @@ impl MultibotView {
                         serde_json::to_string(&(host, name.as_str())).unwrap()
                     ),
                     format!("Create folder “{name}” on {display}"),
-                    format!("{display} · ~/projects/{name}"),
+                    format!("{display} · {}", self.project_target_label(host, &name)),
                 ));
             }
         }
@@ -263,7 +274,7 @@ impl MultibotView {
                     serde_json::to_string(&(host, folder.as_str(), url.as_str())).unwrap()
                 ),
                 format!("Clone {raw} onto {host}"),
-                format!("{host} · ~/projects/{folder}"),
+                format!("{host} · {}", self.project_target_label(host, &folder)),
             )];
         }
         if let Some(name) = normalize_new_project_name(raw)
@@ -275,13 +286,14 @@ impl MultibotView {
                     serde_json::to_string(&(host, name.as_str())).unwrap()
                 ),
                 format!("Create folder “{name}” on {host}"),
-                format!("{host} · ~/projects/{name}"),
+                format!("{host} · {}", self.project_target_label(host, &name)),
             )];
         }
         Vec::new()
     }
 
-    /// Asks `host` to create (or clone into) `~/projects/<name>` for a directory-picker spawn.
+    /// Asks `host` to create (or clone into) `<name>` in its projects folder for a
+    /// directory-picker spawn.
     pub(super) fn request_directory_project_dir(
         &mut self,
         agent: AgentKind,
@@ -309,7 +321,8 @@ impl MultibotView {
         });
     }
 
-    /// Asks `host` to create (or clone into) `~/projects/<name>`; the reply binds the draft.
+    /// Asks `host` to create (or clone into) `<name>` in its projects folder; the reply binds
+    /// the draft.
     pub(super) fn request_project_dir(
         &mut self,
         host: String,

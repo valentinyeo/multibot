@@ -102,5 +102,6 @@ pub(crate) struct ViewInputs {
     pub(crate) prompt_input: Entity<TextareaState>,
     pub(crate) shortcuts_search_input: Entity<InputState>,
     pub(crate) host_input: Entity<InputState>,
+    pub(crate) local_projects_dir_input: Entity<InputState>,
     pub(crate) palette_input: Entity<InputState>,
 }
