@@ -27,6 +27,7 @@ mod sessions;
 mod shell_watch;
 mod subworkers;
 mod subworkers_native;
+mod voice_transcript;
 mod voice_turn;
 mod watcher;
 
@@ -245,7 +246,7 @@ struct Daemon {
     disk_tx: std::sync::mpsc::Sender<DiskJob>,
     /// Reads for the chat on screen. Nothing slow may be queued here.
     interactive_tx: std::sync::mpsc::Sender<DiskJob>,
-    voice_pool: voice_turn::VoiceTurnPool,
+    voice_pool: Option<voice_turn::VoiceTurnPool>,
     host_helper: host_helper::HostHelper,
     #[cfg(unix)]
     browser_bridge: browser_bridge::BrowserBridge,
@@ -318,7 +319,7 @@ impl Daemon {
             watch_mgr,
             disk_tx,
             interactive_tx,
-            voice_pool: voice_turn::VoiceTurnPool::default(),
+            voice_pool: None,
             host_helper: host_helper::HostHelper::new(),
             #[cfg(unix)]
             browser_bridge,
@@ -352,7 +353,9 @@ impl Daemon {
             | ClientRequest::UpdateRoomMembers { .. }
             | ClientRequest::DeleteRoom { .. }
             | ClientRequest::GetRoomHistory { .. }
-            | ClientRequest::SendRoomMessage { .. }) => self.rooms.handle(request, out_tx).await,
+            | ClientRequest::SendRoomMessage { .. }) => {
+                Box::pin(self.rooms.handle(request, out_tx)).await
+            }
             ClientRequest::ReportCrash {
                 report_id,
                 payload_json,
@@ -646,81 +649,20 @@ impl Daemon {
                 options,
                 client_request_id,
             } => {
-                sessions.user_turn(&session_id);
-                // A person typing through any device counts as human activity for `Frequent`,
-                // whichever host it reaches. Automated cross-session and cron turns replayed
-                // through this same request never count.
-                if providers::classify_user_turn(&text) == multibot_proto::TurnOrigin::Human {
-                    let home = home.clone();
-                    let session = session_id.clone();
-                    let ts_ms = now_ms();
-                    let _ = disk_tx.send(Box::new(move || {
-                        if let Err(err) = MetadataStore::update(&home, |store| {
-                            store.record_human_input(&session, ts_ms)
-                        }) {
-                            eprintln!("record human input failed: {err:#}");
-                        }
-                    }));
-                }
-                let result = async {
-                    match sessions
-                        .forward_user_operation(
-                            &session_id,
-                            sessions::UserOperation::UserSend {
-                                session_id: session_id.clone(),
-                                agent,
-                                text: text.clone(),
-                                cwd: cwd.clone(),
-                                options: options.clone(),
-                                client_request_id: client_request_id.clone(),
-                            },
-                        )
-                        .await?
-                    {
-                        Some(sessions::OwnerReply::PromptAccepted { detail, queue_id }) => {
-                            Ok((detail, queue_id))
-                        }
-                        Some(_) => anyhow::bail!("Unexpected owner response"),
-                        None => {
-                            process_mgr
-                                .send_prompt(
-                                    &session_id,
-                                    agent,
-                                    cwd.as_deref(),
-                                    &text,
-                                    options,
-                                    None,
-                                )
-                                .await
-                        }
-                    }
-                }
+                Box::pin(handle_send_prompt(
+                    home,
+                    process_mgr,
+                    sessions,
+                    disk_tx,
+                    out_tx,
+                    session_id,
+                    agent,
+                    cwd,
+                    text,
+                    options,
+                    client_request_id,
+                ))
                 .await;
-                match result {
-                    Ok((detail, queue_id)) => {
-                        if let Some(id) = &queue_id {
-                            let _ = out_tx.send(ServerEvent::PromptStatus {
-                                session_id: session_id.clone(),
-                                message_id: id.clone(),
-                                status: "queued".into(),
-                                detail: detail.clone(),
-                                preview: Some(multibot_proto::queued_prompt_preview(&text)),
-                            });
-                        }
-                        let _ = out_tx.send(ServerEvent::SendAccepted {
-                            queue_id,
-                            client_request_id,
-                            session_id,
-                            detail,
-                        });
-                    }
-                    Err(err) => {
-                        let _ = out_tx.send(ServerEvent::Error {
-                            code: "send_failed".into(),
-                            message: format!("Failed to send prompt: {err:#}"),
-                        });
-                    }
-                }
             }
             ClientRequest::SwitchShellClient {
                 client_id,
@@ -1171,33 +1113,17 @@ impl Daemon {
                 cwd,
                 model,
                 effort,
-            } => {
-                // Detached so a slow agent turn never blocks the request loop for other
-                // clients of the shared hub or the stdio bridge.
-                let home_c = home.clone();
-                let tx = out_tx.clone();
-                let pool = voice_pool.clone();
-                tokio::spawn(async move {
-                    let options = voice_turn::VoiceTurnOptions::resolve(
-                        &home_c,
-                        cwd.as_deref(),
-                        model.as_deref(),
-                        effort.as_deref(),
-                    );
-                    let result = pool
-                        .run_voice_turn(&home_c, &options, &target_session_id, &prompt)
-                        .await;
-                    let (reply, error) = match result {
-                        Ok(reply) => (reply, None),
-                        Err(message) => (String::new(), Some(message)),
-                    };
-                    let _ = tx.send(ServerEvent::VoiceTurnReply {
-                        request_id,
-                        reply,
-                        error,
-                    });
-                });
-            }
+            } => voice_turn::spawn_in_pool(
+                voice_pool,
+                home,
+                out_tx,
+                request_id,
+                target_session_id,
+                prompt,
+                cwd,
+                model,
+                effort,
+            ),
             ClientRequest::HostHelper { id, command } => {
                 host_helper.dispatch(id, command, hostname, out_tx);
             }
@@ -1205,14 +1131,134 @@ impl Daemon {
             ClientRequest::HostHelperRegister { .. }
             | ClientRequest::HostHelperUnregister { .. }
             | ClientRequest::HostHelperReply { .. } => refuse_host_bridge(&out_tx),
+            ClientRequest::SaveVoiceTranscript {
+                session_id,
+                session_title,
+                turns,
+            } => voice_transcript::save_in_background(
+                home,
+                disk_tx,
+                &out_tx,
+                session_id,
+                session_title,
+                turns,
+            ),
         }
     }
 
     async fn shutdown(&mut self) {
         self.proactive_mgr.shutdown().await;
-        self.voice_pool.shutdown().await;
+        if let Some(pool) = &self.voice_pool {
+            pool.shutdown().await;
+        }
         self.watch_mgr.shutdown().await;
         self.process_mgr.shutdown().await;
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn handle_send_prompt(
+    home: &std::path::Path,
+    process_mgr: &Arc<ProcessManager>,
+    sessions: &sessions::Sessions,
+    disk_tx: &std::sync::mpsc::Sender<DiskJob>,
+    out_tx: mpsc::UnboundedSender<ServerEvent>,
+    session_id: String,
+    agent: multibot_proto::AgentKind,
+    cwd: Option<String>,
+    text: String,
+    options: Option<multibot_proto::SessionOptions>,
+    client_request_id: Option<String>,
+) {
+    sessions.user_turn(&session_id);
+    // A person typing through any device counts as human activity for `Frequent`,
+    // whichever host it reaches. Automated cross-session and cron turns replayed
+    // through this same request never count.
+    let human = providers::classify_user_turn(&text) == multibot_proto::TurnOrigin::Human;
+    if human {
+        let home = home.to_path_buf();
+        let session = session_id.clone();
+        let ts_ms = now_ms();
+        let _ = disk_tx.send(Box::new(move || {
+            if let Err(err) = MetadataStore::update(&home, |store| {
+                store.record_human_input(&session, ts_ms)
+            }) {
+                eprintln!("record human input failed: {err:#}");
+            }
+        }));
+    }
+    let pending_fyi = if human && voice_transcript::accepts_fyi(agent, &text) {
+        voice_transcript::take_pending_fyi(home, &session_id)
+    } else {
+        None
+    };
+    let prompt_text = match &pending_fyi {
+        Some(fyi) => fyi.attach(&text),
+        None => text.clone(),
+    };
+    let result = async {
+        match sessions
+            .forward_user_operation(
+                &session_id,
+                sessions::UserOperation::UserSend {
+                    session_id: session_id.clone(),
+                    agent,
+                    text: prompt_text.clone(),
+                    cwd: cwd.clone(),
+                    options: options.clone(),
+                    client_request_id: client_request_id.clone(),
+                },
+            )
+            .await?
+        {
+            Some(sessions::OwnerReply::PromptAccepted { detail, queue_id }) => {
+                Ok((detail, queue_id))
+            }
+            Some(_) => anyhow::bail!("Unexpected owner response"),
+            None => {
+                process_mgr
+                    .send_prompt(
+                        &session_id,
+                        agent,
+                        cwd.as_deref(),
+                        &prompt_text,
+                        options,
+                        None,
+                    )
+                    .await
+            }
+        }
+    }
+    .await;
+    match result {
+        Ok((detail, queue_id)) => {
+            if let Some(id) = &queue_id {
+                let _ = out_tx.send(ServerEvent::PromptStatus {
+                    session_id: session_id.clone(),
+                    message_id: id.clone(),
+                    status: "queued".into(),
+                    detail: detail.clone(),
+                    preview: Some(multibot_proto::queued_prompt_preview(&text)),
+                });
+            }
+            let _ = out_tx.send(ServerEvent::SendAccepted {
+                queue_id,
+                client_request_id,
+                session_id,
+                detail,
+            });
+        }
+        Err(err) => {
+            if let Some(fyi) = pending_fyi {
+                voice_transcript::restore_pending_fyi(home, &session_id, fyi);
+            }
+            let _ = out_tx.send(ServerEvent::Error {
+                code: "send_failed".into(),
+                message: format!("Failed to send prompt: {err:#}"),
+            });
+        }
     }
 }
 

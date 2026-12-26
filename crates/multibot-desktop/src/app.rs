@@ -531,6 +531,7 @@ impl MultibotView {
         cx.on_release(|view, cx| {
             crate::workspace_persistence::flush();
             view.release_watched_session_on_close(cx);
+            view.save_voice_call_transcript();
             view.clear_local_browser_panes();
             if cx.has_global::<SharedAppStore>() {
                 view.capture_startup_view(cx);

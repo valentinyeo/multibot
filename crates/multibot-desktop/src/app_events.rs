@@ -500,6 +500,13 @@ impl MultibotView {
             } => {
                 self.handle_voice_turn_reply(&request_id, &reply, error.as_deref(), cx);
             }
+            ServerEvent::VoiceTranscriptSaved {
+                session_id,
+                turn_count,
+                ..
+            } => {
+                self.on_voice_transcript_saved(host_label, session_id, turn_count, cx);
+            }
             ev @ ServerEvent::SessionRewound { .. } => {
                 changed |= self.on_session_rewound(host_label, ev, cx);
             }
