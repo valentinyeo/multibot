@@ -67,8 +67,47 @@ impl MultibotView {
             .map(|session| ShellEntryKey::new(self.active_session_host(), &session.id))
     }
 
+    /// How to start the console for the selected shell: PowerShell or CMD on `This PC`, else an
+    /// SSH client attached to the server's tmux session.
+    pub(super) fn shell_launch_spec(
+        &self,
+        key: &ShellEntryKey,
+        client_id: &str,
+        cx: &gpui_kit::App,
+    ) -> Result<ShellLaunchSpec> {
+        if key.is_local() {
+            let session = self.selection.selected_session.as_ref();
+            let shell = session
+                .and_then(|session| LocalWindowsShell::from_source_path(&session.source_path))
+                .unwrap_or_default();
+            return ShellLaunchSpec::for_local_windows(
+                shell.id(),
+                session.and_then(|session| session.cwd.as_deref()),
+            );
+        }
+        let host = self
+            .settings
+            .ssh_hosts
+            .iter()
+            .find(|h| h.name == key.host)
+            .or_else(|| {
+                cx.global::<crate::state::SharedAppStore>()
+                    .host_connections
+                    .get(&key.host)
+                    .and_then(|c| {
+                        if let multibot_core::DaemonTarget::RemoteSsh { host, .. } = &c.target {
+                            Some(host)
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .ok_or_else(|| anyhow::anyhow!("No SSH host configured for this shell"))?;
+        ShellLaunchSpec::from_host_and_session(host, client_id, &key.session_id)
+    }
+
     pub(crate) fn sync_embedded_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let live: Vec<_> = if self.connection.host_sessions.is_empty() {
+        let mut live: Vec<_> = if self.connection.host_sessions.is_empty() {
             self.connection
                 .sessions
                 .iter()
@@ -83,6 +122,22 @@ impl MultibotView {
                 .map(|(h, s)| (h.clone(), s.id.clone()))
                 .collect()
         };
+        // A restarting local daemon lists no sessions for a moment, but the consoles on this PC
+        // still run. Only a session listed as archived has really ended.
+        live.extend(
+            self.shell_host
+                .entries
+                .keys()
+                .filter(|key| {
+                    key.is_local()
+                        && !self
+                            .connection
+                            .host_sessions
+                            .iter()
+                            .any(|(host, s)| *host == key.host && s.id == key.session_id)
+                })
+                .map(|key| (key.host.clone(), key.session_id.clone())),
+        );
         self.shell_host.retain_live(&live);
         #[cfg(windows)]
         if let Some(host) = &self.shell_host.native {
@@ -110,8 +165,7 @@ impl MultibotView {
         self.shell_host
             .reconcile(active.as_ref(), None, !self.computer.is_open());
         let Some(key) = active else { return };
-        let session_id = key.session_id.clone();
-        if !live.contains(&(key.host.clone(), session_id.clone())) {
+        if !live.contains(&(key.host.clone(), key.session_id.clone())) {
             return;
         }
         self.shell_host.touch(&key);
@@ -119,28 +173,7 @@ impl MultibotView {
             return;
         }
         let state = ShellState::new(ShellConnection::Disconnected(String::new()));
-        let host = self
-            .settings
-            .ssh_hosts
-            .iter()
-            .find(|h| h.name == key.host)
-            .or_else(|| {
-                cx.global::<crate::state::SharedAppStore>()
-                    .host_connections
-                    .get(&key.host)
-                    .and_then(|c| {
-                        if let multibot_core::DaemonTarget::RemoteSsh { host, .. } = &c.target {
-                            Some(host)
-                        } else {
-                            None
-                        }
-                    })
-            });
-        let spec = host
-            .ok_or_else(|| anyhow::anyhow!("No SSH host configured for this shell"))
-            .and_then(|host| {
-                ShellLaunchSpec::from_host_and_session(host, &state.client_id, &session_id)
-            });
+        let spec = self.shell_launch_spec(&key, &state.client_id, cx);
         self.shell_host.insert(key.clone(), state);
         let spec = match spec {
             Ok(spec) => spec,
@@ -266,7 +299,7 @@ impl MultibotView {
                         if let Some(state) = view.shell_host.entries.get_mut(&key)
                             && matches!(&state.connection, ShellConnection::Connected { handle } if handle.generation == generation)
                         {
-                            state.connection = ShellConnection::Disconnected("SSH exited".into());
+                            state.connection = ShellConnection::Disconnected(key.exited_status().into());
                             cx.notify();
                         }
                     });

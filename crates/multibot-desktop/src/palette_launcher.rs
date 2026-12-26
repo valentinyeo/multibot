@@ -1,6 +1,7 @@
 //! Unified keyboard-first `Ctrl+T` scoped launcher for local PC, VPS folders,
 //! and GitHub repositories (`DraftProjectPicker` and `DraftCloneTarget`).
 use super::*;
+use multibot_proto::LocalWindowsShell;
 use std::collections::{BTreeMap, HashMap};
 
 pub(super) const DRAFT_LAUNCHER_PLACEHOLDER: &str =
@@ -8,7 +9,7 @@ pub(super) const DRAFT_LAUNCHER_PLACEHOLDER: &str =
 pub(super) const DRAFT_CLONE_TARGET_PLACEHOLDER: &str = "Choose server to open or clone…";
 pub(super) const DRAFT_GITHUB_EMPTY_ROW_ID: &str = "pal-draft-github-empty";
 
-const LAUNCHER_HARNESSES: [(AgentKind, &str, &str); 4] = [
+const LAUNCHER_HARNESSES: [(AgentKind, &str, &str); 5] = [
     (AgentKind::Claude, "Claude", "palette-harness-claude"),
     (
         AgentKind::Antigravity,
@@ -17,6 +18,12 @@ const LAUNCHER_HARNESSES: [(AgentKind, &str, &str); 4] = [
     ),
     (AgentKind::Codex, "Codex", "palette-harness-codex"),
     (AgentKind::Pi, "Pi", "palette-harness-pi"),
+    (AgentKind::Shell, "Shell", "palette-harness-shell"),
+];
+
+const LAUNCHER_WINDOWS_SHELLS: [(LocalWindowsShell, &str); 2] = [
+    (LocalWindowsShell::Pwsh, "palette-windows-shell-pwsh"),
+    (LocalWindowsShell::Cmd, "palette-windows-shell-cmd"),
 ];
 
 const GITHUB_DESCRIPTION_MAX_CHARS: usize = 72;
@@ -456,6 +463,30 @@ impl MultibotView {
         cx.notify();
     }
 
+    fn select_draft_windows_shell(
+        &mut self,
+        shell: LocalWindowsShell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = &mut self.chat_state.draft_session {
+            draft.windows_shell = shell;
+        }
+        self.inputs
+            .palette_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Program a Shell opened on `This PC` would run, while the draft is a Shell.
+    fn draft_windows_shell(&self) -> Option<LocalWindowsShell> {
+        self.chat_state
+            .draft_session
+            .as_ref()
+            .filter(|draft| draft.agent == AgentKind::Shell)
+            .map(|draft| draft.windows_shell)
+    }
+
     pub(super) fn return_from_draft_clone_target(
         &mut self,
         window: Option<&mut Window>,
@@ -494,6 +525,7 @@ impl MultibotView {
         let resolved = resolve_draft_launcher_filter(explicit_scope, query, &connected_hosts);
         let all_choices = self.draft_project_choices();
         let merged_repos = self.merged_github_repos();
+        let windows_shell = self.draft_windows_shell();
 
         let build_folder_rows = |allowed_hosts: Option<&[String]>| -> Vec<PaletteRow> {
             all_choices
@@ -508,10 +540,15 @@ impl MultibotView {
                         .as_deref()
                         .map_or("No project", project::folder_leaf)
                         .to_string();
-                    let detail = match cwd {
-                        Some(path) => format!("{display} · {path}"),
-                        None => display.to_string(),
-                    };
+                    let mut detail = display.to_string();
+                    if let Some(shell) =
+                        windows_shell.filter(|_| host.eq_ignore_ascii_case("localhost"))
+                    {
+                        detail = format!("{detail} · {}", shell.label());
+                    }
+                    if let Some(path) = cwd {
+                        detail = format!("{detail} · {path}");
+                    }
                     let haystack = format!(
                         "{label} {host} {display} {}",
                         cwd.as_deref().unwrap_or("")
@@ -790,6 +827,53 @@ impl MultibotView {
         ))
     }
 
+    fn render_launcher_pill<F>(
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        on_select: F,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<F>
+    where
+        F: Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .test_support()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px_2p5()
+            .py_0p5()
+            .rounded(RADIUS_CHIP)
+            .border_1()
+            .border_color(if active {
+                theme::accent_blue()
+            } else {
+                theme::border_subtle()
+            })
+            .bg(if active {
+                theme::bg_active_row()
+            } else {
+                theme::bg_surface()
+            })
+            .text_xs()
+            .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
+            .text_color(if active {
+                theme::text_primary()
+            } else {
+                theme::text_secondary()
+            })
+            .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                on_select(this, window, cx);
+            }))
+            .child(label.to_string().test_text(label))
+    }
+
     pub(super) fn render_draft_launcher_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current_agent = self
             .chat_state
@@ -798,44 +882,28 @@ impl MultibotView {
             .map_or(AgentKind::Claude, |draft| draft.agent);
         let mut pills = h_flex().flex_wrap().items_center().gap_1p5();
         for (agent, label, id) in LAUNCHER_HARNESSES {
-            let active = current_agent == agent;
-            pills = pills.child(
-                div()
-                    .id(id)
-                    .role(Role::Button)
-                    .test_support()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .px_2p5()
-                    .py_0p5()
-                    .rounded(RADIUS_CHIP)
-                    .border_1()
-                    .border_color(if active {
-                        theme::accent_blue()
-                    } else {
-                        theme::border_subtle()
-                    })
-                    .bg(if active {
-                        theme::bg_active_row()
-                    } else {
-                        theme::bg_surface()
-                    })
-                    .text_xs()
-                    .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
-                    .text_color(if active {
-                        theme::text_primary()
-                    } else {
-                        theme::text_secondary()
-                    })
-                    .hover(|s| s.bg(theme::bg_hover()).text_color(theme::text_primary()))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.select_draft_launcher_agent(agent, window, cx);
-                    }))
-                    .child(label.to_string().test_text(label)),
-            );
+            pills = pills.child(Self::render_launcher_pill(
+                id,
+                label,
+                current_agent == agent,
+                move |this, window, cx| this.select_draft_launcher_agent(agent, window, cx),
+                cx,
+            ));
+        }
+        let this_pc_connected = self
+            .connected_project_hosts()
+            .iter()
+            .any(|host| host.eq_ignore_ascii_case("localhost"));
+        if let Some(current) = self.draft_windows_shell().filter(|_| this_pc_connected) {
+            for (shell, id) in LAUNCHER_WINDOWS_SHELLS {
+                pills = pills.child(Self::render_launcher_pill(
+                    id,
+                    shell.id(),
+                    current == shell,
+                    move |this, window, cx| this.select_draft_windows_shell(shell, window, cx),
+                    cx,
+                ));
+            }
         }
 
         h_flex()

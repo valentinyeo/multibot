@@ -7,6 +7,7 @@ pub mod cursor;
 pub mod pi;
 pub mod repo_favicon;
 pub mod tmux;
+pub mod win_shell;
 
 use crate::server_workspaces::ServerWorkspaceIndex;
 use anyhow::Result;

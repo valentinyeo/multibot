@@ -253,6 +253,17 @@ pub(super) fn validate_options(agent: AgentKind, options: Option<&SessionOptions
     let Some(options) = options.filter(|o| !o.is_default()) else {
         return Ok(());
     };
+    // A Shell has no model; the field only picks the program for a local Windows shell.
+    if agent == AgentKind::Shell {
+        let known_shell = options
+            .model
+            .as_deref()
+            .is_none_or(|id| LocalWindowsShell::from_id(id).is_some());
+        if !known_shell || options.effort.is_some() || options.permission.is_some() {
+            return Err(anyhow!("Shell only accepts pwsh or cmd"));
+        }
+        return Ok(());
+    }
     let caps = agent.capabilities();
     if (!caps.model && options.model.is_some())
         || (!caps.effort && options.effort.is_some())

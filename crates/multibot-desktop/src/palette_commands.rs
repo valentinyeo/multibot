@@ -279,6 +279,7 @@ impl MultibotView {
                     draft.open_picker = None;
                     self.selection.selected_session_host = Some(host);
                     self.request_draft_commands();
+                    self.spawn_shell_draft(cx);
                     true
                 } else {
                     false
@@ -310,6 +311,7 @@ impl MultibotView {
                     draft.open_picker = None;
                     self.selection.selected_session_host = Some(host);
                     self.request_draft_commands();
+                    self.spawn_shell_draft(cx);
                     true
                 } else if let Some((host, name, clone_url)) = id
                     .strip_prefix("pal-draft-clone-target:")

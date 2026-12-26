@@ -938,6 +938,7 @@ fn draft_claude_permission_policy_is_scoped_to_its_host_and_provider(cx: &mut Te
             )];
             v.chat_state.draft_session = Some(crate::chat_view::DraftSession {
                 agent: AgentKind::Claude,
+                windows_shell: Default::default(),
                 cwd: None,
                 host: "restricted".into(),
                 workspace_id: None,

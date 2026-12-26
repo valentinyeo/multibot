@@ -70,6 +70,7 @@ impl Drop for Process {
 struct VisibleShell {
     hwnd: usize,
     pid: u32,
+    bracketed_paste: bool,
     shortcuts: tokio::sync::mpsc::UnboundedSender<gpui_kit::Keystroke>,
     urls: std::sync::mpsc::Sender<ConsoleClick>,
     pastes: std::sync::mpsc::Sender<ConsolePaste>,
@@ -82,6 +83,7 @@ struct ConsolePaste {
     hwnd: usize,
     pid: u32,
     parent: usize,
+    bracketed_paste: bool,
 }
 
 struct ConsoleResize {
@@ -299,6 +301,7 @@ impl NativeHost {
                     VisibleShell {
                         hwnd: 0,
                         pid: 0,
+                        bracketed_paste: false,
                         shortcuts,
                         urls,
                         pastes: host.pastes.clone(),
@@ -366,6 +369,7 @@ pub(super) struct EmbeddedShellHandle {
     pub(super) generation: u64,
     hwnd: usize,
     pid: u32,
+    bracketed_paste: bool,
     parent: usize,
     visible: bool,
     rect: Option<ShellViewportRect>,
@@ -432,6 +436,7 @@ impl EmbeddedShellHandle {
                     if let Some(shell) = visible.get_mut(&parent) {
                         shell.hwnd = self.hwnd;
                         shell.pid = self.pid;
+                        shell.bracketed_paste = self.bracketed_paste;
                     }
                 });
             }
@@ -483,6 +488,12 @@ pub(super) fn spawn(
         .collect::<Vec<_>>()
         .join(" ");
     let mut command: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
+    // Outlives CreateProcessW below, which only borrows the pointer.
+    let cwd: Option<Vec<u16>> = spec
+        .cwd
+        .as_deref()
+        .filter(|cwd| std::path::Path::new(cwd).is_dir())
+        .map(|cwd| cwd.encode_utf16().chain(Some(0)).collect());
     unsafe {
         let startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
@@ -503,7 +514,7 @@ pub(super) fn spawn(
             0,
             CREATE_NEW_CONSOLE | CREATE_SUSPENDED,
             null(),
-            null(),
+            cwd.as_ref().map_or(null(), |cwd| cwd.as_ptr()),
             &startup,
             &mut info,
         ) == 0
@@ -523,7 +534,7 @@ pub(super) fn spawn(
         CloseHandle(info.hThread);
         if resumed == u32::MAX {
             TerminateProcess(info.hProcess, 1);
-            bail!("Could not start SSH");
+            bail!("Could not start the shell");
         }
         let mut hwnd = null_mut();
         {
@@ -563,7 +574,7 @@ pub(super) fn spawn(
         }
         if hwnd.is_null() {
             TerminateProcess(info.hProcess, 1);
-            bail!("SSH did not expose a native console window");
+            bail!("The shell did not expose a native console window");
         }
         ShowWindow(hwnd, SW_HIDE);
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
@@ -593,6 +604,7 @@ pub(super) fn spawn(
             generation: 0,
             hwnd: hwnd as usize,
             pid: info.dwProcessId,
+            bracketed_paste: spec.bracketed_paste,
             parent,
             visible: false,
             rect: None,

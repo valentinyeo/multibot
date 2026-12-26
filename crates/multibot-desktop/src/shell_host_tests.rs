@@ -349,7 +349,7 @@ fn console_paste_encodes_urls_multiline_empty_and_bounded_utf16_chunks() {
         ("", ""),
     ] {
         let input: Vec<_> = text.encode_utf16().collect();
-        let chunks: Vec<_> = console_paste_chunks(&input).collect();
+        let chunks: Vec<_> = console_paste_chunks(&input, true).collect();
         assert!(chunks.iter().all(|chunk| chunk.len() <= 128));
         assert_eq!(chunks.concat(), expected.encode_utf16().collect::<Vec<_>>());
         if text.is_empty() {
@@ -357,10 +357,19 @@ fn console_paste_encodes_urls_multiline_empty_and_bounded_utf16_chunks() {
         }
     }
     let input: Vec<_> = "😀x".repeat(200).encode_utf16().collect();
-    let chunks: Vec<_> = console_paste_chunks(&input).collect();
+    let chunks: Vec<_> = console_paste_chunks(&input, true).collect();
     assert!(chunks.len() > 1);
     assert!(chunks.iter().all(|chunk| chunk.len() <= 128));
     assert_eq!(chunks.concat(), input);
+}
+
+#[test]
+fn console_paste_into_a_local_shell_has_no_paste_markers() {
+    let input: Vec<_> = "one\r\ntwo\nthree".encode_utf16().collect();
+    let pasted = console_paste_chunks(&input, false)
+        .collect::<Vec<_>>()
+        .concat();
+    assert_eq!(String::from_utf16(&pasted).unwrap(), "one\rtwo\rthree");
 }
 
 #[test]
@@ -499,6 +508,113 @@ fn activation_restores_only_visible_shell_without_editing_overlays() {
 }
 
 #[test]
+fn local_windows_launch_uses_the_chosen_program_and_folder() {
+    let runs = |spec: &ShellLaunchSpec, names: &[&str]| {
+        let program = spec.program.to_lowercase();
+        names.iter().any(|name| program.ends_with(name))
+    };
+    let pwsh = ShellLaunchSpec::for_local_windows("pwsh", Some("C:\\repo")).unwrap();
+    assert!(runs(&pwsh, &["pwsh.exe", "powershell.exe"]), "{pwsh:?}");
+    assert_eq!(pwsh.args, ["-NoLogo"]);
+    assert_eq!(pwsh.cwd.as_deref(), Some("C:\\repo"));
+
+    let cmd = ShellLaunchSpec::for_local_windows("cmd", Some("C:\\repo")).unwrap();
+    assert!(runs(&cmd, &["cmd.exe"]), "{cmd:?}");
+    assert!(cmd.args.is_empty());
+    assert_eq!(cmd.cwd.as_deref(), Some("C:\\repo"));
+
+    let homeless = ShellLaunchSpec::for_local_windows("cmd", None).unwrap();
+    assert_eq!(homeless.cwd, None);
+    assert!([&pwsh, &cmd].iter().all(|spec| !spec.bracketed_paste));
+    assert!(ShellLaunchSpec::for_local_windows("bash", None).is_err());
+}
+
+#[test]
+fn powershell_7_is_preferred_and_windows_powershell_is_the_fallback() {
+    let root = std::env::temp_dir().join(format!("{}-pwsh", connected_shell().client_id));
+    let on_path = root.join("bin");
+    let installed = root.join("PowerShell").join("7");
+    for dir in [&on_path, &installed] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let resolve = || resolve_pwsh(Some(on_path.as_os_str()), Some(root.as_os_str()));
+    assert_eq!(resolve(), "powershell.exe");
+    assert_eq!(resolve_pwsh(None, None), "powershell.exe");
+    for dir in [&installed, &on_path] {
+        let program = dir.join("pwsh.exe");
+        std::fs::write(&program, "").unwrap();
+        assert_eq!(resolve(), program.to_string_lossy());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn local_shells_read_as_local_and_are_the_last_to_be_dropped() {
+    let mut host = ShellHost::default();
+    let local = ShellEntryKey::new("localhost", "term-1");
+    let remote = ShellEntryKey::new("host-a", "term-1");
+    assert_eq!(host.status(&local), "Starting local shell...");
+    assert_eq!(host.status(&remote), "Connecting to server shell...");
+    assert_eq!(local.exited_status(), "Shell exited");
+    assert_eq!(remote.exited_status(), "SSH exited");
+
+    host.insert(local.clone(), connected_shell());
+    assert_eq!(host.status(&local), "Connected in local shell");
+    for i in 0..MAX_WARM_SHELLS * 2 {
+        host.insert(
+            ShellEntryKey::new("host-a", &i.to_string()),
+            connected_shell(),
+        );
+    }
+    assert_eq!(host.entries.len(), MAX_WARM_SHELLS);
+    assert!(host.entries.contains_key(&local));
+}
+
+#[gpui_kit::test]
+fn local_shell_needs_no_ssh_host_and_survives_a_daemon_restart(cx: &mut gpui_kit::TestAppContext) {
+    let (window, view) = crate::app::tests::open_test_view_with_entity(cx);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            let session = multibot_proto::SessionSummary {
+                id: "term-1".into(),
+                agent: AgentKind::Shell,
+                source_path: LocalWindowsShell::Cmd.source_path("term-1"),
+                cwd: Some("C:\\repo".into()),
+                ..Default::default()
+            };
+            let key = ShellEntryKey::new("localhost", "term-1");
+            view.selection.selected_session = Some(session.clone());
+            let spec = view.shell_launch_spec(&key, "mb-1", cx).unwrap();
+            assert!(spec.program.to_lowercase().ends_with("cmd.exe"));
+            assert_eq!(spec.cwd.as_deref(), Some("C:\\repo"));
+            let error = view
+                .shell_launch_spec(&ShellEntryKey::new("vps", "term-1"), "mb-1", cx)
+                .unwrap_err();
+            assert!(error.to_string().contains("No SSH host configured"));
+
+            view.selection.selected_session = None;
+            view.shell_host.insert(key.clone(), connected_shell());
+            view.connection.host_sessions = vec![("localhost".into(), session.clone())];
+            view.sync_embedded_shell(window, cx);
+            assert!(view.shell_host.entries.contains_key(&key));
+
+            view.connection.host_sessions.clear();
+            view.sync_embedded_shell(window, cx);
+            assert!(view.shell_host.entries.contains_key(&key));
+
+            let archived = multibot_proto::SessionSummary {
+                archived: true,
+                ..session
+            };
+            view.connection.host_sessions = vec![("localhost".into(), archived)];
+            view.sync_embedded_shell(window, cx);
+            assert!(!view.shell_host.entries.contains_key(&key));
+        });
+    })
+    .unwrap();
+}
+
+#[test]
 fn launch_is_exact_quoted_and_uses_host_identity() {
     let host = SshHostConfig {
         name: "vps".into(),
@@ -531,6 +647,7 @@ fn launch_is_exact_quoted_and_uses_host_identity() {
     );
     assert!(spec.args.windows(2).any(|w| w == ["-p", "2222"]));
     assert_eq!(spec.args[spec.args.len() - 2], "valentin@example.com");
+    assert!(spec.bracketed_paste);
     for session in ["bad\nname", "../bad", "bad\\name", ""] {
         assert!(ShellLaunchSpec::from_host_and_session(&host, "mb-client_1", session).is_err());
     }

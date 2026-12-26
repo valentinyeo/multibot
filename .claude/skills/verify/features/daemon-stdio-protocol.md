@@ -11,6 +11,7 @@ The daemon speaks JSON lines in both directions. A client sends one request obje
 - `stdio-host-bridge` a client that sends `host_helper_register` becomes reachable through `multibotd host-helper`, until its connection ends.
 - `stdio-project-dirs` `list_project_dirs` finds `~/projects`, `~/Documents/GitHub`, `~/GitHub`, and `~/source/repos`, and `MULTIBOT_PROJECTS_DIR` adds a folder and receives new projects.
 - `stdio-proactive` `set_session_proactive` saves, updates and removes a chat's proactive schedule.
+- `stdio-shell-home` a Shell started without a project (`~` or an empty folder) opens in the home folder.
 - `stdio-version` the binary reports the version it was built from.
 - `stdio-memory` an idle live daemon stays under 10 MB of resident memory.
 
@@ -146,6 +147,15 @@ Preconditions:
   ```
 
   Expected: the file holds the request output and the exit code line.
+
+- **Shell without a project.** Start a Shell on a private tmux server, then end it. Run:
+
+  ```sh
+  printf '%s\n' '{"op":"spawn_session","agent":"shell","cwd":"~"}' | HOME="${VERIFY_HOME:?}" TMUX_TMPDIR="${VERIFY_HOME:?}" MULTIBOT_DISABLE_HUB=1 timeout 5 env -u TMUX ~/.multibot/multibotd --stdio
+  TMUX_TMPDIR="${VERIFY_HOME:?}" env -u TMUX tmux kill-session -t "=<id from session_spawned>"
+  ```
+
+  Expected: a `session_spawned` line whose `cwd` is `$VERIFY_HOME`. Version `0.1.875` and older answer `invalid_cwd`.
 
 ## Gotchas
 
