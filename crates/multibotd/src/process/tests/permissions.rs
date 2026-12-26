@@ -367,7 +367,7 @@ print(json.dumps({'type':'result','subtype':'success'}), flush=True)
         sessions[0].effective_permission,
         Some(PermissionLevel::Auto)
     );
-    fs::remove_dir_all(home).unwrap();
+    remove_home_when_idle(mgr, home).await;
 }
 
 #[cfg(unix)]
@@ -427,5 +427,5 @@ print(json.dumps({'type':'system','subtype':'init','permissionMode':'auto'}), fl
     })
     .await
     .unwrap();
-    fs::remove_dir_all(home).unwrap();
+    remove_home_when_idle(mgr, home).await;
 }

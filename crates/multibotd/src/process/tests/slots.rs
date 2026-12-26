@@ -83,7 +83,7 @@ async fn concurrent_send_and_steer_reserve_one_launch_and_drain_sequentially() {
         assert_eq!(lines[1], lines[0].replacen("start", "end", 1));
         assert!(lines[2].starts_with("start "));
         assert_eq!(lines[3], lines[2].replacen("start", "end", 1));
-        fs::remove_dir_all(home).unwrap();
+        remove_home_when_idle(mgr, home).await;
     }
 }
 
@@ -129,7 +129,7 @@ async fn failed_interrupt_drains_queued_prompts_for_zero_and_dead_pids() {
             panic!("queued prompt never dispatched");
         }).await.unwrap();
         assert!(!mgr.state.lock().unwrap().queues.contains_key("dead"));
-        fs::remove_dir_all(home).unwrap();
+        remove_home_when_idle(mgr, home).await;
     }
 }
 
@@ -160,7 +160,7 @@ async fn stopping_or_interrupting_starting_slot_kills_and_reaps_late_child() {
             "session stopped during launch"
         );
         assert!(!mgr.connected_session_ids().contains("cancel"));
-        fs::remove_dir_all(home).unwrap();
+        remove_home_when_idle(mgr, home).await;
     }
 }
 
@@ -198,7 +198,7 @@ async fn failed_launch_releases_reservation_and_drains_next_prompt() {
         }
         panic!("queued prompt never dispatched");
     }).await.unwrap();
-    fs::remove_dir_all(home).unwrap();
+    remove_home_when_idle(mgr, home).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -247,7 +247,7 @@ async fn cancelled_promotion_reaps_child_without_removing_replacement_slot() {
     })
     .await
     .expect("cancelled child must be killed and reaped");
-    fs::remove_dir_all(home).unwrap();
+    remove_home_when_idle(mgr, home).await;
 }
 
 /// Force Sends that land while the previous forced prompt is still launching wait for it: the

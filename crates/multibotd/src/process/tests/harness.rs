@@ -299,7 +299,7 @@ mv '{}.tmp' '{}'
                     .started
             );
         }
-        fs::remove_dir_all(home).unwrap();
+        remove_home_when_idle(mgr, home).await;
     }
 }
 
@@ -1386,7 +1386,7 @@ mv '{}.tmp' '{}'
             .unwrap()
             .started
     );
-    fs::remove_dir_all(home).unwrap();
+    remove_home_when_idle(mgr, home).await;
 }
 
 #[cfg(unix)]
