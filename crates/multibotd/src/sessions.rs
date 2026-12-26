@@ -511,6 +511,10 @@ impl Sessions {
     ) -> Result<Option<OwnerReply>> {
         Ok(None)
     }
+
+    pub(crate) async fn is_owned_elsewhere(&self, _session_id: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 #[cfg(test)]

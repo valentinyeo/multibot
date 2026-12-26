@@ -36,6 +36,7 @@ const TAGS: &[(&str, IncomingKind, &str)] = &[
     ("[tests-done]", IncomingKind::Ci, "CI"),
     ("[verify-done]", IncomingKind::Ci, "CI"),
     ("[multibot heartbeat]", IncomingKind::System, "Heartbeat"),
+    ("[multibot proactive]", IncomingKind::System, "Proactive"),
 ];
 
 /// Returns `None` for anything a person typed, so it keeps its normal user bubble.

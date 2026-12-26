@@ -109,6 +109,8 @@ impl ProcessManager {
             effort: None,
             context_tokens: None,
             context_limit: None,
+            // The schedule belongs to the previous chat id, which this switch archives.
+            proactive: None,
             ..previous.clone()
         };
         let handover = crate::continuity::Handover {
@@ -754,7 +756,7 @@ impl ProcessManager {
     }
 
     /// The sidebar row for one transcript as discovery would build it right now.
-    pub(super) fn summarize_now(&self, agent: AgentKind, path: &Path) -> SessionSummary {
+    pub(crate) fn summarize_now(&self, agent: AgentKind, path: &Path) -> SessionSummary {
         let meta = MetadataStore::load(&self.home);
         let archive = ArchiveStore::load(&self.home);
         let live = LiveActivity::load(&self.home);

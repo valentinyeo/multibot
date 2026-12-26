@@ -241,6 +241,7 @@ pub fn summarize_session(
         working,
         subworkers: Vec::new(),
         board_pulse: None,
+        proactive: None,
         shell_attached: None,
         last_assistant_id,
         last_assistant_preview,
@@ -280,6 +281,7 @@ pub(crate) fn classify_user_turn(text: &str) -> TurnOrigin {
         "[verify-done]",
         "Work Hypertask Board",
         "[Multibot heartbeat]",
+        crate::proactive::PROMPT_TAG,
     ]
     .iter()
     .any(|prefix| text.starts_with(prefix))

@@ -446,7 +446,12 @@ async fn serve(
                 if clients.lock().unwrap().is_empty() { idle.as_mut().reset(tokio::time::Instant::now() + grace); }
             }
             _ = &mut idle => {
-                if clients.lock().unwrap().is_empty() && !daemon.process_mgr.has_live_work() { break; }
+                if clients.lock().unwrap().is_empty()
+                    && !daemon.process_mgr.has_live_work()
+                    && !daemon.proactive_mgr.has_enabled_sessions()
+                {
+                    break;
+                }
                 idle.as_mut().reset(tokio::time::Instant::now() + grace);
             }
             _ = &mut replacement_check, if pending_replace => {

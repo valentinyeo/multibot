@@ -1,4 +1,5 @@
 use crate::app::MultibotView;
+use crate::state::SharedAppStore;
 use crate::theme::{self, RADIUS_CHIP, RADIUS_MODAL, RADIUS_ROW};
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
@@ -8,11 +9,14 @@ use gpui_kit::{
     prelude::FluentBuilder,
     px,
 };
+use multibot_core::workspaces::now_unix_ms;
+use multibot_core::{SlashCommandUsage, slash_command_frecency_score};
 use multibot_proto::{AgentKind, SlashCommandItem};
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const VISIBLE_ROWS: usize = 8;
-const MAX_MRU: usize = 20;
+const SKILL_TOKEN_PREFIX: &str = "skill:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerMode {
@@ -52,7 +56,8 @@ pub(crate) struct SlashPickerState {
     pub filtered: Vec<SlashCommandItem>,
     pub selected: usize,
     pub scroll_top: usize,
-    pub mru: Vec<String>,
+    /// Mirror of `MultibotSettings::slash_command_usage`, keyed by [`usage_key`].
+    pub usage: BTreeMap<String, SlashCommandUsage>,
 }
 
 impl Default for SlashPickerState {
@@ -68,7 +73,7 @@ impl Default for SlashPickerState {
             filtered: Vec::new(),
             selected: 0,
             scroll_top: 0,
-            mru: Vec::new(),
+            usage: BTreeMap::new(),
         }
     }
 }
@@ -109,20 +114,18 @@ impl SlashPickerState {
                 .trim()
                 .trim_start_matches(['/', '$'])
                 .to_string();
-            self.trigger = Some(SlashTrigger {
+            self.set_trigger(SlashTrigger {
                 mode: TriggerMode::Browse,
                 start_byte: anchor,
                 end_byte: clamped,
                 query,
             });
-            self.refresh_ranked();
             return;
         }
 
         if let Some(trigger) = detect_trigger(text, caret_byte, agent) {
             self.open = true;
-            self.trigger = Some(trigger);
-            self.refresh_ranked();
+            self.set_trigger(trigger);
         } else {
             self.close();
         }
@@ -135,12 +138,23 @@ impl SlashPickerState {
         self.browse_mode = true;
         self.browse_anchor_byte = Some(clamped);
         self.agent = agent;
-        self.trigger = Some(SlashTrigger {
+        self.set_trigger(SlashTrigger {
             mode: TriggerMode::Browse,
             start_byte: clamped,
             end_byte: clamped,
             query: String::new(),
         });
+    }
+
+    /// Re-ranks for `trigger`. A changed trigger highlights the new best match instead of
+    /// following the row that was highlighted for the previous query.
+    fn set_trigger(&mut self, trigger: SlashTrigger) {
+        if self.trigger.as_ref() != Some(&trigger) {
+            self.filtered.clear();
+            self.selected = 0;
+            self.scroll_top = 0;
+        }
+        self.trigger = Some(trigger);
         self.refresh_ranked();
     }
 
@@ -208,27 +222,30 @@ impl SlashPickerState {
         };
 
         let catalog = self.effective_catalog(self.agent, mode);
-        let mut scored: Vec<(u16, usize, String, SlashCommandItem)> = catalog
+        let now_ms = now_unix_ms();
+        // Match quality first, then habit, then the alphabet for everything unused.
+        let mut scored: Vec<_> = catalog
             .into_iter()
             .filter_map(|item| {
                 let score = score_command(&item.name, &item.description, query)?;
-                let mru_rank = self
-                    .mru
-                    .iter()
-                    .position(|m| m.eq_ignore_ascii_case(&item.name))
-                    .unwrap_or(usize::MAX);
+                let (frecency, last_used_ms) =
+                    self.usage
+                        .get(&usage_key(&item.name))
+                        .map_or((0, 0), |usage| {
+                            (
+                                slash_command_frecency_score(usage, now_ms),
+                                usage.last_used_ms,
+                            )
+                        });
                 let name_l = item.name.to_ascii_lowercase();
-                Some((score, mru_rank, name_l, item))
+                let rank = (score, Reverse(frecency), Reverse(last_used_ms), name_l);
+                Some((rank, item))
             })
             .collect();
 
-        scored.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
+        scored.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-        self.filtered = scored.into_iter().map(|(_, _, _, item)| item).collect();
+        self.filtered = scored.into_iter().map(|(_, item)| item).collect();
 
         if self.filtered.is_empty() {
             self.selected = 0;
@@ -259,11 +276,27 @@ impl SlashPickerState {
         self.scroll_top = self.scroll_top.min(max_scroll_top);
     }
 
-    fn promote_mru(&mut self, name: &str) {
-        self.mru
-            .retain(|existing| !existing.eq_ignore_ascii_case(name));
-        self.mru.insert(0, name.to_string());
-        self.mru.truncate(MAX_MRU);
+    /// Usage keys of the known commands and skills invoked in `text`, each once.
+    pub(crate) fn invoked_commands(&self, text: &str, agent: AgentKind) -> BTreeSet<String> {
+        let mut invoked = BTreeSet::new();
+        for (sigil, mode) in [('/', TriggerMode::Slash), ('$', TriggerMode::Dollar)] {
+            let ranges = command_ranges(text, sigil);
+            if ranges.is_empty() {
+                continue;
+            }
+            let known: HashSet<String> = self
+                .effective_catalog(agent, mode)
+                .iter()
+                .map(|item| usage_key(&item.name))
+                .collect();
+            invoked.extend(
+                ranges
+                    .into_iter()
+                    .map(|range| usage_key(&text[range.start + 1..range.end]))
+                    .filter(|key| known.contains(key)),
+            );
+        }
+        invoked
     }
 
     pub(crate) fn handle_key(&mut self, key: &str) -> SlashKeyOutcome {
@@ -318,13 +351,19 @@ impl SlashPickerState {
                     return SlashKeyOutcome::Ignored;
                 };
                 let trigger = self.trigger.clone();
-                self.promote_mru(&item.name);
                 self.close();
                 SlashKeyOutcome::Accepted(item, trigger)
             }
             _ => SlashKeyOutcome::Ignored,
         }
     }
+}
+
+/// Key a command's use count is stored under. Harnesses publish the same plugin skill as
+/// `poteto-mode`, `pstack:poteto-mode` or both, so the plugin prefix is dropped.
+fn usage_key(name: &str) -> String {
+    let name = name.trim_end_matches(':');
+    name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase()
 }
 
 fn clamp_char_boundary(s: &str, mut byte_idx: usize) -> usize {
@@ -376,6 +415,14 @@ pub fn detect_trigger(text: &str, caret_byte: usize, agent: AgentKind) -> Option
 
 /// Slash commands in prose, excluding code, links and filesystem paths.
 pub(crate) fn skill_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    command_ranges(text, '/')
+}
+
+/// [`skill_ranges`] for either command sigil: `/`, or `$` for Codex skills.
+fn command_ranges(text: &str, sigil: char) -> Vec<std::ops::Range<usize>> {
+    if !text.contains(sigil) {
+        return Vec::new();
+    }
     let urls = crate::external_url::url_ranges(text);
     let mut ranges = Vec::new();
     let mut fence = None;
@@ -431,7 +478,8 @@ pub(crate) fn skill_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
                         destination += 1
                     }
                     ')' => destination = destination.saturating_sub(1),
-                    '/' if brackets == 0
+                    _ if ch == sigil
+                        && brackets == 0
                         && destination == 0
                         && (offset + i == 0
                             || text[..offset + i]
@@ -759,6 +807,58 @@ impl MultibotView {
         cx.notify();
     }
 
+    /// Counts the commands and skills in the composer text that is being sent. Quoted
+    /// messages and mentions are someone else's words, so their chips never count.
+    pub(crate) fn record_sent_slash_commands(&mut self, agent: AgentKind, cx: &mut Context<Self>) {
+        let input = self.inputs.prompt_input.read(cx);
+        let mut text = input.value().to_string();
+        for span in input.tokens().iter() {
+            if !span.token().id().starts_with(SKILL_TOKEN_PREFIX) {
+                let range = span.range();
+                let blank = " ".repeat(range.len());
+                text.replace_range(range, &blank);
+            }
+        }
+        let invoked = self.slash_picker_state.invoked_commands(&text, agent);
+        self.record_slash_command_uses(invoked, cx);
+    }
+
+    /// Adds one use per name to the shared settings, this window's picker and `settings.json`.
+    fn record_slash_command_uses(
+        &mut self,
+        names: impl IntoIterator<Item = String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut names = names.into_iter().peekable();
+        if names.peek().is_none() {
+            return;
+        }
+        // Only the counts change in the shared store, so this window's other settings never
+        // overwrite a sibling's.
+        let mut settings = cx
+            .try_global::<SharedAppStore>()
+            .map_or_else(|| self.settings.clone(), |store| store.settings.clone());
+        let now_ms = now_unix_ms();
+        for name in names {
+            settings.record_slash_command_use(&name, now_ms);
+        }
+        self.settings.slash_command_usage = settings.slash_command_usage.clone();
+        self.slash_picker_state.usage = settings.slash_command_usage.clone();
+        if cx.has_global::<SharedAppStore>() {
+            cx.global_mut::<SharedAppStore>()
+                .settings
+                .slash_command_usage = settings.slash_command_usage.clone();
+        }
+        let saved = match self.update_ui.settings_path_override.as_deref() {
+            Some(path) => settings.save_to(path),
+            None if self.is_disk_persistence_enabled(cx) => settings.save(),
+            None => Ok(()),
+        };
+        if let Err(err) = saved {
+            self.notice = Some(format!("Failed to save settings: {err}"));
+        }
+    }
+
     /// Inserts a picked slash/skill command into the composer WITHOUT sending.
     pub(crate) fn accept_slash_command(
         &mut self,
@@ -806,9 +906,11 @@ impl MultibotView {
         }
         let leading_space = next_text[start..caret].starts_with(' ');
         let label = next_text[start..caret].trim().to_string();
-        let token =
-            gpui_kit::component::input::InlineToken::new(format!("skill:{}", item.name), label);
-        self.slash_picker_state.promote_mru(&item.name);
+        let token = gpui_kit::component::input::InlineToken::new(
+            format!("{SKILL_TOKEN_PREFIX}{}", item.name),
+            label,
+        );
+        self.record_slash_command_uses([usage_key(&item.name)], cx);
         self.slash_picker_state.close();
         self.inputs.prompt_input.update(cx, |state, cx| {
             if leading_space {
@@ -1078,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_prefix_scoring_and_mru_ranking() {
+    fn fuzzy_prefix_scoring_tiers() {
         assert_eq!(score_command("plan", "Plan mode", "plan"), Some(0));
         assert_eq!(score_command("plan", "Plan mode", "pl"), Some(1));
         assert_eq!(
@@ -1090,13 +1192,116 @@ mod tests {
         assert_eq!(score_command("cost", "Show token usage", "tok"), Some(4));
         assert_eq!(score_command("compact", "Summarize", "cpt"), Some(5));
         assert_eq!(score_command("plan", "Plan mode", "zzz"), None);
+    }
 
-        // MRU tie-breaker puts recently accepted command first on equal score.
-        let mut picker = SlashPickerState::default();
-        picker.open_browser(AgentKind::Antigravity, "", 0);
-        picker.promote_mru("teamwork");
-        picker.open_browser(AgentKind::Antigravity, "", 0);
-        assert_eq!(picker.filtered[0].name, "teamwork");
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+    fn picker_with(commands: &[&str], usage: &[(&str, u32, i64)]) -> SlashPickerState {
+        let now_ms = now_unix_ms();
+        let mut picker = SlashPickerState {
+            usage: usage
+                .iter()
+                .map(|(name, count, age_days)| {
+                    let usage = SlashCommandUsage {
+                        count: *count,
+                        last_used_ms: now_ms - age_days * DAY_MS,
+                    };
+                    (name.to_string(), usage)
+                })
+                .collect(),
+            ..Default::default()
+        };
+        picker.set_daemon_commands(
+            AgentKind::Cursor,
+            commands
+                .iter()
+                .map(|name| make_builtin(name, "", false))
+                .collect(),
+        );
+        picker
+    }
+
+    fn ranked(picker: &mut SlashPickerState, text: &str) -> Vec<String> {
+        picker.sync_from_composer(text, text.len(), AgentKind::Cursor);
+        picker.filtered.iter().map(|i| i.name.clone()).collect()
+    }
+
+    #[test]
+    fn habit_beats_one_recent_pick_but_never_match_quality() {
+        let mut picker = picker_with(
+            &["poteto-help", "poteto-mode"],
+            &[("poteto-mode", 10, 6), ("poteto-help", 1, 0)],
+        );
+        assert_eq!(ranked(&mut picker, "/pot"), ["poteto-mode", "poteto-help"]);
+        assert_eq!(ranked(&mut picker, "/poteto-h")[0], "poteto-help");
+        assert_eq!(ranked(&mut picker, "/poteto-help")[0], "poteto-help");
+    }
+
+    #[test]
+    fn unused_commands_stay_alphabetical_below_used_ones() {
+        let mut picker = picker_with(
+            &["delta", "Bravo", "zulu", "alpha", "yankee", "charlie"],
+            &[("zulu", 2, 400), ("yankee", 2, 500)],
+        );
+        // Zulu and Yankee tie on score, so the later use wins.
+        assert_eq!(
+            ranked(&mut picker, "/"),
+            ["zulu", "yankee", "alpha", "Bravo", "charlie", "delta"]
+        );
+    }
+
+    #[test]
+    fn plugin_prefixed_names_share_the_bare_names_habit() {
+        let mut picker = picker_with(
+            &["pstack:poteto-help", "pstack:poteto-mode"],
+            &[("poteto-mode", 3, 0)],
+        );
+        assert_eq!(ranked(&mut picker, "/pot")[0], "pstack:poteto-mode");
+    }
+
+    #[test]
+    fn a_new_query_highlights_the_best_match_not_the_old_row() {
+        let mut picker = picker_with(&["plan", "plan-review"], &[("plan-review", 5, 0)]);
+        assert_eq!(ranked(&mut picker, "/")[0], "plan-review");
+        assert_eq!(ranked(&mut picker, "/plan")[0], "plan");
+        assert_eq!(picker.selected, 0);
+
+        // Repeating the same query, or a late catalog, keeps the row the user moved to.
+        picker.handle_key("down");
+        ranked(&mut picker, "/plan");
+        assert_eq!(picker.selected, 1);
+        let commands = picker.daemon_commands.clone();
+        picker.set_daemon_commands(AgentKind::Cursor, commands);
+        assert_eq!(picker.selected, 1);
+
+        picker.close();
+        ranked(&mut picker, "/plan");
+        assert_eq!(picker.selected, 0);
+    }
+
+    #[test]
+    fn invoked_commands_are_known_names_counted_once() {
+        let picker = picker_with(&["pstack:poteto-mode", "unslop"], &[]);
+        let invoked = |text: &str| {
+            picker
+                .invoked_commands(text, AgentKind::Cursor)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            invoked("/poteto-mode: fix it, /pstack:poteto-mode then /Unslop"),
+            ["poteto-mode", "unslop"]
+        );
+        assert!(invoked("look in /tmp and /unslop/file, `/unslop`, $unslop").is_empty());
+
+        let mut codex = SlashPickerState::default();
+        let mut skill = make_builtin("verify", "", false);
+        skill.trigger = "$".into();
+        codex.set_daemon_commands(AgentKind::Codex, vec![skill]);
+        assert_eq!(
+            codex.invoked_commands("$verify $HOME", AgentKind::Codex),
+            BTreeSet::from(["verify".to_string()])
+        );
     }
 
     #[test]

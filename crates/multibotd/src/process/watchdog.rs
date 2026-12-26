@@ -150,6 +150,8 @@ impl ProcessManager {
         reply: &mpsc::UnboundedSender<ServerEvent>,
         mut session: SessionSummary,
     ) {
+        // The schedule file is the truth, so a stale summary can never revive a mode turned off.
+        session.proactive = crate::proactive::load(&self.home, &session.id);
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.apply_claude_permission_policy(&state, &mut session);
         Self::apply_watchdog(&state, &mut session);
@@ -166,7 +168,7 @@ impl ProcessManager {
         let _ = reply.send(ServerEvent::SessionUpdated { session });
     }
 
-    pub(super) fn publish_session_summary(&self, session_id: &str) {
+    pub(crate) fn publish_session_summary(&self, session_id: &str) {
         let metadata = MetadataStore::load(&self.home);
         let meta = metadata.get(session_id);
         let agent = self
