@@ -305,9 +305,36 @@ pub(crate) fn indexed_palette_color(index: u8) -> Rgb {
     }
 }
 
+/// Collects the replies the emulator owes the PTY (cursor position, device attributes).
+///
+/// Windows ConPTY sends `ESC[6n` on startup and prints nothing until it gets the answer,
+/// so dropping these events leaves the pane blank.
+#[derive(Clone, Default)]
+struct PtyReplies(Arc<Mutex<Vec<String>>>);
+
+impl PtyReplies {
+    fn take(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .map(|mut replies| std::mem::take(&mut *replies))
+            .unwrap_or_default()
+    }
+}
+
+impl EventListener for PtyReplies {
+    fn send_event(&self, event: Event) {
+        if let Event::PtyWrite(text) = event
+            && let Ok(mut replies) = self.0.lock()
+        {
+            replies.push(text);
+        }
+    }
+}
+
 /// Shared terminal emulation state, written by the PTY reader thread and read by render.
 pub(crate) struct TerminalEmulator {
-    term: Term<VoidListener>,
+    term: Term<PtyReplies>,
+    replies: PtyReplies,
     processor: Processor,
     size: TerminalSize,
     title: Option<String>,
@@ -319,18 +346,22 @@ impl TerminalEmulator {
             scrolling_history: TERMINAL_SCROLLBACK_LINES,
             ..Default::default()
         };
-        let term = Term::new(config, &size, VoidListener);
+        let replies = PtyReplies::default();
+        let term = Term::new(config, &size, replies.clone());
         Self {
             term,
+            replies,
             processor: Processor::new(),
             size,
             title: None,
         }
     }
 
-    /// Feeds raw PTY bytes through the ANSI parser into the grid.
-    pub(crate) fn advance(&mut self, bytes: &[u8]) {
+    /// Feeds raw PTY bytes through the ANSI parser into the grid and returns the replies
+    /// those bytes asked for. The caller must write them back to the PTY.
+    pub(crate) fn advance(&mut self, bytes: &[u8]) -> Vec<String> {
         self.processor.advance(&mut self.term, bytes);
+        self.replies.take()
     }
 
     pub(crate) fn resize(&mut self, size: TerminalSize) -> bool {

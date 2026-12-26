@@ -139,3 +139,42 @@ fn ctrl_k_palette_offers_toggle_terminal_with_alt_c(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn terminal_keeps_focus_after_opening_and_takes_it_back_on_click(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let _guard = crate::terminal_pane::test_pty_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, _cx| {
+            v.terminal.command_override = Some(stub_terminal_command());
+        });
+        window.press("alt-c", cx);
+        window.render_frame(cx);
+        let terminal = view.read(cx).terminal.focus_handle.clone();
+        let terminal = terminal.expect("terminal must own a focus handle");
+        assert!(terminal.is_focused(window), "Alt+C must focus the terminal");
+
+        // A new chat message changes the layout but must not take the keyboard away.
+        view.update(cx, |v, cx| {
+            v.history.messages = vec![ChatMessage {
+                id: "terminal-focus".into(),
+                ..Default::default()
+            }];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(terminal.is_focused(window), "a message stole the focus");
+
+        let composer = view.read(cx).inputs.prompt_input.clone();
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        assert!(!terminal.is_focused(window));
+        window.click("terminal-grid", cx);
+        window.render_frame(cx);
+        assert!(terminal.is_focused(window), "a click must focus the grid");
+    })
+    .unwrap();
+}

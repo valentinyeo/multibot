@@ -357,8 +357,9 @@ impl crate::app::MultibotView {
 
         // A status line (spawn failure, ended session) rides above the grid so the last
         // screenful stays readable instead of being replaced by an error message.
-        let status_line: gpui_kit::AnyElement = match &self.terminal.error {
-            Some(error) => div()
+        // Mounted only when needed: an empty line would push the last row out of the pane.
+        let status_line = self.terminal.error.as_ref().map(|error| {
+            div()
                 .id("terminal-error")
                 .test_support()
                 .w_full()
@@ -367,16 +368,9 @@ impl crate::app::MultibotView {
                 .text_size(px(11.5))
                 .text_color(crate::theme::accent_amber())
                 .child(error.clone())
-                .into_any_element(),
-            None => div().w_full().child(" ").into_any_element(),
-        };
+        });
         let grid_body: gpui_kit::AnyElement = match &self.terminal.screen {
-            Some(screen) => render_screen(
-                screen,
-                mono,
-                self.terminal.focus_handle.clone(),
-                cx.entity().downgrade(),
-            ),
+            Some(screen) => render_screen(screen, mono, cx.entity().downgrade()),
             None => div()
                 .id("terminal-starting")
                 .test_support()
@@ -390,14 +384,17 @@ impl crate::app::MultibotView {
         let body_inner = v_flex()
             .flex_1()
             .min_h_0()
-            .child(status_line)
+            .children(status_line)
             .child(grid_body);
 
-        let body = div()
+        // Focus lives on the body, not the grid: a left click anywhere under the header
+        // focuses it, and it stays mounted while there is no grid to show.
+        let mut body = v_flex().flex_1().min_h_0().overflow_hidden();
+        if let Some(focus_handle) = self.terminal.focus_handle.as_ref() {
+            body = body.track_focus(focus_handle);
+        }
+        let body = body
             .id("terminal-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
             .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
                 let delta = match event.delta {
                     gpui_kit::ScrollDelta::Lines(lines) => lines.y.round() as i32,
@@ -419,7 +416,7 @@ impl crate::app::MultibotView {
 
         let bounds_slot = self.terminal.bounds_slot.clone();
         // The outer pane is only a container: it captures the measured body bounds for
-        // column/row maths and mounts nothing else. Focus lives on the grid itself.
+        // column/row maths and mounts nothing else.
         Some(
             v_flex()
                 .w_full()
@@ -447,7 +444,6 @@ impl crate::app::MultibotView {
 pub(super) fn render_screen(
     screen: &TerminalScreen,
     mono: gpui_kit::SharedString,
-    focus_handle: Option<FocusHandle>,
     view: gpui_kit::WeakEntity<crate::app::MultibotView>,
 ) -> gpui_kit::AnyElement {
     let mut grid = v_flex()
@@ -458,27 +454,30 @@ pub(super) fn render_screen(
         .bg(crate::theme::bg_sidebar())
         .font_family(mono)
         .text_size(px(TERMINAL_FONT_SIZE_PX))
-        .text_color(crate::theme::text_primary());
-    if let Some(focus_handle) = focus_handle.as_ref() {
-        grid = grid.track_focus(focus_handle);
-    }
-    let mut grid = grid
+        .text_color(crate::theme::text_primary())
         .id("terminal-grid")
         .aria_value(screen.to_text())
         .test_support();
+    // While scrolled back, the live cursor is not part of what is on screen.
+    let cursor = screen.cursor.filter(|_| screen.display_offset == 0);
     for row in 0..screen.rows {
+        let cursor_col = cursor
+            .filter(|(cursor_row, _)| *cursor_row == row)
+            .map(|(_, col)| col);
         let mut line = String::with_capacity(screen.cols);
         for col in 0..screen.cols {
             line.push(screen.cell(row, col).map_or(' ', |cell| cell.c));
         }
-        let trimmed = line.trim_end_matches(' ');
-        if trimmed.is_empty() {
+        let mut chars: Vec<char> = line.trim_end_matches(' ').chars().collect();
+        if let Some(col) = cursor_col {
+            chars.resize(chars.len().max(col + 1), ' ');
+        }
+        if chars.is_empty() {
             // Still render an empty run so the row keeps its height.
             grid = grid.child(div().h(px(TERMINAL_FONT_SIZE_PX * 1.35)).child(" "));
             continue;
         }
         let mut runs = h_flex().h(px(TERMINAL_FONT_SIZE_PX * 1.35));
-        let chars: Vec<char> = trimmed.chars().collect();
         let links = screen.row_links(row);
         let link_at = |col| {
             links
@@ -491,8 +490,9 @@ pub(super) fn render_screen(
             let cell = screen.cell(row, start);
             let fg = cell.map_or(TERMINAL_FG, |cell| cell.fg);
             let bg = cell.map_or(TERMINAL_BG, |cell| cell.bg);
+            let is_cursor = cursor_col == Some(start);
             let mut end = start + 1;
-            while end < chars.len() {
+            while end < chars.len() && !is_cursor && cursor_col != Some(end) {
                 let next = screen.cell(row, end);
                 let next_fg = next.map_or(TERMINAL_FG, |cell| cell.fg);
                 let next_bg = next.map_or(TERMINAL_BG, |cell| cell.bg);
@@ -503,9 +503,15 @@ pub(super) fn render_screen(
             }
             let text: String = chars[start..end].iter().collect();
             let mut run = div()
-                .text_color(terminal_text_color(fg))
+                .text_color(if is_cursor {
+                    crate::theme::bg_sidebar()
+                } else {
+                    terminal_text_color(fg)
+                })
                 .child(gpui_kit::SharedString::from(text));
-            if bg != TERMINAL_BG {
+            if is_cursor {
+                run = run.bg(crate::theme::accent_blue());
+            } else if bg != TERMINAL_BG {
                 run = run.bg(rgb_to_hsla(bg));
             }
             if let Some(url) = link_at(start) {
@@ -531,6 +537,8 @@ pub(super) fn render_screen(
                         }
                     }),
                 );
+            } else if is_cursor {
+                runs = runs.child(run.id("terminal-cursor").test_support());
             } else {
                 runs = runs.child(run);
             }

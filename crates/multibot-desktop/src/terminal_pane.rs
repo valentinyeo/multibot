@@ -16,12 +16,13 @@
 //! * Local/offline mode spawns the user's login shell in the same portable PTY.
 
 use crate::icons::{self, lucide_icon};
+use alacritty_terminal::Term;
+use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
-use alacritty_terminal::{Term, event::VoidListener};
 use anyhow::Context as _;
 use anyhow::Result;
 use gpui_kit::{
@@ -38,7 +39,7 @@ use std::sync::OnceLock;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Scrollback kept while the pane is open. 1,000 lines stays under 2 MB of grid cells,
 /// which keeps Hard Invariant #4 honest on a low-RAM laptop.
@@ -93,7 +94,9 @@ impl TerminalCommand {
     pub(crate) fn for_target(host: Option<&SshHostConfig>, cwd: Option<&str>) -> Result<Self> {
         match host {
             Some(host) => Ok(Self {
-                program: "ssh".to_string(),
+                program: multibot_core::resolve_ssh_program("ssh")
+                    .to_string_lossy()
+                    .into_owned(),
                 args: build_ssh_pty_args(host, cwd)?,
                 cwd: None,
             }),

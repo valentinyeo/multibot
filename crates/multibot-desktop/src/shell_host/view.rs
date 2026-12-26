@@ -363,6 +363,9 @@ impl MultibotView {
             .when_some(self.chat_state.focus_handle.as_ref(), |el, handle| {
                 el.track_focus(handle)
             })
+            .capture_key_down(cx.listener(|this, event, window, cx| {
+                this.handle_terminal_key_down(event, window, cx);
+            }))
             .on_key_down(
                 cx.listener(|this, event, window, cx| this.handle_chat_key_down(event, window, cx)),
             )
