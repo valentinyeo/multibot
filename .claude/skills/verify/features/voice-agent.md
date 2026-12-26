@@ -9,6 +9,7 @@ A user can start a live voice call from anywhere in Multibot Desktop with `Ctrl+
 - `voice-turn-memory` the daemon stays under 10 MB RSS (`< 10240` KB) after handling a voice turn.
 - `voice-turn-warm-worker` on a host with `claude` and no `MULTIBOT_VOICE_TURN_CMD`, the first voice turn starts one `claude --print --input-format stream-json ... --strict-mcp-config` child with `--tools Read,Grep,Glob` in the session's project folder, later turns of the same call reuse it, a changed `cwd`, `model` or `effort` replaces it, and it is gone 90 seconds after the last turn. No such child exists before the first turn.
 - `voice-turn-read-only` optional `cwd`, `model` (`opus`, `sonnet`, `haiku`) and `effort` (`low`, `medium`, `high`) fields pick where and how the agent reads. Missing or unknown values fall back to the home folder, `opus` and `medium`. The agent can read and search files but never write or run commands.
+- `voice-turn-vision` an optional `images` list (`media_type`, `data_base64`, optional `label`) shows the voice agent up to 2 screenshots, newest first, staged in the main chat composer or shown in its last 6 messages. The daemon passes PNG, JPEG, WebP and GIF to Claude as image blocks and drops anything else. Agents that only take text are told the screenshots are missing.
 - `voice-call-turn-taking` a thinking pause does not end the user's turn. Call settings -> `Turn pause` cycles `Balanced`, `Patient`, `Snappy`. A fragment that stops on a word like "and" is held and joined with the next words, or sent after 2.2 seconds of silence. A lone "um" is ignored, and a `[[WAIT]]` reply keeps the call listening without speaking.
 - `voice-call-model` the call settings popover has a `Voice brain` button that switches between `Opus 5.6 Medium` and `Sonnet 5.6 Low`, and the choice survives a restart.
 - `voice-transcript-save` an isolated daemon accepts `save_voice_transcript`, writes `~/.multibot/voice-calls/<session_id>/<saved_at_ms>-<transcript_id>.jsonl` plus `pending-fyi.json`, returns one `voice_transcript_saved` line, and starts no agent. The next human `send_prompt` carries the transcript once.
@@ -82,6 +83,17 @@ Preconditions:
   `CLAUDE_CONFIG_DIR` keeps Claude's login while the disposable `HOME` keeps the daemon off the live hub. The `warm` checks print to stderr so they never reach the daemon's stdin.
 
   Expected: `no warm worker` first, two `voice_turn_reply` lines without `error`, exactly one warm worker PID listed between the turns, and `reaped` at the end.
+
+- **Voice agent sees a screenshot.** Uses one short turn of the host's Claude subscription, and needs a daemon with `MBRU-550`. Set `PNG` to a real screenshot under 2 MB whose content you know. Run:
+
+  ```sh
+  python3 -c 'import base64,json,sys; print(json.dumps({"op":"voice_turn","request_id":"i1","target_session_id":"s1","prompt":"In one sentence, what does the attached screenshot show?","images":[{"media_type":"image/png","data_base64":base64.b64encode(open(sys.argv[1],"rb").read()).decode()}]}))' "$PNG" > "$VERIFY_HOME/vision.jsonl"
+  { cat "$VERIFY_HOME/vision.jsonl"; sleep 30; } | \
+    MULTIBOT_DISABLE_HUB=1 CLAUDE_CONFIG_DIR="$HOME/.claude" HOME="$VERIFY_HOME" PATH="$HOME/.local/bin:$PATH" \
+    timeout 45 ~/.multibot/multibotd --stdio
+  ```
+
+  Expected: one `voice_turn_reply` line for `i1` without `error`, whose `reply` names something only visible in the screenshot. A daemon older than `MBRU-550` ignores `images` and says it sees none.
 
 - **Windows desktop keeps off NVIDIA and leaves no idle work.** On `laptop1`, start a call through `Alt+Shift+V`, confirm the floating pill appears above the chat, switch sessions while the call stays up, then hang up. Read the processes and GPU choice:
 

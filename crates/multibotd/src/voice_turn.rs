@@ -7,7 +7,9 @@
 //! Claude turns go through one warm `stream-json` worker kept alive during a call, so only the
 //! first turn pays Claude's boot time. Codex and `MULTIBOT_VOICE_TURN_CMD` stay one-shot.
 
+use multibot_proto::VoiceTurnImage;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -54,6 +56,11 @@ const VOICE_WARM_MAX_TURNS: u32 = 6;
 /// Longest warm worker stdout line held in memory. Claude's init line is about 3 KB; longer lines
 /// are skipped through their newline.
 const VOICE_WARM_MAX_LINE_BYTES: usize = 256 * 1024;
+
+/// Most screenshots accepted with one voice turn.
+const VOICE_MAX_IMAGES: usize = 3;
+/// Most base64 screenshot data accepted with one voice turn, in bytes.
+const VOICE_MAX_IMAGE_BASE64_BYTES: usize = 4 * 1024 * 1024;
 
 /// Built-in Claude tools a voice turn may use. Never add a tool that writes or runs commands.
 const VOICE_READ_ONLY_TOOLS: &str = "Read,Grep,Glob";
@@ -289,6 +296,73 @@ fn validate_prompt(prompt: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Keeps only screenshots with an allowed type and plain base64 data, within the count and size
+/// limits. `build_warm_user_message_json` relies on this to write them without escaping.
+#[cold]
+#[inline(never)]
+fn sanitize_voice_images(images: &[VoiceTurnImage]) -> Vec<VoiceTurnImage> {
+    let mut total = 0;
+    let mut kept = Vec::new();
+    for image in images {
+        let data = image.data_base64.as_bytes();
+        let allowed = matches!(
+            image.media_type.as_str(),
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        ) && !data.is_empty()
+            && total + data.len() <= VOICE_MAX_IMAGE_BASE64_BYTES
+            && data
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='));
+        if allowed && kept.len() < VOICE_MAX_IMAGES {
+            total += data.len();
+            kept.push(image.clone());
+        }
+    }
+    kept
+}
+
+/// One `stream-json` user message, without its newline. `images` must come from
+/// `sanitize_voice_images`. Their data is copied once, straight into the message, because a
+/// `serde_json::Value` would hold a second copy of several megabytes.
+#[cold]
+#[inline(never)]
+fn build_warm_user_message_json(prompt: &str, images: &[VoiceTurnImage]) -> String {
+    if images.is_empty() {
+        return serde_json::json!({
+            "type": "user",
+            "message": { "role": "user", "content": prompt },
+        })
+        .to_string();
+    }
+    let text = serde_json::json!({ "type": "text", "text": prompt }).to_string();
+    let data_len: usize = images.iter().map(|image| image.data_base64.len()).sum();
+    let mut message = String::with_capacity(data_len + text.len() + 128 * (images.len() + 1));
+    message.push_str(r#"{"type":"user","message":{"role":"user","content":["#);
+    for image in images {
+        message.push_str(r#"{"type":"image","source":{"type":"base64","media_type":""#);
+        message.push_str(&image.media_type);
+        message.push_str(r#"","data":""#);
+        message.push_str(&image.data_base64);
+        message.push_str(r#""}},"#);
+    }
+    message.push_str(&text);
+    message.push_str("]}}");
+    message
+}
+
+/// The prompt for an agent that only takes text. It says so when screenshots were left out, so
+/// the agent never describes a picture it did not get.
+#[cold]
+#[inline(never)]
+fn text_only_prompt<'a>(prompt: &'a str, images: &[VoiceTurnImage]) -> Cow<'a, str> {
+    if images.is_empty() {
+        return Cow::Borrowed(prompt);
+    }
+    Cow::Owned(format!(
+        "The attached screenshots mentioned below could not be delivered to you. If the user asks about them, say you cannot see them right now and never guess what they show.\n\n{prompt}"
+    ))
+}
+
 /// Shortens `text` to at most `max_bytes`, never splitting a UTF-8 character.
 #[cold]
 #[inline(never)]
@@ -496,18 +570,20 @@ impl WarmWorker {
     /// Sends one user message and reads JSON lines until its `result` line arrives.
     #[cold]
     #[inline(never)]
-    async fn exchange(&mut self, prompt: &str) -> Result<String, TurnFailure> {
-        let mut message = serde_json::json!({
-            "type": "user",
-            "message": { "role": "user", "content": prompt },
-        })
-        .to_string();
+    async fn exchange(
+        &mut self,
+        prompt: &str,
+        images: &[VoiceTurnImage],
+    ) -> Result<String, TurnFailure> {
+        let mut message = build_warm_user_message_json(prompt, images);
         message.push('\n');
         if self.stdin.write_all(message.as_bytes()).await.is_err()
             || self.stdin.flush().await.is_err()
         {
             return Err(TurnFailure::Exited);
         }
+        // Screenshots can be megabytes; do not hold them while the agent thinks.
+        drop(message);
         let mut assistant = String::new();
         let mut line = Vec::new();
         loop {
@@ -591,10 +667,14 @@ pub(crate) fn spawn_in_pool(
     cwd: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    images: Vec<VoiceTurnImage>,
 ) {
     let pool = slot.get_or_insert_with(VoiceTurnPool::default).clone();
     let home_c = home.to_path_buf();
     tokio::spawn(async move {
+        // Copied here rather than before the spawn, when the request line is still in memory.
+        let accepted = sanitize_voice_images(&images);
+        drop(images);
         let options = VoiceTurnOptions::resolve(
             &home_c,
             cwd.as_deref(),
@@ -602,7 +682,7 @@ pub(crate) fn spawn_in_pool(
             effort.as_deref(),
         );
         let result = pool
-            .run_voice_turn(&home_c, &options, &target_session_id, &prompt)
+            .run_voice_turn(&home_c, &options, &target_session_id, &prompt, &accepted)
             .await;
         let (reply, error) = match result {
             Ok(reply) => (reply, None),
@@ -627,6 +707,7 @@ impl VoiceTurnPool {
         options: &VoiceTurnOptions,
         target: &str,
         prompt: &str,
+        images: &[VoiceTurnImage],
     ) -> Result<String, String> {
         validate_prompt(prompt)?;
         let candidates = select_voice_turn_commands(home);
@@ -638,6 +719,7 @@ impl VoiceTurnPool {
             options,
             target,
             prompt,
+            images,
             VOICE_TURN_TIMEOUT,
         )
         .await
@@ -653,6 +735,7 @@ impl VoiceTurnPool {
         options: &VoiceTurnOptions,
         target: &str,
         prompt: &str,
+        images: &[VoiceTurnImage],
         timeout: Duration,
     ) -> Result<String, String> {
         let Some((primary, fallbacks)) = candidates.split_first() else {
@@ -660,7 +743,7 @@ impl VoiceTurnPool {
         };
         let started = Instant::now();
         let primary_error = match self
-            .run_candidate(primary, options, target, prompt, timeout)
+            .run_candidate(primary, options, target, prompt, images, timeout)
             .await
         {
             Ok(reply) => return Ok(reply),
@@ -680,7 +763,7 @@ impl VoiceTurnPool {
                 break;
             }
             match self
-                .run_candidate(fallback, options, target, prompt, remaining)
+                .run_candidate(fallback, options, target, prompt, images, remaining)
                 .await
             {
                 Ok(reply) => return Ok(reply),
@@ -704,10 +787,12 @@ impl VoiceTurnPool {
         options: &VoiceTurnOptions,
         target: &str,
         prompt: &str,
+        images: &[VoiceTurnImage],
         timeout: Duration,
     ) -> Result<String, String> {
         if cmd.harness != VoiceTurnHarness::Claude {
-            return run_voice_turn_with_command(cmd, options, prompt, timeout).await;
+            let prompt = text_only_prompt(prompt, images);
+            return run_voice_turn_with_command(cmd, options, &prompt, timeout).await;
         }
         let spec = WarmSpec {
             program: cmd.program.clone(),
@@ -715,13 +800,19 @@ impl VoiceTurnPool {
             args: build_claude_warm_voice_args(options.model, options.effort),
         };
         let started = Instant::now();
-        match self.run_warm(&spec, target, prompt, timeout).await {
+        match self.run_warm(&spec, target, prompt, images, timeout).await {
             Ok(reply) => Ok(reply),
             Err(WarmFailure::Turn(message)) => Err(message),
+            // One-shot Claude takes no images, so a turn that has some gets its own worker.
+            Err(WarmFailure::Busy) if !images.is_empty() => {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                run_unpooled(&spec, target, prompt, images, remaining).await
+            }
             // A busy or broken warm worker never blocks the call: answer one-shot instead.
             Err(WarmFailure::Busy | WarmFailure::Unavailable) => {
                 let remaining = timeout.saturating_sub(started.elapsed());
-                run_voice_turn_with_command(cmd, options, prompt, remaining).await
+                let prompt = text_only_prompt(prompt, images);
+                run_voice_turn_with_command(cmd, options, &prompt, remaining).await
             }
         }
     }
@@ -733,6 +824,7 @@ impl VoiceTurnPool {
         spec: &WarmSpec,
         target: &str,
         prompt: &str,
+        images: &[VoiceTurnImage],
         timeout: Duration,
     ) -> Result<String, WarmFailure> {
         let Ok(mut state) = self.state.try_lock() else {
@@ -755,7 +847,7 @@ impl VoiceTurnPool {
                 Some(current) => current,
                 None => WarmWorker::spawn(spec, target).ok_or(WarmFailure::Unavailable)?,
             };
-            match tokio::time::timeout_at(deadline, current.exchange(prompt)).await {
+            match tokio::time::timeout_at(deadline, current.exchange(prompt, images)).await {
                 Ok(Ok(reply)) => {
                     self.keep(&mut state, current).await;
                     return Ok(reply);
@@ -832,6 +924,32 @@ impl VoiceTurnPool {
     async fn warm_pid(&self) -> Option<u32> {
         let state = self.state.lock().await;
         state.worker.as_ref().and_then(|worker| worker.child.id())
+    }
+}
+
+/// Answers one turn on a worker of its own, killed right after, while the pooled one is busy.
+#[cold]
+#[inline(never)]
+async fn run_unpooled(
+    spec: &WarmSpec,
+    target: &str,
+    prompt: &str,
+    images: &[VoiceTurnImage],
+    timeout: Duration,
+) -> Result<String, String> {
+    let Some(mut worker) = WarmWorker::spawn(spec, target) else {
+        return Err(format!("{VOICE_START_FAILURE} {}.", spec.program.display()));
+    };
+    let outcome = tokio::time::timeout(timeout, worker.exchange(prompt, images)).await;
+    worker.kill().await;
+    match outcome {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(TurnFailure::Reply(message))) => Err(message),
+        Ok(Err(TurnFailure::Exited)) => Err("Voice turn agent closed before answering.".into()),
+        Err(_) => Err(format!(
+            "Voice turn timed out after {} seconds.",
+            timeout.as_secs()
+        )),
     }
 }
 
@@ -1382,7 +1500,7 @@ done"#;
     #[cfg(unix)]
     async fn warm_turn(pool: &VoiceTurnPool, spec: &WarmSpec, prompt: &str) -> String {
         match pool
-            .run_warm(spec, "s1", prompt, Duration::from_secs(5))
+            .run_warm(spec, "s1", prompt, &[], Duration::from_secs(5))
             .await
         {
             Ok(reply) => reply,
@@ -1428,7 +1546,7 @@ done"#;
         let spec = mock_warm_spec(0);
         let first = warm_turn(&pool, &spec, "hello").await;
         let other = pool
-            .run_warm(&spec, "s2", "hello", Duration::from_secs(5))
+            .run_warm(&spec, "s2", "hello", &[], Duration::from_secs(5))
             .await
             .expect("turn for a new target");
         assert_ne!(other, first, "a new call target gets a fresh conversation");
@@ -1436,7 +1554,7 @@ done"#;
         let pid = pool.warm_pid().await.expect("worker for s2");
         for _ in 1..VOICE_WARM_MAX_TURNS {
             let _ = pool
-                .run_warm(&spec, "s2", "again", Duration::from_secs(5))
+                .run_warm(&spec, "s2", "again", &[], Duration::from_secs(5))
                 .await
                 .expect("turn");
         }
@@ -1481,6 +1599,7 @@ done"#,
                         &options,
                         "s1",
                         "hello",
+                        &[],
                         Duration::from_secs(5),
                     )
                     .await
@@ -1519,7 +1638,7 @@ done"#,
         };
         let started = std::time::Instant::now();
         let Err(WarmFailure::Turn(err)) = pool
-            .run_warm(&spec, "s1", "hello", Duration::from_millis(200))
+            .run_warm(&spec, "s1", "hello", &[], Duration::from_millis(200))
             .await
         else {
             panic!("a silent worker must time out");
@@ -1542,7 +1661,7 @@ done"#,
             ],
         };
         let Err(WarmFailure::Turn(err)) = pool
-            .run_warm(&spec, "s1", "hello", Duration::from_secs(5))
+            .run_warm(&spec, "s1", "hello", &[], Duration::from_secs(5))
             .await
         else {
             panic!("is_error must surface as a turn error");
@@ -1612,6 +1731,7 @@ done"#,
                 &default_options(),
                 "s1",
                 "hello",
+                &[],
                 Duration::from_secs(5),
             )
             .await
@@ -1643,6 +1763,7 @@ done"#,
                 &default_options(),
                 "s1",
                 "hello",
+                &[],
                 Duration::from_secs(5),
             )
             .await
@@ -1665,6 +1786,7 @@ done"#,
                 &default_options(),
                 "s1",
                 "hello",
+                &[],
                 Duration::from_secs(5),
             )
             .await
@@ -1684,6 +1806,7 @@ done"#,
                 &default_options(),
                 "s1",
                 "hello",
+                &[],
                 Duration::from_secs(5),
             )
             .await
@@ -1702,6 +1825,7 @@ done"#,
                 &default_options(),
                 "s1",
                 "hello",
+                &[],
                 Duration::from_secs(5),
             )
             .await
@@ -1722,7 +1846,7 @@ done"#,
             args: Vec::new(),
         };
         assert!(matches!(
-            pool.run_warm(&missing, "s1", "hello", Duration::from_secs(1))
+            pool.run_warm(&missing, "s1", "hello", &[], Duration::from_secs(1))
                 .await,
             Err(WarmFailure::Unavailable)
         ));
@@ -1732,15 +1856,156 @@ done"#,
             args: vec!["-c".into(), "exit 0".into()],
         };
         assert!(matches!(
-            pool.run_warm(&quits, "s1", "hello", Duration::from_secs(1))
+            pool.run_warm(&quits, "s1", "hello", &[], Duration::from_secs(1))
                 .await,
             Err(WarmFailure::Unavailable)
         ));
         let _held = pool.state.lock().await;
         assert!(matches!(
-            pool.run_warm(&quits, "s1", "hello", Duration::from_secs(1))
+            pool.run_warm(&quits, "s1", "hello", &[], Duration::from_secs(1))
                 .await,
             Err(WarmFailure::Busy)
         ));
+    }
+
+    fn image(media_type: &str, data: &str) -> VoiceTurnImage {
+        VoiceTurnImage {
+            media_type: media_type.into(),
+            data_base64: data.into(),
+            label: None,
+        }
+    }
+
+    #[test]
+    fn voice_images_are_allowlisted_and_bounded() {
+        let good = [
+            image("image/png", "iVBORw0KGgo="),
+            image("image/jpeg", "/9j/"),
+            image("image/webp", "UklG+A=="),
+        ];
+        assert_eq!(sanitize_voice_images(&good), good);
+        for bad in [
+            image("image/svg+xml", "PHN2Zy8+"),
+            image("image/png\"", "AAAA"),
+            image("image/png", ""),
+            image("image/png", "AAAA\"}"),
+            image("image/png", "AAAA\n"),
+        ] {
+            assert!(sanitize_voice_images(&[bad]).is_empty());
+        }
+
+        let four = [(); 4].map(|()| image("image/gif", "R0lG"));
+        assert_eq!(sanitize_voice_images(&four).len(), VOICE_MAX_IMAGES);
+
+        let half = "A".repeat(VOICE_MAX_IMAGE_BASE64_BYTES / 2);
+        let over = [
+            image("image/png", &half),
+            image("image/png", &format!("{half}AAAA")),
+            image("image/png", &half),
+        ];
+        let kept = sanitize_voice_images(&over);
+        assert_eq!(kept.len(), 2, "an image over the total is skipped");
+        assert!(kept.iter().all(|kept| kept.data_base64.len() == half.len()));
+    }
+
+    #[test]
+    fn warm_message_is_plain_text_or_image_blocks_before_the_prompt() {
+        let prompt = "What does \"Save\" do?\nUser: hi";
+        let parse = |json: String| serde_json::from_str::<Value>(&json).unwrap();
+        assert_eq!(
+            parse(build_warm_user_message_json(prompt, &[])),
+            serde_json::json!({
+                "type": "user",
+                "message": { "role": "user", "content": prompt },
+            })
+        );
+        let images = [image("image/png", "iVBORw0KGgo="), image("image/jpeg", "/9j/")];
+        let message = build_warm_user_message_json(prompt, &images);
+        assert!(!message.contains('\n'), "one message is one line");
+        assert_eq!(
+            parse(message),
+            serde_json::json!({
+                "type": "user",
+                "message": { "role": "user", "content": [
+                    { "type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="
+                    } },
+                    { "type": "image", "source": {
+                        "type": "base64", "media_type": "image/jpeg", "data": "/9j/"
+                    } },
+                    { "type": "text", "text": prompt },
+                ] },
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn screenshots_reach_claude_even_while_the_warm_worker_is_busy() {
+        let home = temp_home("busy-images");
+        let program = home.join("claude");
+        write_fake_script(
+            &program,
+            r#"while IFS= read -r line; do
+  case "$line" in
+    *'"data":"iVBORw0KGgo="'*) seen=yes ;;
+    *) seen=no ;;
+  esac
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"saw image: %s"}\n' "$seen"
+done"#,
+        );
+        let claude = [VoiceTurnCmd {
+            program,
+            harness: VoiceTurnHarness::Claude,
+            custom_args: Vec::new(),
+        }];
+        let images = [image("image/png", "iVBORw0KGgo=")];
+        let pool = VoiceTurnPool::default();
+        let options = default_options();
+        let turn = || {
+            pool.run_voice_turn_with_candidates(
+                &claude,
+                &options,
+                "s1",
+                "What is on screen?",
+                &images,
+                Duration::from_secs(5),
+            )
+        };
+        assert_eq!(turn().await.unwrap(), "saw image: yes");
+        {
+            let _held = pool.state.lock().await;
+            assert_eq!(turn().await.unwrap(), "saw image: yes");
+        }
+        pool.shutdown().await;
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_text_only_agent_is_told_the_screenshots_are_missing() {
+        let echo = [VoiceTurnCmd::custom("/bin/echo", Vec::new())];
+        let pool = VoiceTurnPool::default();
+        let images = [image("image/png", "iVBORw0KGgo=")];
+        let options = default_options();
+        let mut replies = Vec::new();
+        for images in [&images[..0], &images[..]] {
+            let reply = pool
+                .run_voice_turn_with_candidates(
+                    &echo,
+                    &options,
+                    "s1",
+                    "What is on screen?",
+                    images,
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+            replies.push(reply);
+        }
+        assert_eq!(replies[0], "What is on screen?");
+        let reply = &replies[1];
+        assert!(reply.contains("could not be delivered"), "{reply}");
+        assert!(reply.ends_with("What is on screen?"), "{reply}");
     }
 }
