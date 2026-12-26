@@ -30,6 +30,10 @@ use tokio::{
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(8);
+/// How often a retiring hub checks whether its last turn ended.
+const RETIRE_POLL: Duration = Duration::from_millis(250);
+/// Starts the shared hub if this host runs none, then exits.
+pub(crate) const ENSURE_FLAG: &str = "--ensure-hub";
 type ClientId = u64;
 type Clients = Arc<Mutex<HashMap<ClientId, ClientConn>>>;
 
@@ -255,12 +259,49 @@ pub(crate) fn run() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = rt.block_on(serve(root, disk_tx, interactive_tx));
+    let result = rt.block_on(serve(root.clone(), disk_tx, interactive_tx));
     drop(rt);
     let _ = disk.join();
     let _ = interactive.join();
     drop(lock);
-    result
+    if result? {
+        start_successor(&root);
+    }
+    Ok(())
+}
+
+/// The installed binary, unless it is the one already running. Relaunching that one could loop,
+/// because a client with a third binary would retire it again.
+#[cold]
+#[inline(never)]
+fn successor_binary(root: &Path) -> Option<PathBuf> {
+    let installed = std::fs::canonicalize(root.join("multibotd")).ok()?;
+    // A binary deleted by the upgrade no longer resolves, which also means it was replaced.
+    let running = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    (running.as_ref() != Some(&installed)).then_some(installed)
+}
+
+/// Starts the upgraded hub, so prompts waiting on disk go out even while every client is off.
+/// The caller must have released `hub.lock`.
+#[cold]
+#[inline(never)]
+fn start_successor(root: &Path) {
+    let Some(binary) = successor_binary(root) else {
+        return;
+    };
+    let mut command = Command::new(&binary);
+    command
+        .arg(ENSURE_FLAG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if crate::host_helper::is_enabled() {
+        command.arg(crate::host_helper::ENABLE_FLAG);
+    }
+    if let Err(error) = command.spawn() {
+        eprintln!("Cannot start {}: {error}", binary.display());
+    }
 }
 
 fn session_ids(event: &ServerEvent) -> Option<Vec<&str>> {
@@ -397,11 +438,12 @@ fn bind_socket(path: PathBuf) -> Result<(UnixListener, SocketGuard)> {
     Ok((listener, socket))
 }
 
+/// Runs the hub until it is idle or replaced. Returns whether a newer binary is taking over.
 async fn serve(
     root: PathBuf,
     disk_tx: std::sync::mpsc::Sender<DiskJob>,
     interactive_tx: std::sync::mpsc::Sender<DiskJob>,
-) -> Result<()> {
+) -> Result<bool> {
     let (listener, _socket) = bind_socket(root.join("hub.sock"))?;
     // Only the hub holds this socket. Its lock makes it the one daemon laptops register with.
     let host_bridge = HostBridge::default();
@@ -431,7 +473,7 @@ async fn serve(
     let idle = tokio::time::sleep(grace);
     tokio::pin!(idle);
     let mut pending_replace = false;
-    let replacement_check = tokio::time::sleep(Duration::from_secs(1));
+    let replacement_check = tokio::time::sleep(RETIRE_POLL);
     tokio::pin!(replacement_check);
     loop {
         tokio::select! {
@@ -455,8 +497,8 @@ async fn serve(
                 idle.as_mut().reset(tokio::time::Instant::now() + grace);
             }
             _ = &mut replacement_check, if pending_replace => {
-                if !daemon.process_mgr.has_live_work() { break; }
-                replacement_check.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
+                if !daemon.process_mgr.has_active_turns() { break; }
+                replacement_check.as_mut().reset(tokio::time::Instant::now() + RETIRE_POLL);
             }
             Some(message) = inputs.recv() => {
                 match message {
@@ -475,16 +517,23 @@ async fn serve(
                         if let Ok(control) = serde_json::from_str::<serde_json::Value>(&line)
                             && let Some(op) = control["__hub_op"].as_str()
                         {
+                            let retire = match op {
+                                "handshake" => control["binary_hash"].as_str().is_some_and(|hash| hash != daemon.binary_hash),
+                                "replace" => true,
+                                _ => false,
+                            };
+                            if retire && !pending_replace {
+                                pending_replace = true;
+                                daemon.process_mgr.begin_retiring();
+                                // Leaves the new client time to ask for the replacement itself.
+                                replacement_check.as_mut().reset(tokio::time::Instant::now() + RETIRE_POLL);
+                            }
                             match op {
                                 "handshake" => {
-                                    if control["binary_hash"].as_str().is_some_and(|hash| hash != daemon.binary_hash) {
-                                        pending_replace = true;
-                                    }
-                                    let _ = wire.try_send(format!("{}\n", json!({"binary_hash":daemon.binary_hash,"busy":daemon.process_mgr.has_live_work()})));
+                                    let _ = wire.try_send(format!("{}\n", json!({"binary_hash":daemon.binary_hash,"busy":daemon.process_mgr.has_active_turns()})));
                                 }
                                 "replace" => {
-                                    pending_replace = true;
-                                    let replacing = !daemon.process_mgr.has_live_work();
+                                    let replacing = !daemon.process_mgr.has_active_turns();
                                     let _ = wire.try_send(format!("{}\n", json!({"replacing":replacing})));
                                     if replacing { break; }
                                 }
@@ -590,7 +639,7 @@ async fn serve(
             let _ = task.await;
         }
     }
-    Ok(())
+    Ok(pending_replace)
 }
 
 fn release_session(clients: &Clients, daemon: &mut Daemon, session: &str) {

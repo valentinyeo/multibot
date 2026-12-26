@@ -225,6 +225,129 @@ fn live_work_excludes_idle_hosts_but_includes_turns_dispatches_and_queues() {
     fs::remove_dir_all(home).unwrap();
 }
 
+/// A turn that ends only when the test calls `on_process_exit` with pid 0.
+fn running_turn(home: &Path) -> ActiveSlot {
+    ActiveSlot::Running(ActiveProcess {
+        options: SessionOptions::default(),
+        pid: 0,
+        cwd: None,
+        source_path: home.join("running.jsonl"),
+        stdin_tx: None,
+        busy: true,
+        awaiting_result: false,
+        interrupted: false,
+        acp: false,
+        cancelling: None,
+        prompt_delivered: true,
+    })
+}
+
+fn waiting_on_disk(home: &Path, session_id: &str) -> Vec<(String, bool)> {
+    queue_store::load_all(home)
+        .remove(session_id)
+        .into_iter()
+        .flatten()
+        .map(|prompt| (prompt.text, prompt.forcing))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_idle_retiring_hub_saves_prompts_for_the_next_one() {
+    let home = temp_home("retire-idle");
+    let (out, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), out);
+    assert!(mgr.is_free_for_background_turn("idle"));
+    mgr.begin_retiring();
+    assert!(mgr.is_retiring());
+    assert!(!mgr.is_free_for_background_turn("idle"));
+
+    let (detail, queued) = mgr
+        .send_prompt("idle", AgentKind::Claude, None, "normal", None, None)
+        .await
+        .unwrap();
+    assert_eq!(detail, "hub upgrading; queued for new daemon");
+    assert!(queued.is_some());
+    for text in ["first force", "second force"] {
+        let event = mgr
+            .steer_session("idle".into(), AgentKind::Claude, None, text.into(), None)
+            .await;
+        assert!(
+            matches!(&event, ServerEvent::PromptStatus { status, detail, .. }
+                if status == "forcing" && detail == "hub upgrading; queued for new daemon"),
+            "{event:?}"
+        );
+    }
+    mgr.drain_next_queued("idle");
+
+    assert!(mgr.state.lock().unwrap().active.is_empty());
+    assert!(!mgr.has_active_turns(), "waiting prompts must not pin it");
+    assert!(mgr.has_live_work(), "an idle shutdown must still wait");
+    assert_eq!(
+        waiting_on_disk(&home, "idle"),
+        [
+            ("first force".to_string(), true),
+            ("second force".to_string(), true),
+            ("normal".to_string(), false),
+        ]
+    );
+    let _ = fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+async fn a_retiring_hub_finishes_its_turn_and_leaves_the_queue_on_disk() {
+    let home = temp_home("retire-busy");
+    let (out, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), out);
+    mgr.state
+        .lock()
+        .unwrap()
+        .active
+        .insert("busy".into(), running_turn(&home));
+    mgr.begin_retiring();
+    assert!(mgr.has_active_turns());
+    for session in ["busy", "other"] {
+        let (_, queued) = mgr
+            .send_prompt(session, AgentKind::Claude, None, "next", None, None)
+            .await
+            .unwrap();
+        assert!(queued.is_some());
+    }
+    assert!(mgr.has_active_turns());
+    assert!(!mgr.is_session_busy("other"));
+
+    mgr.on_process_exit("busy", 0);
+    assert!(!mgr.has_active_turns());
+    for session in ["busy", "other"] {
+        assert_eq!(
+            waiting_on_disk(&home, session),
+            [("next".to_string(), false)]
+        );
+    }
+    let _ = fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+async fn a_retiring_hub_refuses_a_prompt_it_cannot_save() {
+    let home = temp_home("retire-unsaved");
+    let (out, _rx) = mpsc::unbounded_channel();
+    let mgr = ProcessManager::new(home.clone(), out);
+    mgr.begin_retiring();
+    // This id cannot name a queue file, so the prompt would die with the hub.
+    let sent = mgr
+        .send_prompt("a/b", AgentKind::Claude, None, "lost", None, None)
+        .await;
+    assert!(sent.is_err());
+    let forced = mgr
+        .steer_session("a/b".into(), AgentKind::Claude, None, "lost".into(), None)
+        .await;
+    assert!(
+        matches!(&forced, ServerEvent::PromptStatus { status, .. } if status == "failed"),
+        "{forced:?}"
+    );
+    assert!(!mgr.has_live_work());
+    let _ = fs::remove_dir_all(home);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn consecutive_force_sends_preserve_fifo_and_wait_for_each_turn() {

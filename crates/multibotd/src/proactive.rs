@@ -340,6 +340,11 @@ impl Scheduler {
             let wait = u64::try_from(due.saturating_sub(now_ms())).unwrap_or(0);
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(wait)) => {
+                    // Claiming would book the next check-in and skip this one. Left due on disk,
+                    // it runs as soon as the hub that takes over starts.
+                    if self.process_mgr.is_retiring() {
+                        return;
+                    }
                     self.run_due_checks(now_ms()).await;
                 }
                 _ = self.wake.notified() => {}
@@ -765,6 +770,27 @@ mod tests {
         manager.scheduler.run_due_checks(now + 60 * 60_000).await;
         assert!(!manager.has_enabled_sessions());
         assert_eq!(load(&home, "s1"), None);
+        manager.shutdown().await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retiring_hub_leaves_due_check_ins_for_the_next_one() {
+        let home = temp_home("retiring");
+        let due = ProactiveConfig {
+            next_run_ms: Some(1),
+            ..config("")
+        };
+        save(&home, "s1", &due).unwrap();
+        let mut manager = manager(&home);
+        // The scheduler task first runs at the next await, so the hub retires before it.
+        manager.scheduler.process_mgr.begin_retiring();
+        let task = manager.task.lock().unwrap().take().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the scheduler must stop instead of spinning on a due check-in")
+            .unwrap();
+        assert_eq!(load(&home, "s1").unwrap().next_run_ms, Some(1));
         manager.shutdown().await;
         std::fs::remove_dir_all(home).unwrap();
     }

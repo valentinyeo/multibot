@@ -30,6 +30,9 @@ pub const MAX_SESSION_TITLE_CHARS: usize = 63;
 const AGY_BACKGROUND_WAIT: &str =
     "waiting for Antigravity background work to finish; it reads new messages once that ends";
 
+/// Why a prompt waits on a hub that a newer binary is about to replace.
+const RETIRING_WAIT: &str = "hub upgrading; queued for new daemon";
+
 mod agy_acp;
 mod antigravity;
 mod args;
@@ -198,6 +201,9 @@ pub struct ProcessManager {
     seq: AtomicU64,
     /// A connected client asked for `PromptQueueSnapshot` events in its `Hello`.
     queue_snapshots: AtomicBool,
+    /// A newer binary is waiting to take over. Written and read under the `state` lock, so once
+    /// it is set no turn can start. It never goes back to false.
+    retiring: AtomicBool,
     #[cfg(test)]
     test_bin_override: Mutex<Option<PathBuf>>,
     #[cfg(test)]
@@ -245,6 +251,7 @@ impl ProcessManager {
             ),
             seq: AtomicU64::new(1),
             queue_snapshots: AtomicBool::new(false),
+            retiring: AtomicBool::new(false),
             #[cfg(test)]
             test_bin_override: Mutex::new(None),
             #[cfg(test)]
@@ -378,11 +385,38 @@ impl ProcessManager {
 
     /// Saves only waiting work before publishing it, so a restart cannot replay an in-flight send.
     fn persist_queue(&self, state: &ProcessState, session_id: &str) {
-        let prompts = state.queues.get(session_id).cloned().unwrap_or_default();
-        if let Err(err) = queue_store::save(&self.home, session_id, &prompts) {
+        if let Err(err) = self.try_persist_queue(state, session_id) {
             eprintln!("failed to persist prompt queue for {session_id}: {err:#}");
         }
+    }
+
+    fn try_persist_queue(&self, state: &ProcessState, session_id: &str) -> Result<()> {
+        let prompts = state.queues.get(session_id).cloned().unwrap_or_default();
+        let saved = queue_store::save(&self.home, session_id, &prompts);
         self.publish_queue_snapshot(state, session_id);
+        saved
+    }
+
+    /// Saves a prompt that was just queued. A retiring hub exits without its memory, so there a
+    /// prompt that did not reach disk is refused instead of accepted and lost.
+    fn persist_new_prompt(
+        &self,
+        state: &mut ProcessState,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<()> {
+        let Err(err) = self.try_persist_queue(state, session_id) else {
+            return Ok(());
+        };
+        if !self.is_retiring() {
+            eprintln!("failed to persist prompt queue for {session_id}: {err:#}");
+            return Ok(());
+        }
+        if let Some(queue) = state.queues.get_mut(session_id) {
+            queue.retain(|prompt| prompt.message_id != message_id);
+        }
+        self.publish_queue_snapshot(state, session_id);
+        Err(err.context("hub upgrading and the prompt could not be saved; send it again"))
     }
 
     fn prune_delivered_queued_prompts(&self, state: &mut ProcessState, session_id: &str) {
@@ -502,10 +536,32 @@ impl ProcessManager {
             || state.queues.values().any(|queue| !queue.is_empty())
     }
 
+    /// Whether a turn is running or launching. Waiting prompts do not count: they are on disk,
+    /// and the hub that takes over sends them.
+    #[cfg(any(unix, test))]
+    pub fn has_active_turns(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active.values().any(ActiveSlot::busy) || !state.dispatching.is_empty()
+    }
+
+    /// Stops this hub from starting turns, so it can exit once the running ones end. Prompts
+    /// that arrive from now on wait on disk for the hub that takes over.
+    #[cfg(any(unix, test))]
+    #[cold]
+    #[inline(never)]
+    pub fn begin_retiring(&self) {
+        let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.retiring.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_retiring(&self) -> bool {
+        self.retiring.load(Ordering::Relaxed)
+    }
+
     pub fn replay_queued_prompts(&self, session_id: &str) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.prune_delivered_queued_prompts(&mut state, session_id);
-        let detail = queued_detail(&state, session_id);
+        let detail = self.queued_detail(&state, session_id);
         if let Some(queue) = state.queues.get(session_id) {
             for prompt in queue {
                 let _ = self.out_tx.send(ServerEvent::PromptStatus {
@@ -582,7 +638,8 @@ impl ProcessManager {
     /// a running turn, waiting prompts, an open approval or a chat paused on login or quota.
     pub(crate) fn is_free_for_background_turn(&self, session_id: &str) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        !state.active.get(session_id).is_some_and(ActiveSlot::busy)
+        !self.is_retiring()
+            && !state.active.get(session_id).is_some_and(ActiveSlot::busy)
             && !state.dispatching.contains_key(session_id)
             && state.queues.get(session_id).is_none_or(VecDeque::is_empty)
             && !state.permissions.keys().any(|(id, _)| id == session_id)
@@ -590,6 +647,22 @@ impl ProcessManager {
                 .watchdogs
                 .get(session_id)
                 .is_none_or(|w| w.blocked_reason.is_none())
+    }
+
+    fn queued_detail(&self, state: &ProcessState, session_id: &str) -> &'static str {
+        if self.is_retiring() {
+            return RETIRING_WAIT;
+        }
+        let background = state
+            .active
+            .get(session_id)
+            .and_then(ActiveSlot::running)
+            .is_some_and(|p| p.awaiting_result && !p.busy && !p.interrupted);
+        if background {
+            AGY_BACKGROUND_WAIT
+        } else {
+            "queued behind active turn"
+        }
     }
 
     fn next_seq(&self) -> u64 {
@@ -745,7 +818,7 @@ impl ProcessManager {
                 .watchdogs
                 .get(session_id)
                 .is_some_and(|w| w.blocked_reason.is_some());
-            let prepared = if backlog || blocked {
+            let prepared = if backlog || blocked || self.is_retiring() {
                 None
             } else {
                 self.prepare_dispatch(&mut state, session_id, agent, options)
@@ -778,10 +851,10 @@ impl ProcessManager {
                     } else {
                         queue.push_back(prompt);
                     }
-                    self.persist_queue(&state, session_id);
+                    self.persist_new_prompt(&mut state, session_id, &message_id)?;
                     let drain_backlog =
                         backlog && !state.active.get(session_id).is_some_and(ActiveSlot::busy);
-                    let detail = queued_detail(&state, session_id);
+                    let detail = self.queued_detail(&state, session_id);
                     drop(state);
                     if drain_backlog {
                         self.drain_next_queued(session_id);
@@ -1183,6 +1256,9 @@ impl ProcessManager {
         loop {
             let next = {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if self.is_retiring() {
+                    return;
+                }
                 if ArchiveStore::load(&self.home).is_archived(session_id) {
                     guard.queues.remove(session_id);
                     guard.dispatching.remove(session_id);
@@ -1368,18 +1444,25 @@ impl ProcessManager {
             };
             let busy = guard.active.get(&session_id).is_some_and(ActiveSlot::busy)
                 || guard.dispatching.contains_key(&session_id);
-            if busy {
+            if busy || self.is_retiring() {
                 prompt.forcing = true;
                 let preview = multibot_proto::queued_prompt_preview(&prompt.text);
                 let agent = prompt.agent;
                 let queue = guard.queues.entry(session_id.clone()).or_default();
                 let insert_at = queue.iter().take_while(|p| p.forcing).count();
                 queue.insert(insert_at, prompt);
-                self.persist_queue(&guard, &session_id);
+                if let Err(err) = self.persist_new_prompt(&mut guard, &session_id, &message_id) {
+                    return self.emit_prompt_event(status("failed", format!("{err:#}"), None));
+                }
                 // Publish before interrupting: the reaper can dispatch and emit `sent` immediately.
                 let queued = self.emit_prompt_event(status(
                     "forcing",
-                    "interrupting active turn".into(),
+                    if busy {
+                        "interrupting active turn"
+                    } else {
+                        RETIRING_WAIT
+                    }
+                    .into(),
                     Some(preview),
                 ));
                 let target = guard
@@ -1582,19 +1665,6 @@ impl ProcessManager {
                         .join(format!("rollout-{session_id}.jsonl"))
                 }),
         }
-    }
-}
-
-fn queued_detail(state: &ProcessState, session_id: &str) -> &'static str {
-    let background = state
-        .active
-        .get(session_id)
-        .and_then(ActiveSlot::running)
-        .is_some_and(|p| p.awaiting_result && !p.busy && !p.interrupted);
-    if background {
-        AGY_BACKGROUND_WAIT
-    } else {
-        "queued behind active turn"
     }
 }
 

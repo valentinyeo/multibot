@@ -572,8 +572,8 @@ impl ProcessManager {
                 true,
                 options.as_ref(),
             ) {
-                Ok(_) => {
-                    working = true;
+                Ok((_, queued)) => {
+                    working = queued.is_none();
                 }
                 Err(err) => {
                     // Roll back metadata entry AND newly created history file on spawn failure
