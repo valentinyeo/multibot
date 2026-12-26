@@ -1023,11 +1023,23 @@ impl MultibotView {
                         .w_full()
                         .when(!self.settings.shell_fullscreen, |el| el.max_w(px(960.0)))
                         .mx_auto()
-                        .px_4()
+                        .px_5()
                         .pb_1()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child(note),
+                        .child(
+                            div()
+                                .id("chat-composer-notice")
+                                .test_support()
+                                .w_full()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(RADIUS_ROW)
+                                .bg(theme::bg_surface())
+                                .border_1()
+                                .border_color(theme::border_subtle())
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child(div().child(note.clone()).test_text(note)),
+                        ),
                 )
             })
             .when_some(self.chat_state.reply_quote.clone(), |el, quote| {
