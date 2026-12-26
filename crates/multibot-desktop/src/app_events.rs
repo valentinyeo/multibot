@@ -1,6 +1,59 @@
 use super::*;
 
+/// The request name an older daemon could not decode, from serde's "unknown variant" error.
+fn extract_unknown_variant(message: &str) -> Option<&str> {
+    let (_, rest) = message.split_once("unknown variant `")?;
+    rest.split_once('`').map(|(variant, _)| variant)
+}
+
+fn feature_label_for_request_variant(variant: &str) -> &'static str {
+    match variant {
+        "set_session_proactive" => "Proactive mode",
+        "voice_turn" => "Voice mode",
+        "rewind_session" => "Rewind",
+        "host_helper" => "Local Helper",
+        "switch_harness" => "Switch harness",
+        "force_send_queued_prompt" | "cancel_queued_prompt" => "Prompt queue controls",
+        _ => "This feature",
+    }
+}
+
+fn format_server_error_notice(
+    host_label: &str,
+    daemon_version: Option<&str>,
+    code: &str,
+    message: &str,
+) -> String {
+    let Some(variant) = extract_unknown_variant(message).filter(|_| code == "bad_request") else {
+        return format!("[{code}] {message}");
+    };
+    let feature = feature_label_for_request_variant(variant);
+    match daemon_version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(ver) => format!(
+            "{feature} needs a newer {host_label} hub (running v{ver}, app is v{}). Update or restart the server hub, then retry.",
+            multibot_proto::build_version()
+        ),
+        None => format!(
+            "{feature} needs a newer {host_label} hub. Update or restart the server hub, then retry."
+        ),
+    }
+}
+
 impl MultibotView {
+    fn daemon_version_for_host(&self, host_label: &str) -> Option<&str> {
+        self.connection
+            .host_statuses
+            .iter()
+            .find(|host| host.host_label == host_label)
+            .and_then(|host| host.daemon_version.as_deref())
+            .or_else(|| {
+                // The summary version belongs to `connected_host`, not to every server.
+                (host_label == self.current_host_label())
+                    .then_some(self.connection.daemon_version.as_deref())
+                    .flatten()
+            })
+    }
+
     /// Handles daemon `ServerEvent`s fanned out from the App-scoped connection consumer (or from
     /// another `Ctrl+N` window in tests) uniformly across ALL open windows without spurious redraws.
     pub(crate) fn handle_daemon_server_event_with_hint(
@@ -486,7 +539,12 @@ impl MultibotView {
                 if code == "switch_harness_failed" {
                     self.chat_state.pending_harness_switch = None;
                 }
-                self.notice = Some(format!("[{code}] {message}"));
+                self.notice = Some(format_server_error_notice(
+                    host_label,
+                    self.daemon_version_for_host(host_label),
+                    code,
+                    message,
+                ));
                 changed = true;
             }
             // Session list / archive / interrupt metadata events are already applied via SharedAppStore.
@@ -519,6 +577,61 @@ impl MultibotView {
         if changed {
             self.cleanup_unmounted_surface_state();
             cx.notify();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_server_error_notice;
+
+    #[test]
+    fn unknown_request_becomes_one_plain_english_line() {
+        let app = multibot_proto::build_version();
+        for prefix in ["Invalid request JSON: ", ""] {
+            let raw = format!(
+                "{prefix}unknown variant `set_session_proactive`, expected one of `hello`, `ping` at line 1 column 29"
+            );
+            assert_eq!(
+                format_server_error_notice("contabo", Some("0.1.834"), "bad_request", &raw),
+                format!(
+                    "Proactive mode needs a newer contabo hub (running v0.1.834, app is v{app}). Update or restart the server hub, then retry."
+                )
+            );
+            for version in [None, Some(" ")] {
+                assert_eq!(
+                    format_server_error_notice("contabo", version, "bad_request", &raw),
+                    "Proactive mode needs a newer contabo hub. Update or restart the server hub, then retry."
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_future_request_uses_a_generic_name() {
+        assert_eq!(
+            format_server_error_notice(
+                "contabo",
+                None,
+                "bad_request",
+                "unknown variant `teleport`, expected `ping`"
+            ),
+            "This feature needs a newer contabo hub. Update or restart the server hub, then retry."
+        );
+    }
+
+    #[test]
+    fn other_errors_keep_their_code_and_message() {
+        for (code, message) in [
+            ("bad_request", "missing field `session_id`"),
+            ("bad_request", "unknown variant `cut off"),
+            ("send_failed", "unknown variant `voice_turn`"),
+            ("send_failed", "delivery failed"),
+        ] {
+            assert_eq!(
+                format_server_error_notice("contabo", Some("0.1.834"), code, message),
+                format!("[{code}] {message}")
+            );
         }
     }
 }

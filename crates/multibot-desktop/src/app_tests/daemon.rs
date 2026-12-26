@@ -699,3 +699,52 @@ fn switching_sessions_unwatches_the_previous_session(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn older_hub_error_shows_a_plain_english_composer_notice(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (_rx_a, _shutdown_a) = cx.update(|cx| install_test_host(cx, "a-host"));
+    let (_rx_b, _shutdown_b) = cx.update(|cx| install_test_host(cx, "contabo"));
+    cx.update(|cx| {
+        let store = cx.global_mut::<SharedAppStore>();
+        store
+            .host_connections
+            .get_mut("contabo")
+            .unwrap()
+            .daemon_version = Some("0.1.834".into());
+        store.refresh_connection_summary();
+        store.bump_revision();
+    });
+    let session = make_session("proactive", AgentKind::Claude, "Proactive", false);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            v.open_session_on_host("contabo".into(), session.clone(), false, cx);
+            v.handle_daemon_server_event_with_hint(
+                "contabo",
+                ServerEvent::Error {
+                    code: "bad_request".into(),
+                    message: "Invalid request JSON: unknown variant `set_session_proactive`, expected one of `hello`, `ping` at line 1 column 29".into(),
+                },
+                false,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.find("chat-composer-notice").visible());
+        let expected = format!(
+            "Proactive mode needs a newer contabo hub (running v0.1.834, app is v{}). Update or restart the server hub, then retry.",
+            multibot_proto::build_version()
+        );
+        let texts = gpui_kit::base::test_support::texts(window);
+        assert!(texts.iter().any(|text| {
+            text.path()
+                .contains(&gpui_kit::ElementId::from("chat-composer-notice"))
+                && text.text() == expected.as_str()
+        }));
+        assert!(!texts.iter().any(|text| {
+            text.text().contains("unknown variant") || text.text().contains("expected one of")
+        }));
+    })
+    .unwrap();
+}
