@@ -356,6 +356,7 @@ pub fn discover_live_sessions_with_ctx(
     sessions.extend(shells);
     crate::subworkers::populate(home, &mut sessions, ctx.metadata, ctx.active_session_pids);
     crate::board_pulse::populate(home, &mut sessions, ctx.metadata);
+    crate::proactive::populate(home, &mut sessions);
     repo_favicon::populate(home, &mut sessions);
     sessions.sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms));
     sessions

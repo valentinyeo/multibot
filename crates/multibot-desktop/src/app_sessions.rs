@@ -18,6 +18,7 @@ pub(crate) fn session_sidebar_eq(a: &SessionSummary, b: &SessionSummary) -> bool
         && a.repo_favicon_hash == b.repo_favicon_hash
         && a.workspace == b.workspace
         && a.shell_attached == b.shell_attached
+        && a.proactive == b.proactive
 }
 
 impl MultibotView {

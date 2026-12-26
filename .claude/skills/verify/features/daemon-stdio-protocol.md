@@ -9,6 +9,7 @@ The daemon speaks JSON lines in both directions. A client sends one request obje
 - `stdio-cli-versions` `{"op":"list_harnesses"}` answers at once, then a second `harnesses` line carries `cli_versions` once the background check finishes.
 - `stdio-host-helper` `host_helper` requests are refused by default and answered once the daemon is started with `--enable-host-helper`.
 - `stdio-project-dirs` `list_project_dirs` finds `~/projects`, `~/Documents/GitHub`, `~/GitHub`, and `~/source/repos`, and `MULTIBOT_PROJECTS_DIR` adds a folder and receives new projects.
+- `stdio-proactive` `set_session_proactive` saves, updates and removes a chat's proactive schedule.
 - `stdio-version` the binary reports the version it was built from.
 - `stdio-memory` an idle live daemon stays under 10 MB of resident memory.
 
@@ -80,6 +81,19 @@ Preconditions:
   ```
 
   Expected: the first `project_dirs` line names `Documents/GitHub/windows-stuff`, `Stuff`, and `Stuff/plain`. Then `project_dir_ready` carries a path ending in `Stuff/fresh`, and `$VERIFY_HOME/projects` does not exist. A shared hub that is already running keeps the folder it started with, so the drive turns the hub off.
+
+- **Proactive schedule.** Turn it on, then off, for a made-up chat. `run_now` stays off so no agent starts. Run:
+
+  ```sh
+  ON='{"op":"set_session_proactive","session_id":"verify-proactive","agent":"claude","proactive":{"enabled":true,"interval_mins":60,"goal":"Watch CI"}}'
+  OFF='{"op":"set_session_proactive","session_id":"verify-proactive","agent":"claude"}'
+  printf '%s\n' "$ON" | HOME="$VERIFY_HOME" MULTIBOT_DISABLE_HUB=1 timeout 5 ~/.multibot/multibotd --stdio
+  cat "$VERIFY_HOME/.multibot/proactive/verify-proactive.json"
+  printf '%s\n' "$OFF" | HOME="$VERIFY_HOME" MULTIBOT_DISABLE_HUB=1 timeout 5 ~/.multibot/multibotd --stdio
+  ls "$VERIFY_HOME/.multibot/proactive/"
+  ```
+
+  Expected: the first run prints `"event":"session_updated"` with a `proactive` object that carries `next_run_ms`, and the file holds the same values. The second prints `session_updated` without `proactive`, and only a `.json.lock` file is left. With `"agent":"shell"` the reply is an `error` with code `proactive_unsupported`.
 
 - **Version.** Run:
 

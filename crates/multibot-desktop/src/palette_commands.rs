@@ -352,6 +352,15 @@ impl MultibotView {
                 cx.notify();
                 return;
             }
+            PaletteMode::ProactivePicker { session_key } => {
+                let query = self.inputs.palette_input.read(cx).value().to_string();
+                self.close_palette();
+                if let PaletteRow::Command { id, .. } = row {
+                    self.apply_proactive_choice(&session_key, &id, &query);
+                }
+                cx.notify();
+                return;
+            }
             PaletteMode::ProviderPicker => {
                 self.close_palette();
                 if let PaletteRow::Command { id, .. } = row
@@ -897,6 +906,10 @@ impl MultibotView {
             self.palette_state.scroll_handle.scroll_to_item(0);
             self.active_modal = ActiveModal::Palette;
             cx.notify();
+            return;
+        }
+        if matches!(row, PaletteRow::Command { ref id, .. } if id == "pal-cmd-proactive-mode") {
+            self.open_proactive_picker(window, cx);
             return;
         }
         if matches!(row, PaletteRow::Command { ref id, .. } if id == "pal-cmd-server-shells") {

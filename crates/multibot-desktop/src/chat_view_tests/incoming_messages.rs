@@ -91,6 +91,12 @@ fn unwrapped_automation_tags_are_detected() {
             "Heartbeat",
             "check progress",
         ),
+        (
+            "[Multibot proactive] Scheduled check-in for this chat, running every 1h.",
+            IncomingKind::System,
+            "Proactive",
+            "Scheduled check-in for this chat, running every 1h.",
+        ),
     ] {
         let incoming = classify_incoming(text).unwrap();
         assert_eq!(
