@@ -16,6 +16,13 @@ impl MultibotView {
         let move_session_target = session_target
             .clone()
             .or_else(|| self.target_triage_session_key());
+        let proactive_state = session_target
+            .as_deref()
+            .and_then(|key| self.find_session_by_key(key))
+            .and_then(|session| session.proactive)
+            .filter(|config| config.enabled)
+            .map(|config| format!("On · {}", config.cadence_label()))
+            .unwrap_or_default();
         let open_browser_count = self.all_open_browser_sessions().len();
         let has_renamable_workspaces = !self
             .sidebar_state
@@ -50,6 +57,31 @@ impl MultibotView {
                     "open cross-workspace inbox".into(),
                 ],
                 tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-proactive-mode".into(),
+                label: "Session: Proactive mode".into(),
+                chord: proactive_state,
+                category: PaletteCategory::Sessions,
+                destructive: false,
+                aliases: [
+                    "proactive",
+                    "grokbot",
+                    "grok bot",
+                    "dots",
+                    "duet",
+                    "autonomous",
+                    "autopilot",
+                    "schedule",
+                    "heartbeat",
+                    "always on",
+                    "watch",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                tab_context: true,
                 global: true,
             },
             PaletteCommandSpec {

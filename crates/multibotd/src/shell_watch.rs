@@ -39,7 +39,7 @@ fn has_tmux_socket(dir: &Path) -> bool {
 /// What one telemetry pass changed across live sessions.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct TelemetryChanges {
-    /// Indices of sessions whose subworkers or board pulse changed.
+    /// Indices of sessions whose subworkers, board pulse or proactive schedule changed.
     changed: Vec<usize>,
     subworkers_changed: bool,
     had_workers_exited: bool,
@@ -68,22 +68,25 @@ fn refresh_live_telemetry(
         &process.active_session_pids(),
     );
     crate::board_pulse::populate(home, &mut live, &metadata);
+    crate::proactive::populate(home, &mut live);
     let mut changes = TelemetryChanges::default();
     for (index, updated) in live_indices.into_iter().zip(live) {
         let session = &mut sessions[index];
         let subworkers_changed = session.subworkers != updated.subworkers;
         let board_pulse_changed = session.board_pulse != updated.board_pulse;
+        let proactive_changed = session.proactive != updated.proactive;
         if subworkers_changed {
             changes.subworkers_changed = true;
             if !session.subworkers.is_empty() && updated.subworkers.is_empty() {
                 changes.had_workers_exited = true;
             }
         }
-        if subworkers_changed || board_pulse_changed {
+        if subworkers_changed || board_pulse_changed || proactive_changed {
             changes.changed.push(index);
         }
         session.subworkers = updated.subworkers;
         session.board_pulse = updated.board_pulse;
+        session.proactive = updated.proactive;
     }
     changes
 }

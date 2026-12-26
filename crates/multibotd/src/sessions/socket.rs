@@ -542,6 +542,14 @@ impl Sessions {
         }
     }
 
+    /// Whether another daemon on this host holds the session open.
+    pub(crate) async fn is_owned_elsewhere(&self, session_id: &str) -> Result<bool> {
+        if self.manager.connected_session_ids().contains(session_id) {
+            return Ok(false);
+        }
+        Ok(self.owner_socket(session_id).await?.is_some())
+    }
+
     pub(crate) async fn forward_user_operation(
         &self,
         session_id: &str,

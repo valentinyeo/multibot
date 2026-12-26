@@ -12,6 +12,7 @@ mod host_helper;
 #[cfg(unix)]
 mod hub;
 mod peers;
+mod proactive;
 mod process;
 mod project_dirs;
 mod providers;
@@ -225,6 +226,7 @@ struct Daemon {
     binary_hash: String,
     hostname: String,
     process_mgr: Arc<ProcessManager>,
+    proactive_mgr: proactive::ProactiveManager,
     sessions: sessions::Sessions,
     rooms: rooms::Rooms,
     watch_mgr: WatchManager,
@@ -288,12 +290,18 @@ impl Daemon {
         // A prompt queued before the last restart still belongs to its chat. Send it now that
         // the daemon can host the agent again.
         process_mgr.resume_persisted_queues();
+        let proactive_mgr = proactive::ProactiveManager::new(
+            home.clone(),
+            Arc::clone(&process_mgr),
+            sessions.clone(),
+        );
 
         Ok(Self {
             home,
             binary_hash,
             hostname,
             process_mgr,
+            proactive_mgr,
             sessions,
             rooms,
             watch_mgr,
@@ -316,6 +324,7 @@ impl Daemon {
             binary_hash,
             hostname,
             process_mgr,
+            proactive_mgr,
             sessions,
             watch_mgr,
             disk_tx,
@@ -951,6 +960,11 @@ impl Daemon {
                         message: err.to_string(),
                     });
                 }
+                // Another harness gets a new chat id and archives this one. A same-harness
+                // restart keeps the id, and with it the schedule.
+                if ArchiveStore::load(home).is_archived(&previous_id) {
+                    proactive_mgr.disable_session(&previous_id);
+                }
             }
             ClientRequest::SpawnSession {
                 agent,
@@ -985,6 +999,20 @@ impl Daemon {
                     options,
                 );
             }
+            ClientRequest::SetSessionProactive {
+                session_id,
+                agent,
+                source_path,
+                proactive,
+                run_now,
+            } => proactive_mgr.set_session_proactive(
+                &out_tx,
+                session_id,
+                agent,
+                source_path,
+                proactive,
+                run_now,
+            ),
             ClientRequest::ArchiveSession {
                 session_id,
                 agent,
@@ -1023,6 +1051,9 @@ impl Daemon {
                     home.clone(),
                     session_id.clone(),
                 ));
+                if kill_process {
+                    proactive_mgr.disable_session(&session_id);
+                }
                 process_mgr
                     .archive_session(&out_tx, session_id, agent, source_path, kill_process)
                     .await;
@@ -1163,6 +1194,7 @@ impl Daemon {
     }
 
     async fn shutdown(&mut self) {
+        self.proactive_mgr.shutdown().await;
         self.voice_pool.shutdown().await;
         self.watch_mgr.shutdown().await;
         self.process_mgr.shutdown().await;
