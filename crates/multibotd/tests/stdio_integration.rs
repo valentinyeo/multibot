@@ -3067,3 +3067,61 @@ with open(os.path.join(os.environ['HOME'], 'approval-receipt'), 'w') as out:
         fs::remove_dir_all(home).unwrap();
     }
 }
+
+#[tokio::test]
+async fn projects_dir_env_drives_listing_and_new_folders() {
+    let home = temp_home("projects-dir");
+    fs::create_dir_all(home.join("Documents/GitHub/windows-stuff")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
+        .arg("--stdio")
+        .env("MULTIBOT_DISABLE_HUB", "1")
+        .env("MULTIBOT_DISABLE_GH_REPOS", "1")
+        .env("MULTIBOT_PROJECTS_DIR", "~/Documents/GitHub")
+        .env("HOME", &home)
+        .env("TMUX_TMPDIR", &home)
+        .env_remove("TMUX")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let root = home.join("Documents/GitHub").to_string_lossy().into_owned();
+
+    for request in [
+        ClientRequest::ListProjectDirs,
+        ClientRequest::CreateProjectDir {
+            name: "fresh".into(),
+            clone_url: None,
+        },
+    ] {
+        let creates = matches!(request, ClientRequest::CreateProjectDir { .. });
+        stdin
+            .write_all(encode_line(&request).unwrap().as_bytes())
+            .await
+            .unwrap();
+        let mut ready_path = None;
+        let directories = loop {
+            let line = tokio::time::timeout(Duration::from_secs(20), lines.next_line())
+                .await
+                .expect("timed out waiting for project folders")
+                .unwrap()
+                .expect("daemon closed stdout unexpectedly");
+            match decode_line::<ServerEvent>(&line).unwrap() {
+                ServerEvent::ProjectDirReady { path, .. } => ready_path = Some(path),
+                ServerEvent::ProjectDirs { directories, .. } => break directories,
+                _ => {}
+            }
+        };
+        let fresh = format!("{root}/fresh");
+        assert!(directories.contains(&root), "{directories:?}");
+        assert!(directories.contains(&format!("{root}/windows-stuff")));
+        assert_eq!(directories.contains(&fresh), creates);
+        assert_eq!(ready_path, creates.then_some(fresh));
+    }
+    drop(stdin);
+    drop(child);
+    let _ = fs::remove_dir_all(home);
+}

@@ -1,7 +1,7 @@
 use multibot_proto::GitHubRepoSummary;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -15,40 +15,107 @@ const GITHUB_REPO_DESCRIPTION_MAX_CHARS: usize = 160;
 const GITHUB_REPOS_OUTPUT_MAX_BYTES: usize = 2 * 1024 * 1024;
 const GITHUB_REPOS_API_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Caps both the folders returned and the visible entries inspected per listing.
+const MAX_PROJECT_DIRS: usize = 500;
+/// Folders under home that hold projects, in scan order. Home itself comes last so it can never
+/// use up the cap first. `true` lists every child folder, `false` only git repositories.
+const HOME_PROJECT_ROOTS: [(&str, bool); 10] = [
+    ("projects", true),
+    ("Documents/GitHub", true),
+    ("GitHub", true),
+    ("source/repos", true),
+    ("code", false),
+    ("src", false),
+    ("repos", false),
+    ("work", false),
+    ("dev", false),
+    ("", false),
+];
+
+/// The projects folder set by the desktop app through `MULTIBOT_PROJECTS_DIR`, if usable.
+fn configured_projects_root(home: &Path) -> Option<PathBuf> {
+    parse_projects_root(&std::env::var("MULTIBOT_PROJECTS_DIR").ok()?, home)
+}
+
+/// Expands a leading `~` and rejects anything that is still not a full path.
+fn parse_projects_root(raw: &str, home: &Path) -> Option<PathBuf> {
+    let raw = raw.trim();
+    let path = if raw == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home.join(rest.trim_start_matches(['/', '\\']))
+    } else {
+        PathBuf::from(raw)
+    };
+    // Rebuilding from components gives Windows paths one separator style.
+    path.is_absolute().then(|| path.components().collect())
+}
+
+/// Where new and cloned projects land: the configured folder, else `~/projects`.
+fn default_projects_root(home: &Path) -> PathBuf {
+    configured_projects_root(home).unwrap_or_else(|| home.join("projects"))
+}
+
 pub(crate) fn list_project_dirs(home: &Path) -> Vec<String> {
+    list_project_dirs_from(home, configured_projects_root(home).as_deref())
+}
+
+fn list_project_dirs_from(home: &Path, configured: Option<&Path>) -> Vec<String> {
+    let configured = configured.filter(|root| root.is_dir());
+    let configured_real = configured.and_then(|root| root.canonicalize().ok());
     let mut directories = BTreeSet::new();
-    let projects = home.join("projects");
-    if projects.is_dir() {
-        directories.insert(projects.to_string_lossy().into_owned());
+    let mut remaining = MAX_PROJECT_DIRS;
+    if let Some(root) = configured {
+        directories.insert(root.to_string_lossy().into_owned());
+        remaining -= 1;
+        scan_project_root(root, true, &mut remaining, &mut directories);
     }
-    let mut remaining = 500usize - directories.len();
-    for root in ["projects", "code", "src", "repos", "work", "dev", ""] {
-        let Ok(entries) = std::fs::read_dir(home.join(root)) else {
-            continue;
-        };
-        for entry in entries.take(remaining) {
-            remaining -= 1;
-            let Ok(entry) = entry else { continue };
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') || name.contains("-wt-") {
-                continue;
-            }
-            // Do not traverse symlinks, including links back to a project root.
-            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
-            let path = entry.path();
-            if root != "projects" && !path.join(".git").exists() {
-                continue;
-            }
-            directories.insert(path.to_string_lossy().into_owned());
-        }
+    for (name, any_folder) in HOME_PROJECT_ROOTS {
         if remaining == 0 {
             break;
         }
+        let root = name
+            .split('/')
+            .fold(home.to_path_buf(), |path, part| path.join(part));
+        // The configured folder was already scanned, possibly spelled in another letter case.
+        if configured_real.is_some() && root.canonicalize().ok() == configured_real {
+            continue;
+        }
+        if name == "projects" && root.is_dir() {
+            directories.insert(root.to_string_lossy().into_owned());
+            remaining -= 1;
+        }
+        scan_project_root(&root, any_folder, &mut remaining, &mut directories);
     }
     directories.into_iter().collect()
+}
+
+fn scan_project_root(
+    root: &Path,
+    any_folder: bool,
+    remaining: &mut usize,
+    directories: &mut BTreeSet<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    // Hidden folders and agent worktrees are dropped before the cap so they never crowd out repos.
+    let visible = entries.flatten().filter(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        !name.starts_with('.') && !name.contains("-wt-")
+    });
+    for entry in visible.take(*remaining) {
+        *remaining -= 1;
+        // Do not traverse symlinks, including links back to a project root.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        if any_folder || path.join(".git").exists() {
+            directories.insert(path.to_string_lossy().into_owned());
+        }
+    }
 }
 
 /// What `create_or_clone_project_dir` did, so the client can confirm before it refreshes.
@@ -59,7 +126,7 @@ pub(crate) struct ProjectDirOutcome {
     pub(crate) cloned: bool,
 }
 
-/// A folder name under `~/projects`. Never a path: no separators, no `..`, no leading dot.
+/// A folder name under the projects folder. Never a path: no separators, no `..`, no leading dot.
 pub(crate) fn validate_project_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty() {
@@ -443,13 +510,20 @@ pub(crate) fn create_or_clone_project_dir(
     name: &str,
     clone_url: Option<&str>,
 ) -> Result<ProjectDirOutcome, String> {
+    create_or_clone_in(&default_projects_root(home), name, clone_url)
+}
+
+fn create_or_clone_in(
+    projects: &Path,
+    name: &str,
+    clone_url: Option<&str>,
+) -> Result<ProjectDirOutcome, String> {
     let mut normalized = clone_url.map(normalize_clone_url).transpose()?;
     let name = match normalized.as_ref() {
         Some((_, inferred)) if name.trim().is_empty() => inferred.clone(),
         _ => validate_project_name(name)?,
     };
-    let projects = home.join("projects");
-    std::fs::create_dir_all(&projects)
+    std::fs::create_dir_all(projects)
         .map_err(|error| format!("Could not create {}: {error}", projects.display()))?;
     let target = projects.join(&name);
     let path = target.to_string_lossy().into_owned();
@@ -590,7 +664,6 @@ fn discard_partial_clone(target: &Path, restore_empty_dir: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn temp_home(label: &str) -> PathBuf {
         let home = std::env::temp_dir().join(format!(
@@ -834,6 +907,145 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    fn under(home: &Path, path: &str) -> String {
+        path.split('/')
+            .fold(home.to_path_buf(), |acc, part| acc.join(part))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn hidden_folders_and_worktrees_do_not_use_up_the_cap() {
+        let home = temp_home("starve");
+        for index in 0..600 {
+            std::fs::create_dir_all(home.join(format!("projects/app-wt-{index}"))).unwrap();
+            std::fs::create_dir_all(home.join(format!(".tool-{index}"))).unwrap();
+        }
+        std::fs::create_dir_all(home.join("Documents/GitHub/multibot")).unwrap();
+        // Home as the configured folder is scanned first, dotfiles included.
+        for configured in [None, Some(home.as_path())] {
+            assert!(
+                list_project_dirs_from(&home, configured)
+                    .contains(&under(&home, "Documents/GitHub/multibot"))
+            );
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn project_dirs_discovers_windows_repo_folders() {
+        let home = temp_home("windows-roots");
+        for path in [
+            "Documents/GitHub/multibot/.git",
+            "Documents/GitHub/windows-stuff",
+            "Documents/GitHub/.hidden",
+            "Documents/GitHub/multibot-wt-agent/.git",
+            "Documents/letters",
+            "GitHub/postbox",
+            "source/repos/tool/.git",
+        ] {
+            std::fs::create_dir_all(home.join(path)).unwrap();
+        }
+        let expected: Vec<_> = [
+            "Documents/GitHub/multibot",
+            "Documents/GitHub/windows-stuff",
+            "GitHub/postbox",
+            "source/repos/tool",
+        ]
+        .into_iter()
+        .map(|path| under(&home, path))
+        .collect();
+        assert_eq!(list_project_dirs_from(&home, None), expected);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn configured_projects_folder_is_listed_first_and_not_twice() {
+        let home = temp_home("configured");
+        for path in [
+            "Work Stuff/windows-stuff",
+            "Work Stuff/repo/.git",
+            "Documents/GitHub/multibot/.git",
+            "projects/legacy",
+        ] {
+            std::fs::create_dir_all(home.join(path)).unwrap();
+        }
+        let custom = parse_projects_root("~/Work Stuff/", &home).unwrap();
+        let expected: Vec<_> = [
+            "Documents/GitHub/multibot",
+            "Work Stuff",
+            "Work Stuff/repo",
+            "Work Stuff/windows-stuff",
+            "projects",
+            "projects/legacy",
+        ]
+        .into_iter()
+        .map(|path| under(&home, path))
+        .collect();
+        assert_eq!(list_project_dirs_from(&home, Some(&custom)), expected);
+
+        // Choosing a folder that is scanned anyway adds only the folder itself.
+        let github = parse_projects_root("~/Documents/GitHub", &home).unwrap();
+        let expected: Vec<_> = [
+            "Documents/GitHub",
+            "Documents/GitHub/multibot",
+            "projects",
+            "projects/legacy",
+        ]
+        .into_iter()
+        .map(|path| under(&home, path))
+        .collect();
+        assert_eq!(list_project_dirs_from(&home, Some(&github)), expected);
+
+        // A configured folder that is gone must not hide the usual ones.
+        let missing = home.join("missing");
+        assert_eq!(
+            list_project_dirs_from(&home, Some(&missing)),
+            list_project_dirs_from(&home, None)
+        );
+
+        for index in 0..600 {
+            std::fs::create_dir_all(home.join(format!("Work Stuff/bulk-{index}"))).unwrap();
+        }
+        assert_eq!(list_project_dirs_from(&home, Some(&custom)).len(), 500);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn projects_folder_setting_expands_home_and_rejects_partial_paths() {
+        let home = temp_home("parse-root");
+        let github = home.join("Documents").join("GitHub");
+        assert_eq!(
+            parse_projects_root("  ~/Documents/GitHub/ ", &home),
+            Some(github.clone())
+        );
+        assert_eq!(
+            parse_projects_root(&github.to_string_lossy(), &home),
+            Some(github)
+        );
+        assert_eq!(parse_projects_root("~", &home), Some(home.clone()));
+        assert_eq!(
+            parse_projects_root("~\\code", &home),
+            Some(home.join("code"))
+        );
+        for bad in ["", "   ", "projects", "./projects", "../projects", "~other/projects"] {
+            assert_eq!(parse_projects_root(bad, &home), None, "{bad:?}");
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn new_projects_land_in_the_configured_folder() {
+        let home = temp_home("create-configured");
+        let root = home.join("Documents").join("GitHub");
+        let outcome = create_or_clone_in(&root, "fresh", None).unwrap();
+        assert!(outcome.created);
+        assert_eq!(outcome.path, root.join("fresh").to_string_lossy());
+        assert!(root.join("fresh").is_dir());
+        assert!(!home.join("projects").exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn project_dirs_discovers_unused_repos_and_skips_worktrees() {
         let home = temp_home("discover");
@@ -863,12 +1075,7 @@ mod tests {
             "projects/zebra",
         ]
         .into_iter()
-        .map(|path| {
-            path.split('/')
-                .fold(home.clone(), |acc, part| acc.join(part))
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|path| under(&home, path))
         .collect();
         assert_eq!(paths, expected);
         assert_eq!(paths.iter().collect::<BTreeSet<_>>().len(), paths.len());

@@ -8,6 +8,7 @@ The daemon speaks JSON lines in both directions. A client sends one request obje
 - `stdio-bad-request` an unknown operation returns a structured `error` line naming the rejected variant, and the process keeps serving.
 - `stdio-cli-versions` `{"op":"list_harnesses"}` answers at once, then a second `harnesses` line carries `cli_versions` once the background check finishes.
 - `stdio-host-helper` `host_helper` requests are refused by default and answered once the daemon is started with `--enable-host-helper`.
+- `stdio-project-dirs` `list_project_dirs` finds `~/projects`, `~/Documents/GitHub`, `~/GitHub`, and `~/source/repos`, and `MULTIBOT_PROJECTS_DIR` adds a folder and receives new projects.
 - `stdio-version` the binary reports the version it was built from.
 - `stdio-memory` an idle live daemon stays under 10 MB of resident memory.
 
@@ -68,6 +69,17 @@ Preconditions:
   ```
 
   Expected: the first run prints `"event":"host_helper_result"` with `"ok":false` and `host helper is disabled on this daemon`. The second prints `"ok":true` with `hostname`, `os`, `daemon_version`, `pid`, and `uptime_secs`. A shared hub that is already running keeps the setting it started with, so the drive turns the hub off.
+
+- **Project folders.** List, then create, with a chosen projects folder. Run:
+
+  ```sh
+  mkdir -p "$VERIFY_HOME/Documents/GitHub/windows-stuff" "$VERIFY_HOME/Stuff/plain"
+  { printf '%s\n' '{"op":"list_project_dirs"}'; sleep 1; printf '%s\n' '{"op":"create_project_dir","name":"fresh"}'; sleep 1; } | \
+    HOME="$VERIFY_HOME" MULTIBOT_DISABLE_HUB=1 MULTIBOT_DISABLE_GH_REPOS=1 MULTIBOT_PROJECTS_DIR='~/Stuff' \
+    timeout 5 ~/.multibot/multibotd --stdio
+  ```
+
+  Expected: the first `project_dirs` line names `Documents/GitHub/windows-stuff`, `Stuff`, and `Stuff/plain`. Then `project_dir_ready` carries a path ending in `Stuff/fresh`, and `$VERIFY_HOME/projects` does not exist. A shared hub that is already running keeps the folder it started with, so the drive turns the hub off.
 
 - **Version.** Run:
 

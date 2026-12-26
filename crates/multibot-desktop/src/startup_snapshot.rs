@@ -32,7 +32,7 @@ impl SharedAppStore {
                     let Some(bin) = MultibotView::find_local_daemon() else {
                         continue;
                     };
-                    DaemonTarget::LocalBinary(bin)
+                    DaemonTarget::local(bin, &self.settings)
                 } else {
                     continue;
                 };

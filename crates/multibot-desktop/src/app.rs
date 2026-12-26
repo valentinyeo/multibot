@@ -341,6 +341,16 @@ impl MultibotView {
         });
         let host_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("user@vps-host (or user@host:22)"));
+        let local_projects_dir_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx)
+                .placeholder("Default (~/projects, ~/Documents/GitHub)");
+            input.set_value(
+                settings.local_projects_dir.clone().unwrap_or_default(),
+                window,
+                cx,
+            );
+            input
+        });
         let palette_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions and commands..."));
         let settings_workspaces =
@@ -731,6 +741,7 @@ impl MultibotView {
                 prompt_input,
                 shortcuts_search_input,
                 host_input,
+                local_projects_dir_input,
                 palette_input,
             },
             rooms: Default::default(),
@@ -1055,12 +1066,7 @@ impl Render for MultibotView {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
-                || self
-                    .inputs
-                    .host_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window))
+                || self.host_settings_input_focused(window, cx))
         {
             self.sidebar_state.rename = None;
             self.sidebar_state.new_workspace_draft = None;

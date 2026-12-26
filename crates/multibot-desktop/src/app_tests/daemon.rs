@@ -320,7 +320,7 @@ fn staged_daemon_upgrade_survives_reconnect_but_not_a_target_change(cx: &mut Tes
         MultibotView::connect_host_on_app(
             runtime,
             "staged-host".into(),
-            DaemonTarget::LocalBinary("/different-unused-test-daemon".into()),
+            DaemonTarget::local("/different-unused-test-daemon".into(), &MultibotSettings::default()),
             true,
             cx,
         );

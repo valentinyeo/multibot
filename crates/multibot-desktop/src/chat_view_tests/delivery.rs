@@ -9,8 +9,9 @@ fn composer_enter_sends_text_and_staged_attachment_on_local_session(cx: &mut Tes
     cx.update_window(handle, |_, window, cx| {
         let store = cx.global_mut::<SharedAppStore>();
         store.host_connections.clear();
-        store.connected_target = Some(DaemonTarget::LocalBinary(
+        store.connected_target = Some(DaemonTarget::local(
             "/unused-in-headless-tests".into(),
+            &multibot_core::MultibotSettings::default(),
         ));
         view.update(cx, |v, cx| {
             v.selection.selected_session = Some(SessionSummary {
