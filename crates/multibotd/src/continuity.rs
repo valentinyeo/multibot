@@ -442,12 +442,37 @@ pub(crate) fn prompt_for_session(
     ))
 }
 
+#[inline]
+fn has_strip_prefix(text: &str) -> bool {
+    text.starts_with("[Multibot handover]\n")
+        || text.starts_with(multibot_proto::VOICE_TRANSCRIPT_FYI_HEADER)
+}
+
+/// Leaves only what the user typed, dropping a harness handover and voice call background.
+#[inline]
 pub(crate) fn strip_context(messages: &mut [ChatMessage]) {
+    if messages.iter().any(|m| {
+        has_strip_prefix(&m.text)
+            || m.blocks
+                .iter()
+                .any(|b| matches!(b, MessageBlock::Text { text } if has_strip_prefix(text)))
+    }) {
+        strip_context_cold(messages);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn strip_context_cold(messages: &mut [ChatMessage]) {
     fn strip(text: &mut String) {
         if text.starts_with("[Multibot handover]\n")
             && let Some((_, body)) = text.split_once("\n[/Multibot handover]\n\n")
         {
             *text = body.to_string();
+        }
+        let visible = multibot_proto::strip_voice_transcript_fyi(text);
+        if visible.len() != text.len() {
+            *text = visible.to_string();
         }
     }
     for message in messages {
@@ -500,7 +525,9 @@ fn read_segment(
     };
     let handover = load(home, id)?;
     let Some(handover) = handover else {
-        return read_history_page(agent, source, before, max_bytes, tail, probe);
+        let mut page = read_history_page(agent, source, before, max_bytes, tail, probe)?;
+        strip_context(&mut page.messages);
+        return Ok(page);
     };
     let base = handover.previous_end;
     let active_len = source.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1735,6 +1762,15 @@ mod tests {
             text: prompt,
             ..Default::default()
         }];
+        strip_context(&mut messages);
+        assert_eq!(messages[0].text, "Next step");
+        let with_voice_call = format!(
+            "{}\nUser: hello\n{}\n\nNext step",
+            multibot_proto::VOICE_TRANSCRIPT_FYI_HEADER,
+            multibot_proto::VOICE_TRANSCRIPT_FYI_FOOTER
+        );
+        messages[0].text =
+            prompt_for_session(&home, "op-card", &handover, &with_voice_call).unwrap();
         strip_context(&mut messages);
         assert_eq!(messages[0].text, "Next step");
         std::fs::remove_dir_all(home).unwrap();

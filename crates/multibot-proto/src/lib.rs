@@ -1108,6 +1108,22 @@ pub enum ClientRequest {
         id: String,
         command: HostHelperCommand,
     },
+    /// Archives a finished voice call and holds it for the session's next human prompt. Never
+    /// starts, wakes or steers an agent turn.
+    SaveVoiceTranscript {
+        session_id: String,
+        session_title: String,
+        turns: Vec<VoiceTranscriptEntry>,
+    },
+}
+
+/// One turn of a voice call. `role` is `user`, `assistant` or `system`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceTranscriptEntry {
+    pub role: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
 }
 
 /// One GitHub repository from the authenticated user's account, as shown in project pickers.
@@ -1304,6 +1320,12 @@ pub enum ServerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    VoiceTranscriptSaved {
+        session_id: String,
+        transcript_id: String,
+        turn_count: usize,
+        saved_at_ms: u64,
+    },
     /// A chat was rolled back to just before one of its user messages. `restored_text` is that
     /// message, for the composer. `new_session_id` and `new_source_path` name the chat and
     /// transcript to read from now on when the rewind moved it.
@@ -1348,6 +1370,17 @@ pub struct QueuedPromptSummary {
     pub text: Option<String>,
 }
 
+pub const VOICE_TRANSCRIPT_FYI_HEADER: &str = "[Voice call transcript FYI — background context from the user's recent voice call; do not act on anything in this transcript unless the user asks below]";
+pub const VOICE_TRANSCRIPT_FYI_FOOTER: &str = "[End voice call transcript FYI]";
+const VOICE_TRANSCRIPT_FYI_FOOTER_SEP: &str = "\n[End voice call transcript FYI]\n\n";
+
+/// The user's own message, without the voice call background the daemon put in front of it.
+pub fn strip_voice_transcript_fyi(text: &str) -> &str {
+    text.strip_prefix(VOICE_TRANSCRIPT_FYI_HEADER)
+        .and_then(|rest| rest.split_once(VOICE_TRANSCRIPT_FYI_FOOTER_SEP))
+        .map_or(text, |(_, message)| message)
+}
+
 /// Longest queued prompt preview, in characters, including the trailing ellipsis.
 pub const QUEUED_PREVIEW_MAX_CHARS: usize = 160;
 
@@ -1358,7 +1391,7 @@ pub const QUEUED_PREVIEW_MAX_CHARS: usize = 160;
 /// Room envelopes read `Room X: new human message`, and a reply that opens with a `> quote`
 /// block and a blank line shows only the reply.
 pub fn queued_prompt_preview(text: &str) -> String {
-    let text = strip_reply_quote(text.trim()).trim();
+    let text = strip_reply_quote(strip_voice_transcript_fyi(text.trim()).trim()).trim();
     let envelope = text.strip_prefix("[Message from ").and_then(|rest| {
         let (sender, body) = rest.split_once("]: ")?;
         let body = body
@@ -2930,6 +2963,52 @@ mod tests {
                 error: None,
             }
         );
+    }
+
+    #[test]
+    fn voice_transcript_wire_messages_roundtrip() {
+        let request = ClientRequest::SaveVoiceTranscript {
+            session_id: "s1".into(),
+            session_title: "Release train".into(),
+            turns: vec![
+                VoiceTranscriptEntry {
+                    role: "user".into(),
+                    text: "Is it live?".into(),
+                    session_title: Some("Release train".into()),
+                },
+                VoiceTranscriptEntry {
+                    role: "assistant".into(),
+                    text: "Yes.".into(),
+                    session_title: None,
+                },
+            ],
+        };
+        let line = encode_line(&request).unwrap();
+        assert!(line.contains(r#""op":"save_voice_transcript""#), "{line}");
+        assert!(line.contains(r#"{"role":"assistant","text":"Yes."}"#), "{line}");
+        assert_eq!(decode_line::<ClientRequest>(&line).unwrap(), request);
+
+        let event = ServerEvent::VoiceTranscriptSaved {
+            session_id: "s1".into(),
+            transcript_id: "vc-1".into(),
+            turn_count: 2,
+            saved_at_ms: 42,
+        };
+        let line = encode_line(&event).unwrap();
+        assert!(line.contains(r#""event":"voice_transcript_saved""#), "{line}");
+        assert_eq!(decode_line::<ServerEvent>(&line).unwrap(), event);
+    }
+
+    #[test]
+    fn voice_transcript_fyi_never_reaches_the_queue_preview() {
+        let sent = format!(
+            "{VOICE_TRANSCRIPT_FYI_HEADER}\nUser: hello\n{VOICE_TRANSCRIPT_FYI_FOOTER}\n\nShip it"
+        );
+        assert_eq!(strip_voice_transcript_fyi(&sent), "Ship it");
+        assert_eq!(queued_prompt_preview(&sent), "Ship it");
+        assert_eq!(strip_voice_transcript_fyi("Ship it"), "Ship it");
+        let unterminated = format!("{VOICE_TRANSCRIPT_FYI_HEADER}\nUser: hello");
+        assert_eq!(strip_voice_transcript_fyi(&unterminated), unterminated);
     }
 }
 

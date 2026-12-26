@@ -88,6 +88,9 @@ impl MultibotView {
     ) {
         let key = canonical_session_key(host, session.agent, &session.id);
         self.clear_stopped_notice(&key);
+        self.chat_state
+            .voice_transcript_receipts
+            .remove(&(host.to_string(), session.id.clone()));
         let selected = self.selection.selected_session.as_ref().is_some_and(|s| {
             self.active_session_host() == host && s.id == session.id && s.agent == session.agent
         });

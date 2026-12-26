@@ -3125,3 +3125,106 @@ async fn projects_dir_env_drives_listing_and_new_folders() {
     drop(child);
     let _ = fs::remove_dir_all(home);
 }
+
+#[tokio::test]
+async fn a_voice_transcript_stays_silent_until_the_next_accepted_human_prompt() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("voice-transcript");
+    let bins = home.join(".local/bin");
+    fs::create_dir_all(&bins).unwrap();
+    let agent = bins.join("pi");
+    fs::write(
+        &agent,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$HOME/arguments\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(agent, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut daemon = FeatureDaemon::start(&home).await;
+    daemon
+        .send(ClientRequest::SpawnSession {
+            agent: AgentKind::Pi,
+            cwd: home.to_string_lossy().into(),
+            title: None,
+            initial_prompt: None,
+            options: None,
+        })
+        .await;
+    let ServerEvent::SessionSpawned { session } = daemon.reply().await else {
+        panic!("spawn failed")
+    };
+    let prompt = |text: &str| ClientRequest::SendPrompt {
+        client_request_id: None,
+        session_id: session.id.clone(),
+        agent: AgentKind::Pi,
+        cwd: session.cwd.clone(),
+        text: text.into(),
+        options: None,
+    };
+
+    daemon
+        .send(ClientRequest::SaveVoiceTranscript {
+            session_id: session.id.clone(),
+            session_title: "Release train".into(),
+            turns: vec![multibot_proto::VoiceTranscriptEntry {
+                role: "user".into(),
+                text: "Is the release live".into(),
+                session_title: None,
+            }],
+        })
+        .await;
+    loop {
+        match daemon.next().await {
+            ServerEvent::VoiceTranscriptSaved {
+                session_id,
+                turn_count,
+                ..
+            } => {
+                assert_eq!((session_id, turn_count), (session.id.clone(), 1));
+                break;
+            }
+            ServerEvent::PromptStatus { .. } | ServerEvent::SendAccepted { .. } => {
+                panic!("saving a transcript must not start a turn")
+            }
+            ServerEvent::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    let arguments = home.join("arguments");
+    assert!(!arguments.exists());
+
+    // A refused prompt must hand the transcript on to the next one.
+    daemon
+        .send(ClientRequest::ArchiveSession {
+            session_id: session.id.clone(),
+            agent: AgentKind::Pi,
+            source_path: session.source_path.clone(),
+            kill_process: false,
+        })
+        .await;
+    daemon.send(prompt("refused message")).await;
+    loop {
+        if let ServerEvent::Error { message, .. } = daemon.next().await {
+            assert!(message.contains("Session is archived"), "{message}");
+            break;
+        }
+    }
+    daemon
+        .send(ClientRequest::UnarchiveSession {
+            session_id: session.id.clone(),
+        })
+        .await;
+    daemon.send(prompt("first message")).await;
+    wait_for_feature_receipt(&arguments, "first message").await;
+    daemon.send(prompt("second message")).await;
+    wait_for_feature_receipt(&arguments, "second message").await;
+
+    let sent = fs::read_to_string(&arguments).unwrap();
+    assert!(!sent.contains("refused message"), "{sent}");
+    assert_eq!(sent.matches("User: Is the release live").count(), 1, "{sent}");
+    assert!(
+        sent.contains("[End voice call transcript FYI]\n\nfirst message\n"),
+        "{sent}"
+    );
+    daemon.stop().await;
+    fs::remove_dir_all(home).unwrap();
+}
