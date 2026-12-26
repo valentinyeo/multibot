@@ -52,9 +52,13 @@ gpui-pre-windows = { path = "patches/gpui-pre-windows" }
 # and `lto` belong on the whole profile, never on a `package` override.
 [profile.dev.package.multibotd]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.multibot-proto]
 opt-level = "z"
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.anyhow]
 opt-level = "z"
@@ -134,6 +138,9 @@ panic = "abort"
 
 # The shipped daemon pays the same size-first codegen, so production RSS keeps the headroom.
 [profile.release.package.multibotd]
+opt-level = "z"
+
+[profile.release.package.multibot-proto]
 opt-level = "z"
 
 [profile.release.package.multibot-proto]
