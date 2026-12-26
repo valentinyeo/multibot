@@ -469,7 +469,7 @@ fn multi_host_connect_and_reconnect_replace_only_the_requested_host(cx: &mut Tes
         let generation = MultibotView::connect_host_on_app(
             rt.clone(),
             "host-b".into(),
-            DaemonTarget::LocalBinary("/unused-in-headless-tests".into()),
+            DaemonTarget::local("/unused-in-headless-tests".into(), &MultibotSettings::default()),
             false,
             cx,
         );
@@ -489,7 +489,7 @@ fn multi_host_connect_and_reconnect_replace_only_the_requested_host(cx: &mut Tes
         let generation = MultibotView::connect_host_on_app(
             rt.clone(),
             "host-b".into(),
-            DaemonTarget::LocalBinary("/unused-in-headless-tests".into()),
+            DaemonTarget::local("/unused-in-headless-tests".into(), &MultibotSettings::default()),
             false,
             cx,
         );
@@ -877,6 +877,7 @@ fn configured_host_targets_connect_remote_and_local_hosts_together() {
     };
     let settings = MultibotSettings {
         ssh_hosts: vec![remote.clone()],
+        local_projects_dir: Some("~/Documents/GitHub".into()),
         ..Default::default()
     };
     let local_bin = PathBuf::from("/opt/multibot/multibotd");
@@ -886,7 +887,7 @@ fn configured_host_targets_connect_remote_and_local_hosts_together() {
         vec![
             (
                 "localhost".into(),
-                DaemonTarget::LocalBinary(local_bin.clone()),
+                DaemonTarget::local(local_bin.clone(), &settings),
             ),
             (
                 "vps".into(),
@@ -913,6 +914,103 @@ fn configured_host_targets_connect_remote_and_local_hosts_together() {
     assert!(
         matches!(&targets[0], (label, DaemonTarget::RemoteSsh { .. }) if label.as_str() == "vps")
     );
+}
+
+#[gpui_kit::test]
+fn saving_the_local_projects_folder_restarts_this_pc_and_updates_ctrl_t(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::PaletteRow;
+
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (_rx_local, _shutdown_local) = cx.update(|cx| install_test_host(cx, "localhost"));
+    let (_rx_vps, _shutdown_vps) = cx.update(|cx| install_test_host(cx, "vps"));
+    let projects_dir = |cx: &App| match &cx.global::<SharedAppStore>().host_connections["localhost"]
+        .target
+    {
+        DaemonTarget::LocalBinary { projects_dir, .. } => projects_dir.clone(),
+        other => panic!("unexpected target {other:?}"),
+    };
+    let generation =
+        |cx: &App| cx.global::<SharedAppStore>().host_connections["localhost"].connection_gen;
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.sync_from_shared_store(cx));
+        window.press("ctrl-,", cx);
+        window.render_frame(cx);
+        window.click("settings-tab-hosts", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("local-projects-dir").is_some());
+
+        // (typed text, stored folder, daemon starts so far)
+        for (typed, stored, starts) in [
+            ("projects", None, 1),
+            ("  ~/Documents/GitHub ", Some("~/Documents/GitHub"), 2),
+            ("~/Documents/GitHub", Some("~/Documents/GitHub"), 2),
+        ] {
+            view.update(cx, |v, cx| {
+                v.inputs.local_projects_dir_input.update(cx, |input, cx| {
+                    input.set_value(typed, window, cx);
+                });
+            });
+            window.render_frame(cx);
+            window.click("save-local-projects-dir", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).settings.local_projects_dir.as_deref(), stored);
+            let shared = &cx.global::<SharedAppStore>().settings;
+            assert_eq!(shared.local_projects_dir.as_deref(), stored);
+            assert_eq!(projects_dir(cx).as_deref(), stored);
+            assert_eq!(generation(cx), starts, "{typed:?}");
+        }
+
+        // While This PC is disconnected the folder is kept for its next start.
+        MultibotView::disconnect_host_on_app("localhost", cx);
+        let stopped = generation(cx);
+        view.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            v.inputs.local_projects_dir_input.update(cx, |input, cx| {
+                input.set_value("  ", window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.click("save-local-projects-dir", cx);
+        assert_eq!(view.read(cx).settings.local_projects_dir, None);
+        assert_eq!(projects_dir(cx), None);
+        assert_eq!(generation(cx), stopped);
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let (_rx_local, _shutdown_local) = cx.update(|cx| install_test_host(cx, "localhost"));
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.settings.local_projects_dir = Some("~/Documents/GitHub".into());
+            v.sync_settings_to_shared(cx);
+            v.sync_from_shared_store(cx);
+        });
+        window.render_frame(cx);
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_draft_project_palette(window, cx));
+        let mut chords = Vec::new();
+        for query in ["fresh", "valentinyeo/fresh"] {
+            for row in view.read(cx).build_palette_rows(query, now_unix_ms()) {
+                if let PaletteRow::Command { id, chord, .. } = row
+                    && (id.starts_with("pal-draft-create-project:")
+                        || id.starts_with("pal-draft-clone-project:"))
+                {
+                    chords.push(chord);
+                }
+            }
+        }
+        for expected in ["This PC · ~/Documents/GitHub/fresh", "vps · ~/projects/fresh"] {
+            assert_eq!(
+                chords.iter().filter(|chord| *chord == expected).count(),
+                2,
+                "{chords:?}"
+            );
+        }
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

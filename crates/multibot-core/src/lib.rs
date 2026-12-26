@@ -20,7 +20,8 @@ pub use daemon_client::{DaemonConnection, DaemonTarget, resolve_ssh_program};
 pub use footprint::{FootprintSnapshot, sample_self_footprint};
 pub use settings::{
     MultibotSettings, SidebarMode, SlashCommandUsage, SshHostConfig, ThemePreference,
-    sanitize_identity_file, slash_command_frecency_score, validate_identity_file_str,
+    normalize_local_projects_dir, sanitize_identity_file, slash_command_frecency_score,
+    validate_identity_file_str,
 };
 pub use zigshel_import::{
     import_ssh_hosts_readonly, import_zigshel_bundle_readonly, merge_zigshel_bundle,

@@ -199,11 +199,8 @@ impl MultibotView {
         self.sync_settings_to_shared(cx);
         if enabled {
             if let Some(bin) = Self::find_local_daemon() {
-                self.connect_to_target(
-                    "localhost".into(),
-                    multibot_core::DaemonTarget::LocalBinary(bin),
-                    cx,
-                );
+                let target = multibot_core::DaemonTarget::local(bin, &self.settings);
+                self.connect_to_target("localhost".into(), target, cx);
             } else {
                 self.notice =
                     Some("No local multibotd found. Add a remote SSH host below.".into());
@@ -221,6 +218,50 @@ impl MultibotView {
         }
         self.sync_from_shared_store(cx);
         cx.notify();
+    }
+
+    fn save_local_projects_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.inputs.local_projects_dir_input.clone();
+        let raw = input.read(cx).value().to_string();
+        let dir = match multibot_core::normalize_local_projects_dir(&raw) {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        input.update(cx, |state, cx| {
+            state.set_value(dir.clone().unwrap_or_default(), window, cx);
+        });
+        self.notice = Some("Local projects folder saved.".into());
+        // Restarting the daemon interrupts local chats, so only a real change may do it.
+        if dir != self.settings.local_projects_dir {
+            self.settings.local_projects_dir = dir;
+            self.save_general_preferences(cx);
+            self.apply_local_projects_dir(cx);
+        }
+        cx.notify();
+    }
+
+    /// Restarts the local daemon with the current projects folder. If the user disconnected it,
+    /// only its next connect changes.
+    fn apply_local_projects_dir(&mut self, cx: &mut Context<Self>) {
+        let store = cx.global_mut::<crate::state::SharedAppStore>();
+        let Some(entry) = store.host_connections.get_mut("localhost") else {
+            return;
+        };
+        let multibot_core::DaemonTarget::LocalBinary { binary, .. } = &entry.target else {
+            return;
+        };
+        let target = multibot_core::DaemonTarget::local(binary.clone(), &self.settings);
+        if entry.manually_disconnected {
+            entry.target = target;
+            store.refresh_connection_summary();
+        } else {
+            // Also covers a pending retry, whose timer still holds the old folder.
+            self.connect_to_target("localhost".into(), target, cx);
+        }
     }
 
     pub(crate) fn disconnect_host(&mut self, cx: &mut Context<Self>) {
@@ -524,7 +565,13 @@ impl MultibotView {
                     .bg(theme::bg_surface()).border_1().border_color(theme::border_subtle())
                     .child(div().text_xs().text_color(theme::text_secondary()).child(self.connection.connection_status.clone()))
                     .child(h_flex().justify_between().items_center().gap_2().child("Local")
-                        .child(local_button));
+                        .child(local_button))
+                    .child(v_flex().gap_1()
+                        .child(div().text_xs().text_color(theme::text_secondary()).child("Local projects folder"))
+                        .child(h_flex().gap_2()
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.inputs.local_projects_dir_input).id("local-projects-dir")))
+                            .child(Button::new("save-local-projects-dir").label("Save")
+                                .on_click(cx.listener(|this, _, window, cx| this.save_local_projects_dir(window, cx))))));
                 if self.settings.ssh_hosts.len() > 1 || self.connection.host_statuses.len() > 1 {
                     hosts = hosts.child(
                         h_flex()

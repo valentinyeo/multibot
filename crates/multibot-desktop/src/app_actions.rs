@@ -575,7 +575,7 @@ impl MultibotView {
             if let Some(target) = shared_target {
                 let label = host_label.unwrap_or_else(|| match &target {
                     DaemonTarget::RemoteSsh { host, .. } => host.name.clone(),
-                    DaemonTarget::LocalBinary(_) => "localhost".to_string(),
+                    DaemonTarget::LocalBinary { .. } => "localhost".to_string(),
                 });
                 this.connect_to_target(label, target, cx);
             } else if let Some(host_name) = host_label {
@@ -597,7 +597,8 @@ impl MultibotView {
                 } else if host_name == "localhost"
                     && let Some(bin) = Self::find_local_daemon()
                 {
-                    this.connect_to_target(host_name, DaemonTarget::LocalBinary(bin), cx);
+                    let target = DaemonTarget::local(bin, &this.settings);
+                    this.connect_to_target(host_name, target, cx);
                 }
             }
         }))
