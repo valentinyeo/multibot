@@ -993,6 +993,24 @@ impl MultibotView {
             });
         }
 
+        // Listed only for a chat that has a CLI to open, but also while its turn is still
+        // running, so running it can say why it has to wait.
+        if self.active_cli_resume().is_some() {
+            cmds.push(PaletteCommandSpec {
+                id: "pal-cmd-terminal-open-cli".into(),
+                label: "Terminal: Open session in CLI".into(),
+                chord: String::new(),
+                category: PaletteCategory::SidebarAndTabs,
+                destructive: false,
+                aliases: ["open in cli", "cli", "resume cli", "tui", "attach cli"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                tab_context: false,
+                global: true,
+            });
+        }
+
         let workspace_target = self.favicon_workspace_target();
         let store = &self.sidebar_state.workspace_store;
         let target_workspace = workspace_target

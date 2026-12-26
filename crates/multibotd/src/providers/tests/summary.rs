@@ -1027,3 +1027,65 @@ fn last_human_input_tracks_real_user_turns_not_automated_noise() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn native_resume_id_never_offers_an_id_the_cli_does_not_know() {
+    let own = "11111111-2222-3333-4444-555555555555";
+    let native = "6a127764-6968-4554-a487-4f3ddafe62bf";
+    let brain = "/home/u/.gemini/antigravity-cli/brain/6a127764-6968-4554-a487-4f3ddafe62bf/.system_generated/logs/transcript.jsonl";
+    let rollout = "/home/u/.codex/sessions/2026/11/26/rollout-2026-11-26.jsonl";
+    let transcript = "/home/u/.claude/projects/-srv/chat.jsonl";
+    for (agent, id, path, recorded, expected) in [
+        (AgentKind::Claude, own, transcript, None, Some(own)),
+        (
+            AgentKind::Claude,
+            own,
+            transcript,
+            Some(native),
+            Some(native),
+        ),
+        (AgentKind::Codex, own, rollout, None, Some(own)),
+        // A Codex file with no readable header is known only by its file name.
+        (AgentKind::Codex, "rollout-2026-11-26", rollout, None, None),
+        // Multibot minted this id. Codex learns its own on the first turn.
+        (
+            AgentKind::Codex,
+            own,
+            "/home/u/.multibot/codex/a.jsonl",
+            None,
+            None,
+        ),
+        (
+            AgentKind::Codex,
+            own,
+            "/home/u/.multibot/codex/a.jsonl",
+            Some(native),
+            Some(native),
+        ),
+        (AgentKind::Antigravity, own, brain, None, Some(native)),
+        (
+            AgentKind::Antigravity,
+            own,
+            "/home/u/.multibot/history/a.jsonl",
+            None,
+            None,
+        ),
+        (
+            AgentKind::Antigravity,
+            own,
+            "/home/u/.multibot/history/a.jsonl",
+            Some(native),
+            Some(native),
+        ),
+        (AgentKind::Pi, own, transcript, Some(native), None),
+        (AgentKind::Cursor, own, transcript, Some(native), None),
+        (AgentKind::Shell, own, "", None, None),
+    ] {
+        assert_eq!(
+            super::super::summary::native_resume_id(agent, id, Path::new(path), recorded)
+                .as_deref(),
+            expected,
+            "{agent:?} {id} {path} {recorded:?}"
+        );
+    }
+}

@@ -98,6 +98,8 @@ impl ProcessManager {
         }
         let mut session = SessionSummary {
             id: id.clone(),
+            // The new agent has saved nothing yet, so its CLI has nothing to resume.
+            native_session_id: None,
             effective_permission: None,
             full_access_disabled: false,
             agent: target.agent,
@@ -376,6 +378,8 @@ impl ProcessManager {
         }
         let mut session = SessionSummary {
             id: id.clone(),
+            // The new agent has saved nothing yet, so its CLI has nothing to resume.
+            native_session_id: None,
             agent: target_agent,
             source_path: source_string,
             working: false,

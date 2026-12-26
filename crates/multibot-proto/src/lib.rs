@@ -721,6 +721,10 @@ impl ProactiveConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: String,
+    /// The id the agent's own CLI resumes this chat by. Absent until that id is known, and
+    /// always absent for agents with no interactive resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
     pub agent: AgentKind,
     pub title: String,
     pub cwd: Option<String>,
@@ -794,6 +798,7 @@ impl Default for SessionSummary {
     fn default() -> Self {
         Self {
             id: String::new(),
+            native_session_id: None,
             agent: AgentKind::Claude,
             title: String::new(),
             cwd: None,
@@ -2808,6 +2813,7 @@ mod tests {
 
         let summary = SessionSummary {
             id: "s1".into(),
+            native_session_id: Some("6a127764-6968-4554-a487-4f3ddafe62bf".into()),
             agent: AgentKind::Claude,
             title: "Rich session".into(),
             cwd: Some("/repo".into()),

@@ -45,6 +45,34 @@ fn model_family_matches(agent: AgentKind, reported: &str, persisted: &str) -> bo
     }
 }
 
+/// The id `claude --resume`, `codex resume` or `agy --conversation` takes for this chat.
+///
+/// A chat stored under `.multibot` carries an id Multibot minted, which the agent's CLI has
+/// never heard of, so it has no resume id until its first turn records the native one. Only
+/// chats with a transcript get here, so a chat nobody has written to yet reports none either.
+pub(super) fn native_resume_id(
+    agent: AgentKind,
+    session_id: &str,
+    source_path: &Path,
+    recorded: Option<&str>,
+) -> Option<String> {
+    let own_id = || {
+        let hosted = source_path
+            .components()
+            .any(|part| part.as_os_str() == ".multibot");
+        (!hosted && antigravity::is_conversation_id(session_id)).then(|| session_id.to_string())
+    };
+    match agent {
+        AgentKind::Claude | AgentKind::Codex => recorded.map(str::to_string).or_else(own_id),
+        AgentKind::Antigravity => recorded
+            .filter(|id| antigravity::is_conversation_id(id))
+            .map(str::to_string)
+            .or_else(|| antigravity::brain_conversation_id(source_path))
+            .or_else(own_id),
+        AgentKind::Pi | AgentKind::Cursor | AgentKind::Shell => None,
+    }
+}
+
 pub fn summarize_session_by_agent(
     agent: AgentKind,
     path: &Path,
@@ -230,6 +258,12 @@ pub fn summarize_session(
         effective_permission: tail.effective_permission.or(header.effective_permission),
         full_access_disabled: false,
         blocked_reason: None,
+        native_session_id: native_resume_id(
+            provider.kind(),
+            &id,
+            path,
+            meta_entry.and_then(|m| m.native_session_id.as_deref()),
+        ),
         id: id.clone(),
         agent: provider.kind(),
         title,

@@ -1410,7 +1410,10 @@ impl MultibotView {
         .inset_0()
         .size_full();
         let header_view = cx.entity().downgrade();
-        let panel = v_flex()
+        // A row: the chat column, then the terminal pane while it is open. The pane stays inside
+        // this element because the chat actions here also route keys to the terminal grid.
+        let panel = div()
+            .flex()
             .image_cache(self.chat_image_cache.clone())
             .id("chat-panel-root")
             .when_some(self.chat_state.focus_handle.as_ref(), |el, fh| {
@@ -1418,13 +1421,17 @@ impl MultibotView {
             })
             .flex_1()
             .h_full()
-            .min_w_0();
+            .min_w_0()
+            .overflow_hidden();
         let panel = self.register_chat_actions(panel, cx).test_support();
         let panel = panel.child(
             v_flex()
+                .id("chat-column")
+                .test_support()
                 .relative()
                 .flex_1()
-                .min_h_0()
+                .h_full()
+                .min_w_0()
                 .overflow_hidden()
                 .child(geometry)
                 .child(messages::ChatMessagesPane::new(
@@ -1564,8 +1571,8 @@ impl MultibotView {
                 ),
         );
         panel
-            // Slice 5 — built-in terminal pane splits the chat column; the pane is mounted
-            // only while open, so a closed pane adds no layout node and no PTY.
+            // Slice 5 — built-in terminal pane docks right of the chat column; the pane is
+            // mounted only while open, so a closed pane adds no layout node and no PTY.
             .when_some(self.render_terminal_pane(cx), |el, pane| el.child(pane))
     }
 }

@@ -1375,6 +1375,14 @@ impl MultibotView {
                         self.toggle_terminal_pane(cx);
                         return;
                     }
+                    "pal-cmd-terminal-open-cli" => {
+                        if self.open_active_session_in_cli(cx)
+                            && let Some(win) = window
+                        {
+                            self.focus_terminal_pane(win, cx);
+                        }
+                        return;
+                    }
                     "pal-cmd-ws-browser-profile" => {
                         if let Some(workspace) = self.browser_profile_workspace() {
                             let id = workspace.id.clone();

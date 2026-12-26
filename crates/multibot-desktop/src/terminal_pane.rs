@@ -29,7 +29,7 @@ use gpui_kit::{
     Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, TestSupportExt, Window,
     component::{ActiveTheme, Sizable, button::Button, h_flex, v_flex},
-    div, px,
+    div, px, relative,
 };
 use multibot_core::SshHostConfig;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -54,8 +54,10 @@ pub(crate) const DEFAULT_TERMINAL_ROWS: usize = 24;
 pub(crate) const TERMINAL_FONT_SIZE_PX: f32 = 12.5;
 /// Height of the compact terminal header bar.
 pub(crate) const TERMINAL_HEADER_HEIGHT_PX: f32 = 34.0;
-/// Height of the split pane docked under the chat column (about a third of an 800px window).
-pub(crate) const TERMINAL_PANE_HEIGHT_PX: f32 = 260.0;
+/// Share of the chat surface the pane takes when docked on its right.
+pub(crate) const TERMINAL_PANE_WIDTH_RATIO: f32 = 0.45;
+/// Narrowest useful pane: about 45 columns, and room for every header button.
+pub(crate) const TERMINAL_PANE_MIN_WIDTH_PX: f32 = 360.0;
 /// Inner padding of the grid body, in px (subtracted before converting to columns/rows).
 const TERMINAL_GRID_PADDING_PX: f32 = 16.0;
 /// Line height multiple used by the grid rows.
@@ -91,21 +93,33 @@ pub(crate) struct TerminalCommand {
 }
 
 impl TerminalCommand {
-    pub(crate) fn for_target(host: Option<&SshHostConfig>, cwd: Option<&str>) -> Result<Self> {
-        match host {
-            Some(host) => Ok(Self {
+    pub(crate) fn for_target(
+        host: Option<&SshHostConfig>,
+        cwd: Option<&str>,
+        mode: &TerminalMode,
+    ) -> Result<Self> {
+        let resume = match mode {
+            TerminalMode::Shell => None,
+            TerminalMode::Cli(resume) => Some(resume),
+        };
+        if let Some(host) = host {
+            return Ok(Self {
                 program: multibot_core::resolve_ssh_program("ssh")
                     .to_string_lossy()
                     .into_owned(),
-                args: build_ssh_pty_args(host, cwd)?,
+                args: build_ssh_pty_args(host, cwd, resume)?,
                 cwd: None,
-            }),
-            None => Ok(Self {
-                program: default_local_shell(),
-                args: Vec::new(),
-                cwd: cwd.map(str::to_string),
-            }),
+            });
         }
+        let (program, args) = match resume {
+            Some(resume) => local_cli_resume_command(resume),
+            None => (default_local_shell(), Vec::new()),
+        };
+        Ok(Self {
+            program,
+            args,
+            cwd: cwd.map(str::to_string),
+        })
     }
 
     fn to_builder(&self) -> CommandBuilder {
@@ -122,9 +136,19 @@ impl TerminalCommand {
     }
 }
 
-/// pane owns no PTY, no child process and no reader thread.
+/// What the open pane runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TerminalMode {
+    Shell,
+    /// The agent's own CLI, resumed on this chat.
+    Cli(SessionCliResume),
+}
+
+/// Everything the `Alt+C` pane holds. A closed pane owns no PTY, no child process and no
+/// reader thread.
 pub(crate) struct TerminalPaneState {
     pub session: Option<TerminalSession>,
+    pub mode: TerminalMode,
     pub screen: Option<TerminalScreen>,
     pub error: Option<String>,
     pub focus_handle: Option<FocusHandle>,
@@ -145,6 +169,7 @@ impl Default for TerminalPaneState {
     fn default() -> Self {
         Self {
             session: None,
+            mode: TerminalMode::Shell,
             screen: None,
             error: None,
             focus_handle: None,
@@ -162,6 +187,25 @@ impl Default for TerminalPaneState {
 impl TerminalPaneState {
     pub(crate) fn is_open(&self) -> bool {
         self.session.is_some() || self.error.is_some()
+    }
+
+    /// Drops the PTY, its child, its reader thread and the wake task with its channel. The
+    /// next open starts from a plain shell on a fresh channel pair.
+    pub(crate) fn close(&mut self) {
+        self.stop_session();
+        self.mode = TerminalMode::Shell;
+        self.wake_task = None;
+        self.wake_tx = None;
+        self.wake_rx = None;
+    }
+
+    /// Ends the running program but keeps the pane's wake task for the next one.
+    pub(crate) fn stop_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.request_reader_stop();
+        }
+        self.screen = None;
+        self.error = None;
     }
 
     /// Number of live child processes owned by the pane. Tests assert this is 0 when closed.

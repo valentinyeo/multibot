@@ -196,16 +196,8 @@ impl MultibotView {
             }
             // Hard Invariant #4: the Inbox surface does not render the terminal pane, so
             // its PTY, child process and reader thread must go with the unmount.
-            if next == MainSurface::Inbox && self.terminal.is_open() {
-                if let Some(session) = self.terminal.session.take() {
-                    session.request_reader_stop();
-                    drop(session);
-                }
-                self.terminal.screen = None;
-                self.terminal.error = None;
-                self.terminal.wake_task = None;
-                self.terminal.wake_tx = None;
-                self.terminal.wake_rx = None;
+            if next == MainSurface::Inbox {
+                self.terminal.close();
             }
         }
         if next == MainSurface::Inbox && self.main_surface != MainSurface::Inbox {

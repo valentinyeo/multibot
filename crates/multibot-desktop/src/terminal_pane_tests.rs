@@ -23,7 +23,9 @@ fn emulator_with(bytes: &[u8]) -> TerminalEmulator {
 
 #[test]
 fn ssh_command_uses_ssh_program_and_local_command_uses_login_shell() {
-    let ssh = TerminalCommand::for_target(Some(&host("vps", None)), Some("/srv")).unwrap();
+    let ssh =
+        TerminalCommand::for_target(Some(&host("vps", None)), Some("/srv"), &TerminalMode::Shell)
+            .unwrap();
     // Windows may resolve this to a full path when PATH omits OpenSSH.
     assert_eq!(
         std::path::Path::new(&ssh.program).file_stem(),
@@ -31,9 +33,27 @@ fn ssh_command_uses_ssh_program_and_local_command_uses_login_shell() {
     );
     assert!(ssh.cwd.is_none());
 
-    let local = TerminalCommand::for_target(None, Some("/srv")).unwrap();
+    let local = TerminalCommand::for_target(None, Some("/srv"), &TerminalMode::Shell).unwrap();
     assert_eq!(local.program, default_local_shell());
     assert!(local.args.is_empty());
+    assert_eq!(local.cwd.as_deref(), Some("/srv"));
+}
+
+#[test]
+fn cli_mode_resumes_the_chat_over_ssh_and_locally() {
+    let id = "6a127764-6968-4554-a487-4f3ddafe62bf";
+    let resume = SessionCliResume::new(multibot_proto::AgentKind::Codex, id).unwrap();
+    let mode = TerminalMode::Cli(resume.clone());
+
+    let ssh = TerminalCommand::for_target(Some(&host("vps", None)), Some("/srv"), &mode).unwrap();
+    assert_eq!(
+        ssh.args.last().unwrap(),
+        &build_remote_cli_resume_command(&resume, Some("/srv"))
+    );
+
+    let local = TerminalCommand::for_target(None, Some("/srv"), &mode).unwrap();
+    let (program, args) = local_cli_resume_command(&resume);
+    assert_eq!((local.program, local.args), (program, args));
     assert_eq!(local.cwd.as_deref(), Some("/srv"));
 }
 

@@ -47,6 +47,7 @@ fn discovery_keeps_named_hosted_agy_session_over_raw_duplicates() {
         let sessions = discover_all_sessions_with_ctx(&home, 10, &ctx);
         assert_eq!(sessions.len(), 1, "{sessions:?}");
         assert_eq!(sessions[0].id, hosted);
+        assert_eq!(sessions[0].native_session_id.as_deref(), Some(native));
         assert_eq!(sessions[0].title, "Postbox Rust 2");
         assert!(sessions[0].working);
         fs::remove_dir_all(home).unwrap();
@@ -229,6 +230,12 @@ fn default_discovery_hides_dead_history_even_with_1200_stale_transcripts() {
             "active session {sid} missing from default list"
         );
     }
+    // A Claude chat is resumed by the id its transcript is named after.
+    assert!(
+        sessions
+            .iter()
+            .all(|s| s.native_session_id.as_deref() == Some(s.id.as_str()))
+    );
     assert!(
         !sessions.iter().any(|s| s.title.starts_with("prompt")),
         "a stale transcript leaked into the default list"
@@ -279,6 +286,7 @@ fn antigravity_conversation_folder_matches_a_live_chat() {
     );
     assert_eq!(sessions.len(), 1);
     assert!(Path::new(&sessions[0].source_path).ends_with("transcript_full.jsonl"));
+    assert_eq!(sessions[0].native_session_id.as_deref(), Some(live));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -309,6 +317,7 @@ fn codex_rollout_name_matches_a_live_tupleid() {
     let sessions = discover_all_sessions_owned(&dir, 50, false);
     let ids: HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
     assert!(ids.contains(live), "live Codex session missing: {ids:?}");
+    assert_eq!(sessions[0].native_session_id.as_deref(), Some(live));
     assert!(
         !ids.contains(dead),
         "an ended Codex session leaked: {ids:?}"
