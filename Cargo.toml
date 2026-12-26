@@ -142,6 +142,3 @@ opt-level = "z"
 
 [profile.release.package.multibot-proto]
 opt-level = "z"
-
-[profile.release.package.multibot-proto]
-opt-level = "z"
