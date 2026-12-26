@@ -1332,6 +1332,8 @@ async fn switch_harness_to_the_same_agent_restarts_in_place_with_a_fresh_thread(
         .expect("restart must mint a fresh Claude native id");
     assert_ne!(native, session.id);
     assert_ne!(native, previous.id);
+    // The fresh thread is not on disk yet, so there is nothing for the CLI to resume.
+    assert_eq!(session.native_session_id, None);
     assert!(session.source_path.ends_with(&format!("{native}.jsonl")));
     assert_eq!(
         mgr.resolve_session_source_path(&session.id, AgentKind::Claude, session.cwd.as_deref()),

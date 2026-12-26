@@ -1,5 +1,55 @@
 use crate::SshHostConfig;
 use anyhow::Result;
+use multibot_proto::{AgentKind, SessionSummary};
+
+/// Longest session id a CLI resume accepts.
+const MAX_RESUME_ID_CHARS: usize = 128;
+/// Replaces the current process with the user's login shell.
+const EXEC_LOGIN_SHELL: &str = r#"exec "${SHELL:-/bin/sh}" -l"#;
+
+/// One chat, resumed in its agent's own interactive CLI.
+///
+/// The fields stay private so the only way to get one is through [`SessionCliResume::new`],
+/// which means every id that reaches a command line has been checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCliResume {
+    program: &'static str,
+    resume_arg: &'static str,
+    session_id: String,
+}
+
+impl SessionCliResume {
+    /// `None` for agents with no interactive resume, and for ids that are not plain words.
+    /// A leading `-` is refused too, or the id would reach the CLI as a flag.
+    pub fn new(agent: AgentKind, session_id: &str) -> Option<Self> {
+        let (program, resume_arg) = match agent {
+            AgentKind::Claude => ("claude", "--resume"),
+            AgentKind::Codex => ("codex", "resume"),
+            AgentKind::Antigravity => ("agy", "--conversation"),
+            AgentKind::Shell | AgentKind::Pi | AgentKind::Cursor => return None,
+        };
+        let safe = !session_id.is_empty()
+            && session_id.len() <= MAX_RESUME_ID_CHARS
+            && !session_id.starts_with('-')
+            && session_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        safe.then(|| Self {
+            program,
+            resume_arg,
+            session_id: session_id.to_string(),
+        })
+    }
+
+    /// The resume for `session`, once the daemon has reported its native id.
+    pub fn for_session(session: &SessionSummary) -> Option<Self> {
+        Self::new(session.agent, session.native_session_id.as_deref()?)
+    }
+
+    pub fn argv(&self) -> [&str; 3] {
+        [self.program, self.resume_arg, &self.session_id]
+    }
+}
 
 /// Identifies what the pane is attached to. Used for the header label and for tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,26 +104,59 @@ pub fn posix_shell_quote(path: &str) -> Option<String> {
     Some(quoted)
 }
 
-/// Builds the remote command run by `ssh -tt`: an optional safe `cd`, then `exec $SHELL -l`.
+/// `cd -- '<cwd>'; ` for a usable `cwd`, else nothing.
 ///
 /// The `cwd` goes through [`posix_shell_quote`], so no shell metacharacter can break out.
+fn cd_prefix(cwd: Option<&str>) -> String {
+    cwd.map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+        .and_then(posix_shell_quote)
+        .map(|quoted| format!("cd -- {quoted} 2>/dev/null; "))
+        .unwrap_or_default()
+}
+
+/// Builds the remote command run by `ssh -tt`: an optional safe `cd`, then `exec $SHELL -l`.
 pub fn build_remote_shell_command(cwd: Option<&str>) -> String {
-    let login_shell = r#"exec "${SHELL:-/bin/sh}" -l"#;
-    match cwd.map(str::trim).filter(|cwd| !cwd.is_empty()) {
-        Some(cwd) => match posix_shell_quote(cwd) {
-            Some(quoted) => format!("cd -- {quoted} 2>/dev/null; {login_shell}"),
-            None => login_shell.to_string(),
-        },
-        None => login_shell.to_string(),
+    format!("{}{EXEC_LOGIN_SHELL}", cd_prefix(cwd))
+}
+
+/// Builds the POSIX command that resumes a chat in its CLI, then leaves a login shell behind
+/// so the pane stays usable after the CLI quits.
+///
+/// `ssh host <command>` runs before any login profile, so `~/.local/bin`, where the agent
+/// CLIs install themselves, has to be put on `PATH` here.
+pub fn build_remote_cli_resume_command(resume: &SessionCliResume, cwd: Option<&str>) -> String {
+    format!(
+        r#"export PATH="$HOME/.local/bin:$PATH"; {}{}; {EXEC_LOGIN_SHELL}"#,
+        cd_prefix(cwd),
+        resume.argv().join(" ")
+    )
+}
+
+/// Program and argv that resume a chat on this machine. Both forms end in a live shell.
+pub fn local_cli_resume_command(resume: &SessionCliResume) -> (String, Vec<String>) {
+    if cfg!(windows) {
+        // `/K` resolves the `.cmd` shims npm installs and keeps the prompt once the CLI quits.
+        let mut args = vec!["/K".to_string()];
+        args.extend(resume.argv().map(str::to_string));
+        ("cmd.exe".to_string(), args)
+    } else {
+        let command = build_remote_cli_resume_command(resume, None);
+        ("/bin/sh".to_string(), vec!["-c".to_string(), command])
     }
 }
 
-/// Builds the `ssh` argv for an interactive PTY (`ssh -tt ...`).
+/// Builds the `ssh` argv for an interactive PTY (`ssh -tt ...`): a login shell, or the
+/// agent's own CLI when `resume` is set.
 ///
 /// The identity file is validated by [`SshHostConfig::validated_identity_file`] and passed
 /// as its own argv element, never interpolated. `--` terminates option parsing before the
 /// destination so a hostile hostname can never become an ssh flag.
-pub fn build_ssh_pty_args(host: &SshHostConfig, cwd: Option<&str>) -> Result<Vec<String>> {
+pub fn build_ssh_pty_args(
+    host: &SshHostConfig,
+    cwd: Option<&str>,
+    resume: Option<&SessionCliResume>,
+) -> Result<Vec<String>> {
     if host.port == 0 {
         anyhow::bail!("SSH port must be > 0");
     }
@@ -98,7 +181,10 @@ pub fn build_ssh_pty_args(host: &SshHostConfig, cwd: Option<&str>) -> Result<Vec
     args.push(host.port.to_string());
     args.push("--".to_string());
     args.push(target);
-    args.push(build_remote_shell_command(cwd));
+    args.push(match resume {
+        Some(resume) => build_remote_cli_resume_command(resume, cwd),
+        None => build_remote_shell_command(cwd),
+    });
     Ok(args)
 }
 /// Login shell used in local/offline mode, resolved per platform.

@@ -1,4 +1,5 @@
 use super::*;
+use multibot_core::outbox::ChatOutbox;
 
 fn rgb_to_hsla(rgb: Rgb) -> gpui_kit::Hsla {
     gpui_kit::rgb(((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32).into()
@@ -12,6 +13,10 @@ fn terminal_text_color(fg: Rgb) -> gpui_kit::Hsla {
         rgb_to_hsla(fg)
     }
 }
+
+/// Shown when a chat cannot move to its CLI yet, because a turn is still running.
+const CLI_BUSY_NOTICE: &str =
+    "Wait for the active turn to finish before opening this session in the CLI.";
 
 impl crate::app::MultibotView {
     /// `Alt+C` / `Ctrl+K → Toggle Terminal`: opens the pane (spawning the PTY) or closes it
@@ -30,7 +35,7 @@ impl crate::app::MultibotView {
             self.terminal.ensure_focus_handle(cx);
             return;
         }
-        // The pane docks under the chat column, so opening it from the Inbox brings the
+        // The pane docks beside the chat column, so opening it from the Inbox brings the
         // chat surface back rather than spawning an invisible shell.
         if self.main_surface == crate::state::MainSurface::Inbox {
             self.set_main_surface(crate::state::MainSurface::Chat);
@@ -42,14 +47,69 @@ impl crate::app::MultibotView {
     }
 
     pub(crate) fn close_terminal_pane(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = self.terminal.session.take() {
-            session.request_reader_stop();
-            drop(session);
-        }
-        self.terminal.screen = None;
-        self.terminal.error = None;
-        self.reset_terminal_wake_pump();
+        self.terminal.close();
         cx.notify();
+    }
+
+    /// Puts the keyboard in the grid. Does nothing while the pane is closed.
+    pub(crate) fn focus_terminal_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal.is_open()
+            && let Some(focus_handle) = &self.terminal.focus_handle
+        {
+            window.focus(focus_handle, cx);
+        }
+    }
+
+    /// The CLI resume for the chat on screen, or `None` when that chat has none: a shell, an
+    /// agent without a resume, a chat whose native id is not known yet, or a room.
+    pub(crate) fn active_cli_resume(&self) -> Option<SessionCliResume> {
+        if self.rooms.open.is_some() {
+            return None;
+        }
+        SessionCliResume::for_session(self.selection.selected_session.as_ref()?)
+    }
+
+    /// `Open in CLI`: runs the active chat's own CLI in the pane, opening the pane if needed.
+    ///
+    /// Refuses while a turn runs, because Multibot and the CLI would both write to the same
+    /// session. A refusal leaves the pane as it was. Returns `true` once the CLI was started.
+    pub(crate) fn open_active_session_in_cli(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(resume) = self.active_cli_resume() else {
+            return false;
+        };
+        if self.is_active_session_dispatching_or_busy() {
+            self.notice = Some(CLI_BUSY_NOTICE.into());
+            cx.notify();
+            return false;
+        }
+        self.terminal.mode = TerminalMode::Cli(resume);
+        if self.terminal.is_open() {
+            self.respawn_terminal(cx);
+        } else {
+            self.open_terminal_pane(cx);
+        }
+        true
+    }
+
+    /// `Plain shell`: swaps the CLI for a login shell in the same pane.
+    pub(crate) fn return_terminal_to_shell(&mut self, cx: &mut Context<Self>) {
+        self.terminal.mode = TerminalMode::Shell;
+        self.respawn_terminal(cx);
+    }
+
+    fn is_active_session_dispatching_or_busy(&self) -> bool {
+        let Some(session) = self.selection.selected_session.as_ref() else {
+            return false;
+        };
+        let host = self.active_session_host();
+        let outbox_key = ChatOutbox::session_key(host, session.agent, &session.id);
+        self.is_session_turn_busy(&self.session_key_for(session), session, host)
+            || self
+                .outbox
+                .shared_chat_outbox
+                .lock()
+                .map(|shared| shared.outbox.dispatching.contains_key(&outbox_key))
+                .unwrap_or(true)
     }
 
     /// Builds and spawns the transport for whatever the active session points at.
@@ -71,10 +131,9 @@ impl crate::app::MultibotView {
         #[cfg(not(test))]
         let stubbed: Option<TerminalCommand> = None;
 
-        let command = match stubbed
-            .map(Ok)
-            .unwrap_or_else(|| TerminalCommand::for_target(host_config.as_ref(), cwd.as_deref()))
-        {
+        let command = match stubbed.map(Ok).unwrap_or_else(|| {
+            TerminalCommand::for_target(host_config.as_ref(), cwd.as_deref(), &self.terminal.mode)
+        }) {
             Ok(command) => command,
             Err(error) => {
                 self.terminal.error = Some(format!("Could not start terminal: {error}"));
@@ -105,16 +164,20 @@ impl crate::app::MultibotView {
         cx.notify();
     }
 
-    /// Re-runs the spawn with a clean grid, keeping the pane open.
+    /// Restarts what the pane was running, for the chat on screen now. The chat can have
+    /// changed since the CLI opened, so its resume is looked up again, never reused.
     pub(crate) fn reconnect_terminal_pane(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = self.terminal.session.as_mut() {
-            session.request_reader_stop();
+        if matches!(self.terminal.mode, TerminalMode::Cli(_)) && self.active_cli_resume().is_some()
+        {
+            self.open_active_session_in_cli(cx);
+        } else {
+            self.return_terminal_to_shell(cx);
         }
-        if let Some(session) = self.terminal.session.take() {
-            drop(session);
-        }
-        self.terminal.screen = None;
-        self.terminal.error = None;
+    }
+
+    /// Spawns again with a clean grid, keeping the pane open.
+    fn respawn_terminal(&mut self, cx: &mut Context<Self>) {
+        self.terminal.stop_session();
         self.spawn_terminal_for_active_session(cx);
     }
 
@@ -260,14 +323,6 @@ impl crate::app::MultibotView {
         }));
     }
 
-    /// Drops the wake task and its channel pair. The next open creates a fresh pair, so a
-    /// closed pane owns neither a task nor an open channel.
-    fn reset_terminal_wake_pump(&mut self) {
-        self.terminal.wake_task = None;
-        self.terminal.wake_tx = None;
-        self.terminal.wake_rx = None;
-    }
-
     /// Renders the pane body (grid + header). Returns `None` when the pane is closed.
     pub(crate) fn render_terminal_pane(
         &mut self,
@@ -291,6 +346,32 @@ impl crate::app::MultibotView {
             None => "Terminal".to_string(),
         };
         let mono = cx.theme().mono_font_family.clone();
+        // `Plain shell` only while the pane runs this very chat. After switching chats the
+        // button offers the new chat's CLI instead.
+        let cli_button = self.active_cli_resume().map(|resume| {
+            if self.terminal.mode == TerminalMode::Cli(resume) {
+                Button::new("terminal-plain-shell")
+                    .xsmall()
+                    .label("Plain shell")
+                    .accessibility_label("Switch terminal to a plain shell")
+                    .tooltip("Leave the CLI and open a plain shell")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.return_terminal_to_shell(cx);
+                        this.focus_terminal_pane(window, cx);
+                    }))
+            } else {
+                Button::new("terminal-open-in-cli")
+                    .xsmall()
+                    .label("Open in CLI")
+                    .accessibility_label("Open this chat in its CLI")
+                    .tooltip("Continue this chat in its own CLI")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.open_active_session_in_cli(cx) {
+                            this.focus_terminal_pane(window, cx);
+                        }
+                    }))
+            }
+        });
         let header = h_flex()
             .id("terminal-header")
             .test_support()
@@ -317,6 +398,7 @@ impl crate::app::MultibotView {
                 h_flex()
                     .gap_1p5()
                     .flex_shrink_0()
+                    .children(cli_button)
                     .child(
                         Button::new("terminal-clear")
                             .xsmall()
@@ -415,24 +497,38 @@ impl crate::app::MultibotView {
             .child(body_inner);
 
         let bounds_slot = self.terminal.bounds_slot.clone();
+        let view = cx.entity().downgrade();
         // The outer pane is only a container: it captures the measured body bounds for
         // column/row maths and mounts nothing else.
         Some(
             v_flex()
-                .w_full()
-                .h(px(TERMINAL_PANE_HEIGHT_PX))
+                .w(relative(TERMINAL_PANE_WIDTH_RATIO))
+                .min_w(px(TERMINAL_PANE_MIN_WIDTH_PX))
+                .h_full()
+                .min_h_0()
                 .flex_shrink_0()
                 .bg(crate::theme::bg_sidebar())
-                .border_t_1()
+                .border_l_1()
                 .border_color(crate::theme::border_subtle())
                 .child(header)
                 .child(body)
-                .on_children_prepainted(move |child_bounds, _window, _cx| {
-                    if let Some(bounds) = child_bounds.last()
-                        && let Ok(mut slot) = bounds_slot.lock()
-                    {
-                        *slot = Some((bounds.size.width, bounds.size.height));
+                .on_children_prepainted(move |child_bounds, _window, cx| {
+                    let Some(bounds) = child_bounds.last() else {
+                        return;
+                    };
+                    let (width, height) = (bounds.size.width, bounds.size.height);
+                    if let Ok(mut slot) = bounds_slot.lock() {
+                        *slot = Some((width, height));
                     }
+                    // The next render applies the new size. Ask for one, or a program that
+                    // prints nothing keeps its old grid after the window is resized.
+                    let _ = view.update(cx, |view, cx| {
+                        let size =
+                            TerminalSize::from_pixels(width, height, terminal_cell_width_px());
+                        if view.terminal.session.is_some() && view.terminal.size != size {
+                            cx.notify();
+                        }
+                    });
                 })
                 .id("terminal-pane")
                 .test_support()

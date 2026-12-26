@@ -353,22 +353,13 @@ impl MultibotView {
         let body_index = 1 + usize::from(self.chat_state.find_open);
         let active_key = ShellEntryKey::new(self.active_session_host(), &session.id);
         let weak = cx.entity().downgrade();
-        v_flex()
+        let column = v_flex()
             .flex_1()
             .when(!self.settings.shell_fullscreen, |el| el.max_w(px(760.0)))
             .mx_auto()
             .min_w_0()
             .h_full()
             .bg(theme::bg_canvas())
-            .when_some(self.chat_state.focus_handle.as_ref(), |el, handle| {
-                el.track_focus(handle)
-            })
-            .capture_key_down(cx.listener(|this, event, window, cx| {
-                this.handle_terminal_key_down(event, window, cx);
-            }))
-            .on_key_down(
-                cx.listener(|this, event, window, cx| this.handle_chat_key_down(event, window, cx)),
-            )
             .child(
                 h_flex()
                     .h(px(SHELL_HEADER_HEIGHT))
@@ -558,7 +549,6 @@ impl MultibotView {
                     .text_color(theme::text_muted())
                     .child(self.shell_host.status(&active_key)),
             )
-            .when_some(self.render_terminal_pane(cx), |el, pane| el.child(pane))
             .on_children_prepainted(move |bounds, window, cx| {
                 let Some(bounds) = bounds.get(body_index) else {
                     return;
@@ -583,6 +573,25 @@ impl MultibotView {
                 });
             })
             .id("server-shell-panel")
-            .test_support()
+            .test_support();
+        // Focus and keys belong to the row, so they reach both the shell column and the
+        // terminal pane docked beside it.
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .when_some(self.chat_state.focus_handle.as_ref(), |el, handle| {
+                el.track_focus(handle)
+            })
+            .capture_key_down(cx.listener(|this, event, window, cx| {
+                this.handle_terminal_key_down(event, window, cx);
+            }))
+            .on_key_down(
+                cx.listener(|this, event, window, cx| this.handle_chat_key_down(event, window, cx)),
+            )
+            .child(column)
+            .when_some(self.render_terminal_pane(cx), |el, pane| el.child(pane))
     }
 }
