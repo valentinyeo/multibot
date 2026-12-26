@@ -1,4 +1,13 @@
 use super::*;
+use crate::providers::win_shell;
+
+/// Folder a Shell opens in: "no project" (empty, `~` or `.`) means the host's home folder.
+pub(super) fn shell_cwd(home: &Path, cwd: String) -> String {
+    match cwd.trim() {
+        "" | "~" | "." => home.to_string_lossy().into_owned(),
+        _ => cwd,
+    }
+}
 
 pub(super) fn validate_client_tty(tty: &str) -> Result<&str> {
     let tty = tty.trim();
@@ -123,6 +132,45 @@ pub(super) async fn switch_shell_client_at(
 }
 
 impl ProcessManager {
+    /// Registers a local Windows shell. The desktop owns the console process, so the daemon
+    /// only has to remember the session; `cwd` is already validated.
+    pub(super) fn record_win_shell(
+        &self,
+        reply: &mpsc::UnboundedSender<ServerEvent>,
+        session_id: String,
+        cwd: String,
+        title: Option<&str>,
+        shell: LocalWindowsShell,
+    ) {
+        let entry = SessionMetaEntry {
+            title: title
+                .and_then(sanitize_title)
+                .or_else(|| sanitize_title(&win_shell::describe(shell.label(), &cwd))),
+            agent: Some(AgentKind::Shell),
+            source_path: Some(shell.source_path(&session_id)),
+            cwd: Some(cwd),
+            updated_at_ms: now_ms(),
+            ..Default::default()
+        };
+        let session = win_shell::summary(&session_id, &entry);
+        if let Err(err) = MetadataStore::update(&self.home, |meta| {
+            meta.sessions.insert(session_id, entry);
+        }) {
+            let _ = reply.send(ServerEvent::Error {
+                code: "spawn_failed".into(),
+                message: format!("Failed to save session metadata: {err}"),
+            });
+            return;
+        }
+        if let Some(mut session) = session {
+            crate::providers::repo_favicon::populate(
+                &self.home,
+                std::slice::from_mut(&mut session),
+            );
+            let _ = reply.send(ServerEvent::SessionSpawned { session });
+        }
+    }
+
     pub async fn switch_shell_client(
         &self,
         reply: &mpsc::UnboundedSender<ServerEvent>,

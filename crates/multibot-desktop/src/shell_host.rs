@@ -11,8 +11,8 @@ use gpui_kit::{
     px,
 };
 use multibot_core::{SshHostConfig, daemon_client::validate_ssh_host};
-use multibot_proto::{AgentKind, valid_shell_client_id, valid_shell_session_id};
-use std::collections::HashMap;
+use multibot_proto::{AgentKind, LocalWindowsShell, valid_shell_client_id, valid_shell_session_id};
+use std::{collections::HashMap, ffi::OsStr, path::Path};
 
 pub const SHELL_HEADER_HEIGHT: f32 = 44.0;
 
@@ -108,9 +108,49 @@ fn console_wheel_params(delta: i16, ctrl: bool, shift: bool, x: i32, y: i32) -> 
 pub struct ShellLaunchSpec {
     pub program: String,
     pub args: Vec<String>,
+    /// Starting folder of a local shell; an SSH shell already starts where its tmux session does.
+    pub cwd: Option<String>,
+}
+
+/// PowerShell 7 from `PATH` or its standard install folder, else the PowerShell Windows ships.
+fn resolve_pwsh(path: Option<&OsStr>, program_files: Option<&OsStr>) -> String {
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(program_files.map(|dir| Path::new(dir).join("PowerShell").join("7")))
+        .map(|dir| dir.join("pwsh.exe"))
+        .find(|candidate| candidate.is_file())
+        .map_or_else(
+            || "powershell.exe".into(),
+            |program| program.to_string_lossy().into_owned(),
+        )
 }
 
 impl ShellLaunchSpec {
+    pub fn for_local_windows(flavor: &str, cwd: Option<&str>) -> Result<Self> {
+        let (program, args) = match LocalWindowsShell::from_id(flavor) {
+            Some(LocalWindowsShell::Pwsh) => (
+                resolve_pwsh(
+                    std::env::var_os("PATH").as_deref(),
+                    std::env::var_os("ProgramFiles").as_deref(),
+                ),
+                vec!["-NoLogo".into()],
+            ),
+            Some(LocalWindowsShell::Cmd) => (
+                std::env::var("COMSPEC")
+                    .ok()
+                    .filter(|program| !program.trim().is_empty())
+                    .unwrap_or_else(|| "cmd.exe".into()),
+                Vec::new(),
+            ),
+            None => bail!("Unknown local shell: {flavor}"),
+        };
+        Ok(Self {
+            program,
+            args,
+            cwd: cwd.map(Into::into),
+        })
+    }
+
     pub fn from_host_and_session(
         host: &SshHostConfig,
         client_id: &str,
@@ -154,6 +194,7 @@ impl ShellLaunchSpec {
                 .to_string_lossy()
                 .into_owned(),
             args,
+            cwd: None,
         })
     }
 }
@@ -394,6 +435,38 @@ impl ShellEntryKey {
             session_id: session_id.into(),
         }
     }
+
+    /// A shell on `This PC` runs inside the console process itself, with no tmux behind it, so
+    /// closing the console ends the shell and whatever it was running.
+    fn is_local(&self) -> bool {
+        self.host.eq_ignore_ascii_case("localhost")
+    }
+
+    fn connecting_status(&self) -> &'static str {
+        if self.is_local() {
+            "Starting local shell..."
+        } else {
+            "Connecting to server shell..."
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn connected_status(&self) -> &'static str {
+        if self.is_local() {
+            "Connected in local shell"
+        } else {
+            "Connected in native shell"
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn exited_status(&self) -> &'static str {
+        if self.is_local() {
+            "Shell exited"
+        } else {
+            "SSH exited"
+        }
+    }
 }
 
 #[derive(Default)]
@@ -410,15 +483,15 @@ impl ShellHost {
     fn status(&self, key: &ShellEntryKey) -> String {
         match self.entries.get(key).map(|s| &s.connection) {
             #[cfg(any(windows, test))]
-            Some(ShellConnection::Connecting(_)) => "Connecting to server shell...".into(),
+            Some(ShellConnection::Connecting(_)) => key.connecting_status().into(),
             #[cfg(windows)]
-            Some(ShellConnection::Connected { .. }) => "Connected in native shell".into(),
+            Some(ShellConnection::Connected { .. }) => key.connected_status().into(),
             #[cfg(test)]
-            Some(ShellConnection::TestConnected { .. }) => "Connected in native shell".into(),
+            Some(ShellConnection::TestConnected { .. }) => key.connected_status().into(),
             Some(ShellConnection::Disconnected(error)) => {
                 format!("Disconnected — click Reconnect · {error}")
             }
-            None => "Connecting to server shell...".into(),
+            None => key.connecting_status().into(),
         }
     }
 
@@ -445,7 +518,8 @@ impl ShellHost {
                 .entries
                 .iter()
                 .filter(|(candidate, _)| *candidate != &key)
-                .min_by_key(|(_, state)| state.last_used_seq)
+                // A dropped SSH console can reattach to tmux; a dropped local one is gone.
+                .min_by_key(|(key, state)| (key.is_local(), state.last_used_seq))
                 .map(|(key, _)| key.clone());
             if let Some(oldest) = oldest {
                 self.entries.remove(&oldest);

@@ -5327,6 +5327,210 @@ fn draft_launcher_footer_harness_pills_switch_agent_without_closing_launcher(
     .unwrap();
 }
 
+/// Every Shell sent to one host so far, as `(cwd, options)`.
+fn shell_spawns(rx: &mut ProjectRequests) -> Vec<(String, Option<multibot_proto::SessionOptions>)> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|request| match request {
+            ClientRequest::SpawnSession {
+                agent: AgentKind::Shell,
+                cwd,
+                initial_prompt: None,
+                options,
+                ..
+            } => Some((cwd, options)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn local_shell_options(id: &str) -> Option<multibot_proto::SessionOptions> {
+    Some(multibot_proto::SessionOptions {
+        model: Some(id.into()),
+        ..Default::default()
+    })
+}
+
+#[gpui_kit::test]
+fn draft_launcher_shell_pill_opens_a_server_shell_without_a_first_prompt(cx: &mut TestAppContext) {
+    let (handle, view, mut rx_local, mut rx_contabo, mut rx_hetzner) =
+        setup_unified_launcher_hosts(cx);
+    cx.update_window(handle, |_, window, cx| {
+        // A picked folder opens there; "No project" opens the server's home folder.
+        for (label, cwd) in [
+            ("valentinyeo.com", "/srv/valentinyeo.com"),
+            ("No project", "~"),
+        ] {
+            window.press("ctrl-t", cx);
+            window.render_frame(cx);
+            assert_ne!(
+                view.read(cx)
+                    .chat_state
+                    .draft_session
+                    .as_ref()
+                    .unwrap()
+                    .agent,
+                AgentKind::Shell,
+                "a Shell must not become the default harness"
+            );
+            window.click("palette-harness-shell", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_modal, ActiveModal::Palette);
+            view.update(cx, |v, _| {
+                let draft = v.chat_state.draft_session.as_mut().unwrap();
+                assert_eq!(draft.agent, AgentKind::Shell);
+                draft.workspace_id = Some("draft-workspace".into());
+            });
+
+            let row = draft_picker_row(view.read(cx), "hetzner", label);
+            view.update(cx, |v, cx| {
+                v.execute_palette_row(row, now_unix_ms(), Some(window), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(shell_spawns(&mut rx_hetzner), vec![(cwd.to_string(), None)]);
+            assert!(shell_spawns(&mut rx_contabo).is_empty());
+            assert!(shell_spawns(&mut rx_local).is_empty());
+            let v = view.read(cx);
+            assert_eq!(v.active_modal, ActiveModal::None);
+            assert!(v.chat_state.draft_session.is_none());
+            assert_eq!(v.chat_state.last_draft_agent, None);
+            assert_eq!(v.selection.pending_spawn_host.as_deref(), Some("hetzner"));
+            assert_eq!(
+                v.selection.pending_spawn_workspace_id.as_deref(),
+                Some("draft-workspace")
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_launcher_shell_on_this_pc_offers_powershell_and_cmd(cx: &mut TestAppContext) {
+    let (handle, view, mut rx_local, _rx_contabo, _rx_hetzner) = setup_unified_launcher_hosts(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let folder = r"C:\Users\valen\projects\local-scratch";
+        let detail = |view: &MultibotView| {
+            draft_picker_rows(view, "this pc local-scratch")
+                .into_iter()
+                .find(|(_, label, _)| label == "local-scratch")
+                .unwrap()
+                .2
+        };
+        for (pill, id, name) in [
+            (None, "pwsh", "PowerShell"),
+            (Some("palette-windows-shell-cmd"), "cmd", "CMD"),
+        ] {
+            window.press("ctrl-t", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("palette-windows-shell-pwsh").is_none());
+            assert!(window.try_find("palette-windows-shell-cmd").is_none());
+            assert_eq!(detail(view.read(cx)), format!("This PC · {folder}"));
+
+            window.click("palette-harness-shell", cx);
+            window.render_frame(cx);
+            assert!(window.find("palette-windows-shell-pwsh").visible());
+            assert!(window.find("palette-windows-shell-cmd").visible());
+            if let Some(pill) = pill {
+                window.click(pill, cx);
+                window.render_frame(cx);
+            }
+            assert_eq!(
+                detail(view.read(cx)),
+                format!("This PC · {name} · {folder}")
+            );
+
+            let row = draft_picker_row(view.read(cx), "this pc", "local-scratch");
+            view.update(cx, |v, cx| {
+                v.execute_palette_row(row, now_unix_ms(), Some(window), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                shell_spawns(&mut rx_local),
+                vec![(folder.to_string(), local_shell_options(id))]
+            );
+            assert!(view.read(cx).chat_state.draft_session.is_none());
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn draft_launcher_shell_opens_in_existing_clones_and_newly_created_folders(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, mut rx_local, mut rx_contabo, _rx_hetzner) =
+        setup_unified_launcher_hosts(cx);
+    cx.update_window(handle, |_, window, cx| {
+        // GitHub repo already cloned on This PC.
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.click("palette-harness-shell", cx);
+        window.render_frame(cx);
+        window.input("github multibot", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let row = draft_picker_row(view.read(cx), "", "Open existing on This PC");
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(row, now_unix_ms(), Some(window), cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            shell_spawns(&mut rx_local),
+            vec![(
+                r"C:\Users\valen\projects\multibot".to_string(),
+                local_shell_options("pwsh"),
+            )]
+        );
+
+        // A folder the server still has to create: the Shell waits for its reply.
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+        window.click("palette-harness-shell", cx);
+        window.render_frame(cx);
+        let row = draft_picker_row(
+            view.read(cx),
+            "contabo fresh-box",
+            "Create folder “fresh-box” on contabo",
+        );
+        view.update(cx, |v, cx| {
+            v.execute_palette_row(row, now_unix_ms(), Some(window), cx);
+        });
+        assert!(shell_spawns(&mut rx_contabo).is_empty());
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event_with_hint(
+                "contabo",
+                project_dir_ready("/home/valentin/projects/fresh-box", false),
+                false,
+                cx,
+            );
+        });
+        assert_eq!(
+            shell_spawns(&mut rx_contabo),
+            vec![("/home/valentin/projects/fresh-box".to_string(), None)]
+        );
+        assert!(view.read(cx).chat_state.draft_session.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn new_shell_command_on_this_pc_opens_powershell(cx: &mut TestAppContext) {
+    let (handle, view) = open_view(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.connection.connected_host = Some("localhost".into());
+            v.connection.host_txs.insert("localhost".into(), tx);
+        });
+        open_spawn_shell_from_palette(&view, window, cx);
+        assert_eq!(
+            shell_spawns(&mut rx),
+            vec![(".".to_string(), local_shell_options("pwsh"))]
+        );
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn draft_launcher_displays_localhost_as_this_pc_in_scope_pills_and_rows(cx: &mut TestAppContext) {
     let (handle, view, _rx_local, _rx_contabo, _rx_hetzner) = setup_unified_launcher_hosts(cx);

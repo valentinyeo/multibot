@@ -9,8 +9,8 @@ use crate::providers::{
 };
 use anyhow::{Context, Result, anyhow};
 use multibot_proto::{
-    AgentKind, EffortLevel, PermissionDecision, PermissionLevel, PermissionPrompt,
-    QueuedPromptSummary, ServerEvent, SessionOptions, SessionSummary, ToolStatus,
+    AgentKind, EffortLevel, LocalWindowsShell, PermissionDecision, PermissionLevel,
+    PermissionPrompt, QueuedPromptSummary, ServerEvent, SessionOptions, SessionSummary, ToolStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;

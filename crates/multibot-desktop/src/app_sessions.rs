@@ -1,7 +1,7 @@
 use super::*;
 use crate::chat_view::{DraftSession, SessionDraft};
 use gpui_kit::base::TextSelection;
-use multibot_proto::SessionOptions;
+use multibot_proto::{LocalWindowsShell, SessionOptions};
 use std::path::Path;
 
 pub(crate) fn session_sidebar_eq(a: &SessionSummary, b: &SessionSummary) -> bool {
@@ -597,6 +597,7 @@ impl MultibotView {
         self.chat_state.draft_options = SessionOptions::default();
         self.chat_state.draft_session = Some(DraftSession {
             agent,
+            windows_shell: LocalWindowsShell::default(),
             cwd,
             host,
             workspace_id,
@@ -729,7 +730,11 @@ impl MultibotView {
             cx.notify();
             return false;
         };
-        let options = self.spawn_composer_options(agent);
+        let options = if agent == AgentKind::Shell {
+            self.shell_spawn_options(host)
+        } else {
+            self.spawn_composer_options(agent)
+        };
         let ok = tx
             .send(ClientRequest::SpawnSession {
                 agent,
@@ -741,7 +746,8 @@ impl MultibotView {
             .is_ok();
         if ok {
             self.selection.pending_spawn_open = true;
-            self.chat_state.pending_spawn_options = options;
+            // A Shell has no composer, so nothing to carry over once it opens.
+            self.chat_state.pending_spawn_options = options.filter(|_| agent != AgentKind::Shell);
             self.selection.pending_spawn_host = Some(host.to_string());
             self.selection.pending_spawn_workspace_id =
                 self.pending_spawn_workspace_id_for_active_scope();
@@ -749,6 +755,46 @@ impl MultibotView {
         }
         cx.notify();
         ok
+    }
+
+    /// Tells `This PC` which program to open. Servers always use their own login shell.
+    fn shell_spawn_options(&self, host: &str) -> Option<SessionOptions> {
+        host.eq_ignore_ascii_case("localhost").then(|| {
+            let shell = self
+                .chat_state
+                .draft_session
+                .as_ref()
+                .filter(|draft| draft.agent == AgentKind::Shell)
+                .map(|draft| draft.windows_shell)
+                .unwrap_or_default();
+            SessionOptions {
+                model: Some(shell.id().into()),
+                ..Default::default()
+            }
+        })
+    }
+
+    /// Opens a Shell draft as soon as its folder is known, since a terminal has no first
+    /// prompt to wait for. Any other draft, or one that could not be sent, stays open.
+    pub(crate) fn spawn_shell_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self
+            .chat_state
+            .draft_session
+            .clone()
+            .filter(|draft| draft.agent == AgentKind::Shell)
+        else {
+            return;
+        };
+        let cwd = draft.cwd.unwrap_or_else(|| "~".into());
+        if !self.spawn_new_session_on_host(&draft.host, AgentKind::Shell, cwd, None, None, cx) {
+            return;
+        }
+        // The draft's workspace wins over the live sidebar scope.
+        self.selection.pending_spawn_workspace_id = draft.workspace_id;
+        self.chat_state.draft_session = None;
+        self.chat_state.draft_options = SessionOptions::default();
+        self.chat_state.composer_menu_open = false;
+        self.slash_picker_state.close();
     }
 
     /// Real workspace a freshly spawned session should join, if the sidebar is showing

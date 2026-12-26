@@ -390,6 +390,7 @@ impl MultibotView {
             None
         };
         self.request_draft_commands();
+        self.spawn_shell_draft(cx);
         true
     }
 

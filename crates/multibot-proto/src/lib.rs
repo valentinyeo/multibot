@@ -146,6 +146,47 @@ impl SessionOptions {
     }
 }
 
+/// Program behind a Shell session on `This PC`. Sent as the `SessionOptions` model when spawning,
+/// then kept in the session's `source_path`, which is the only record of it afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocalWindowsShell {
+    #[default]
+    Pwsh,
+    Cmd,
+}
+
+impl LocalWindowsShell {
+    pub const ALL: [Self; 2] = [Self::Pwsh, Self::Cmd];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Pwsh => "pwsh",
+            Self::Cmd => "cmd",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pwsh => "PowerShell",
+            Self::Cmd => "CMD",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|shell| shell.id() == id)
+    }
+
+    /// `win-shell:<id>:<session id>`, the local counterpart of `tmux:<session id>`.
+    pub fn source_path(self, session_id: &str) -> String {
+        format!("win-shell:{}:{session_id}", self.id())
+    }
+
+    pub fn from_source_path(source_path: &str) -> Option<Self> {
+        let (id, _) = source_path.strip_prefix("win-shell:")?.split_once(':')?;
+        Self::from_id(id)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffortLevel {
@@ -4135,6 +4176,21 @@ mod correlation_tests {
 #[cfg(test)]
 mod capability_tests {
     use super::*;
+
+    #[test]
+    fn local_windows_shell_survives_its_source_path_and_rejects_others() {
+        for shell in LocalWindowsShell::ALL {
+            assert_eq!(LocalWindowsShell::from_id(shell.id()), Some(shell));
+            assert_eq!(
+                LocalWindowsShell::from_source_path(&shell.source_path("term-1")),
+                Some(shell)
+            );
+        }
+        for source in ["", "tmux:term-1", "win-shell:cmd", "win-shell:bash:term-1"] {
+            let shell = LocalWindowsShell::from_source_path(source);
+            assert_eq!(shell, None, "{source:?}");
+        }
+    }
 
     #[test]
     fn capabilities_and_option_carry_cover_all_harness_pairs() {

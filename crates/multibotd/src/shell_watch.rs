@@ -5,7 +5,7 @@ use crate::providers::{
     discover_lifecycle_sessions_with_ctx,
 };
 use crate::watcher::DiskJob;
-use multibot_proto::{ServerEvent, SessionSummary};
+use multibot_proto::{AgentKind, LocalWindowsShell, ServerEvent, SessionSummary};
 use notify::{RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -34,6 +34,16 @@ fn has_tmux_socket(dir: &Path) -> bool {
     std::fs::read_dir(dir)
         .map(|entries| entries.flatten().any(|entry| is_live_socket(&entry.path())))
         .unwrap_or(false)
+}
+
+/// Whether a live shell runs in tmux. Local Windows shells have no control client to attach, so
+/// counting them would retry the attach, and rescan every session, forever.
+fn has_live_tmux_shell(sessions: &[SessionSummary]) -> bool {
+    sessions.iter().any(|session| {
+        session.agent == AgentKind::Shell
+            && !session.archived
+            && LocalWindowsShell::from_source_path(&session.source_path).is_none()
+    })
 }
 
 /// What one telemetry pass changed across live sessions.
@@ -268,9 +278,7 @@ pub fn start(
                     // Live shells need a control client even after the startup grace.
                     // Empty servers return to event-only waiting after bounded retries.
                     if lines.is_none()
-                        && (previous
-                            .iter()
-                            .any(|s| s.agent == multibot_proto::AgentKind::Shell && !s.archived)
+                        && (has_live_tmux_shell(&previous)
                             || (has_tmux_socket(&dir) && attach_retries < 5))
                     {
                         tokio::time::sleep(std::time::Duration::from_millis(25 << attach_retries))
@@ -341,7 +349,6 @@ pub fn start(
 mod tests {
     use super::*;
     use crate::providers::{ArchivedEntry, SessionMetaEntry};
-    use multibot_proto::AgentKind;
 
     #[tokio::test]
     async fn shell_watch_preserves_dissolved_sessions_alongside_live_sessions() {
@@ -633,6 +640,22 @@ mod tests {
         assert!(events.try_recv().is_err(), "unchanged sessions stay quiet");
         assert_eq!(previous[1].subworkers.len(), 1);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn only_live_tmux_shells_keep_the_control_client_retrying() {
+        let shell = |source_path: &str, archived| SessionSummary {
+            agent: AgentKind::Shell,
+            source_path: source_path.into(),
+            archived,
+            ..Default::default()
+        };
+        assert!(has_live_tmux_shell(&[shell("tmux:a", false)]));
+        assert!(!has_live_tmux_shell(&[
+            shell("tmux:a", true),
+            shell("win-shell:pwsh:b", false),
+            shell("win-shell:cmd:c", false),
+        ]));
     }
 
     #[test]

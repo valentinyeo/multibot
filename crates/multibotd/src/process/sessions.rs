@@ -411,6 +411,11 @@ impl ProcessManager {
             });
             return;
         }
+        let cwd = if agent == AgentKind::Shell {
+            shell::shell_cwd(&self.home, cwd)
+        } else {
+            cwd
+        };
         if let Err(msg) = validate_cwd(&cwd) {
             let _ = reply.send(ServerEvent::Error {
                 code: "invalid_cwd".to_string(),
@@ -425,6 +430,14 @@ impl ProcessManager {
         } else {
             session_id
         };
+        if agent == AgentKind::Shell && cfg!(windows) {
+            let shell = options
+                .and_then(|options| options.model)
+                .and_then(|id| LocalWindowsShell::from_id(&id))
+                .unwrap_or_default();
+            self.record_win_shell(reply, session_id, cwd, title.as_deref(), shell);
+            return;
+        }
         let clean_title = title
             .as_deref()
             .and_then(sanitize_title)
@@ -437,42 +450,32 @@ impl ProcessManager {
                     .unwrap_or_else(|| format!("New {} session", agent.label()))
             });
 
+        #[cfg(unix)]
         if agent == AgentKind::Shell {
-            #[cfg(not(unix))]
-            {
+            let result = Command::new("tmux")
+                .args([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    &session_id,
+                    "-c",
+                    &cwd,
+                    "-e",
+                    &format!("MULTIBOT_SESSION_ID={session_id}"),
+                    "-e",
+                    &format!("MULTIBOT_BIN={}", self.multibot_bin().display()),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+            if !result.is_ok_and(|status| status.success()) {
                 let _ = reply.send(ServerEvent::Error {
                     code: "spawn_failed".into(),
-                    message: "Embedded tmux shell sessions require Linux/macOS".into(),
+                    message: "Could not create server shell with tmux".into(),
                 });
                 return;
-            }
-            #[cfg(unix)]
-            {
-                let result = Command::new("tmux")
-                    .args([
-                        "new-session",
-                        "-d",
-                        "-s",
-                        &session_id,
-                        "-c",
-                        &cwd,
-                        "-e",
-                        &format!("MULTIBOT_SESSION_ID={session_id}"),
-                        "-e",
-                        &format!("MULTIBOT_BIN={}", self.multibot_bin().display()),
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-                if !result.is_ok_and(|status| status.success()) {
-                    let _ = reply.send(ServerEvent::Error {
-                        code: "spawn_failed".into(),
-                        message: "Could not create server shell with tmux".into(),
-                    });
-                    return;
-                }
             }
         }
 
@@ -794,7 +797,12 @@ impl ProcessManager {
         source_path: String,
         kill_process: bool,
     ) {
-        if agent == AgentKind::Shell && kill_process {
+        // A local Windows shell has no tmux session to kill, and keeps its record so that
+        // reopening it brings back the same folder and program.
+        if agent == AgentKind::Shell
+            && kill_process
+            && LocalWindowsShell::from_source_path(&source_path).is_none()
+        {
             #[cfg(unix)]
             {
                 let mut command = Command::new("tmux");

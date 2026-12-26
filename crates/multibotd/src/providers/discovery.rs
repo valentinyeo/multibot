@@ -297,6 +297,7 @@ pub(super) fn append_archived_sessions(ctx: &DiscoveryContext<'_>, all: &mut Vec
                 id: sid.clone(),
                 agent,
                 title: sid.clone(),
+                cwd: ctx.metadata.get(sid).and_then(|meta| meta.cwd.clone()),
                 source_path: source.into(),
                 updated_at_ms: entry.archived_at_ms,
                 ..Default::default()
@@ -342,11 +343,12 @@ pub fn discover_live_sessions_with_ctx(
 ) -> Vec<SessionSummary> {
     let mut sessions = discover_all_sessions_with_ctx(home, limit, ctx);
     let mut shells = tmux::discover_sessions();
+    shells.extend(win_shell::discover_sessions(ctx.metadata));
     for shell in &mut shells {
         tmux::apply_metadata(shell, ctx.metadata, ctx.server_workspaces, ctx.archive);
     }
     shells.retain(|shell| ctx.include_archived || !shell.archived);
-    // Prefer live tmux details to archive metadata for shells that can still be attached.
+    // Prefer live shell details to archive metadata for shells that can still be attached.
     sessions.retain(|session| {
         !shells
             .iter()

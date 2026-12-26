@@ -9,6 +9,8 @@ pub(crate) enum DraftPicker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DraftSession {
     pub agent: AgentKind,
+    /// Program a Shell draft opens on `This PC`; ignored for every other harness and host.
+    pub windows_shell: multibot_proto::LocalWindowsShell,
     /// None selects the general projects directory rather than a specific repository.
     pub cwd: Option<String>,
     pub host: String,

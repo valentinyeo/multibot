@@ -483,6 +483,12 @@ pub(super) fn spawn(
         .collect::<Vec<_>>()
         .join(" ");
     let mut command: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
+    // Outlives CreateProcessW below, which only borrows the pointer.
+    let cwd: Option<Vec<u16>> = spec
+        .cwd
+        .as_deref()
+        .filter(|cwd| std::path::Path::new(cwd).is_dir())
+        .map(|cwd| cwd.encode_utf16().chain(Some(0)).collect());
     unsafe {
         let startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
@@ -503,7 +509,7 @@ pub(super) fn spawn(
             0,
             CREATE_NEW_CONSOLE | CREATE_SUSPENDED,
             null(),
-            null(),
+            cwd.as_ref().map_or(null(), |cwd| cwd.as_ptr()),
             &startup,
             &mut info,
         ) == 0
@@ -523,7 +529,7 @@ pub(super) fn spawn(
         CloseHandle(info.hThread);
         if resumed == u32::MAX {
             TerminateProcess(info.hProcess, 1);
-            bail!("Could not start SSH");
+            bail!("Could not start the shell");
         }
         let mut hwnd = null_mut();
         {
@@ -563,7 +569,7 @@ pub(super) fn spawn(
         }
         if hwnd.is_null() {
             TerminateProcess(info.hProcess, 1);
-            bail!("SSH did not expose a native console window");
+            bail!("The shell did not expose a native console window");
         }
         ShowWindow(hwnd, SW_HIDE);
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;

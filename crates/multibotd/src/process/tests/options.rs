@@ -99,6 +99,35 @@ fn pi_and_cursor_dispatch_use_explicit_sessions_and_safe_prompt_separators() {
 }
 
 #[test]
+fn shell_options_only_choose_a_known_local_windows_shell() {
+    let model = |id: &str| SessionOptions {
+        model: Some(id.into()),
+        ..Default::default()
+    };
+    for id in ["pwsh", "cmd"] {
+        assert!(validate_options(AgentKind::Shell, Some(&model(id))).is_ok());
+    }
+    for id in ["", "bash", "PWSH", "cmd.exe", "cmd /c calc", "-pwsh"] {
+        assert!(
+            validate_options(AgentKind::Shell, Some(&model(id))).is_err(),
+            "{id:?}"
+        );
+    }
+    for options in [
+        SessionOptions {
+            effort: Some(EffortLevel::High),
+            ..model("pwsh")
+        },
+        SessionOptions {
+            permission: Some(PermissionLevel::Ask),
+            ..Default::default()
+        },
+    ] {
+        assert!(validate_options(AgentKind::Shell, Some(&options)).is_err());
+    }
+}
+
+#[test]
 fn default_permissions_bypass_for_claude_and_codex_with_or_without_other_options() {
     let defaults = SessionOptions::default();
     let model_only = SessionOptions {

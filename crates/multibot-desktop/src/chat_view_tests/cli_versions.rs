@@ -170,6 +170,7 @@ fn provider_picker_and_draft_harness_menu_show_cli_versions(cx: &mut TestAppCont
             v.selection.selected_session = None;
             v.chat_state.draft_session = Some(crate::chat_view::DraftSession {
                 agent: AgentKind::Claude,
+                windows_shell: Default::default(),
                 cwd: None,
                 host: "local".into(),
                 workspace_id: None,

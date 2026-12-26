@@ -1287,7 +1287,10 @@ impl MultibotView {
             self.record_sent_slash_commands(agent, cx);
             // The draft's workspace wins over the live sidebar scope.
             self.selection.pending_spawn_workspace_id = workspace_id;
-            self.chat_state.last_draft_agent = Some(agent);
+            // The next Ctrl+T goes back to the usual AI harness after a Shell.
+            if agent != AgentKind::Shell {
+                self.chat_state.last_draft_agent = Some(agent);
+            }
             self.chat_state.draft_session = None;
             self.chat_state.pending_attachments.clear();
             self.chat_state.draft_options = SessionOptions::default();
