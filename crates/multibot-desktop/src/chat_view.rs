@@ -346,6 +346,11 @@ impl MultibotView {
                         let mut offset = old_offset;
                         offset.y -= handle.max_offset().y - old_max;
                         handle.set_offset(offset);
+                        if this.chat_state.drag_selecting {
+                            // A drag held at the top has new room to scroll into.
+                            this.chat_state.drag_scroll_reproject = true;
+                            this.update_drag_scroll(window, cx);
+                        }
                         cx.notify();
                     } else if let Some(anchor) = this.chat_state.reload_scroll_anchor.take() {
                         let handle = &this.chat_state.scroll_handle;
@@ -411,6 +416,7 @@ impl MultibotView {
             .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 if ev.button == MouseButton::Left {
                     this.chat_state.stop_drag_selection();
+                    this.chat_state.drag_armed = true;
                     this.chat_state.drag_selecting =
                         TextSelection::is_selectable_at(ev.position, window, cx);
                     this.chat_state.drag_pointer = Some(ev.position);
@@ -1370,17 +1376,21 @@ impl MultibotView {
                             return;
                         }
                         let _ = view.update(cx, |this, cx| {
-                            if !this.chat_state.drag_selecting || this.chat_state.drag_projecting {
+                            if !this.chat_state.drag_armed || this.chat_state.drag_projecting {
                                 return;
                             }
-                            let bounds = this.chat_state.panel_bounds;
-                            if event.pressed_button != Some(MouseButton::Left)
-                                || event.position.x < bounds.left()
-                                || event.position.x > bounds.right()
-                            {
+                            if event.pressed_button != Some(MouseButton::Left) {
                                 this.chat_state.stop_drag_selection();
                                 TextSelection::end(window, cx);
                                 return;
+                            }
+                            if !this.chat_state.drag_selecting {
+                                // A press in padding still selects once the drag reaches text.
+                                // Selected text proves that; a press a button consumed has none.
+                                if TextSelection::selected_text(window, cx).is_empty() {
+                                    return;
+                                }
+                                this.chat_state.drag_selecting = true;
                             }
                             this.chat_state.drag_pointer = Some(event.position);
                             this.update_drag_scroll(window, cx);
@@ -1394,22 +1404,25 @@ impl MultibotView {
                         return;
                     }
                     let _ = view.update(cx, |this, cx| {
-                        if !this.chat_state.drag_selecting {
+                        let was_selecting = this.chat_state.drag_selecting;
+                        this.chat_state.stop_drag_selection();
+                        if !was_selecting {
                             return;
                         }
-                        this.chat_state.stop_drag_selection();
                         TextSelection::end(window, cx);
                         this.show_selection_quote(event.position, window, cx);
                     });
                 });
                 let view = pointer_view.clone();
-                window.on_mouse_event(move |_: &gpui_kit::MouseExitEvent, phase, window, cx| {
-                    if !phase.capture() {
-                        return;
-                    }
-                    let _ = view.update(cx, |this, _| this.chat_state.stop_drag_selection());
-                    TextSelection::end(window, cx);
-                });
+                window.on_mouse_event(
+                    move |event: &gpui_kit::MouseExitEvent, phase, window, cx| {
+                        if !phase.capture() || event.pressed_button == Some(MouseButton::Left) {
+                            return;
+                        }
+                        let _ = view.update(cx, |this, _| this.chat_state.stop_drag_selection());
+                        TextSelection::end(window, cx);
+                    },
+                );
             },
         )
         .absolute()

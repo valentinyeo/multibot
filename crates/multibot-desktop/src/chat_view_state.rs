@@ -641,6 +641,8 @@ pub(crate) struct ChatViewState {
     pub selection_quote_popover: Option<SelectionQuotePopover>,
     pub interaction_session_key: Option<String>,
     pub interaction_window: Option<gpui_kit::AnyWindowHandle>,
+    /// A left press began inside the chat scroll area and is still held.
+    pub drag_armed: bool,
     pub drag_selecting: bool,
     pub drag_pointer: Option<Point<Pixels>>,
     pub drag_scroll_task: Option<gpui_kit::Task<()>>,
@@ -743,6 +745,7 @@ impl Default for ChatViewState {
             selection_quote_popover: None,
             interaction_session_key: None,
             interaction_window: None,
+            drag_armed: false,
             drag_selecting: false,
             drag_pointer: None,
             drag_scroll_task: None,
@@ -801,6 +804,7 @@ impl ChatViewState {
     }
 
     pub(crate) fn stop_drag_selection(&mut self) {
+        self.drag_armed = false;
         self.drag_selecting = false;
         self.drag_pointer = None;
         self.drag_scroll_task = None;

@@ -41,6 +41,19 @@ fn overlay_drag_scroll_zones_ramp_smoothly_and_include_vertical_overshoot() {
     );
 }
 
+fn selection_messages() -> Vec<ChatMessage> {
+    (0..24)
+        .map(|index| ChatMessage {
+            id: format!("selection-{index}"),
+            role: MessageRole::Assistant,
+            text: format!(
+                "Message {index:02} first paragraph for selection.\n\nMessage {index:02} second paragraph for selection."
+            ),
+            ..Default::default()
+        })
+        .collect()
+}
+
 fn exercise_drag_scroll_cancel(cx: &mut TestAppContext, cancel: &str, upward: bool) {
     use gpui_kit::{MouseMoveEvent, PlatformInput, point};
     use std::time::Duration;
@@ -48,12 +61,7 @@ fn exercise_drag_scroll_cancel(cx: &mut TestAppContext, cancel: &str, upward: bo
     cx.update_window(handle, |_, window, cx| {
         window.activate_window();
         view.update(cx, |v, cx| {
-            v.history.messages = (0..24).map(|index| ChatMessage {
-                id: format!("selection-{index}"),
-                role: MessageRole::Assistant,
-                text: format!("Message {index:02} first paragraph for selection.\n\nMessage {index:02} second paragraph for selection."),
-                ..Default::default()
-            }).collect();
+            v.history.messages = selection_messages();
             cx.notify();
         });
         window.render_frame(cx);
@@ -219,16 +227,6 @@ fn exercise_drag_scroll_cancel(cx: &mut TestAppContext, cancel: &str, upward: bo
                         cx,
                     );
                 }
-                "leave" => {
-                    window.dispatch_event(
-                        PlatformInput::MouseMove(MouseMoveEvent {
-                            position: point(px(-1.0), edge.y),
-                            pressed_button: Some(MouseButton::Left),
-                            ..Default::default()
-                        }),
-                        cx,
-                    );
-                }
                 "button-lost" => {
                     window.dispatch_event(
                         PlatformInput::MouseMove(MouseMoveEvent {
@@ -254,7 +252,7 @@ fn exercise_drag_scroll_cancel(cx: &mut TestAppContext, cancel: &str, upward: bo
                     window.dispatch_event(
                         PlatformInput::MouseExited(gpui_kit::MouseExitEvent {
                             position: edge,
-                            pressed_button: Some(MouseButton::Left),
+                            pressed_button: None,
                             ..Default::default()
                         }),
                         cx,
@@ -332,18 +330,330 @@ fn drag_selection_scrolls_with_pointer_above_or_below_viewport(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn drag_scroll_stops_on_center_leave_lost_button_escape_switch_and_window_exit(
+fn drag_scroll_stops_on_center_lost_button_escape_switch_blur_and_released_window_exit(
     cx: &mut TestAppContext,
 ) {
-    for cancel in [
-        "center",
-        "leave",
-        "button-lost",
-        "escape",
-        "switch",
-        "exit",
-        "blur",
-    ] {
+    for cancel in ["center", "button-lost", "escape", "switch", "exit", "blur"] {
         exercise_drag_scroll_cancel(cx, cancel, true);
     }
+}
+
+fn move_pointer(
+    position: Point<Pixels>,
+    pressed_button: Option<MouseButton>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    window.dispatch_event(
+        gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+            position,
+            pressed_button,
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.render_frame(cx);
+}
+
+fn press_left(position: Point<Pixels>, window: &mut Window, cx: &mut gpui_kit::App) {
+    move_pointer(position, None, window, cx);
+    window.dispatch_event(
+        gpui_kit::PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            click_count: 1,
+            ..Default::default()
+        }),
+        cx,
+    );
+}
+
+/// Scroll offset and selected text, once deferred selection work has settled.
+fn drag_progress(
+    handle: gpui_kit::AnyWindowHandle,
+    view: &gpui_kit::Entity<MultibotView>,
+    cx: &mut TestAppContext,
+) -> (Pixels, String) {
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        (
+            view.read(cx).chat_state.scroll_handle.offset().y,
+            TextSelection::selected_text(window, cx),
+        )
+    })
+    .unwrap()
+}
+
+fn run_drag_frames(handle: gpui_kit::AnyWindowHandle, frames: usize, cx: &mut TestAppContext) {
+    for _ in 0..frames {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+}
+
+/// Releases the button and proves nothing keeps scrolling afterwards.
+fn release_and_assert_idle(
+    position: Point<Pixels>,
+    handle: gpui_kit::AnyWindowHandle,
+    view: &gpui_kit::Entity<MultibotView>,
+    cx: &mut TestAppContext,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        let state = &view.read(cx).chat_state;
+        assert!(!state.drag_armed);
+        assert!(!state.drag_selecting);
+        assert!(state.drag_scroll_task.is_none());
+    })
+    .unwrap();
+    let (stopped, _) = drag_progress(handle, view, cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    let (later, _) = drag_progress(handle, view, cx);
+    assert_eq!(later, stopped, "no idle drag scrolling after release");
+}
+
+/// Opens a chat scrolled to its bottom and presses the left button at `offset` inside the
+/// last bubble. Returns the press position and a point in the top scroll zone.
+fn press_in_last_bubble(
+    offset: Point<Pixels>,
+    cx: &mut TestAppContext,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<MultibotView>,
+    Point<Pixels>,
+    Point<Pixels>,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.activate_window();
+        view.update(cx, |v, cx| {
+            v.history.messages = selection_messages();
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (press, edge) = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |v, cx| {
+                let max = v.chat_state.scroll_handle.max_offset().y;
+                v.chat_state
+                    .scroll_handle
+                    .set_offset(gpui_kit::point(px(0.0), -max));
+                v.chat_state.scroll.sync_position(0.0);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let bubble = window.find("msg-bubble-23").bounds();
+            let viewport = view.read(cx).chat_state.drag_selection_viewport().unwrap();
+            let press = bubble.origin + offset;
+            press_left(press, window, cx);
+            (
+                press,
+                gpui_kit::point(bubble.left() + px(80.0), viewport.top() + px(2.0)),
+            )
+        })
+        .unwrap();
+    (handle, view, press, edge)
+}
+
+#[gpui_kit::test]
+fn drag_past_either_side_keeps_scrolling_and_extending_until_release(cx: &mut TestAppContext) {
+    for past_right in [false, true] {
+        let (handle, view, _, edge) = press_in_last_bubble(gpui_kit::point(px(20.0), px(20.0)), cx);
+        let outside = cx
+            .update_window(handle, |_, window, cx| {
+                move_pointer(edge, Some(MouseButton::Left), window, cx);
+                let panel = view.read(cx).chat_state.panel_bounds;
+                let x = if past_right {
+                    panel.right() + px(50.0)
+                } else {
+                    px(-1.0)
+                };
+                let outside = gpui_kit::point(x, edge.y);
+                move_pointer(outside, Some(MouseButton::Left), window, cx);
+                assert!(view.read(cx).chat_state.drag_selecting);
+                outside
+            })
+            .unwrap();
+        let (before_offset, before_text) = drag_progress(handle, &view, cx);
+        run_drag_frames(handle, 16, cx);
+        let (after_offset, after_text) = drag_progress(handle, &view, cx);
+        assert!(after_offset > before_offset, "past_right: {past_right}");
+        assert!(
+            after_text.len() > before_text.len(),
+            "past_right: {past_right}"
+        );
+        release_and_assert_idle(outside, handle, &view, cx);
+    }
+}
+
+#[gpui_kit::test]
+fn window_exit_with_the_button_held_keeps_scrolling_until_release(cx: &mut TestAppContext) {
+    let (handle, view, _, edge) = press_in_last_bubble(gpui_kit::point(px(20.0), px(20.0)), cx);
+    cx.update_window(handle, |_, window, cx| {
+        move_pointer(edge, Some(MouseButton::Left), window, cx);
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseExited(gpui_kit::MouseExitEvent {
+                position: edge,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.drag_selecting);
+    })
+    .unwrap();
+    // gpui-base ends its own selection on this event before the chat sees it, so only
+    // scrolling can be asserted. Windows never sends it.
+    let (before_offset, _) = drag_progress(handle, &view, cx);
+    run_drag_frames(handle, 8, cx);
+    let (after_offset, _) = drag_progress(handle, &view, cx);
+    assert!(after_offset > before_offset);
+    release_and_assert_idle(edge, handle, &view, cx);
+}
+
+#[gpui_kit::test]
+fn drag_started_in_bubble_padding_scrolls_and_extends_across_messages(cx: &mut TestAppContext) {
+    let (handle, view, press, edge) = press_in_last_bubble(gpui_kit::point(px(4.0), px(4.0)), cx);
+    cx.update_window(handle, |_, window, cx| {
+        assert!(
+            !TextSelection::is_selectable_at(press, window, cx),
+            "the press must land in padding"
+        );
+        assert!(!view.read(cx).chat_state.drag_selecting);
+        let on_text = press + gpui_kit::point(px(76.0), px(16.0));
+        move_pointer(on_text, Some(MouseButton::Left), window, cx);
+        move_pointer(edge, Some(MouseButton::Left), window, cx);
+        move_pointer(edge, Some(MouseButton::Left), window, cx);
+        assert!(view.read(cx).chat_state.drag_selecting);
+    })
+    .unwrap();
+    let (before_offset, before_text) = drag_progress(handle, &view, cx);
+    run_drag_frames(handle, 16, cx);
+    let (after_offset, after_text) = drag_progress(handle, &view, cx);
+    assert!(after_offset > before_offset);
+    assert!(after_text.len() > before_text.len());
+    assert!(after_text.contains("Message 22 first paragraph for selection."));
+    release_and_assert_idle(edge, handle, &view, cx);
+}
+
+#[gpui_kit::test]
+fn drag_held_at_the_top_resumes_when_an_older_page_arrives(cx: &mut TestAppContext) {
+    use multibot_core::cache::{CacheKey, CachedSession};
+    use multibot_proto::{ClientRequest, ServerEvent};
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let edge = cx
+        .update_window(handle, |_, window, cx| {
+            window.activate_window();
+            view.update(cx, |v, cx| {
+                let session = SessionSummary {
+                    id: "drag-pages".into(),
+                    agent: AgentKind::Claude,
+                    ..Default::default()
+                };
+                v.connection.daemon_tx = Some(tx);
+                v.history.chat_cache.put(
+                    CacheKey::new("local", session.agent, &session.id),
+                    CachedSession {
+                        messages: selection_messages(),
+                        oldest_offset: 1000,
+                        consumed_offset: 2000,
+                        has_more: true,
+                        ..Default::default()
+                    },
+                );
+                v.select_session(session, cx);
+            });
+            window.render_frame(cx);
+            while rx.try_recv().is_ok() {}
+            view.update(cx, |v, cx| {
+                let max = v.chat_state.scroll_handle.max_offset().y;
+                v.chat_state
+                    .scroll_handle
+                    .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+                v.chat_state.scroll.sync_position(f32::from(max));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let bubble = window.find("msg-bubble-0").bounds();
+            let viewport = view.read(cx).chat_state.drag_selection_viewport().unwrap();
+            press_left(
+                bubble.origin + gpui_kit::point(px(20.0), px(20.0)),
+                window,
+                cx,
+            );
+            let edge = gpui_kit::point(bubble.left() + px(80.0), viewport.top() + px(2.0));
+            move_pointer(edge, Some(MouseButton::Left), window, cx);
+            edge
+        })
+        .unwrap();
+    run_drag_frames(handle, 4, cx);
+    cx.update_window(handle, |_, window, cx| {
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientRequest::ReadHistory {
+                before_offset: Some(1000),
+                ..
+            })
+        ));
+        let state = &view.read(cx).chat_state;
+        assert_eq!(state.scroll_handle.offset().y, px(0.0));
+        assert!(state.drag_selecting);
+        assert!(
+            state.drag_scroll_task.is_none(),
+            "nothing left to scroll must not keep a timer alive"
+        );
+        view.update(cx, |v, cx| {
+            v.handle_daemon_server_event(
+                ServerEvent::History {
+                    session_id: "drag-pages".into(),
+                    messages: selection_messages()
+                        .into_iter()
+                        .map(|mut message| {
+                            message.id = format!("older-{}", message.id);
+                            message
+                        })
+                        .collect(),
+                    oldest_offset: Some(0),
+                    latest_offset: Some(1000),
+                    has_more: false,
+                    file_size: Some(2000),
+                    file_mtime_ms: None,
+                    probe_sha256: None,
+                    todos: vec![],
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.drag_scroll_task.is_some());
+    })
+    .unwrap();
+    let (anchored, _) = drag_progress(handle, &view, cx);
+    assert!(anchored < px(0.0), "the reading position must be kept");
+    run_drag_frames(handle, 8, cx);
+    let (resumed, _) = drag_progress(handle, &view, cx);
+    assert!(resumed > anchored, "the held drag must keep scrolling up");
+    release_and_assert_idle(edge, handle, &view, cx);
 }

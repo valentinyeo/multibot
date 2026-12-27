@@ -134,6 +134,10 @@ impl MultibotView {
         offset.y = (offset.y - delta).clamp(-state.scroll_handle.max_offset().y, px(0.0));
         if delta == px(0.0) || offset == previous {
             state.drag_scroll_task = None;
+            if delta < px(0.0) {
+                // Held at the top: the prepended page restarts this task.
+                self.load_history_near_top(cx);
+            }
             return false;
         }
         state.scroll_handle.set_offset(offset);
