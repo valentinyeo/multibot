@@ -839,6 +839,7 @@ impl MultibotView {
     }
 
     pub(crate) fn step_chat_gallery(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        self.dismiss_image_viewer_menu(cx);
         let (changed, pending_fetch) = {
             let Some(viewer) = self.chat_state.image_viewer.as_mut() else {
                 return false;

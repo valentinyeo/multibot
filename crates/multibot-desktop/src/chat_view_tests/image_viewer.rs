@@ -1,6 +1,6 @@
 use super::*;
 use crate::chat_view::image_viewer::{image_viewer_bounds, suggested_download_filename};
-use gpui_kit::{App, Bounds, Entity, ScrollDelta, point};
+use gpui_kit::{App, Bounds, Entity, ImageFormat, ScrollDelta, point};
 
 const BOUNDS: ImageViewBounds = ImageViewBounds {
     fit: (800.0, 450.0),
@@ -1231,4 +1231,197 @@ fn finished_upload_fetch_updates_the_gallery_item_for_any_spelling() {
     assert_eq!(viewer.local_path, None);
     viewer.update_item_local_path("/home/valentin/.multibot/uploads/s1/a.png", copy.clone());
     assert_eq!(viewer.local_path, Some(copy));
+}
+
+#[test]
+fn image_format_comes_from_bytes_then_extension() {
+    let webp = b"RIFF\x10\0\0\0WEBPVP8 ";
+    let cases: &[(&[u8], &str, Option<ImageFormat>)] = &[
+        (b"\x89PNG\r\n\x1a\n", "a.png", Some(ImageFormat::Png)),
+        (b"\xff\xd8\xff\xe0", "a.jpg", Some(ImageFormat::Jpeg)),
+        (b"GIF87a", "a.gif", Some(ImageFormat::Gif)),
+        (b"GIF89a", "a.gif", Some(ImageFormat::Gif)),
+        (webp, "a.webp", Some(ImageFormat::Webp)),
+        (b"BM\x36\0\0\0", "a.bmp", Some(ImageFormat::Bmp)),
+        // The bytes win over a wrong or missing extension.
+        (b"\xff\xd8\xff\xe0", "a.png", Some(ImageFormat::Jpeg)),
+        (webp, "download", Some(ImageFormat::Webp)),
+        // Without a known signature the extension decides.
+        (b"<svg/>", "a.svg", Some(ImageFormat::Svg)),
+        (b"????", "a.PNG", Some(ImageFormat::Png)),
+        (b"????", "a.jpeg", Some(ImageFormat::Jpeg)),
+        (b"????", "a.gif", Some(ImageFormat::Gif)),
+        (b"????", "a.webp", Some(ImageFormat::Webp)),
+        (b"????", "a.bmp", Some(ImageFormat::Bmp)),
+        (b"RIFF\x10\0\0\0WAVE", "a.wav", None),
+        (b"????", "a.txt", None),
+        (b"", "download", None),
+    ];
+    for &(bytes, name, expected) in cases {
+        assert_eq!(
+            detect_image_format(bytes, Path::new(name)),
+            expected,
+            "{name}: {bytes:?}"
+        );
+    }
+}
+
+fn viewer_menu_open(window: &Window) -> bool {
+    window.try_find("image-viewer-context-menu").is_some()
+}
+
+fn assert_clipboard_png(cx: &App, bytes: &[u8]) {
+    let item = cx.read_from_clipboard().expect("clipboard holds the image");
+    assert_eq!(
+        item.entries,
+        vec![ClipboardEntry::Image(gpui_kit::Image::from_bytes(
+            ImageFormat::Png,
+            bytes.to_vec()
+        ))]
+    );
+}
+
+#[gpui_kit::test]
+fn image_viewer_right_click_copies_image_and_keeps_viewer_open(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let path = wide_png("copy-menu");
+    let bytes = std::fs::read(&path).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        show_image_message(&view, &path, cx);
+        window.render_frame(cx);
+        window.click("chat-image-0-block-0", cx);
+        window.render_frame(cx);
+        assert!(!viewer_menu_open(window));
+
+        window.right_click("image-viewer-content", cx);
+        window.render_frame(cx);
+        assert!(window.find("image-viewer-context-menu").visible());
+        assert!(window.find("image-viewer-context-copy").visible());
+        let menu = window.find("image-viewer-context-menu").bounds();
+        let center = window.find("image-viewer-content").bounds().center();
+        assert_close(menu.left(), f32::from(center.x), "menu opens at the pointer x");
+        assert_close(menu.top(), f32::from(center.y), "menu opens at the pointer y");
+
+        window.click("image-viewer-context-copy", cx);
+        window.render_frame(cx);
+        assert_clipboard_png(cx, &bytes);
+        assert!(!viewer_menu_open(window));
+        assert!(window.find("image-viewer-modal").visible());
+        assert_eq!(view.read(cx).notice.as_deref(), Some("Copied image."));
+    })
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui_kit::test]
+fn image_viewer_menu_dismisses_before_the_viewer(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let path = wide_png("copy-dismiss");
+    let backdrop = point(px(8.0), px(8.0));
+    cx.update_window(handle, |_, window, cx| {
+        show_image_message(&view, &path, cx);
+        window.render_frame(cx);
+        window.click("chat-image-0-block-0", cx);
+        window.render_frame(cx);
+
+        // A right-click on the backdrop opens nothing and closes an open menu.
+        let right_click_backdrop = |window: &mut Window, cx: &mut App| {
+            window.click_with_options(
+                "image-viewer-modal",
+                gpui_kit::test::ClickOptions::new()
+                    .with_offset(backdrop)
+                    .with_button(MouseButton::Right),
+                cx,
+            );
+            window.render_frame(cx);
+        };
+        right_click_backdrop(window, cx);
+        assert!(!viewer_menu_open(window));
+        window.right_click("image-viewer-content", cx);
+        window.render_frame(cx);
+        assert!(viewer_menu_open(window));
+        right_click_backdrop(window, cx);
+        assert!(!viewer_menu_open(window));
+        assert!(window.find("image-viewer-modal").visible());
+
+        // Zooming closes the menu.
+        window.right_click("image-viewer-content", cx);
+        window.press("+", cx);
+        window.render_frame(cx);
+        assert!(!viewer_menu_open(window));
+        window.press("0", cx);
+
+        // The first left click outside closes only the menu, the next one the viewer.
+        window.right_click("image-viewer-content", cx);
+        window.render_frame(cx);
+        assert!(viewer_menu_open(window));
+        window.click_at("image-viewer-modal", backdrop, cx);
+        window.render_frame(cx);
+        assert!(!viewer_menu_open(window));
+        assert!(window.find("image-viewer-modal").visible());
+        window.click_at("image-viewer-modal", backdrop, cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.image_viewer.is_none());
+
+        // Escape peels the same two layers.
+        window.click("chat-image-0-block-0", cx);
+        window.render_frame(cx);
+        window.right_click("image-viewer-content", cx);
+        window.render_frame(cx);
+        assert!(viewer_menu_open(window));
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!viewer_menu_open(window));
+        assert!(window.find("image-viewer-modal").visible());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.image_viewer.is_none());
+    })
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui_kit::test]
+fn image_viewer_ctrl_c_copies_image_over_selected_composer_text(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let path = wide_png("copy-key");
+    let bytes = std::fs::read(&path).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        show_image_message(&view, &path, cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("draft text", window, cx);
+                input.focus(window, cx);
+            });
+        });
+        window.render_frame(cx);
+        window.press("ctrl-a", cx);
+        window.press("ctrl-c", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("draft text")
+        );
+
+        window.click("chat-image-0-block-0", cx);
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.inputs
+                .prompt_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
+        window.render_frame(cx);
+        window.press("ctrl-c", cx);
+        assert_clipboard_png(cx, &bytes);
+        assert_eq!(view.read(cx).notice.as_deref(), Some("Copied image."));
+        assert!(window.find("image-viewer-modal").visible());
+
+        // An unreadable file reports the problem and leaves the clipboard alone.
+        std::fs::remove_file(&path).unwrap();
+        window.press("ctrl-c", cx);
+        assert_clipboard_png(cx, &bytes);
+        let notice = view.read(cx).notice.clone().unwrap_or_default();
+        assert!(notice.starts_with("Could not copy image: "), "{notice:?}");
+    })
+    .unwrap();
 }

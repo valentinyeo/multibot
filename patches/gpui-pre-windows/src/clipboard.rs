@@ -210,21 +210,63 @@ fn write_image(item: &Image) -> Result<()> {
         set_clipboard_bytes(item.bytes(), format)?;
     }
 
-    // Also provide a PNG copy for broad compatibility.
+    // Also provide PNG and CF_DIB copies for broad compatibility. They are best effort: the
+    // native format above is already on the clipboard. PNG goes first because readers take the
+    // first format they know, and CF_DIB has no transparency.
     // SVG can't be rasterized by the image crate, so skip it.
-    if item.format != ImageFormat::Svg && native_format != Some(*CLIPBOARD_PNG_FORMAT) {
-        if let Some(png_bytes) = convert_to_png(item.bytes(), item.format) {
-            set_clipboard_bytes(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
-        }
+    if item.format == ImageFormat::Svg {
+        return Ok(());
+    }
+    let Some(image) = decode_image(item.bytes(), item.format) else {
+        return Ok(());
+    };
+    if native_format != Some(*CLIPBOARD_PNG_FORMAT)
+        && let Some(png) = convert_to_png(&image)
+    {
+        set_converted_bytes(&png, *CLIPBOARD_PNG_FORMAT);
+    }
+    if let Some(dib) = convert_to_dib(&image) {
+        set_converted_bytes(&dib, CF_DIB.0 as u32);
     }
     Ok(())
 }
 
-fn convert_to_png(bytes: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
-    let img_format = gpui_to_image_format(format)?;
-    let image = image::load_from_memory_with_format(bytes, img_format)
-        .map_err(|e| log::warn!("Failed to decode image for PNG conversion: {e}"))
+fn set_converted_bytes(bytes: &[u8], format: u32) {
+    if let Err(e) = set_clipboard_bytes(bytes, format) {
+        log::warn!("Failed to write converted image as clipboard format {format}: {e}");
+    }
+}
+
+fn decode_image(bytes: &[u8], format: ImageFormat) -> Option<image::DynamicImage> {
+    image::load_from_memory_with_format(bytes, gpui_to_image_format(format)?)
+        .map_err(|e| log::warn!("Failed to decode image for clipboard conversion: {e}"))
+        .ok()
+}
+
+/// Encodes a 24-bit `CF_DIB`: a BMP without its 14-byte BITMAPFILEHEADER.
+///
+/// Transparency is blended onto white. A 32-bit BMP would get a BITMAPV4HEADER with bit masks,
+/// which many apps and `convert_dib_to_bmp` misread.
+fn convert_to_dib(image: &image::DynamicImage) -> Option<Vec<u8>> {
+    const BITMAP_FILE_HEADER_LEN: usize = 14;
+    let rgba = image.to_rgba8();
+    let rgb = image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        let on_white = |channel: u8| {
+            let alpha = u32::from(a);
+            ((u32::from(channel) * alpha + 255 * (255 - alpha)) / 255) as u8
+        };
+        image::Rgb([on_white(r), on_white(g), on_white(b)])
+    });
+    let mut bmp = Vec::new();
+    rgb.write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+        .map_err(|e| log::warn!("Failed to encode CF_DIB: {e}"))
         .ok()?;
+    bmp.drain(..BITMAP_FILE_HEADER_LEN);
+    Some(bmp)
+}
+
+fn convert_to_png(image: &image::DynamicImage) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     image
         .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
