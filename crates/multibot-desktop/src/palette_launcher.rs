@@ -528,7 +528,7 @@ impl MultibotView {
         let windows_shell = self.draft_windows_shell();
 
         let build_folder_rows = |allowed_hosts: Option<&[String]>| -> Vec<PaletteRow> {
-            all_choices
+            let mut matches: Vec<_> = all_choices
                 .iter()
                 .filter(|(host, _)| {
                     allowed_hosts
@@ -538,7 +538,7 @@ impl MultibotView {
                     let display = host_display_label(host);
                     let label = cwd
                         .as_deref()
-                        .map_or("No project", project::folder_leaf)
+                        .map_or(folder_rank::NO_PROJECT_LABEL, project::folder_leaf)
                         .to_string();
                     let mut detail = display.to_string();
                     if let Some(shell) =
@@ -560,9 +560,13 @@ impl MultibotView {
                         "pal-draft-project:{}",
                         serde_json::to_string(&(host, cwd)).unwrap()
                     );
-                    Some(launcher_row(id, label, detail))
+                    let quality = folder_rank::text_match(cwd.as_deref(), &resolved.tokens);
+                    Some((quality, launcher_row(id, label, detail)))
                 })
-                .collect()
+                .collect();
+            // Stable, so rows that match equally well keep the workspace and usage order.
+            matches.sort_by_key(|(quality, _)| *quality);
+            matches.into_iter().map(|(_, row)| row).collect()
         };
 
         let build_github_rows = || -> (Vec<PaletteRow>, Vec<String>) {
