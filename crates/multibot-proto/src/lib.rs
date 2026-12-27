@@ -117,11 +117,40 @@ pub enum HostHelperCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
+    /// Lists the chats of this laptop as `{"sessions": [SessionSummary, ...]}`.
+    ///
+    /// The two session commands are ordinary cross-session messaging, not diagnostics. Only the
+    /// laptop's bridge answers them, whether or not the host helper is enabled.
+    SessionsList,
+    /// Delivers `text` to the chat `target`, an id or a title on this laptop. `from` is the
+    /// sender with its host, and `depth` is its hop in the cross-session chain.
+    SessionsSend {
+        from: String,
+        target: String,
+        text: String,
+        depth: u8,
+    },
 }
 
 /// The form machine names are stored and compared in, so `VALP1GEN7` and `valp1gen7` are the same.
 pub fn normalize_machine_name(name: &str) -> String {
     name.trim().to_lowercase()
+}
+
+/// The name this computer has on every server its bridge connects to. The desktop and the daemon
+/// both take it from here, so `<machine>:<session id>` always finds its way back.
+pub fn local_machine_name() -> String {
+    let variable = |name| std::env::var(name).ok();
+    [
+        variable("COMPUTERNAME"),
+        variable("HOSTNAME"),
+        std::fs::read_to_string("/etc/hostname").ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|name| normalize_machine_name(&name))
+    .find(|name| !name.is_empty())
+    .unwrap_or_else(|| "localhost".into())
 }
 
 /// Build version embedded at compile time via `MULTIBOT_BUILD_VERSION` (injected by CI for
@@ -638,6 +667,10 @@ pub struct PeerHost {
     pub user: String,
     #[serde(default = "default_peer_ssh_port")]
     pub port: u16,
+    /// The key file `ssh` needs for this host. Only the daemon next to the desktop gets it,
+    /// because the path means nothing on another computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
 }
 
 fn default_peer_ssh_port() -> u16 {
@@ -3183,6 +3216,20 @@ mod host_helper_tests {
                 },
                 json!({"cmd": "notify", "message": "Done", "title": "Build"}),
             ),
+            (
+                HostHelperCommand::SessionsList,
+                json!({"cmd": "sessions_list"}),
+            ),
+            (
+                HostHelperCommand::SessionsSend {
+                    from: "VPS Contabo:abc".into(),
+                    target: "Laptop chat".into(),
+                    text: "ping".into(),
+                    depth: 2,
+                },
+                json!({"cmd": "sessions_send", "from": "VPS Contabo:abc",
+                    "target": "Laptop chat", "text": "ping", "depth": 2}),
+            ),
         ];
         for (command, wire) in cases {
             let request = request(command);
@@ -3326,6 +3373,9 @@ mod host_helper_tests {
     #[test]
     fn machine_names_compare_without_case_or_padding() {
         assert_eq!(normalize_machine_name(" VALP1GEN7\r\n"), "valp1gen7");
+        let local = local_machine_name();
+        assert!(!local.is_empty());
+        assert_eq!(normalize_machine_name(&local), local);
     }
 }
 
@@ -3632,6 +3682,7 @@ mod peer_tests {
             hostname: "hetzner.example".into(),
             user: "dev".into(),
             port: 2222,
+            identity_file: None,
         }
     }
 
@@ -3665,6 +3716,14 @@ mod peer_tests {
                 }],
             }
         );
+        let keyed = PeerHost {
+            identity_file: Some("C:/Users/dev/.ssh/key".into()),
+            ..host()
+        };
+        let wire = serde_json::to_string(&keyed).unwrap();
+        assert!(wire.contains(r#""identity_file":"C:/Users/dev/.ssh/key""#), "{wire}");
+        assert_eq!(serde_json::from_str::<PeerHost>(&wire).unwrap(), keyed);
+        assert!(!serde_json::to_string(&host()).unwrap().contains("identity_file"));
     }
 }
 

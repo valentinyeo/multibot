@@ -160,6 +160,9 @@ fn run(command: HostHelperCommand, hostname: &str, uptime: Duration) -> Result<V
         HostHelperCommand::Notify { message, title } => {
             Ok(windows::notify(&message, title.as_deref())?)
         }
+        HostHelperCommand::SessionsList | HostHelperCommand::SessionsSend { .. } => {
+            Err(String::from("Only a connected laptop answers session commands").into())
+        }
         #[cfg(not(windows))]
         HostHelperCommand::Ps { .. }
         | HostHelperCommand::Clip { .. }

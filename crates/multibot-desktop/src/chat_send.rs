@@ -201,6 +201,13 @@ impl MultibotView {
         } else {
             self.send_or_queue_prompt_on_host(host, &session, msg_id.clone(), text.clone());
         }
+        // On another host `localhost` would mean that host, so a local chat goes by the name this
+        // computer has there.
+        let sender_host = if host == "localhost" {
+            multibot_proto::local_machine_name()
+        } else {
+            host.to_string()
+        };
         // Mentions go out after the active chat's own prompt, so its user turn clears the
         // stale automated depth before the daemon opens a fresh depth-1 chain for each one.
         let targets = self.mention_targets();
@@ -223,7 +230,7 @@ impl MultibotView {
                     from_session_id: if target_host == host {
                         session.id.clone()
                     } else {
-                        format!("{host}:{}", session.id)
+                        format!("{sender_host}:{}", session.id)
                     },
                     target_session_id: target.session_id,
                     text: text.clone(),

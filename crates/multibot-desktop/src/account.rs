@@ -220,7 +220,11 @@ fn apply_sync_result(
         atomic_write_json(&sidebar_sync_baseline_path(), &next_sync)?;
     }
     store.workspace_store = workspaces;
+    let hosts_changed = store.settings.ssh_hosts != settings.ssh_hosts;
     store.settings = settings;
+    if hosts_changed {
+        store.share_peer_hosts();
+    }
     store.account.sync_state = Some(next_sync.clone());
     // Only a real metadata change schedules another debounced PUT, not an acknowledgement.
     if let Some(tx) = &store.account.sync_tx {

@@ -305,7 +305,6 @@ impl ProcessManager {
         resolve_binary(&self.home, bin_name)
     }
 
-    #[cfg(unix)]
     pub(crate) fn event_sender(&self) -> mpsc::UnboundedSender<ServerEvent> {
         self.out_tx.clone()
     }

@@ -13,14 +13,14 @@ pub(crate) use windows::run;
 use crate::host_helper::HostHelper;
 use anyhow::{Result, bail};
 use multibot_proto::{
-    ClientRequest, MAX_HOST_HELPER_REPLY_BYTES, ServerEvent, build_version, decode_line,
-    encode_line,
+    ClientRequest, HostHelperCommand, MAX_HOST_HELPER_REPLY_BYTES, ServerEvent, build_version,
+    decode_line, encode_line,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -148,6 +148,7 @@ async fn serve_link(
     input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
     machine: &str,
+    home: &Path,
     helper: &HostHelper,
     calls: &Arc<Semaphore>,
 ) -> Result<()> {
@@ -186,7 +187,14 @@ async fn serve_link(
                             continue;
                         };
                         running.insert(id.clone(), permit);
-                        helper.dispatch(id, command, machine, replies.clone());
+                        match command {
+                            // Chats may always talk to each other. Only the diagnostics are opt-in.
+                            HostHelperCommand::SessionsList
+                            | HostHelperCommand::SessionsSend { .. } => {
+                                answer_sessions(id, command, home.to_owned(), replies.clone());
+                            }
+                            _ => helper.dispatch(id, command, machine, replies.clone()),
+                        }
                         continue;
                     }
                     // Such as a daemon that is too old to know this request.
@@ -210,6 +218,26 @@ async fn serve_link(
             running.remove(&id);
         }
     }
+}
+
+fn answer_sessions(
+    id: String,
+    command: HostHelperCommand,
+    home: PathBuf,
+    replies: mpsc::UnboundedSender<ServerEvent>,
+) {
+    tokio::spawn(async move {
+        let (ok, data, error) = match crate::sessions::answer_bridge(&home, command).await {
+            Ok(data) => (true, Some(data), None),
+            Err(error) => (false, None, Some(format!("{error:#}"))),
+        };
+        let _ = replies.send(ServerEvent::HostHelperResult {
+            id,
+            ok,
+            data,
+            error,
+        });
+    });
 }
 
 fn reply_line(id: &str, ok: bool, data: Option<Value>, error: Option<String>) -> Result<String> {
@@ -236,7 +264,6 @@ fn reply_line(id: &str, ok: bool, data: Option<Value>, error: Option<String>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use multibot_proto::HostHelperCommand;
     use serde_json::json;
     use tokio::io::{DuplexStream, Lines, ReadHalf};
 
@@ -381,10 +408,18 @@ mod tests {
     }
 
     async fn call(server: &mut (impl AsyncWrite + Unpin), id: &str) {
+        call_with(server, id, HostHelperCommand::Status).await;
+    }
+
+    async fn call_with(
+        server: &mut (impl AsyncWrite + Unpin),
+        id: &str,
+        command: HostHelperCommand,
+    ) {
         let call = ServerEvent::HostHelperCall {
             id: id.into(),
             machine: "laptop".into(),
-            command: HostHelperCommand::Status,
+            command,
         };
         let line = encode_line(&call).unwrap();
         server.write_all(line.as_bytes()).await.unwrap();
@@ -397,7 +432,8 @@ mod tests {
         let (from_laptop, mut to_laptop) = tokio::io::split(server);
         let calls = Arc::new(Semaphore::new(1));
         let helper = HostHelper::new_enabled();
-        let link = serve_link(from_server, to_server, "laptop", &helper, &calls);
+        let home = std::env::temp_dir();
+        let link = serve_link(from_server, to_server, "laptop", &home, &helper, &calls);
 
         let server = async {
             let mut lines = BufReader::new(from_laptop).lines();
@@ -455,5 +491,52 @@ mod tests {
         let (ended, ()) = tokio::join!(link, server);
         assert!(ended.unwrap_err().to_string().contains("bad_request"));
         assert_eq!(calls.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn chats_can_be_reached_while_the_diagnostics_are_off() {
+        let (laptop, server) = tokio::io::duplex(64 * 1024);
+        let (from_server, to_server) = tokio::io::split(laptop);
+        let (from_laptop, mut to_laptop) = tokio::io::split(server);
+        let calls = Arc::new(Semaphore::new(1));
+        let helper = HostHelper::new();
+        // No daemon runs in this home.
+        let home = std::env::temp_dir().join(format!("mb-no-home-{}", std::process::id()));
+        let link = serve_link(from_server, to_server, "laptop", &home, &helper, &calls);
+
+        let server = async {
+            let mut lines = BufReader::new(from_laptop).lines();
+            next_request(&mut lines).await;
+            next_request(&mut lines).await;
+            let message = HostHelperCommand::SessionsSend {
+                from: "VPS Contabo:abc".into(),
+                target: "chat".into(),
+                text: "ping".into(),
+                depth: 1,
+            };
+            for (command, sessions, refusal) in [
+                (HostHelperCommand::SessionsList, Some(json!({"sessions": []})), ""),
+                (message, None, "not open"),
+                (HostHelperCommand::Status, None, "disabled"),
+            ] {
+                call_with(&mut to_laptop, "c1", command).await;
+                let ClientRequest::HostHelperReply {
+                    ok, data, error, ..
+                } = next_request(&mut lines).await
+                else {
+                    panic!("not a reply");
+                };
+                assert_eq!((ok, data), (sessions.is_some(), sessions));
+                assert!(error.unwrap_or_default().contains(refusal));
+            }
+            let refusal = ServerEvent::Error {
+                code: "done".into(),
+                message: String::new(),
+            };
+            let line = encode_line(&refusal).unwrap();
+            to_laptop.write_all(line.as_bytes()).await.unwrap();
+        };
+        let (ended, ()) = tokio::join!(link, server);
+        assert!(ended.unwrap_err().to_string().contains("done"));
     }
 }

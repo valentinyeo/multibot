@@ -3,6 +3,9 @@ use super::*;
 /// The peer hosts a daemon should learn about, so `multibotd sessions` can reach a chat running
 /// on another VPS. The connected host itself is left out: it already knows where it lives.
 /// Hosts that point at the same endpoint are collapsed to the first configured one.
+///
+/// The daemon on this computer is no SSH host, so it learns about all of them. Its name is the one
+/// the laptop's bridge registers with, because the servers send replies back to that name.
 pub(crate) fn build_sync_peers_request(
     host_label: &str,
     ssh_hosts: &[multibot_core::SshHostConfig],
@@ -10,27 +13,54 @@ pub(crate) fn build_sync_peers_request(
     fn endpoint(host: &multibot_core::SshHostConfig) -> (String, String, u16) {
         (host.hostname.to_ascii_lowercase(), host.user.clone(), host.port)
     }
-    let self_host = ssh_hosts.iter().find(|host| {
-        host.name.eq_ignore_ascii_case(host_label)
-            || host.hostname.eq_ignore_ascii_case(host_label)
-    })?;
-    let self_endpoint = endpoint(self_host);
+    let is_local = host_label == "localhost";
+    let (self_name, self_endpoint) = if is_local {
+        if ssh_hosts.is_empty() {
+            return None;
+        }
+        (multibot_proto::local_machine_name(), None)
+    } else {
+        let self_host = ssh_hosts.iter().find(|host| {
+            host.name.eq_ignore_ascii_case(host_label)
+                || host.hostname.eq_ignore_ascii_case(host_label)
+        })?;
+        (self_host.name.clone(), Some(endpoint(self_host)))
+    };
     let mut seen = std::collections::HashSet::new();
     let peers = ssh_hosts
         .iter()
-        .filter(|host| endpoint(host) != self_endpoint)
+        .filter(|host| Some(endpoint(host)) != self_endpoint)
         .filter(|host| seen.insert(endpoint(host)))
         .map(|host| multibot_proto::PeerHost {
             name: host.name.clone(),
             hostname: host.hostname.clone(),
             user: host.user.clone(),
             port: host.port,
+            // A key path only means something on this computer.
+            identity_file: host
+                .identity_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| is_local && !path.is_empty())
+                .map(str::to_owned),
         })
         .collect();
-    Some(ClientRequest::SyncPeers {
-        self_name: self_host.name.clone(),
-        peers,
-    })
+    Some(ClientRequest::SyncPeers { self_name, peers })
+}
+
+impl SharedAppStore {
+    /// Shares the SSH hosts again with every connected daemon, after the user or account sync
+    /// changed them. A daemon from another build gets them when it reconnects.
+    pub(crate) fn share_peer_hosts(&self) {
+        for (label, entry) in &self.host_connections {
+            if entry.daemon_version.as_deref() == Some(multibot_proto::build_version())
+                && let Some(tx) = &entry.daemon_tx
+                && let Some(request) = build_sync_peers_request(label, &self.settings.ssh_hosts)
+            {
+                let _ = tx.send(request);
+            }
+        }
+    }
 }
 
 /// The workspace fields a single `SessionUpdated` can write for one session.
@@ -690,6 +720,7 @@ mod tests {
             hostname: hostname.into(),
             user: "dev".into(),
             port,
+            identity_file: None,
         }
     }
 
@@ -730,7 +761,39 @@ mod tests {
                 ],
             })
         );
-        // The local daemon has no host row, so it has nothing to share or be told about.
-        assert_eq!(build_sync_peers_request("localhost", &hosts), None);
+        assert_eq!(build_sync_peers_request("unknown", &hosts), None);
+    }
+
+    #[test]
+    fn peer_sync_tells_the_local_daemon_about_every_host_and_its_key() {
+        let mut hosts = vec![
+            host("VPS Contabo", "contabo.example", 22),
+            host("VPS Hetzner", "hetzner.example", 22),
+            host("Hetzner again", "HETZNER.example", 22),
+        ];
+        hosts[0].identity_file = Some(" C:/Users/dev/key ".into());
+        hosts[1].identity_file = Some(" ".into());
+        assert_eq!(
+            build_sync_peers_request("localhost", &hosts),
+            Some(ClientRequest::SyncPeers {
+                self_name: multibot_proto::local_machine_name(),
+                peers: vec![
+                    multibot_proto::PeerHost {
+                        identity_file: Some("C:/Users/dev/key".into()),
+                        ..peer("VPS Contabo", "contabo.example", 22)
+                    },
+                    peer("VPS Hetzner", "hetzner.example", 22),
+                ],
+            })
+        );
+        // Another server cannot use a key that lies on this computer.
+        assert_eq!(
+            build_sync_peers_request("VPS Hetzner", &hosts),
+            Some(ClientRequest::SyncPeers {
+                self_name: "VPS Hetzner".into(),
+                peers: vec![peer("VPS Contabo", "contabo.example", 22)],
+            })
+        );
+        assert_eq!(build_sync_peers_request("localhost", &[]), None);
     }
 }

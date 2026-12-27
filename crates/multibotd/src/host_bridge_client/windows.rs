@@ -2,11 +2,10 @@
 
 use super::{Host, configured_hosts, retry_delay, serve_link, try_lock};
 use crate::host_helper::HostHelper;
-use crate::process::platform::apply_no_window;
+use crate::process::platform::{apply_no_window, ssh_program};
 use anyhow::{Context, Result};
-use multibot_proto::normalize_machine_name;
+use multibot_proto::local_machine_name;
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -29,7 +28,8 @@ pub(crate) fn run() -> Result<()> {
     // Asked once, because an update renames the running executable.
     let exe = std::env::current_exe()?;
     let bridge = Arc::new(Bridge {
-        machine: normalize_machine_name(&std::env::var("COMPUTERNAME")?),
+        machine: local_machine_name(),
+        home: dirs::home_dir().context("Home directory unavailable")?,
         helper: HostHelper::new_enabled(),
         calls: Arc::new(Semaphore::new(MAX_CALLS)),
     });
@@ -58,6 +58,7 @@ pub(crate) fn run() -> Result<()> {
 
 struct Bridge {
     machine: String,
+    home: PathBuf,
     helper: HostHelper,
     calls: Arc<Semaphore>,
 }
@@ -126,7 +127,15 @@ async fn connect(bridge: &Bridge, host: &Host) -> Result<()> {
     let mut ssh = command.spawn()?;
     let output = ssh.stdin.take().context("ssh has no stdin")?;
     let input = ssh.stdout.take().context("ssh has no stdout")?;
-    serve_link(input, output, &bridge.machine, &bridge.helper, &bridge.calls).await
+    serve_link(
+        input,
+        output,
+        &bridge.machine,
+        &bridge.home,
+        &bridge.helper,
+        &bridge.calls,
+    )
+    .await
 }
 
 /// Modification time and size, or `None` while the file cannot be read.
@@ -144,19 +153,4 @@ fn data_dir() -> Result<PathBuf> {
     }
     let roaming = dirs::config_dir().context("The roaming profile folder is unavailable")?;
     Ok(roaming.join("Multibot"))
-}
-
-/// Explorer can start programs with a `PATH` that lost OpenSSH.
-fn ssh_program() -> OsString {
-    let on_path = std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join("ssh.exe").is_file()));
-    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let candidates = [
-        PathBuf::from(system_root).join(r"System32\OpenSSH\ssh.exe"),
-        PathBuf::from(r"C:\Program Files\Git\usr\bin\ssh.exe"),
-    ];
-    if !on_path && let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
-        return path.into_os_string();
-    }
-    "ssh".into()
 }

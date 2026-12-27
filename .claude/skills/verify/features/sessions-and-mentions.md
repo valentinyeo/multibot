@@ -7,6 +7,8 @@ Every running chat, terminal, and background runner reports itself to the daemon
 - `sessions-list` prints every live session with title, id, agent, working directory, and working state.
 - `sessions-list-json` returns the same list as JSON for exact assertions.
 - `sessions-send` delivers a message from one session to a named session or id.
+- `sessions-laptops` lists and messages the chats of a Windows laptop that is connected to this server.
+- `sessions-windows` runs `sessions list` and `sessions send` on the laptop itself, for its own chats and those on the servers.
 - `sessions-envelope` the target receives the message wrapped with the sender name and a bounded chain depth.
 - `sessions-mention-mark` the desktop sidebar shows unread and mention state for a session that received a message.
 
@@ -49,6 +51,24 @@ Preconditions:
 
   Expected: exit code `0` and one delivery detail line on stdout. On the target side the chat receives a message beginning `[Message from <sender>]:` and ending with the bounded depth footer.
 
+- **Reach a connected laptop.** Run:
+
+  ```sh
+  ~/.multibot/multibotd host-helper machines --plain
+  ~/.multibot/multibotd sessions list | grep "$(~/.multibot/multibotd host-helper machines --plain | head -n 1):"
+  ~/.multibot/multibotd sessions send <machine>:<id> "verify run $RUN_ID: laptop delivery check"
+  ```
+
+  Expected: the laptop's chats are listed as `<machine>:<id>`, and the send prints one delivery detail line. A name that is not connected fails with `Laptop '<machine>' is not connected to this server`.
+
+- **Reach a server from the laptop.** Run:
+
+  ```sh
+  ~/.local/bin/lh shell '& "$env:LOCALAPPDATA\Multibot\multibotd.exe" sessions list'
+  ```
+
+  Expected: the laptop's own chats have a bare id, and server chats have ids such as `VPS Contabo:<id>`. The command returns and never waits for input.
+
 - **Confirm the arrival in the target.** Read the target's newest history entry read-only:
 
   ```sh
@@ -81,6 +101,7 @@ Preconditions:
 ## Gotchas
 
 - `sessions list` exits with `No running multibotd session socket; connect Multibot first` when the desktop is closed. That is a missing precondition, not a failed delivery.
+- Laptop chats are missing from the list while Multi Bot is closed on the laptop, its local chats are turned off, or its version predates this feature. The list waits at most three seconds for a laptop.
 - A title that matches more than one session is ambiguous. Send to the full `id` when two chats share a name.
 - Sending to yourself is allowed and proves nothing. Pick a different target.
 - The chain is bounded. A message beyond the depth limit is refused rather than delivered, so do not use a deep reply chain as evidence of first-hop delivery.

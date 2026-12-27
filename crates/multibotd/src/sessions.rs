@@ -113,7 +113,6 @@ impl Sessions {
         Ok(rx.await?)
     }
 
-    #[cfg(unix)]
     pub(crate) async fn restart(
         &self,
         target: &str,
@@ -246,7 +245,6 @@ impl Sessions {
         self.depths.lock().unwrap().remove(id);
     }
 
-    #[cfg(unix)]
     pub(crate) async fn send(&self, from: &str, target: &str, text: &str) -> Result<String> {
         self.send_inner(from, target, text, false).await
     }
@@ -292,7 +290,6 @@ impl Sessions {
             !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES,
             "Message must contain 1..={MAX_TEXT_BYTES} bytes"
         );
-        #[cfg(unix)]
         if let Some(reply) = self
             .forward_to_owner(from, &target.id, text, depth, from_user)
             .await?
@@ -441,81 +438,13 @@ pub(crate) fn cross_session_envelope(sender: &str, text: &str, depth: u8, from: 
     )
 }
 
-#[cfg(unix)]
 mod socket;
-#[cfg(unix)]
-pub(crate) use socket::{Reply as OwnerReply, Request as UserOperation, SocketGuard, cli};
+mod transport;
 
-#[cfg(not(unix))]
-#[allow(dead_code)]
-pub(crate) enum UserOperation {
-    UserSend {
-        session_id: String,
-        agent: AgentKind,
-        text: String,
-        cwd: Option<String>,
-        options: Option<multibot_proto::SessionOptions>,
-        client_request_id: Option<String>,
-    },
-    Steer {
-        session_id: String,
-        agent: AgentKind,
-        text: String,
-        cwd: Option<String>,
-        options: Option<multibot_proto::SessionOptions>,
-    },
-    Interrupt {
-        session_id: String,
-    },
-    ForceSendQueued {
-        session_id: String,
-        prompt_id: String,
-    },
-    CancelQueued {
-        session_id: String,
-        prompt_id: String,
-    },
-    ArchiveStop {
-        session_id: String,
-    },
-}
-
-#[cfg(not(unix))]
-#[allow(dead_code)]
-pub(crate) enum OwnerReply {
-    PromptAccepted {
-        detail: String,
-        queue_id: Option<String>,
-    },
-    InterruptResult {
-        ok: bool,
-        detail: String,
-    },
-    PromptStatus {
-        id: String,
-        status: String,
-        detail: String,
-    },
-    QueuedCancelled {
-        cancelled: bool,
-    },
-    Stopped,
-}
-
-#[cfg(not(unix))]
-impl Sessions {
-    pub(crate) async fn forward_user_operation(
-        &self,
-        _session_id: &str,
-        _operation: UserOperation,
-    ) -> Result<Option<OwnerReply>> {
-        Ok(None)
-    }
-
-    pub(crate) async fn is_owned_elsewhere(&self, _session_id: &str) -> Result<bool> {
-        Ok(false)
-    }
-}
+#[cfg(any(windows, test))]
+pub(crate) use socket::answer_bridge;
+pub(crate) use socket::{Reply as OwnerReply, Request as UserOperation, cli};
+pub(crate) use transport::SocketGuard;
 
 #[cfg(test)]
 mod tests {
