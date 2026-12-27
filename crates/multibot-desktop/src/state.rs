@@ -4,7 +4,7 @@ use multibot_core::outbox::ChatOutbox;
 use multibot_core::workspaces::{PaletteStats, WorkspaceStore, canonical_session_key, now_unix_ms};
 use multibot_core::{DaemonTarget, FootprintSnapshot, MultibotSettings};
 use multibot_proto::{
-    ClientRequest, PermissionPrompt, RoomSummary, ServerEvent, SessionSummary,
+    BridgeMachineInfo, ClientRequest, PermissionPrompt, RoomSummary, ServerEvent, SessionSummary,
 };
 use multibot_updater::{CheckOutcome, ReleaseInfo, StagedUpdate, UpdateState};
 use std::collections::{HashMap, VecDeque};
@@ -67,6 +67,13 @@ pub(crate) struct HostConnectionState {
     pub daemon_upgrade_attempted: bool,
     pub daemon_upgrade_staged: bool,
     pub sessions: Vec<SessionSummary>,
+}
+
+impl HostConnectionState {
+    /// Another laptop, reached through a server. It gets no peer list and no daemon upgrade here.
+    pub(crate) fn is_bridge(&self) -> bool {
+        matches!(self.target, DaemonTarget::SshBridge { .. })
+    }
 }
 
 #[derive(Debug)]
@@ -211,6 +218,10 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
 pub(crate) struct SharedAppStore {
     pub pending_permissions: HashMap<String, Vec<PermissionPrompt>>,
     pub(crate) host_connections: HashMap<String, HostConnectionState>,
+    /// The laptops each server announced on its current connection, by host label.
+    pub(crate) vps_bridge_machines: HashMap<String, Vec<BridgeMachineInfo>>,
+    /// Set by the first announcement, so a disconnect can move a laptop to another server.
+    pub(crate) bridge_runtime: Option<Arc<tokio::runtime::Runtime>>,
     pub(crate) host_sessions: Vec<(String, SessionSummary)>,
     /// Rooms per connected host (MBRU-10), applied once at App scope for every window.
     pub(crate) host_rooms: HashMap<String, Vec<RoomSummary>>,
@@ -338,6 +349,8 @@ impl SharedAppStore {
         let (daemon_event_tx, _) = broadcast::channel(256);
         Self {
             host_connections: HashMap::new(),
+            vps_bridge_machines: HashMap::new(),
+            bridge_runtime: None,
             host_sessions: Vec::new(),
             host_rooms: HashMap::new(),
             host_cli_versions: HashMap::new(),
@@ -397,6 +410,8 @@ impl SharedAppStore {
         let (daemon_event_tx, _) = broadcast::channel(256);
         let mut store = Self {
             host_connections: HashMap::new(),
+            vps_bridge_machines: HashMap::new(),
+            bridge_runtime: None,
             host_sessions: Vec::new(),
             host_rooms: HashMap::new(),
             host_cli_versions: HashMap::new(),
