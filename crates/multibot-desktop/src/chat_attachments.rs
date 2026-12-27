@@ -1,6 +1,7 @@
 use super::*;
 use gpui_kit::{
-    App, AppContext, Entity, ImageCache, ImageCacheError, ImageCacheItem, RenderImage, Resource,
+    App, AppContext, Entity, ImageCache, ImageCacheError, ImageCacheItem, ImageFormat, RenderImage,
+    Resource,
 };
 use std::sync::Arc;
 
@@ -772,11 +773,43 @@ pub(crate) fn message_image_urls(message: &ChatMessage) -> Vec<String> {
 }
 
 pub(crate) fn has_image_magic(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(b"\xff\xd8\xff")
-        || bytes.starts_with(b"GIF87a")
-        || bytes.starts_with(b"GIF89a")
-        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+    matches!(
+        image_format_from_magic(bytes),
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::Webp)
+    )
+}
+
+fn image_format_from_magic(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(ImageFormat::Png)
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some(ImageFormat::Jpeg)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(ImageFormat::Gif)
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some(ImageFormat::Webp)
+    } else if bytes.starts_with(b"BM") {
+        Some(ImageFormat::Bmp)
+    } else {
+        None
+    }
+}
+
+/// Clipboard format of an image file. The bytes decide; the extension only settles files
+/// without a known signature, such as SVG.
+pub(crate) fn detect_image_format(bytes: &[u8], path: &Path) -> Option<ImageFormat> {
+    image_format_from_magic(bytes).or_else(|| {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "png" => Some(ImageFormat::Png),
+            "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+            "gif" => Some(ImageFormat::Gif),
+            "webp" => Some(ImageFormat::Webp),
+            "bmp" => Some(ImageFormat::Bmp),
+            "svg" => Some(ImageFormat::Svg),
+            _ => None,
+        }
+    })
 }
 
 /// Writes `bytes` to `cache_path` through a unique `.part` file and a rename, so readers never

@@ -169,6 +169,8 @@ pub(crate) struct ImageViewerState {
     pub pan_drag: Option<((f32, f32), (f32, f32))>,
     /// The last press moved the image, so its release must not count as a backdrop click.
     pub panned: bool,
+    /// Top-left corner of the open right-click menu, in window coordinates.
+    pub context_menu_position: Option<Point<Pixels>>,
 }
 
 impl ImageViewerState {
@@ -205,6 +207,7 @@ impl ImageViewerState {
             zoom: ImageZoom::default(),
             pan_drag: None,
             panned: false,
+            context_menu_position: None,
         };
         state.sync_current_fields();
         state

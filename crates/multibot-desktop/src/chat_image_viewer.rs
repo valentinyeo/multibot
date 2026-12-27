@@ -22,6 +22,15 @@ pub(crate) fn image_viewer_bounds(
 const IMAGE_WHEEL_LINE_PX: f32 = 20.0;
 /// Pointer travel before a press on the image counts as a pan instead of a click.
 const IMAGE_PAN_SLOP_PX: f32 = 3.0;
+/// Size of the right-click menu, used to keep it inside the window.
+const IMAGE_MENU_SIZE_PX: (f32, f32) = (180.0, 48.0);
+
+fn image_for_clipboard(path: &Path) -> anyhow::Result<gpui_kit::Image> {
+    let bytes = std::fs::read(path)?;
+    let format = detect_image_format(&bytes, path)
+        .ok_or_else(|| anyhow::anyhow!("unsupported image type"))?;
+    Ok(gpui_kit::Image::from_bytes(format, bytes))
+}
 
 /// Replaces characters Windows forbids in file names and caps the length while keeping
 /// a short extension when one is present.
@@ -144,6 +153,45 @@ impl MultibotView {
         };
         let bounds = image_viewer_bounds(path, viewport);
         update(&mut viewer.zoom, bounds);
+        viewer.context_menu_position = None;
+        cx.notify();
+        true
+    }
+
+    /// Closes the viewer's right-click menu; false when it was not open.
+    pub(crate) fn dismiss_image_viewer_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        let dismissed = self
+            .chat_state
+            .image_viewer
+            .as_mut()
+            .is_some_and(|viewer| viewer.context_menu_position.take().is_some());
+        if dismissed {
+            cx.notify();
+        }
+        dismissed
+    }
+
+    /// Copies the open image to the clipboard; false when no loaded image is shown.
+    pub(crate) fn copy_viewer_image(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(viewer) = self.chat_state.image_viewer.as_mut() else {
+            return false;
+        };
+        if !viewer.current_item().is_some_and(GalleryItem::is_image) {
+            return false;
+        }
+        let Some(path) = viewer.local_path.clone() else {
+            return false;
+        };
+        viewer.context_menu_position = None;
+        self.notice = Some(match image_for_clipboard(&path) {
+            Ok(image) => {
+                cx.write_to_clipboard(ClipboardItem {
+                    entries: vec![ClipboardEntry::Image(image)],
+                });
+                "Copied image.".into()
+            }
+            Err(err) => format!("Could not copy image: {err}"),
+        });
         cx.notify();
         true
     }
@@ -265,6 +313,61 @@ impl MultibotView {
                     });
                 })),
         ]
+    }
+
+    fn render_image_viewer_menu(
+        &self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (width, height) = IMAGE_MENU_SIZE_PX;
+        div()
+            .id("image-viewer-context-menu")
+            .test_support()
+            .absolute()
+            .left(position.x)
+            .top(position.y)
+            .w(px(width))
+            .h(px(height))
+            .p_1()
+            .occlude()
+            .rounded(RADIUS_ROW)
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                this.dismiss_image_viewer_menu(cx);
+                // A left press only closes the menu. A right press goes on, so it can reopen
+                // the menu elsewhere on the image.
+                if ev.button == MouseButton::Left {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                h_flex()
+                    .id("image-viewer-context-copy")
+                    .role(Role::Button)
+                    .test_support()
+                    .size_full()
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .rounded(RADIUS_ROW)
+                    .cursor_pointer()
+                    .text_color(theme::text_primary())
+                    .hover(|style| style.bg(theme::bg_hover()))
+                    .child(lucide_icon(icons::COPY, 14.0))
+                    .child("Copy image")
+                    .test_text("Copy image")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.copy_viewer_image(cx);
+                        }),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_gallery_file_card(
@@ -601,6 +704,29 @@ impl MultibotView {
                         .overflow_hidden()
                         .when(zoom.is_zoomed() && dragging, |el| el.cursor_grabbing())
                         .when(zoom.is_zoomed() && !dragging, |el| el.cursor_grab())
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                let Some(viewer) = this.chat_state.image_viewer.as_mut() else {
+                                    return;
+                                };
+                                let (width, height) = IMAGE_MENU_SIZE_PX;
+                                let viewport = gpui_kit::Bounds {
+                                    origin: Point::default(),
+                                    size: window.viewport_size(),
+                                };
+                                viewer.pan_drag = None;
+                                viewer.context_menu_position =
+                                    Some(super::interaction::clamp_chat_popover(
+                                        ev.position,
+                                        viewport,
+                                        width,
+                                        height,
+                                    ));
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .id("image-viewer-image")
@@ -662,6 +788,11 @@ impl MultibotView {
                 self.render_gallery_file_card(current_item, &viewer.file_info, window, cx)
             }
         };
+
+        let context_menu = viewer
+            .context_menu_position
+            .filter(|_| bounds.is_some())
+            .map(|position| self.render_image_viewer_menu(position, cx));
 
         let multi_item = viewer.items.len() > 1;
         let can_prev = viewer.current_index > 0;
@@ -881,6 +1012,7 @@ impl MultibotView {
                 }))
                 .child(main_content)
                 .child(pills.on_click(|_, _, cx| cx.stop_propagation()))
+                .children(context_menu)
                 .into_any_element(),
         )
     }

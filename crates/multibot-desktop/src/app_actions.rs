@@ -126,6 +126,17 @@ impl MultibotView {
                 }
             }),
         )
+        // Capture phase, so the open image wins over text still selected in the composer or chat.
+        .capture_action(
+            cx.listener(|this, _: &gpui_kit::component::input::Copy, _, cx| {
+                if this.active_modal == ActiveModal::None
+                    && !this.table_modal_state.is_open()
+                    && this.copy_viewer_image(cx)
+                {
+                    cx.stop_propagation();
+                }
+            }),
+        )
         .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
             this.voice_call.note_key_press();
             if this.handle_image_viewer_key(ev, window, cx) {
@@ -319,6 +330,9 @@ impl MultibotView {
             this.toggle_voice_call(cx);
         }))
         .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+            if this.dismiss_image_viewer_menu(cx) {
+                return;
+            }
             if let Some(draft) = this.chat_state.draft_session.as_mut()
                 && draft.open_picker.take().is_some()
             {

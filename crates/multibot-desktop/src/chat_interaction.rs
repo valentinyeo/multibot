@@ -375,6 +375,9 @@ impl MultibotView {
         if self.has_higher_priority_modal() {
             return false;
         }
+        if self.dismiss_image_viewer_menu(cx) {
+            return true;
+        }
         if self.chat_state.image_viewer.take().is_some() {
             cx.notify();
             return true;
