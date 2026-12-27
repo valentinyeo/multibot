@@ -1917,7 +1917,7 @@ mod tests {
         let (listener, guard) = tcp::bind(&home).await.unwrap();
         router.serve(listener);
         assert_eq!(guard.0, tcp::own_path(&home));
-        assert_eq!(tcp::paths(&home), [guard.0.clone()]);
+        assert_eq!(tcp::paths(&home), std::slice::from_ref(&guard.0));
 
         let ask = |request: Request| {
             let path = guard.0.clone();
@@ -1986,7 +1986,7 @@ mod tests {
         publish("dead", u32::MAX / 2);
         std::fs::write(directory.join("sessions-broken.tcp.json"), "{").unwrap();
         let (_listener, guard) = tcp::bind(&home).await.unwrap();
-        assert_eq!(tcp::paths(&home), [guard.0.clone()]);
+        assert_eq!(tcp::paths(&home), std::slice::from_ref(&guard.0));
         drop(guard);
         std::fs::remove_dir_all(home).unwrap();
     }
