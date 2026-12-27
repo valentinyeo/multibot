@@ -634,6 +634,48 @@ fn context_quote_and_reply_use_captured_highlight_not_message_start(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn context_copy_uses_highlight_and_falls_back_to_the_whole_message(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let full = "Opening paragraph.\n\nOnly these highlighted words.";
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.history.messages = vec![ChatMessage {
+                id: "copy-context".into(),
+                role: MessageRole::Assistant,
+                text: full.into(),
+                ..Default::default()
+            }];
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        // The second pass leaves only the text saved on right-click.
+        for clear_highlight in [false, true] {
+            cx.write_to_clipboard(ClipboardItem::new_string("stale".into()));
+            select_chat_line(window, cx, "Only these highlighted words.");
+            window.right_click("msg-bubble-0", cx);
+            if clear_highlight {
+                TextSelection::clear(window, cx);
+            }
+            window.click("message-action-0", cx);
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap(),
+                "Only these highlighted words."
+            );
+            assert_eq!(view.read(cx).notice.as_deref(), Some("Copied selection."));
+            window.render_frame(cx);
+        }
+
+        TextSelection::clear(window, cx);
+        window.right_click("msg-bubble-0", cx);
+        window.click("message-action-0", cx);
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), full);
+        assert_eq!(view.read(cx).notice.as_deref(), Some("Copied message."));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn backspace_removes_quote_and_never_sends_deleted_text(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
