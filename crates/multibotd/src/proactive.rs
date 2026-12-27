@@ -234,7 +234,6 @@ impl ProactiveManager {
         }
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) fn has_enabled_sessions(&self) -> bool {
         self.scheduler
             .configs()

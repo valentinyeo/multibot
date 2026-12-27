@@ -13,7 +13,6 @@ mod host_bridge;
 #[cfg(any(windows, test))]
 mod host_bridge_client;
 mod host_helper;
-#[cfg(unix)]
 mod hub;
 mod peers;
 mod proactive;
@@ -96,19 +95,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    #[cfg(unix)]
-    {
-        if std::env::args().any(|a| a == "--hub") {
-            return hub::run();
-        }
-        if std::env::args().any(|a| a == hub::ENSURE_FLAG) {
-            return hub::ensure_running();
-        }
-        if std::env::var("MULTIBOT_DISABLE_HUB").as_deref() != Ok("1") {
-            match hub::connect() {
-                Ok(stream) => return hub::bridge(stream),
-                Err(err) => eprintln!("Shared hub unavailable, using direct stdio: {err:#}"),
-            }
+    if std::env::args().any(|a| a == "--hub") {
+        return hub::run();
+    }
+    if std::env::args().any(|a| a == hub::ENSURE_FLAG) {
+        return hub::ensure_running();
+    }
+    if std::env::var("MULTIBOT_DISABLE_HUB").as_deref() != Ok("1") {
+        match hub::connect() {
+            Ok(stream) => return hub::bridge(stream),
+            Err(err) => eprintln!("Shared hub unavailable, using direct stdio: {err:#}"),
         }
     }
 
@@ -222,7 +218,9 @@ async fn async_main(
             }
         })?;
 
-    let mut daemon = Daemon::new(out_tx.clone(), disk_tx, interactive_tx).await?;
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let hash = compute_binary_hash();
+    let mut daemon = Daemon::new(home, hash, out_tx.clone(), disk_tx, interactive_tx).await?;
     while let Some(line) = in_rx.recv().await {
         if line.trim().is_empty() {
             continue;
@@ -280,11 +278,12 @@ struct Daemon {
 
 impl Daemon {
     async fn new(
+        home: PathBuf,
+        binary_hash: String,
         events: mpsc::UnboundedSender<ServerEvent>,
         disk_tx: std::sync::mpsc::Sender<DiskJob>,
         interactive_tx: std::sync::mpsc::Sender<DiskJob>,
     ) -> Result<Self> {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         #[cfg(unix)]
         let browser_bridge = browser_bridge::BrowserBridge::default();
         #[cfg(unix)]
@@ -294,7 +293,6 @@ impl Daemon {
                 eprintln!("Browser control socket unavailable: {error:#}");
             })
             .ok();
-        let binary_hash = compute_binary_hash();
         let hostname = read_hostname();
 
         let process_mgr = ProcessManager::new(home.clone(), events.clone());

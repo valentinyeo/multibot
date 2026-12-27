@@ -527,7 +527,6 @@ impl ProcessManager {
             .collect()
     }
 
-    #[cfg(any(unix, test))]
     pub fn has_live_work(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active.values().any(ActiveSlot::busy)
@@ -537,7 +536,6 @@ impl ProcessManager {
 
     /// Whether a turn is running or launching. Waiting prompts do not count: they are on disk,
     /// and the hub that takes over sends them.
-    #[cfg(any(unix, test))]
     pub fn has_active_turns(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active.values().any(ActiveSlot::busy) || !state.dispatching.is_empty()
@@ -545,7 +543,6 @@ impl ProcessManager {
 
     /// Stops this hub from starting turns, so it can exit once the running ones end. Prompts
     /// that arrive from now on wait on disk for the hub that takes over.
-    #[cfg(any(unix, test))]
     #[cold]
     #[inline(never)]
     pub fn begin_retiring(&self) {

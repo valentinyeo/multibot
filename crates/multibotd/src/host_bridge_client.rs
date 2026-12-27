@@ -133,9 +133,9 @@ fn retry_delay(previous: Option<Duration>, connected: Duration) -> Duration {
     }
 }
 
-/// Takes the lock that makes this the only bridge. `None` means another process holds it. Windows
-/// and Linux release it with the file, even after a crash.
-fn try_lock(path: &Path) -> Result<Option<File>> {
+/// Takes the lock that makes this the only bridge, or the only hub. `None` means another process
+/// holds it. Windows and Linux release it with the file, even after a crash.
+pub(crate) fn try_lock(path: &Path) -> Result<Option<File>> {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
