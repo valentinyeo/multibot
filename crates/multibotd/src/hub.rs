@@ -3,6 +3,8 @@
 //!
 //! This file is the same on every system. `unix` and `windows` hold what differs: the endpoint,
 //! the lock that keeps the hub single, and how it starts in the background.
+//!
+//! Code that runs once per process is cold, so a daemon without a hub does not page it in.
 
 use crate::{
     Daemon, compute_binary_hash,
@@ -69,6 +71,8 @@ enum Input {
 
 /// Greets the hub on `stream`. Returns whether it serves this client: a hub that runs another
 /// binary and has no turn to finish makes way instead.
+#[cold]
+#[inline(never)]
 fn greet<S>(stream: &S, hello: &Value, hash: &str) -> Result<bool>
 where
     for<'a> &'a S: Read + Write,
@@ -89,6 +93,8 @@ where
     Ok(true)
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn connect() -> Result<platform::Stream> {
     let mut connector = platform::Connector::new()?;
     let deadline = Instant::now() + START_TIMEOUT;
@@ -120,6 +126,8 @@ pub(crate) fn ensure_running() -> Result<()> {
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn bridge(mut stream: platform::Stream) -> Result<()> {
     let mut input = stream.try_clone()?;
     let stdin = std::thread::Builder::new().name("hub-stdin".into()).spawn(
@@ -154,6 +162,8 @@ pub(crate) fn bridge(mut stream: platform::Stream) -> Result<()> {
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn run() -> Result<()> {
     let root = platform::root()?;
     let Some(lock) = platform::claim(&root)? else {
@@ -170,6 +180,8 @@ pub(crate) fn run() -> Result<()> {
 
 /// Serves the clients of the endpoint that `bind` opens. Returns whether a newer binary is taking
 /// over.
+#[cold]
+#[inline(never)]
 fn host<L: Listener>(
     root: &Path,
     hash: &str,

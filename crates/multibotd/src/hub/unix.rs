@@ -22,6 +22,8 @@ use tokio::net::UnixListener;
 
 pub(crate) type Stream = UnixStream;
 
+#[cold]
+#[inline(never)]
 pub(super) fn root() -> Result<PathBuf> {
     let root = dirs::home_dir()
         .context("HOME is unavailable")?
@@ -40,6 +42,8 @@ pub(super) fn root() -> Result<PathBuf> {
     Ok(root)
 }
 
+#[cold]
+#[inline(never)]
 fn lock_file(root: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .read(true)
@@ -51,6 +55,8 @@ fn lock_file(root: &Path) -> Result<File> {
         .open(root.join("hub.lock"))?)
 }
 
+#[cold]
+#[inline(never)]
 fn try_lock(file: &File) -> bool {
     // flock follows the open file description, so the child can inherit this exact lock.
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
@@ -58,6 +64,8 @@ fn try_lock(file: &File) -> bool {
 
 /// Takes the hub's lifetime lock, or the one its launcher already holds. `None` means another hub
 /// runs.
+#[cold]
+#[inline(never)]
 pub(super) fn claim(root: &Path) -> Result<Option<File>> {
     let args: Vec<_> = std::env::args().collect();
     let lock = if let Some(index) = args.iter().position(|a| a == "--hub-lock-fd") {
@@ -79,6 +87,8 @@ pub(super) fn claim(root: &Path) -> Result<Option<File>> {
     Ok(try_lock(&lock).then_some(lock))
 }
 
+#[cold]
+#[inline(never)]
 fn spawn(root: &Path, lock: File) -> Result<()> {
     let fd = lock.as_raw_fd();
     let mut command = Command::new(std::env::current_exe()?);
@@ -125,6 +135,8 @@ pub(super) struct Connector {
 }
 
 impl Connector {
+    #[cold]
+    #[inline(never)]
     pub(super) fn new() -> Result<Self> {
         let root = root()?;
         let socket = root.join("hub.sock");
@@ -137,6 +149,8 @@ impl Connector {
     }
 
     /// Connects to the running hub. `None` means it is making way for this binary.
+    #[cold]
+    #[inline(never)]
     pub(super) fn dial(&self, deadline: Instant) -> Result<Option<Stream>> {
         let stream = UnixStream::connect(&self.socket)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -153,6 +167,8 @@ impl Connector {
     }
 
     /// Starts a hub, unless one holds the lock.
+    #[cold]
+    #[inline(never)]
     pub(super) fn start_hub(&mut self) -> Result<()> {
         let lock = lock_file(&self.root)?;
         if try_lock(&lock) {
@@ -163,6 +179,8 @@ impl Connector {
 }
 
 /// Binds an owner-only socket at `path`, replacing one a crashed hub left behind.
+#[cold]
+#[inline(never)]
 fn bind_socket(path: PathBuf) -> Result<(UnixListener, SocketGuard)> {
     match std::fs::remove_file(&path) {
         Ok(()) => {}
@@ -180,6 +198,8 @@ pub(super) async fn bind(root: &Path, _hash: &str) -> Result<(UnixListener, Sock
 }
 
 /// The laptops registered with this hub, and the socket that agents reach them through.
+#[cold]
+#[inline(never)]
 pub(super) fn host_bridge(root: &Path) -> (HostBridge, Option<SocketGuard>) {
     let host_bridge = HostBridge::default();
     let socket = match bind_socket(root.join(host_bridge::SOCKET_NAME)) {
