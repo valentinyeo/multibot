@@ -465,9 +465,8 @@ impl MultibotView {
                     Vec::new()
                 };
                 let user_strip_tokens: Vec<String> = if is_user && incoming.is_none() {
-                    uploaded_files
-                        .iter()
-                        .map(|f| f.raw_path.clone())
+                    message_uploaded_file_raw_paths(msg)
+                        .into_iter()
                         .chain(rendered_image_urls.iter().cloned())
                         .collect()
                 } else {
@@ -626,6 +625,13 @@ impl MultibotView {
                                 local_path,
                                 alt,
                             } => {
+                                if is_image_block_covered_by_uploaded_files(
+                                    url.as_deref(),
+                                    local_path.as_deref(),
+                                    &uploaded_files,
+                                ) {
+                                    continue;
+                                }
                                 body_col = body_col.child(self.render_image_block(
                                     url.as_deref(),
                                     local_path.as_deref(),

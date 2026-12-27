@@ -1,6 +1,7 @@
 use super::*;
 use multibot_core::daemon_deploy::is_safe_upload_segment;
 use multibot_core::settings::SshHostConfig;
+use std::collections::hash_map::Entry;
 
 pub(crate) const MAX_GALLERY_DOWNLOAD_BYTES: u64 = 25 * 1024 * 1024;
 pub(crate) const MAX_INLINE_TEXT_PREVIEW_BYTES: usize = 512 * 1024;
@@ -52,28 +53,115 @@ fn parse_uploaded_remote_file(raw_path: &str) -> Option<UploadedRemoteFile> {
     })
 }
 
-pub(crate) fn extract_uploaded_file_paths(text: &str) -> Vec<UploadedRemoteFile> {
+/// One upload has one key however its path spells the home folder (`~` or `/home/<user>`).
+pub(crate) fn canonical_upload_key_for(file: &UploadedRemoteFile) -> String {
+    format!("{}/{}", file.session_dir, file.file_name)
+}
+
+pub(crate) fn canonical_upload_key(raw_path: &str) -> Option<String> {
+    parse_uploaded_remote_file(raw_path).map(|file| canonical_upload_key_for(&file))
+}
+
+fn is_web_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// Whether an image block repeats an upload that the message already shows as a card.
+pub(crate) fn is_image_block_covered_by_uploaded_files(
+    url: Option<&str>,
+    local_path: Option<&str>,
+    uploaded_files: &[UploadedRemoteFile],
+) -> bool {
+    if url.is_some_and(is_web_url) {
+        return false;
+    }
+    let Some(path) = local_path.filter(|path| !path.trim().is_empty()) else {
+        return false;
+    };
+    let key = canonical_upload_key(path);
+    uploaded_files.iter().any(|file| {
+        file.raw_path == path || key.as_ref() == Some(&canonical_upload_key_for(file))
+    })
+}
+
+/// The key that makes two gallery items the same attachment.
+pub(crate) fn gallery_item_identity(item: &GalleryItem) -> String {
+    if let Some(file) = item.remote_file() {
+        return canonical_upload_key_for(file);
+    }
+    if let GalleryItem::Image {
+        key,
+        local_path,
+        url,
+        ..
+    } = item
+        && !url.as_deref().is_some_and(is_web_url)
+        && let Some(upload_key) = canonical_upload_key(key).or_else(|| {
+            local_path
+                .as_deref()
+                .and_then(Path::to_str)
+                .and_then(canonical_upload_key)
+        })
+    {
+        return upload_key;
+    }
+    item.key().to_string()
+}
+
+/// Adds an item once per attachment. A real upload replaces a bare image block for the same
+/// file, and a known local copy is never lost.
+fn push_gallery_item(
+    items: &mut Vec<GalleryItem>,
+    index_by_identity: &mut HashMap<String, usize>,
+    item: GalleryItem,
+) {
+    match index_by_identity.entry(gallery_item_identity(&item)) {
+        Entry::Vacant(slot) => {
+            slot.insert(items.len());
+            items.push(item);
+        }
+        Entry::Occupied(slot) => {
+            let existing = &mut items[*slot.get()];
+            let local_path = existing.local_path().or(item.local_path()).cloned();
+            if existing.remote_file().is_none() && item.remote_file().is_some() {
+                *existing = item;
+            }
+            if let Some(path) = local_path {
+                existing.set_local_path(path);
+            }
+        }
+    }
+}
+
+/// Every upload path in the text, repeats and different spellings included.
+fn uploaded_file_mentions(text: &str) -> Vec<UploadedRemoteFile> {
     // Every accepted upload prefix contains this, so most messages skip tokenizing.
     if !text.contains(".multibot/uploads/") {
         return Vec::new();
     }
+    text.split_whitespace()
+        .filter_map(|token| {
+            let candidate = token
+                .trim_matches(['<', '>', '(', ')', '[', ']', '"', '\''])
+                .trim_end_matches([',', ';', ':']);
+            parse_uploaded_remote_file(candidate)
+        })
+        .collect()
+}
+
+/// Keeps the first spelling of each upload.
+fn dedupe_uploaded_files(mut files: Vec<UploadedRemoteFile>) -> Vec<UploadedRemoteFile> {
     let mut seen = HashSet::new();
-    let mut files = Vec::new();
-    for token in text.split_whitespace() {
-        let candidate = token
-            .trim_matches(['<', '>', '(', ')', '[', ']', '"', '\''])
-            .trim_end_matches([',', ';', ':']);
-        if let Some(file) = parse_uploaded_remote_file(candidate)
-            && seen.insert(file.raw_path.clone())
-        {
-            files.push(file);
-        }
-    }
+    files.retain(|file| seen.insert(canonical_upload_key_for(file)));
     files
 }
 
-pub(crate) fn message_uploaded_files(message: &ChatMessage) -> Vec<UploadedRemoteFile> {
-    let texts: Vec<&str> = if message.blocks.is_empty() {
+pub(crate) fn extract_uploaded_file_paths(text: &str) -> Vec<UploadedRemoteFile> {
+    dedupe_uploaded_files(uploaded_file_mentions(text))
+}
+
+fn message_texts(message: &ChatMessage) -> Vec<&str> {
+    if message.blocks.is_empty() {
         vec![&message.text]
     } else {
         message
@@ -84,17 +172,26 @@ pub(crate) fn message_uploaded_files(message: &ChatMessage) -> Vec<UploadedRemot
                 _ => None,
             })
             .collect()
-    };
-    let mut seen = HashSet::new();
-    let mut files = Vec::new();
-    for text in texts {
-        for file in extract_uploaded_file_paths(text) {
-            if seen.insert(file.raw_path.clone()) {
-                files.push(file);
-            }
-        }
     }
-    files
+}
+
+/// The uploads a message shows as cards, one per file.
+pub(crate) fn message_uploaded_files(message: &ChatMessage) -> Vec<UploadedRemoteFile> {
+    dedupe_uploaded_files(
+        message_texts(message)
+            .into_iter()
+            .flat_map(extract_uploaded_file_paths)
+            .collect(),
+    )
+}
+
+/// Every spelling of every upload path in the message, so the bubble text can drop them all.
+pub(crate) fn message_uploaded_file_raw_paths(message: &ChatMessage) -> Vec<String> {
+    message_texts(message)
+        .into_iter()
+        .flat_map(uploaded_file_mentions)
+        .map(|file| file.raw_path)
+        .collect()
 }
 
 fn matching_closing_wrapper(open: char) -> Option<char> {
@@ -607,7 +704,7 @@ impl MultibotView {
             &self.chat_state.local_reaction_removals,
             self.show_tool_calls(),
         );
-        let mut seen_keys = HashSet::new();
+        let mut index_by_identity = HashMap::new();
         let mut items = Vec::new();
 
         for vis in visible_messages {
@@ -621,12 +718,18 @@ impl MultibotView {
                 continue;
             }
 
+            let uploaded_files = message_uploaded_files(msg);
             for block in &msg.blocks {
                 if let MessageBlock::Image {
                     url,
                     local_path,
                     alt,
                 } = block
+                    && !is_image_block_covered_by_uploaded_files(
+                        url.as_deref(),
+                        local_path.as_deref(),
+                        &uploaded_files,
+                    )
                 {
                     let resolved_local = local_path
                         .as_deref()
@@ -642,15 +745,17 @@ impl MultibotView {
                         .or_else(|| local_path.clone())
                         .or_else(|| resolved_local.as_ref().map(|p| p.display().to_string()))
                         .unwrap_or_else(|| format!("block-image-{}", items.len()));
-                    if seen_keys.insert(key.clone()) {
-                        items.push(GalleryItem::Image {
+                    push_gallery_item(
+                        &mut items,
+                        &mut index_by_identity,
+                        GalleryItem::Image {
                             key,
                             local_path: resolved_local,
                             remote_file: None,
                             url: url.clone(),
                             alt: alt.clone(),
-                        });
-                    }
+                        },
+                    );
                 }
             }
 
@@ -663,41 +768,40 @@ impl MultibotView {
                 if failed_without_cache && has_rendered_text {
                     continue;
                 }
-                if seen_keys.insert(url.clone()) {
-                    items.push(GalleryItem::Image {
+                push_gallery_item(
+                    &mut items,
+                    &mut index_by_identity,
+                    GalleryItem::Image {
                         key: url.clone(),
                         local_path: cache_path.is_file().then_some(cache_path),
                         remote_file: None,
                         url: Some(url),
                         alt: String::new(),
-                    });
-                }
+                    },
+                );
             }
 
-            for file in message_uploaded_files(msg) {
-                if !seen_keys.insert(file.raw_path.clone()) {
-                    continue;
-                }
+            for file in uploaded_files {
                 let local_path =
                     self.resolve_uploaded_local_path(&file.raw_path, &file.file_name);
-                if file.is_image {
-                    items.push(GalleryItem::Image {
+                let item = if file.is_image {
+                    GalleryItem::Image {
                         key: file.raw_path.clone(),
                         local_path,
                         remote_file: Some(file.clone()),
                         url: None,
                         alt: file.file_name,
-                    });
+                    }
                 } else {
-                    let extension = file_extension_badge(&file.file_name);
-                    items.push(GalleryItem::File {
+                    GalleryItem::File {
                         key: file.raw_path.clone(),
                         remote_file: Some(file.clone()),
+                        extension: file_extension_badge(&file.file_name),
                         file_name: file.file_name,
                         local_path,
-                        extension,
-                    });
-                }
+                    }
+                };
+                push_gallery_item(&mut items, &mut index_by_identity, item);
             }
         }
 
@@ -711,7 +815,12 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         let items = self.collect_chat_gallery_items();
-        let (items, idx) = match items.iter().position(|item| item.key() == target_key) {
+        let target_identity =
+            canonical_upload_key(target_key).unwrap_or_else(|| target_key.to_string());
+        let position = items.iter().position(|item| {
+            item.key() == target_key || gallery_item_identity(item) == target_identity
+        });
+        let (items, idx) = match position {
             Some(idx) => (items, idx),
             None => (vec![fallback], 0),
         };
@@ -866,6 +975,65 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn upload_key_ignores_how_the_home_folder_is_spelled() {
+        for path in [
+            "~/.multibot/uploads/s1/a.png",
+            "/home/valentin/.multibot/uploads/s1/a.png",
+            "/Users/alice/.multibot/uploads/s1/a.png",
+            "/root/.multibot/uploads/s1/a.png",
+        ] {
+            assert_eq!(canonical_upload_key(path).as_deref(), Some("s1/a.png"), "{path}");
+        }
+        assert_ne!(
+            canonical_upload_key("~/.multibot/uploads/s2/a.png").as_deref(),
+            Some("s1/a.png")
+        );
+        assert_eq!(canonical_upload_key("/tmp/cache.png"), None);
+    }
+
+    #[test]
+    fn image_block_is_covered_only_by_the_same_upload() {
+        let home = "/home/valentin/.multibot/uploads/s1/a.png";
+        let tilde = "~/.multibot/uploads/s1/a.png";
+        let files = extract_uploaded_file_paths(tilde);
+        let covered = |url, path| is_image_block_covered_by_uploaded_files(url, path, &files);
+        assert!(covered(None, Some(tilde)));
+        assert!(covered(None, Some(home)));
+        assert!(!covered(Some("https://example.com/chart.png"), None));
+        assert!(!covered(Some("https://example.com/chart.png"), Some(home)));
+        assert!(!covered(None, Some("/tmp/cache.png")));
+        assert!(!covered(None, Some("~/.multibot/uploads/s2/a.png")));
+        assert!(!covered(None, Some(" ")));
+        assert!(!covered(None, None));
+        assert!(!is_image_block_covered_by_uploaded_files(None, Some(home), &[]));
+    }
+
+    #[test]
+    fn mixed_spellings_make_one_card_and_all_leave_the_bubble_text() {
+        let home = "/home/valentin/.multibot/uploads/s1/a.png";
+        let tilde = "~/.multibot/uploads/s1/a.png";
+        let text = format!("Compare {tilde} with {home} please");
+        let cards = extract_uploaded_file_paths(&text);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].raw_path, tilde);
+
+        let message = ChatMessage {
+            blocks: vec![
+                MessageBlock::Text { text: text.clone() },
+                MessageBlock::Text { text: home.into() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message_uploaded_files(&message), cards);
+        let tokens = message_uploaded_file_raw_paths(&message);
+        assert_eq!(
+            strip_rendered_attachment_tokens(&text, &tokens),
+            "Compare with please"
+        );
+        assert_eq!(strip_rendered_attachment_tokens(home, &tokens), "");
     }
 
     #[test]

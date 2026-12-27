@@ -1,7 +1,8 @@
 use crate::app::MultibotView;
 use crate::chat_view::{
-    ImageFetchState, fetch_remote_image, image_cache_path, image_ext_from_url, message_image_urls,
-    message_uploaded_files, read_image_dimensions, remote_image_url_allowed,
+    ImageFetchState, canonical_upload_key, canonical_upload_key_for, fetch_remote_image,
+    image_cache_path, image_ext_from_url, message_image_urls, message_uploaded_files,
+    read_image_dimensions, remote_image_url_allowed,
 };
 use crate::voice_audio::{CallAudioCommand, CallAudioEvent, VoiceCallAudio};
 use gpui_kit::{Context, ScrollHandle, Task};
@@ -82,6 +83,8 @@ struct VoiceImageCandidate {
     /// The local copy, or where the download of `url` is cached.
     path: PathBuf,
     url: Option<String>,
+    /// The upload this is a copy of. One upload can have copies at several paths.
+    upload_key: Option<String>,
 }
 
 /// One voice turn, captured when the user spoke so that nothing changes under it while its
@@ -996,6 +999,7 @@ impl MultibotView {
                     label: "screenshot pasted in composer".into(),
                     path: staged.path.clone(),
                     url: None,
+                    upload_key: None,
                 }
             }));
         }
@@ -1019,6 +1023,7 @@ impl MultibotView {
                         label: label.into(),
                         path,
                         url: None,
+                        upload_key: local_path.as_deref().and_then(canonical_upload_key),
                     }),
                     None => url
                         .as_deref()
@@ -1034,16 +1039,25 @@ impl MultibotView {
                 message_uploaded_files(message)
                     .iter()
                     .filter(|file| file.is_image)
-                    .filter_map(|file| self.cached_uploaded_file(file))
-                    .map(|file| VoiceImageCandidate {
-                        label: label.into(),
-                        path: file.local_path,
-                        url: None,
+                    .filter_map(|file| {
+                        Some(VoiceImageCandidate {
+                            label: label.into(),
+                            path: self.cached_uploaded_file(file)?.local_path,
+                            url: None,
+                            upload_key: Some(canonical_upload_key_for(file)),
+                        })
                     }),
             );
         }
-        let mut seen = HashSet::new();
-        found.retain(|candidate| seen.insert(candidate.path.clone()));
+        let mut seen_paths = HashSet::new();
+        let mut seen_uploads = HashSet::new();
+        found.retain(|candidate| {
+            seen_paths.insert(candidate.path.clone())
+                && candidate
+                    .upload_key
+                    .as_ref()
+                    .is_none_or(|key| seen_uploads.insert(key.clone()))
+        });
         found.truncate(MAX_VOICE_TURN_IMAGES);
         found
     }
@@ -1062,6 +1076,7 @@ impl MultibotView {
             label: label.into(),
             path,
             url: Some(url.to_string()),
+            upload_key: None,
         })
     }
 

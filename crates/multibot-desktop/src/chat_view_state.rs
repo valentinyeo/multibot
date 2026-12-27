@@ -254,8 +254,11 @@ impl ImageViewerState {
     }
 
     pub(crate) fn update_item_local_path(&mut self, target_key: &str, path: PathBuf) {
+        let upload_key = canonical_upload_key(target_key);
         for item in &mut self.items {
-            if item.key() == target_key {
+            if item.key() == target_key
+                || upload_key.as_ref() == Some(&gallery_item_identity(item))
+            {
                 item.set_local_path(path.clone());
             }
         }
