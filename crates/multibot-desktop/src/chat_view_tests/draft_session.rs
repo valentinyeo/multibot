@@ -233,6 +233,8 @@ fn draft_session_pickers_and_options_are_sent_atomically(cx: &mut TestAppContext
         window.render_frame(cx);
         window.click("draft-project-pill", cx);
         window.render_frame(cx);
+        window.input("no project", cx);
+        window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
         assert_eq!(
@@ -383,6 +385,8 @@ fn draft_session_no_project_resolves_shared_parent_and_inbox_discards(cx: &mut T
             AgentKind::Antigravity
         );
         window.click("draft-project-pill", cx);
+        window.render_frame(cx);
+        window.input("no project", cx);
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);

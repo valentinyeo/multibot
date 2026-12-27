@@ -2,6 +2,8 @@
 mod catalog;
 #[path = "palette_commands.rs"]
 mod commands;
+#[path = "palette_folder_rank.rs"]
+mod folder_rank;
 #[path = "hibernate_time.rs"]
 mod hibernate_time;
 #[path = "palette_launcher.rs"]
@@ -369,36 +371,50 @@ impl MultibotView {
         });
     }
 
-    fn draft_project_choices(&self) -> Vec<(String, Option<String>)> {
-        let mut hosts = self.connected_project_hosts();
-        hosts.sort();
+    /// Every folder on every connected host plus one "No project" per host, most likely first.
+    fn draft_project_choices(&self) -> Vec<folder_rank::FolderChoice> {
         let inputs = self.session_inputs();
         let mut choices = Vec::new();
-        for host in hosts {
-            choices.push((host.clone(), None));
-            let mut directories: Vec<_> = self
+        for host in self.connected_project_hosts() {
+            // Discovered folders come first: git remotes are keyed by the daemon's spelling.
+            let mut directories = self
                 .connection
                 .host_project_dirs
                 .get(&host)
-                .into_iter()
-                .flatten()
                 .cloned()
-                .chain(
-                    inputs
-                        .iter()
-                        .filter(|input| input.host == host)
-                        .filter_map(|input| input.summary.cwd.clone()),
-                )
-                .filter(|path| !path.trim().is_empty() && path != ".")
-                .collect();
+                .unwrap_or_default();
             directories.sort();
-            directories.dedup();
-            choices.extend(
-                directories
-                    .into_iter()
-                    .map(|path| (host.clone(), Some(path))),
-            );
+            let mut session_dirs: Vec<String> = inputs
+                .iter()
+                .filter(|input| input.host == host)
+                .filter_map(|input| input.summary.cwd.clone())
+                .collect();
+            session_dirs.sort();
+            let mut seen = std::collections::HashSet::new();
+            for path in directories.into_iter().chain(session_dirs) {
+                if path != "."
+                    && let Some(normalized) = normalize_folder_path(&path)
+                    && seen.insert(normalized)
+                {
+                    choices.push((host.clone(), Some(path)));
+                }
+            }
+            choices.push((host, None));
         }
+        folder_rank::rank_folder_choices(
+            &mut choices,
+            &folder_rank::FolderSignals {
+                store: &self.sidebar_state.workspace_store,
+                active_workspace_id: &self.sidebar_state.active_workspace_id,
+                sessions: &inputs,
+                current_host: self.active_session_host(),
+                current_cwd: self
+                    .chat_state
+                    .draft_session
+                    .as_ref()
+                    .and_then(|draft| draft.cwd.as_deref()),
+            },
+        );
         choices
     }
 

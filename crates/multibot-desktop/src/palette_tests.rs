@@ -5568,6 +5568,368 @@ fn draft_launcher_displays_localhost_as_this_pc_in_scope_pills_and_rows(cx: &mut
     .unwrap();
 }
 
+const RANK_INNE: &str = "Inne CRO";
+const RANK_CONTABO: &str = "VPS Contabo";
+
+/// Opens the launcher from a draft on `Inne CRO`, the host that sorts first by name.
+/// `chats` is `(host, cwd, in the Hypertask workspace, last activity)` and `rules` are the
+/// folders attached to that workspace. The returned receivers keep both hosts connected.
+fn open_ranked_launcher(
+    cx: &mut TestAppContext,
+    dirs: &[(&str, &str)],
+    chats: &[(&str, &str, bool, i64)],
+    rules: &[&str],
+    inside_hypertask: bool,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    Entity<MultibotView>,
+    Vec<ProjectRequests>,
+) {
+    let (handle, view) = open_view(cx);
+    let mut receivers = Vec::new();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.connection.connected_host = Some(RANK_INNE.into());
+            for host in [RANK_INNE, RANK_CONTABO] {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                v.connection.host_txs.insert(host.into(), tx);
+                receivers.push(rx);
+                v.handle_daemon_server_event_with_hint(
+                    host,
+                    multibot_proto::ServerEvent::ProjectDirs {
+                        directories: dirs
+                            .iter()
+                            .filter(|(dir_host, _)| *dir_host == host)
+                            .map(|(_, path)| path.to_string())
+                            .collect(),
+                        git_remotes: std::collections::BTreeMap::new(),
+                        github_repos: Vec::new(),
+                    },
+                    false,
+                    cx,
+                );
+            }
+            let store = &mut v.sidebar_state.workspace_store;
+            let workspace_id = store.create_workspace("Hypertask", None).unwrap().id;
+            for path in rules {
+                store
+                    .add_workspace_folder(&workspace_id, Some(RANK_CONTABO.into()), path)
+                    .unwrap();
+            }
+            v.connection.host_sessions = chats
+                .iter()
+                .enumerate()
+                .map(|(idx, (host, cwd, in_hypertask, activity_ms))| {
+                    let summary = ranked_chat(&format!("ranked-{idx}"), cwd, *activity_ms);
+                    if *in_hypertask {
+                        let key = multibot_core::workspaces::canonical_session_key(
+                            host,
+                            summary.agent,
+                            &summary.id,
+                        );
+                        v.sidebar_state
+                            .workspace_store
+                            .assign_session_workspace(&key, &workspace_id);
+                    }
+                    (host.to_string(), summary)
+                })
+                .collect();
+            if inside_hypertask {
+                v.sidebar_state.active_workspace_id = workspace_id;
+            }
+        });
+        window.render_frame(cx);
+        window.press("ctrl-t", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    (handle, view, receivers)
+}
+
+fn ranked_chat(id: &str, cwd: &str, activity_ms: i64) -> SessionSummary {
+    SessionSummary {
+        id: id.into(),
+        agent: AgentKind::Claude,
+        cwd: Some(cwd.into()),
+        updated_at_ms: activity_ms,
+        ..Default::default()
+    }
+}
+
+/// `label @ host` of every folder and "No project" row, without create or clone rows.
+fn ranked_rows(view: &MultibotView, query: &str) -> Vec<String> {
+    draft_picker_rows(view, query)
+        .into_iter()
+        .filter(|(id, _, _)| id.starts_with("pal-draft-project:"))
+        .map(|(_, label, chord)| {
+            let host = chord.split(" · ").next().unwrap_or_default();
+            format!("{label} @ {host}")
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn ctrl_t_puts_the_active_workspace_folder_first(cx: &mut TestAppContext) {
+    let hypertask = "/home/valentin/projects/hypertask";
+    let (handle, view, _receivers) = open_ranked_launcher(
+        cx,
+        &[
+            (RANK_INNE, "/home/inne"),
+            (RANK_INNE, "/home/inne/.local/state/inne-ad-research/work"),
+            (RANK_INNE, "/home/inne/projects"),
+            (RANK_CONTABO, "/home/valentin/projects/alpha"),
+            (RANK_CONTABO, "/home/valentin/projects/billing"),
+            (RANK_CONTABO, hypertask),
+        ],
+        &[
+            // Four chats under two spellings of one folder outnumber the three in billing.
+            (RANK_CONTABO, hypertask, true, 10),
+            (RANK_CONTABO, hypertask, true, 11),
+            (RANK_CONTABO, "/home/valentin/projects/hypertask/", true, 12),
+            (RANK_CONTABO, "/home/valentin/projects/hypertask/", true, 13),
+            (RANK_CONTABO, "/home/valentin/projects/billing", true, 90),
+            (RANK_CONTABO, "/home/valentin/projects/billing", true, 91),
+            (RANK_CONTABO, "/home/valentin/projects/billing", true, 92),
+            (RANK_INNE, "/home/inne/projects", false, 100),
+            (RANK_INNE, "/home/inne/projects", false, 101),
+            (RANK_INNE, "/home/inne/projects", false, 102),
+            (RANK_INNE, "/home/inne/projects", false, 103),
+            (RANK_INNE, "/home/inne/projects", false, 104),
+        ],
+        &[],
+        true,
+    );
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(
+            view.read(cx)
+                .chat_state
+                .draft_session
+                .as_ref()
+                .unwrap()
+                .host,
+            RANK_INNE,
+            "the draft host must not be what lifts the workspace folder"
+        );
+        assert_eq!(
+            ranked_rows(view.read(cx), ""),
+            [
+                "hypertask @ VPS Contabo",
+                "billing @ VPS Contabo",
+                "alpha @ VPS Contabo",
+                "projects @ Inne CRO",
+                "inne @ Inne CRO",
+                "work @ Inne CRO",
+                "No project @ VPS Contabo",
+                "No project @ Inne CRO",
+            ]
+        );
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let draft = view.read(cx).chat_state.draft_session.as_ref().unwrap();
+        assert_eq!(draft.host, RANK_CONTABO);
+        assert_eq!(draft.cwd.as_deref(), Some(hypertask));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_t_orders_workspace_folders_by_chats_then_rules_then_name(cx: &mut TestAppContext) {
+    let (handle, view, _receivers) = open_ranked_launcher(
+        cx,
+        &[
+            (RANK_CONTABO, "/srv/api-docs"),
+            (RANK_CONTABO, "/srv/hypertask"),
+            (RANK_CONTABO, "/srv/hypertask-mobile"),
+            (RANK_CONTABO, "/srv/hypertask-old"),
+            (RANK_CONTABO, "/srv/infra"),
+            (RANK_CONTABO, "/srv/infra/api"),
+            (RANK_CONTABO, "/srv/zz-docs"),
+            (RANK_CONTABO, "/srv/another"),
+        ],
+        &[
+            (RANK_CONTABO, "/srv/hypertask", true, 10),
+            (RANK_CONTABO, "/srv/hypertask", true, 11),
+            (RANK_CONTABO, "/srv/hypertask-mobile", true, 90),
+            (RANK_CONTABO, "/srv/zz-docs", true, 5),
+            // Busy, but another workspace's chats.
+            (RANK_CONTABO, "/srv/another", false, 95),
+            (RANK_CONTABO, "/srv/another", false, 96),
+            (RANK_CONTABO, "/srv/another", false, 97),
+        ],
+        &["/srv/zz-docs/", "/srv/infra"],
+        true,
+    );
+    let contabo_order = [
+        "hypertask @ VPS Contabo",
+        "zz-docs @ VPS Contabo",
+        "hypertask-mobile @ VPS Contabo",
+        "infra @ VPS Contabo",
+        "hypertask-old @ VPS Contabo",
+        "api @ VPS Contabo",
+        "another @ VPS Contabo",
+        "api-docs @ VPS Contabo",
+        "No project @ VPS Contabo",
+    ];
+    cx.update_window(handle, |_, window, cx| {
+        let rows = ranked_rows(view.read(cx), "");
+        assert_eq!(rows[..contabo_order.len()], contabo_order);
+        assert_eq!(rows[contabo_order.len()..], ["No project @ Inne CRO"]);
+
+        view.update(cx, |v, cx| {
+            v.set_draft_launcher_scope(DraftLauncherScope::Host(RANK_CONTABO.into()), window, cx);
+        });
+        assert_eq!(ranked_rows(view.read(cx), ""), contabo_order);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_t_outside_a_workspace_ranks_folders_by_use(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::{ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID};
+    let (handle, view, _receivers) = open_ranked_launcher(
+        cx,
+        &[
+            (RANK_INNE, "/srv/alpha"),
+            (RANK_INNE, "/srv/beta"),
+            (RANK_INNE, "/srv/gamma"),
+            (RANK_INNE, "/srv/zeta"),
+            (RANK_CONTABO, "/srv/idle"),
+            (RANK_CONTABO, "/srv/omega"),
+        ],
+        &[
+            (RANK_INNE, "/srv/zeta", false, 10),
+            (RANK_INNE, "/srv/zeta", false, 11),
+            (RANK_INNE, "/srv/beta", false, 50),
+            (RANK_INNE, "/srv/gamma", false, 90),
+            (RANK_CONTABO, "/srv/omega", false, 99),
+        ],
+        &[],
+        false,
+    );
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, _| {
+            // Archived chats are not live use.
+            for idx in 0..3 {
+                let mut chat = ranked_chat(&format!("archived-{idx}"), "/srv/alpha", 200);
+                chat.archived = true;
+                v.connection.host_sessions.push((RANK_INNE.into(), chat));
+            }
+        });
+        for scope in [ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID] {
+            view.update(cx, |v, _| {
+                v.sidebar_state.active_workspace_id = scope.into();
+            });
+            assert_eq!(
+                ranked_rows(view.read(cx), ""),
+                [
+                    "zeta @ Inne CRO",
+                    "gamma @ Inne CRO",
+                    "beta @ Inne CRO",
+                    "alpha @ Inne CRO",
+                    "omega @ VPS Contabo",
+                    "idle @ VPS Contabo",
+                    "No project @ Inne CRO",
+                    "No project @ VPS Contabo",
+                ],
+                "{scope}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_t_search_prefers_folder_name_matches_then_use(cx: &mut TestAppContext) {
+    let (handle, view, _receivers) = open_ranked_launcher(
+        cx,
+        &[
+            (RANK_CONTABO, "/app/logs"),
+            (RANK_CONTABO, "/project/site"),
+            (RANK_CONTABO, "/srv/app"),
+            (RANK_CONTABO, "/srv/app-mobile"),
+            (RANK_CONTABO, "/srv/app-tools"),
+            (RANK_CONTABO, "/srv/my-app"),
+            (RANK_CONTABO, "/srv/notes-project"),
+        ],
+        &[
+            (RANK_CONTABO, "/srv/app-tools", true, 10),
+            (RANK_CONTABO, "/srv/app-tools", true, 11),
+            (RANK_CONTABO, "/srv/my-app", true, 20),
+            (RANK_CONTABO, "/srv/my-app", true, 21),
+            (RANK_CONTABO, "/srv/my-app", true, 22),
+            (RANK_CONTABO, "/app/logs", true, 30),
+            (RANK_CONTABO, "/app/logs", true, 31),
+            (RANK_CONTABO, "/app/logs", true, 32),
+            (RANK_CONTABO, "/app/logs", true, 33),
+        ],
+        &[],
+        true,
+    );
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(
+            ranked_rows(view.read(cx), "app"),
+            [
+                "app @ VPS Contabo",
+                "app-tools @ VPS Contabo",
+                "app-mobile @ VPS Contabo",
+                "my-app @ VPS Contabo",
+                "logs @ VPS Contabo",
+            ]
+        );
+        // A whole typed path beats busier folders that merely start with it.
+        assert_eq!(
+            ranked_rows(view.read(cx), "/srv/app"),
+            [
+                "app @ VPS Contabo",
+                "app-tools @ VPS Contabo",
+                "app-mobile @ VPS Contabo",
+            ]
+        );
+        // One word of "No project" never lifts it above the folders.
+        assert_eq!(
+            ranked_rows(view.read(cx), "project"),
+            [
+                "notes-project @ VPS Contabo",
+                "site @ VPS Contabo",
+                "No project @ VPS Contabo",
+                "No project @ Inne CRO",
+            ]
+        );
+        assert_eq!(
+            ranked_rows(view.read(cx), "no project"),
+            [
+                "No project @ VPS Contabo",
+                "No project @ Inne CRO",
+                "notes-project @ VPS Contabo",
+            ]
+        );
+        window.input("no project", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let draft = view.read(cx).chat_state.draft_session.as_ref().unwrap();
+        assert_eq!(draft.host, RANK_CONTABO);
+        assert_eq!(draft.cwd, None);
+    })
+    .unwrap();
+}
+
+#[test]
+fn workspace_names_match_folder_names_at_word_ends() {
+    use super::folder_rank::{NameMatch, name_match};
+    for (workspace, leaf, expected) in [
+        ("Hypertask", "hypertask", NameMatch::Exact),
+        ("Multi Bot", "multibot", NameMatch::Exact),
+        ("Multi Bot", "multi-bot", NameMatch::Exact),
+        ("Hypertask", "hypertask-mobile", NameMatch::Prefix),
+        ("Inne", "inner", NameMatch::None),
+        ("Hypertask", "my-hypertask", NameMatch::None),
+        ("🚀", "rocket", NameMatch::None),
+    ] {
+        assert_eq!(name_match(workspace, leaf), expected, "{workspace} / {leaf}");
+    }
+}
+
 type ProactiveRequests = tokio::sync::mpsc::UnboundedReceiver<ClientRequest>;
 
 /// Selects one chat on a connected daemon and returns the requests the desktop sends it.
