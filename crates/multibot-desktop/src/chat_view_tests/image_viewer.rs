@@ -1060,3 +1060,175 @@ fn right_click_embedded_image_shows_download_and_saves_file(cx: &mut TestAppCont
     let _ = std::fs::remove_file(cached);
     let _ = std::fs::remove_file(dest);
 }
+
+#[gpui_kit::test]
+fn uploads_repeated_as_image_blocks_render_once_beside_other_images(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let sess = format!("dedupe-{}-{}", std::process::id(), now_unix_ms());
+    let tilde_a = format!("~/.multibot/uploads/{sess}/a.png");
+    let home_a = format!("/home/valentin/.multibot/uploads/{sess}/a.png");
+    let home_b = format!("/home/valentin/.multibot/uploads/{sess}/b.png");
+    let url = format!("https://example.com/{sess}.png");
+    let other = small_png("dedupe-other");
+    let cached = [
+        uploaded_file_cache_path(&tilde_a, "a.png"),
+        uploaded_file_cache_path(&home_b, "b.png"),
+        image_cache_path(&url, image_ext_from_url(&url)),
+    ];
+    for path in &cached {
+        write_image_cache_atomically(path, &test_png_bytes("dedupe")).unwrap();
+    }
+    let image_block = |url: Option<&str>, local_path: Option<&str>| MessageBlock::Image {
+        url: url.map(str::to_string),
+        local_path: local_path.map(str::to_string),
+        alt: String::new(),
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: sess.clone(),
+                ..Default::default()
+            });
+            v.history.messages = vec![
+                ChatMessage {
+                    id: "mixed".into(),
+                    role: MessageRole::User,
+                    blocks: vec![
+                        MessageBlock::Text {
+                            text: format!("Compare {tilde_a} with {home_a} please"),
+                        },
+                        image_block(None, Some(&home_a)),
+                        image_block(None, other.to_str()),
+                        image_block(Some(&url), None),
+                    ],
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "exact".into(),
+                    role: MessageRole::User,
+                    blocks: vec![
+                        MessageBlock::Text {
+                            text: home_b.clone(),
+                        },
+                        image_block(None, Some(&home_b)),
+                    ],
+                    ..Default::default()
+                },
+            ];
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        for shown in [
+            "chat-image-0-upload-0",
+            "chat-image-0-block-2",
+            "chat-image-0-block-3",
+            "chat-image-1-upload-0",
+        ] {
+            assert!(window.try_find(shown).is_some(), "{shown} is missing");
+        }
+        for hidden in [
+            "chat-image-0-block-1",
+            "chat-image-0-upload-1",
+            "chat-image-1-block-1",
+            "chat-image-1-upload-1",
+        ] {
+            assert!(window.try_find(hidden).is_none(), "{hidden} is a duplicate");
+        }
+        let texts = gpui_kit::base::test_support::texts(window);
+        assert!(
+            !texts.iter().any(|t| t.text().contains(".multibot/uploads")),
+            "{texts:?}"
+        );
+        assert_eq!(view.read(cx).collect_chat_gallery_items().len(), 4);
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_file(other);
+    for path in cached {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[gpui_kit::test]
+fn gallery_keeps_the_real_upload_and_opens_it_from_any_spelling(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let sess = format!("spelling-{}-{}", std::process::id(), now_unix_ms());
+    let tilde = format!("~/.multibot/uploads/{sess}/a.png");
+    let home = format!("/home/valentin/.multibot/uploads/{sess}/a.png");
+    let other = small_png("spelling-other");
+    // Only the last spelling has a local copy; the gallery must still find it.
+    let cached = uploaded_file_cache_path(&home, "a.png");
+    write_image_cache_atomically(&cached, &test_png_bytes("spelling")).unwrap();
+    let image_message = |id: &str, path: &str| ChatMessage {
+        id: id.into(),
+        role: MessageRole::Assistant,
+        blocks: vec![MessageBlock::Image {
+            url: None,
+            local_path: Some(path.into()),
+            alt: "Shot".into(),
+        }],
+        ..Default::default()
+    };
+    let upload_message = |id: &str, path: &str| ChatMessage {
+        id: id.into(),
+        role: MessageRole::User,
+        text: path.into(),
+        ..Default::default()
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: sess.clone(),
+                ..Default::default()
+            });
+            v.history.messages = vec![
+                image_message("bare-block", &home),
+                upload_message("tilde", &tilde),
+                image_message("other", &other.to_string_lossy()),
+                upload_message("home", &home),
+            ];
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        let items = view.read(cx).collect_chat_gallery_items();
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(
+            items[0].remote_file().map(|file| file.raw_path.as_str()),
+            Some(tilde.as_str())
+        );
+        assert_eq!(items[0].local_path(), Some(&cached));
+        assert_eq!(items[1].local_path(), Some(&other));
+
+        window.click("chat-image-3-upload-0", cx);
+        window.render_frame(cx);
+        assert_gallery_counter(window, "1 / 2");
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_file(other);
+    let _ = std::fs::remove_file(cached);
+}
+
+#[test]
+fn finished_upload_fetch_updates_the_gallery_item_for_any_spelling() {
+    let tilde = "~/.multibot/uploads/s1/a.png";
+    let mut viewer = ImageViewerState::from_gallery(
+        vec![GalleryItem::Image {
+            key: tilde.into(),
+            local_path: None,
+            remote_file: extract_uploaded_file_paths(tilde).pop(),
+            url: None,
+            alt: "a.png".into(),
+        }],
+        0,
+    );
+    let copy = PathBuf::from("/tmp/cache/hash.png");
+    viewer.update_item_local_path("/home/valentin/.multibot/uploads/s2/a.png", copy.clone());
+    assert_eq!(viewer.local_path, None);
+    viewer.update_item_local_path("/home/valentin/.multibot/uploads/s1/a.png", copy.clone());
+    assert_eq!(viewer.local_path, Some(copy));
+}

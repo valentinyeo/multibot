@@ -1163,6 +1163,71 @@ fn screenshots_in_recent_chat_messages_go_with_the_voice_turn(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn one_upload_with_several_local_copies_goes_with_the_voice_turn_once(cx: &mut TestAppContext) {
+    use crate::chat_view::{uploaded_file_cache_path, write_image_cache_atomically};
+    use multibot_proto::{ChatMessage, MessageBlock, MessageRole};
+
+    let sess = format!(
+        "voice-dedupe-{}-{}",
+        std::process::id(),
+        multibot_core::workspaces::now_unix_ms()
+    );
+    let tilde = format!("~/.multibot/uploads/{sess}/shot.png");
+    let home = format!("/home/valentin/.multibot/uploads/{sess}/shot.png");
+    let cached = [&tilde, &home].map(|raw| uploaded_file_cache_path(raw, "shot.png"));
+    for path in &cached {
+        write_image_cache_atomically(path, &png_bytes("cached")).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("shot.png");
+    std::fs::write(&original, png_bytes("original")).unwrap();
+
+    let (handle, view) = open_test_view_with_entity(cx);
+    let mut rx = cx
+        .update_window(handle, |_, _window, cx| {
+            let mut fixture = start_call_with_sessions(&view, cx);
+            drain_requests(&mut fixture.rx);
+            view.update(cx, |v, _| {
+                // Stands in for the upload existing on this machine at its own path.
+                v.chat_state
+                    .cached_image_paths
+                    .get_mut()
+                    .insert(home.clone(), Some(original.clone()));
+                v.history.messages = vec![
+                    ChatMessage {
+                        id: "m1".into(),
+                        role: MessageRole::User,
+                        text: tilde.clone(),
+                        ..Default::default()
+                    },
+                    ChatMessage {
+                        id: "m2".into(),
+                        role: MessageRole::User,
+                        blocks: vec![
+                            MessageBlock::Text { text: home.clone() },
+                            MessageBlock::Image {
+                                url: None,
+                                local_path: Some(home.clone()),
+                                alt: String::new(),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                ];
+            });
+            say(&view, "What does this screenshot show", cx);
+            fixture.rx
+        })
+        .unwrap();
+    cx.run_until_parked();
+    for path in cached {
+        let _ = std::fs::remove_file(path);
+    }
+    let (_, images) = voice_turn_images(drain_requests(&mut rx));
+    assert_eq!(images, [encoded_png("original")]);
+}
+
+#[gpui_kit::test]
 fn a_voice_turn_without_screenshots_is_sent_at_once(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     cx.update_window(handle, |_, _window, cx| {
