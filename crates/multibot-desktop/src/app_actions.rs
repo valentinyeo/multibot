@@ -589,6 +589,7 @@ impl MultibotView {
             if let Some(target) = shared_target {
                 let label = host_label.unwrap_or_else(|| match &target {
                     DaemonTarget::RemoteSsh { host, .. } => host.name.clone(),
+                    DaemonTarget::SshBridge { machine, .. } => machine.clone(),
                     DaemonTarget::LocalBinary { .. } => "localhost".to_string(),
                 });
                 this.connect_to_target(label, target, cx);

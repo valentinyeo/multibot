@@ -53,7 +53,8 @@ impl SharedAppStore {
     /// changed them. A daemon from another build gets them when it reconnects.
     pub(crate) fn share_peer_hosts(&self) {
         for (label, entry) in &self.host_connections {
-            if entry.daemon_version.as_deref() == Some(multibot_proto::build_version())
+            if !entry.is_bridge()
+                && entry.daemon_version.as_deref() == Some(multibot_proto::build_version())
                 && let Some(tx) = &entry.daemon_tx
                 && let Some(request) = build_sync_peers_request(label, &self.settings.ssh_hosts)
             {
@@ -167,6 +168,13 @@ impl MultibotView {
                 if was_connected {
                     entry.sessions.clear();
                 }
+                let is_server = matches!(entry.target, DaemonTarget::RemoteSsh { .. });
+                if entry.is_bridge() && !store.bridge_announced(host_label) {
+                    // The laptop is asleep or shut down. Its next announcement connects again.
+                    store.remove_bridge_host(host_label);
+                    return false;
+                }
+                let entry = store.host_connections.get_mut(host_label).unwrap();
                 let delay = [5, 10, 30, 60][(entry.reconnect_attempt as usize).min(3)];
                 entry.reconnect_attempt = entry.reconnect_attempt.saturating_add(1);
                 let target = entry.target.clone();
@@ -189,6 +197,7 @@ impl MultibotView {
                                 h.connection_gen == conn_gen
                                     && !h.manually_disconnected
                                     && !h.connected
+                                    && (!h.is_bridge() || store.bridge_announced(&host))
                             })
                         {
                             Self::connect_host_on_app(rt_connect, host, target, false, cx);
@@ -196,6 +205,12 @@ impl MultibotView {
                     });
                 })
                 .detach();
+                if is_server {
+                    cx.global_mut::<SharedAppStore>()
+                        .vps_bridge_machines
+                        .remove(host_label);
+                    Self::sync_bridged_laptops(runtime, cx);
+                }
             }
             UiBridgeEvent::Server(server_ev) => {
                 if matches!(server_ev, ServerEvent::Pong { .. }) {
@@ -253,6 +268,14 @@ impl MultibotView {
                     ServerEvent::CrashRecorded { report_id } => {
                         crate::crash_capture::recorded(host_label, report_id);
                     }
+                    ServerEvent::BridgeMachines { machines } => {
+                        let store = cx.global_mut::<SharedAppStore>();
+                        store
+                            .vps_bridge_machines
+                            .insert(host_label.to_string(), machines.clone());
+                        store.bridge_runtime = Some(runtime.clone());
+                        Self::sync_bridged_laptops(runtime, cx);
+                    }
 
                     ServerEvent::HelloAck {
                         hostname,
@@ -260,18 +283,17 @@ impl MultibotView {
                         binary_hash,
                         ..
                     } => {
-                        let daemon_tx = cx
-                            .global::<SharedAppStore>()
-                            .host_connections
-                            .get(host_label)
-                            .and_then(|entry| entry.daemon_tx.clone());
+                        let entry = &cx.global::<SharedAppStore>().host_connections[host_label];
+                        let is_bridge = entry.is_bridge();
+                        let daemon_tx = entry.daemon_tx.clone();
                         if let Some(tx) = &daemon_tx {
                             crate::crash_capture::upload_pending(host_label, tx);
                             // Pre-load this host's live model catalog before the composer opens.
                             let _ = tx.send(ClientRequest::ListHarnesses);
                             // A daemon from another build cannot decode this operation and is about
                             // to be replaced anyway, so the next connection shares the hosts.
-                            if daemon_version.as_str() == multibot_proto::build_version()
+                            if !is_bridge
+                                && daemon_version.as_str() == multibot_proto::build_version()
                                 && let Some(request) = build_sync_peers_request(
                                     host_label,
                                     &cx.global::<SharedAppStore>().settings.ssh_hosts,
@@ -304,12 +326,14 @@ impl MultibotView {
                                 .unwrap_or_default();
 
                             let mut job = None;
-                            if multibot_core::daemon_deploy::needs_remote_upgrade(
-                                daemon_version,
-                                binary_hash,
-                                expected_ver,
-                                &expected_hash,
-                            ) {
+                            if !is_bridge
+                                && multibot_core::daemon_deploy::needs_remote_upgrade(
+                                    daemon_version,
+                                    binary_hash,
+                                    expected_ver,
+                                    &expected_hash,
+                                )
+                            {
                                 if entry.daemon_upgrade_staged {
                                     store.daemon_notice = Some(format!(
                                         "{host_label} daemon v{daemon_version} will finish switching to v{expected_ver} when active chats go idle."

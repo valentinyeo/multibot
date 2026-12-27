@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, write::GzEncoder};
 use multibot_proto::{
     AgentKind, ClientRequest, ServerEvent, build_version, decode_line, encode_line,
+    normalize_machine_name,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -25,6 +26,8 @@ pub const DAEMON_VERSION: &str = match option_env!("MULTIBOT_BUILD_VERSION") {
 
 pub const MAX_REMOTE_UPGRADE_ATTEMPTS: usize = 1;
 pub const HELLO_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+/// The server gives the laptop 10 seconds to open the stream, and the SSH login comes before that.
+const BRIDGE_HELLO_ACK_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonTarget {
@@ -38,9 +41,20 @@ pub enum DaemonTarget {
         /// Optional local `multibotd-linux-x86_64` binary to auto-upload if missing or outdated on VPS.
         bundled_linux_binary: Option<PathBuf>,
     },
+    /// Another laptop, reached through a server its bridge is connected to. Nothing is deployed
+    /// here: the server and the laptop each update their own daemon.
+    SshBridge {
+        via_host: SshHostConfig,
+        machine: String,
+    },
 }
 
 impl DaemonTarget {
+    /// Only servers are asked for their laptops. Asking a laptop too could bridge in a circle.
+    fn wants_bridge_machines(&self) -> bool {
+        matches!(self, Self::RemoteSsh { .. })
+    }
+
     /// The daemon on this PC, started with the user's local settings.
     pub fn local(binary: PathBuf, settings: &MultibotSettings) -> Self {
         Self::LocalBinary {
@@ -59,13 +73,24 @@ pub struct DaemonConnection {
 
 impl DaemonConnection {
     pub async fn connect(target: DaemonTarget) -> Result<Self> {
+        let bridge_machines = target.wants_bridge_machines();
         match target {
             DaemonTarget::LocalBinary {
                 binary,
                 projects_dir,
             } => {
                 let child = spawn_local(&binary, projects_dir.as_deref())?;
-                Self::from_child(child)
+                Self::from_child(child, bridge_machines)
+            }
+            DaemonTarget::SshBridge { via_host, machine } => {
+                let args = build_ssh_bridge_args(&via_host, &machine)?;
+                let mut conn = Self::from_child(spawn_ssh(&via_host, &args)?, bridge_machines)?;
+                // Without this wait a laptop that never answers would look connected.
+                let (mut events, ack) =
+                    wait_for_hello_ack(&mut conn, BRIDGE_HELLO_ACK_TIMEOUT).await?;
+                events.push_back(ack);
+                conn.buffered_events = events;
+                Ok(conn)
             }
             DaemonTarget::RemoteSsh {
                 host,
@@ -100,7 +125,7 @@ impl DaemonConnection {
                         HELLO_ACK_TIMEOUT,
                         || async move {
                             let child = spawn_ssh_daemon(host_ref)?;
-                            Self::from_child(child)
+                            Self::from_child(child, bridge_machines)
                         },
                         || async move {
                             ensure_remote_daemon_deployed(host_ref, bytes_ref, bin_name_ref, true)
@@ -110,13 +135,13 @@ impl DaemonConnection {
                     .await
                 } else {
                     let child = spawn_ssh_daemon(&host)?;
-                    Self::from_child(child)
+                    Self::from_child(child, bridge_machines)
                 }
             }
         }
     }
 
-    fn from_child(mut child: Child) -> Result<Self> {
+    fn from_child(mut child: Child, bridge_machines: bool) -> Result<Self> {
         let stdin = child
             .stdin
             .take()
@@ -175,7 +200,7 @@ impl DaemonConnection {
         conn.send(ClientRequest::Hello {
             client_version: build_version().to_string(),
             queue_snapshots: true,
-            bridge_machines: false,
+            bridge_machines,
         })?;
         Ok(conn)
     }
@@ -616,6 +641,33 @@ pub fn build_remote_launch_command() -> &'static str {
     r#""$HOME/.multibot/multibotd" --stdio"#
 }
 
+/// The normalized machine name, if it is safe to put in a remote shell command. The name comes
+/// from another computer, so only letters, digits, `-` and `_` pass.
+pub fn validate_bridge_machine_name(machine: &str) -> Result<String> {
+    let name = normalize_machine_name(machine);
+    if name.is_empty() || name.len() > 128 {
+        bail!("machine name has invalid length: {}", name.len());
+    }
+    if name.starts_with('-') {
+        bail!("machine name must not start with '-': {name:?}");
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        bail!("machine name contains disallowed characters: {name:?}");
+    }
+    Ok(name)
+}
+
+/// Builds the remote command that talks to the daemon on `machine` through the server's hub.
+pub fn build_remote_bridge_command(machine: &str) -> Result<String> {
+    let safe_machine = validate_bridge_machine_name(machine)?;
+    Ok(format!(
+        r#""$HOME/.multibot/multibotd" --bridge-stdio {safe_machine}"#
+    ))
+}
+
 /// Returns `true` when `event` is `ServerEvent::HelloAck` and `daemon_deploy::needs_remote_upgrade`
 /// requests an upgrade against `(expected_version, expected_hash)`, preserving newer daemons.
 pub fn hello_ack_needs_upgrade(
@@ -630,6 +682,39 @@ pub fn hello_ack_needs_upgrade(
             ..
         } => needs_remote_upgrade(daemon_version, binary_hash, expected_version, expected_hash),
         _ => false,
+    }
+}
+
+/// Waits for the daemon's `HelloAck` and returns it with the events that came before it.
+async fn wait_for_hello_ack(
+    conn: &mut DaemonConnection,
+    ack_timeout: Duration,
+) -> Result<(VecDeque<ServerEvent>, ServerEvent)> {
+    let mut pre_events = VecDeque::new();
+    let deadline = tokio::time::Instant::now() + ack_timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, conn.rx.recv()).await {
+            Ok(Some(ev @ ServerEvent::HelloAck { .. })) => return Ok((pre_events, ev)),
+            Ok(Some(ev)) => pre_events.push_back(ev),
+            result => {
+                let reason = if result.is_err() {
+                    "Timed out waiting for daemon HelloAck"
+                } else {
+                    "Daemon connection closed before HelloAck"
+                };
+                let details = pre_events
+                    .iter()
+                    .filter_map(|ev| match ev {
+                        ServerEvent::Error { code, message } => Some(format!("{code}: {message}")),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if details.is_empty() {
+                    bail!("{reason}");
+                }
+                bail!("{reason}: {}", details.join("; "));
+            }
+        }
     }
 }
 
@@ -653,34 +738,7 @@ where
     let mut attempt = 0usize;
     loop {
         let mut conn = connect_once().await?;
-        let mut pre_events = VecDeque::new();
-        let deadline = tokio::time::Instant::now() + ack_timeout;
-        let ack = loop {
-            match tokio::time::timeout_at(deadline, conn.rx.recv()).await {
-                Ok(Some(ev @ ServerEvent::HelloAck { .. })) => break ev,
-                Ok(Some(ev)) => pre_events.push_back(ev),
-                result => {
-                    let reason = if result.is_err() {
-                        "Timed out waiting for daemon HelloAck"
-                    } else {
-                        "Daemon connection closed before HelloAck"
-                    };
-                    let details = pre_events
-                        .iter()
-                        .filter_map(|ev| match ev {
-                            ServerEvent::Error { code, message } => {
-                                Some(format!("{code}: {message}"))
-                            }
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    if details.is_empty() {
-                        bail!("{reason}");
-                    }
-                    bail!("{reason}: {}", details.join("; "));
-                }
-            }
-        };
+        let (mut pre_events, ack) = wait_for_hello_ack(&mut conn, ack_timeout).await?;
 
         if attempt < MAX_REMOTE_UPGRADE_ATTEMPTS
             && hello_ack_needs_upgrade(&ack, expected_version, expected_hash)
@@ -762,6 +820,15 @@ fn format_ssh_stderr_summary(bytes: &[u8]) -> String {
 /// Builds the `ssh` argv for launching the remote `multibotd --stdio` process.
 /// Appends `-i <identity_file>` before `--` when configured and valid (never shell-interpolated).
 pub fn build_ssh_daemon_args(host: &SshHostConfig) -> Result<Vec<String>> {
+    build_ssh_session_args(host, build_remote_launch_command().to_string())
+}
+
+/// Builds the `ssh` argv for a session with the daemon on `machine`, through `via_host`.
+pub fn build_ssh_bridge_args(via_host: &SshHostConfig, machine: &str) -> Result<Vec<String>> {
+    build_ssh_session_args(via_host, build_remote_bridge_command(machine)?)
+}
+
+fn build_ssh_session_args(host: &SshHostConfig, remote_cmd: String) -> Result<Vec<String>> {
     validate_ssh_host(host)?;
     let mut args = vec![
         "-o".to_string(),
@@ -781,7 +848,7 @@ pub fn build_ssh_daemon_args(host: &SshHostConfig) -> Result<Vec<String>> {
     args.push(host.port.to_string());
     args.push("--".to_string());
     args.push(host.ssh_target());
-    args.push(build_remote_launch_command().to_string());
+    args.push(remote_cmd);
     Ok(args)
 }
 
@@ -857,9 +924,12 @@ pub fn resolve_ssh_program(default_name: &str) -> std::ffi::OsString {
 }
 
 fn spawn_ssh_daemon(host: &SshHostConfig) -> Result<Child> {
-    let args = build_ssh_daemon_args(host)?;
+    spawn_ssh(host, &build_ssh_daemon_args(host)?)
+}
+
+fn spawn_ssh(host: &SshHostConfig, args: &[String]) -> Result<Child> {
     let mut cmd = Command::new(resolve_ssh_program("ssh"));
-    cmd.args(&args)
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1398,6 +1468,80 @@ mod tests {
             assert!(build_ssh_daemon_args(&host).is_err());
             assert!(build_ssh_exec_args(&host, "true").is_err());
         }
+    }
+
+    #[test]
+    fn bridge_argv_differs_from_the_server_argv_only_in_the_remote_command() {
+        let via_host = SshHostConfig {
+            name: "VPS Contabo".into(),
+            user: "ubuntu".into(),
+            hostname: "10.0.0.1".into(),
+            port: 2222,
+            identity_file: Some("C:/Users/Example User/key".into()),
+        };
+        let mut expected = build_ssh_daemon_args(&via_host).unwrap();
+        *expected.last_mut().unwrap() =
+            r#""$HOME/.multibot/multibotd" --bridge-stdio valp1gen7"#.into();
+        for machine in ["valp1gen7", " VALP1GEN7\r\n"] {
+            assert_eq!(build_ssh_bridge_args(&via_host, machine).unwrap(), expected);
+        }
+
+        let bad_host = SshHostConfig {
+            hostname: "-oProxyCommand=id".into(),
+            ..via_host
+        };
+        assert!(build_ssh_bridge_args(&bad_host, "valp1gen7").is_err());
+    }
+
+    #[test]
+    fn bridge_machine_names_cannot_carry_shell_syntax() {
+        assert_eq!(
+            build_remote_bridge_command("Val-X13s_2").unwrap(),
+            r#""$HOME/.multibot/multibotd" --bridge-stdio val-x13s_2"#
+        );
+        for bad in [
+            "",
+            "  ",
+            "--hub",
+            "a b",
+            "a;id",
+            "a$(id)",
+            "a`id`",
+            "a|id",
+            "a&id",
+            "a\nid",
+            "a\0",
+            "../a",
+            "a'b",
+            "a\"b",
+            "l\u{e4}ptop",
+        ] {
+            assert!(build_remote_bridge_command(bad).is_err(), "{bad:?}");
+        }
+        assert!(build_remote_bridge_command(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn only_servers_are_asked_for_their_laptops() {
+        let host = SshHostConfig {
+            name: "vps".into(),
+            user: "ubuntu".into(),
+            hostname: "10.0.0.1".into(),
+            port: 22,
+            identity_file: None,
+        };
+        let server = DaemonTarget::RemoteSsh {
+            host: host.clone(),
+            bundled_linux_binary: None,
+        };
+        let laptop = DaemonTarget::SshBridge {
+            via_host: host,
+            machine: "valp1gen7".into(),
+        };
+        let local = DaemonTarget::local("/multibotd".into(), &MultibotSettings::default());
+        assert!(server.wants_bridge_machines());
+        assert!(!laptop.wants_bridge_machines());
+        assert!(!local.wants_bridge_machines());
     }
 
     #[test]
@@ -1973,7 +2117,7 @@ mod tests {
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
                         .kill_on_drop(true);
-                    std::future::ready(DaemonConnection::from_child(command.spawn().unwrap()))
+                    std::future::ready(DaemonConnection::from_child(command.spawn().unwrap(), true))
                 },
                 || async {
                     deploys.fetch_add(1, Ordering::SeqCst);

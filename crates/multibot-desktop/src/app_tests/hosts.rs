@@ -1242,3 +1242,352 @@ fn localhost_appears_in_new_chat_pickers_alongside_remote_host_and_sessions_coex
     })
     .unwrap();
 }
+
+fn ssh_config(name: &str) -> multibot_core::SshHostConfig {
+    multibot_core::SshHostConfig {
+        name: name.into(),
+        hostname: format!("{}.example.invalid", name.replace(' ', "-")),
+        user: "dev".into(),
+        port: 22,
+        identity_file: None,
+    }
+}
+
+fn laptops(names: &[&str]) -> Vec<multibot_proto::BridgeMachineInfo> {
+    names
+        .iter()
+        .map(|name| multibot_proto::BridgeMachineInfo {
+            machine: (*name).into(),
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            daemon_version: "0.1.0".into(),
+            connected_at_ms: 0,
+        })
+        .collect()
+}
+
+fn install_test_server(cx: &mut App, label: &str) -> mpsc::UnboundedReceiver<ClientRequest> {
+    let (rx, _shutdown) = install_test_host(cx, label);
+    cx.global_mut::<SharedAppStore>()
+        .host_connections
+        .get_mut(label)
+        .unwrap()
+        .target = DaemonTarget::RemoteSsh {
+        host: ssh_config(label),
+        bundled_linux_binary: None,
+    };
+    rx
+}
+
+/// Sends the laptops `server` announces through the app's own event handler.
+fn announce(cx: &mut App, rt: &Arc<tokio::runtime::Runtime>, server: &str, names: &[&str]) {
+    assert!(MultibotView::apply_host_bridge_event_to_app(
+        server,
+        1,
+        UiBridgeEvent::Server(ServerEvent::BridgeMachines {
+            machines: laptops(names)
+        }),
+        rt,
+        cx
+    ));
+}
+
+fn host_generation(cx: &App, host: &str) -> u64 {
+    cx.global::<SharedAppStore>().host_connections[host].connection_gen
+}
+
+fn laptop_server(cx: &App, machine: &str) -> String {
+    match &cx.global::<SharedAppStore>().host_connections[machine].target {
+        DaemonTarget::SshBridge { via_host, .. } => via_host.name.clone(),
+        other => panic!("unexpected target {other:?}"),
+    }
+}
+
+#[test]
+fn bridge_targets_leave_out_this_computer_and_configured_names() {
+    use crate::app::bridges::reconcile_bridge_targets;
+
+    let announced = HashMap::from([(
+        "VPS Contabo".to_string(),
+        laptops(&["VALP1GEN7", "valx13s", "localhost", "home-pc", "bad;name", ""]),
+    )]);
+    let servers = HashMap::from([("VPS Contabo".to_string(), ssh_config("VPS Contabo"))]);
+    let configured = HashSet::from(["Home-PC".to_string()]);
+    for local_machine in ["valp1gen7", " ValP1Gen7\r\n"] {
+        let targets = reconcile_bridge_targets(
+            &announced,
+            &servers,
+            local_machine,
+            &configured,
+            &HashMap::new(),
+        );
+        assert_eq!(
+            targets.into_iter().collect::<Vec<_>>(),
+            vec![(
+                "valx13s".to_string(),
+                ("VPS Contabo".to_string(), ssh_config("VPS Contabo"))
+            )]
+        );
+    }
+}
+
+#[test]
+fn bridge_targets_use_one_server_per_laptop_and_fail_over() {
+    use crate::app::bridges::reconcile_bridge_targets;
+
+    const CONTABO: &str = "VPS Contabo";
+    const HETZNER: &str = "VPS Hetzner";
+    let both: &[&str] = &[CONTABO, HETZNER];
+    let contabo: &[&str] = &[CONTABO];
+    let hetzner: &[&str] = &[HETZNER];
+    let nobody: &[&str] = &[];
+    // (servers that announce it, connected servers, current server, expected server)
+    let cases = [
+        (both, both, None, Some(CONTABO)),
+        (both, both, Some(CONTABO), Some(CONTABO)),
+        (both, both, Some(HETZNER), Some(HETZNER)),
+        (hetzner, both, Some(CONTABO), Some(HETZNER)),
+        (both, hetzner, Some(CONTABO), Some(HETZNER)),
+        (contabo, hetzner, Some(CONTABO), None),
+        (nobody, both, Some(CONTABO), None),
+    ];
+    for (announcing, connected, current, expected) in cases {
+        let announced: HashMap<_, _> = announcing
+            .iter()
+            .map(|label| (label.to_string(), laptops(&["valp1gen7"])))
+            .collect();
+        let servers: HashMap<_, _> = connected
+            .iter()
+            .map(|label| (label.to_string(), ssh_config(label)))
+            .collect();
+        let current_via: HashMap<_, _> = current
+            .iter()
+            .map(|label| ("valp1gen7".to_string(), ssh_config(label)))
+            .collect();
+        let targets = reconcile_bridge_targets(
+            &announced,
+            &servers,
+            "valx13s",
+            &HashSet::new(),
+            &current_via,
+        );
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|label| {
+                (
+                    "valp1gen7".to_string(),
+                    (label.to_string(), ssh_config(label)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            targets.into_iter().collect::<Vec<_>>(),
+            expected,
+            "{announcing:?} {connected:?} {current:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn announced_laptop_becomes_a_host_and_leaves_without_a_trace(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    cx.update(|cx| {
+        let _rx = install_test_server(cx, "VPS Contabo");
+        let this_computer = multibot_proto::local_machine_name();
+        announce(cx, &rt, "VPS Contabo", &["valp1gen7", &this_computer]);
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.host_connections.len(), 2);
+        assert_eq!(
+            store.host_connections["valp1gen7"].target,
+            DaemonTarget::SshBridge {
+                via_host: ssh_config("VPS Contabo"),
+                machine: "valp1gen7".into(),
+            }
+        );
+
+        // Every change on the server repeats the whole list. A live session must survive that.
+        let first = host_generation(cx, "valp1gen7");
+        announce(cx, &rt, "VPS Contabo", &["valp1gen7", "valx13s-2"]);
+        assert_eq!(host_generation(cx, "valp1gen7"), first);
+        announce(cx, &rt, "VPS Contabo", &["valp1gen7"]);
+        assert!(
+            !cx.global::<SharedAppStore>()
+                .host_connections
+                .contains_key("valx13s-2")
+        );
+
+        assert!(MultibotView::apply_host_bridge_event_to_app(
+            "valp1gen7",
+            first,
+            UiBridgeEvent::Server(ServerEvent::Sessions {
+                sessions: vec![make_session("s1", AgentKind::Claude, "On the P1", false)],
+            }),
+            &rt,
+            cx
+        ));
+        assert_eq!(
+            cx.global::<SharedAppStore>().host_sessions[0].0,
+            "valp1gen7"
+        );
+
+        announce(cx, &rt, "VPS Contabo", &[]);
+        let store = cx.global::<SharedAppStore>();
+        assert!(!store.host_connections.contains_key("valp1gen7"));
+        assert!(store.host_sessions.is_empty());
+        assert!(store.sessions.is_empty());
+
+        // Back again: nothing of the first connection may reach the new one.
+        announce(cx, &rt, "VPS Contabo", &["valp1gen7"]);
+        let second = host_generation(cx, "valp1gen7");
+        assert!(second > first);
+        assert!(!MultibotView::apply_host_bridge_event_to_app(
+            "valp1gen7",
+            first,
+            UiBridgeEvent::Disconnected("late".into()),
+            &rt,
+            cx
+        ));
+        let store = cx.global::<SharedAppStore>();
+        assert!(store.host_connections["valp1gen7"].shutdown_tx.is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn laptop_moves_to_the_other_server_and_goes_with_the_last_one(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    cx.update(|cx| {
+        let _rx_contabo = install_test_server(cx, "VPS Contabo");
+        let _rx_hetzner = install_test_server(cx, "VPS Hetzner");
+        announce(cx, &rt, "VPS Hetzner", &["valp1gen7"]);
+        announce(cx, &rt, "VPS Contabo", &["valp1gen7"]);
+        assert_eq!(laptop_server(cx, "valp1gen7"), "VPS Hetzner");
+        assert_eq!(cx.global::<SharedAppStore>().host_connections.len(), 3);
+
+        let first = host_generation(cx, "valp1gen7");
+        assert!(MultibotView::apply_host_bridge_event_to_app(
+            "VPS Hetzner",
+            1,
+            UiBridgeEvent::Disconnected("gone".into()),
+            &rt,
+            cx
+        ));
+        assert_eq!(laptop_server(cx, "valp1gen7"), "VPS Contabo");
+        assert!(host_generation(cx, "valp1gen7") > first);
+
+        MultibotView::disconnect_host_on_app("VPS Contabo", cx);
+        let store = cx.global::<SharedAppStore>();
+        assert!(!store.host_connections.contains_key("valp1gen7"));
+        assert!(store.vps_bridge_machines.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn dropped_laptop_retries_only_while_it_is_announced(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    cx.update(|cx| {
+        let _rx = install_test_server(cx, "VPS Contabo");
+        announce(cx, &rt, "VPS Contabo", &["valp1gen7"]);
+        let generation = host_generation(cx, "valp1gen7");
+        assert!(MultibotView::apply_host_bridge_event_to_app(
+            "valp1gen7",
+            generation,
+            UiBridgeEvent::Disconnected("dropped".into()),
+            &rt,
+            cx
+        ));
+        let store = cx.global::<SharedAppStore>();
+        assert_eq!(store.host_connections["valp1gen7"].reconnect_attempt, 1);
+
+        // The next announcement does not wait for the retry.
+        announce(cx, &rt, "VPS Contabo", &["valp1gen7"]);
+        let generation = host_generation(cx, "valp1gen7");
+        assert!(
+            cx.global::<SharedAppStore>().host_connections["valp1gen7"]
+                .shutdown_tx
+                .is_some()
+        );
+
+        cx.global_mut::<SharedAppStore>()
+            .vps_bridge_machines
+            .clear();
+        assert!(!MultibotView::apply_host_bridge_event_to_app(
+            "valp1gen7",
+            generation,
+            UiBridgeEvent::Disconnected("asleep".into()),
+            &rt,
+            cx
+        ));
+        assert!(
+            !cx.global::<SharedAppStore>()
+                .host_connections
+                .contains_key("valp1gen7")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn laptop_gets_no_peer_list_and_no_upgrade_notice(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = cx
+        .update_window(handle, |_, _, cx| view.read(cx).runtime.clone())
+        .unwrap();
+    cx.update(|cx| {
+        let _rx = install_test_server(cx, "VPS Contabo");
+        cx.global_mut::<SharedAppStore>().settings.ssh_hosts = vec![
+            ssh_config("VPS Contabo"),
+            multibot_core::SshHostConfig {
+                hostname: "valp1gen7".into(),
+                ..ssh_config("P1 over SSH")
+            },
+        ];
+        announce(cx, &rt, "VPS Contabo", &["valp1gen7"]);
+        let generation = host_generation(cx, "valp1gen7");
+        let (req_tx, mut requests) = mpsc::unbounded_channel();
+        MultibotView::apply_host_bridge_event_to_app(
+            "valp1gen7",
+            generation,
+            UiBridgeEvent::Connected {
+                host_label: "valp1gen7".into(),
+                req_tx,
+            },
+            &rt,
+            cx,
+        );
+        for version in ["0.0.1", multibot_proto::build_version()] {
+            MultibotView::apply_host_bridge_event_to_app(
+                "valp1gen7",
+                generation,
+                UiBridgeEvent::Server(ServerEvent::HelloAck {
+                    protocol_version: 1,
+                    hostname: "valp1gen7".into(),
+                    daemon_version: version.into(),
+                    binary_hash: "deadbeef1234".into(),
+                    pid: 99,
+                }),
+                &rt,
+                cx,
+            );
+            let store = cx.global::<SharedAppStore>();
+            assert_eq!(store.daemon_notice, None, "{version}");
+            assert!(!store.host_connections["valp1gen7"].daemon_upgrade_attempted);
+        }
+        cx.global::<SharedAppStore>().share_peer_hosts();
+        let sent: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        assert!(sent.contains(&ClientRequest::ListHarnesses));
+        assert!(
+            !sent
+                .iter()
+                .any(|request| matches!(request, ClientRequest::SyncPeers { .. })),
+            "{sent:?}"
+        );
+    });
+}

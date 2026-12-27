@@ -403,6 +403,14 @@ impl MultibotView {
                         .is_some_and(|previous| *previous != 0 && **generation > *previous)
                 })
                 .map(|(host, _)| host.as_str())
+                // A laptop that left has no entry to compare when it returns, so reset it now.
+                .chain(
+                    self.sync
+                        .last_synced_host_gens
+                        .keys()
+                        .filter(|host| !host_gens.contains_key(*host))
+                        .map(String::as_str),
+                )
                 .collect();
             if !reconnected_hosts.is_empty() {
                 let mut stale_session_ids: HashSet<String> = self

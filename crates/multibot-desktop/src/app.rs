@@ -10,6 +10,8 @@ mod view_state;
 use view_state::*;
 #[path = "app_actions.rs"]
 mod actions;
+#[path = "app_bridges.rs"]
+mod bridges;
 #[path = "app_daemon.rs"]
 mod daemon;
 #[path = "app_list_order.rs"]
@@ -558,6 +560,8 @@ impl MultibotView {
                     store.update_poller_started = false;
                     store.update_in_flight = false;
                     store.host_connections.clear();
+                    store.vps_bridge_machines.clear();
+                    store.bridge_runtime = None;
                     store.rebuild_merged_sessions();
                     store.connection_shutdown_tx = None;
                     store.daemon_tx = None;

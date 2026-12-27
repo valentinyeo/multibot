@@ -74,6 +74,10 @@ impl MultibotView {
             store.refresh_connection_summary();
             store.bump_revision();
         }
+        store.vps_bridge_machines.remove(host_label);
+        if let Some(runtime) = store.bridge_runtime.clone() {
+            Self::sync_bridged_laptops(&runtime, cx);
+        }
     }
 
     pub(crate) fn disconnect_all_hosts(cx: &mut App) {
@@ -192,6 +196,12 @@ impl MultibotView {
         if let Ok(mut shared) = store.shared_chat_outbox.lock() {
             shared.outbox.clear_dispatch_for_host(&label);
         }
+        // The new connection announces its laptops again.
+        store.vps_bridge_machines.remove(&label);
+        let first_gen = match &target {
+            DaemonTarget::SshBridge { .. } => store.connection_gen,
+            _ => 0,
+        };
         let entry = store
             .host_connections
             .entry(label.clone())
@@ -204,7 +214,7 @@ impl MultibotView {
                 reconnect_attempt: 0,
                 daemon_tx: None,
                 shutdown_tx: None,
-                connection_gen: 0,
+                connection_gen: first_gen,
                 daemon_version: None,
                 daemon_binary_hash: None,
                 daemon_upgrade_attempted: false,
