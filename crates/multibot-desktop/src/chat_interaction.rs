@@ -1021,8 +1021,12 @@ impl MultibotView {
                     .update(cx, |input, cx| input.focus(window, cx));
             }
             MessageMenuAction::Copy => {
-                cx.write_to_clipboard(ClipboardItem::new_string(msg_text));
-                self.notice = Some("Copied message.".into());
+                let (text, notice) = match selected {
+                    Some(selected) => (selected.trim().to_string(), "Copied selection."),
+                    None => (msg_text, "Copied message."),
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.notice = Some(notice.into());
                 cx.notify();
             }
             MessageMenuAction::Quote => {
