@@ -694,9 +694,20 @@ assert sys.stdin.read() == ''
 /// Runs one `sessions list --local --json` exactly the way an agent wakeup, a finished background
 /// worker or a peer VPS does, with no Desktop client attached.
 async fn sessions_list_local(home: &Home, idle_ms: &str) -> String {
+    let output = sessions_cli(home, idle_ms, &["list", "--local", "--json"]).await;
+    assert!(
+        output.status.success(),
+        "sessions list failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+async fn sessions_cli(home: &Home, idle_ms: &str, args: &[&str]) -> std::process::Output {
     let mut command = Command::new(std::path::Path::new(env!("CARGO_BIN_EXE_multibotd")));
     command
-        .args(["sessions", "list", "--local", "--json"])
+        .arg("sessions")
+        .args(args)
         .env("HOME", &home.0)
         .env("MULTIBOT_HUB_IDLE_MS", idle_ms)
         .env("MULTIBOT_AGY_ACP", "0")
@@ -710,13 +721,7 @@ async fn sessions_list_local(home: &Home, idle_ms: &str) -> String {
             format!("{}:/usr/bin:/bin", home.0.join(".local/bin").display()),
         )
         .kill_on_drop(true);
-    let output = command.output().await.unwrap();
-    assert!(
-        output.status.success(),
-        "sessions list failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
+    command.output().await.unwrap()
 }
 
 #[tokio::test]
@@ -952,6 +957,76 @@ async fn a_host_helper_call_reaches_only_the_laptop_that_registered() {
     desktop.close().await;
     wait_stopped(&home).await;
     assert!(!socket.exists());
+}
+
+/// Answers the next call of the server the way a laptop's bridge does.
+async fn answer_call(laptop: &mut Client, command: Value, data: Value) {
+    let call = laptop.event("host_helper_call").await;
+    assert_eq!(call["command"], command);
+    laptop
+        .send(json!({"op":"host_helper_reply","id":call["id"],"ok":true,"data":data}))
+        .await;
+}
+
+#[tokio::test]
+async fn a_server_lists_and_messages_the_chats_of_a_connected_laptop() {
+    let home = Home::new();
+    let mut laptop = Client::start(&home);
+    laptop.hello().await;
+    laptop.send(register("VALP1GEN7")).await;
+    settle(&mut laptop).await;
+    fs::write(
+        home.0.join(".multibot/peers.json"),
+        json!({"self_name":"VPS Contabo","peers":[]}).to_string(),
+    )
+    .unwrap();
+    let list = json!({"cmd":"sessions_list"});
+    let chats = json!({"sessions":[{"id":"abc-123","agent":"claude","title":"Laptop chat",
+        "cwd":"C:\\repo","source_path":"","updated_at_ms":1,"working":false}]});
+    let message = json!({"cmd":"sessions_send","from":"VPS Contabo:sender","target":"abc-123",
+        "text":"ping","depth":1});
+    let sent = json!({"detail":"Delivered to abc-123"});
+
+    let (listed, ()) = tokio::join!(
+        sessions_cli(&home, "500", &["list", "--json"]),
+        answer_call(&mut laptop, list.clone(), chats.clone())
+    );
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], "valp1gen7:abc-123");
+
+    // The listed id and a shortened machine name need no search. A title does.
+    for (target, searches) in [
+        ("valp1gen7:abc-123", false),
+        ("VALP:abc-123", false),
+        ("laptop chat", true),
+    ] {
+        let args = ["send", target, "ping", "--from", "sender"];
+        let (output, ()) = tokio::join!(sessions_cli(&home, "500", &args), async {
+            if searches {
+                answer_call(&mut laptop, list.clone(), chats.clone()).await;
+            }
+            answer_call(&mut laptop, message.clone(), sent.clone()).await;
+        });
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{target}: {error}");
+        let detail = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(detail.trim(), "Delivered to abc-123");
+    }
+
+    let args = ["send", "otherlaptop:abc-123", "ping"];
+    let (offline, ()) = tokio::join!(
+        sessions_cli(&home, "500", &args),
+        answer_call(&mut laptop, list, chats)
+    );
+    assert!(!offline.status.success());
+    let error = String::from_utf8_lossy(&offline.stderr);
+    assert!(
+        error.contains("Laptop 'otherlaptop' is not connected to this server"),
+        "{error}"
+    );
+    laptop.close().await;
+    wait_stopped(&home).await;
 }
 
 #[tokio::test]

@@ -8,13 +8,13 @@
 use crate::providers::now_ms;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use multibot_proto::{
-    ClientRequest, HostHelperCommand, MAX_HOST_HELPER_REPLY_BYTES, ServerEvent, encode_line,
-    normalize_machine_name,
+    ClientRequest, HostHelperCommand, MAX_HOST_HELPER_REPLY_BYTES, ServerEvent, SessionSummary,
+    encode_line, normalize_machine_name,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,6 +32,10 @@ const MAX_CALLS: usize = 4;
 const MAX_CALLERS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT_SECS: u64 = 35;
+/// A laptop that sleeps, or is too old to know the command, never answers. `sessions list` waits
+/// for it no longer than this.
+const SESSIONS_LIST_TIMEOUT_SECS: u64 = 3;
+const SESSIONS_SEND_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 30;
 const MAX_SHELL_TIMEOUT_SECS: u64 = 120;
 /// What a call may take on top of its shell command: the network and starting PowerShell.
@@ -358,7 +362,12 @@ impl HostBridge {
         command: HostHelperCommand,
     ) -> Result<(String, String, oneshot::Receiver<String>), String> {
         let mut state = self.state.lock().unwrap();
-        if state.pending.len() >= MAX_CALLS {
+        // The answer to a message is one short line, so a busy hub still passes messages on.
+        let limit = match command {
+            HostHelperCommand::SessionsSend { .. } => MAX_CALLERS,
+            _ => MAX_CALLS,
+        };
+        if state.pending.len() >= limit {
             return Err("The host helper is busy; retry shortly".into());
         }
         // Two hubs must not share ids, because a late reply can outlive the hub that asked.
@@ -398,6 +407,8 @@ fn call_timeout(command: &HostHelperCommand) -> Duration {
                 .min(MAX_SHELL_TIMEOUT_SECS);
             CALL_TIMEOUT_SECS.max(shell + SHELL_MARGIN_SECS)
         }
+        HostHelperCommand::SessionsList => SESSIONS_LIST_TIMEOUT_SECS,
+        HostHelperCommand::SessionsSend { .. } => SESSIONS_SEND_TIMEOUT_SECS,
         _ => CALL_TIMEOUT_SECS,
     };
     Duration::from_secs(secs)
@@ -421,10 +432,7 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let (request, plain) = parse(args)?;
-    let socket = dirs::home_dir()
-        .context("Home directory unavailable")?
-        .join(".multibot")
-        .join(SOCKET_NAME);
+    let socket = socket_path(&dirs::home_dir().context("Home directory unavailable")?);
     let answer = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -445,6 +453,100 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
         bail!(answer.error.unwrap_or_else(|| "The command failed".into()));
     }
     Ok(())
+}
+
+fn socket_path(home: &Path) -> PathBuf {
+    home.join(".multibot").join(SOCKET_NAME)
+}
+
+/// The names of the laptops connected to this server, or none when the hub does not answer.
+pub(crate) async fn list_connected_machines(home: &Path) -> Vec<String> {
+    let socket = socket_path(home);
+    let limit = Duration::from_secs(SESSIONS_LIST_TIMEOUT_SECS);
+    let answer = tokio::time::timeout(limit, ask(&socket, &LocalRequest::Machines)).await;
+    let Ok(Ok(Answer {
+        data: Some(Value::Array(machines)),
+        ..
+    })) = answer
+    else {
+        return Vec::new();
+    };
+    machines
+        .iter()
+        .filter_map(|machine| machine["machine"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The chats on every connected laptop, asked in parallel. A laptop that does not answer in time
+/// is left out.
+pub(crate) async fn list_bridge_sessions(home: &Path) -> Vec<(String, SessionSummary)> {
+    #[derive(Deserialize)]
+    struct Listing {
+        sessions: Vec<SessionSummary>,
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for machine in list_connected_machines(home).await {
+        let socket = socket_path(home);
+        tasks.spawn(async move {
+            let request = LocalRequest::Call {
+                machine: Some(machine.clone()),
+                command: HostHelperCommand::SessionsList,
+            };
+            // The hub gives up first, unless it hangs itself.
+            let limit = Duration::from_secs(SESSIONS_LIST_TIMEOUT_SECS + 1);
+            let answer = tokio::time::timeout(limit, ask(&socket, &request)).await;
+            (machine, answer)
+        });
+    }
+    let mut found = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        let Ok((machine, Ok(Ok(answer)))) = joined else {
+            continue;
+        };
+        let Ok(listing) = serde_json::from_value::<Listing>(answer.data.unwrap_or_default()) else {
+            continue;
+        };
+        found.extend(
+            listing
+                .sessions
+                .into_iter()
+                .map(|session| (machine.clone(), session)),
+        );
+    }
+    found
+}
+
+/// Delivers one message to the chat `target` on the laptop `machine`.
+pub(crate) async fn send_bridge_session(
+    home: &Path,
+    machine: &str,
+    from: &str,
+    target: &str,
+    text: &str,
+    depth: u8,
+) -> Result<String> {
+    let request = LocalRequest::Call {
+        machine: Some(machine.to_owned()),
+        command: HostHelperCommand::SessionsSend {
+            from: from.to_owned(),
+            target: target.to_owned(),
+            text: text.to_owned(),
+            depth,
+        },
+    };
+    let answer = ask(&socket_path(home), &request).await?;
+    ensure!(
+        answer.ok,
+        "Laptop '{machine}' did not take the message: {}",
+        answer.error.unwrap_or_else(|| "no reason given".into())
+    );
+    let detail = answer
+        .data
+        .as_ref()
+        .and_then(|data| data["detail"].as_str())
+        .unwrap_or("Delivered");
+    Ok(detail.to_owned())
 }
 
 async fn ask(socket: &Path, request: &LocalRequest) -> Result<Answer> {
@@ -741,6 +843,7 @@ mod tests {
             .as_secs()
         };
         assert_eq!(call_timeout(&HostHelperCommand::Screenshot).as_secs(), 35);
+        assert_eq!(call_timeout(&HostHelperCommand::SessionsList).as_secs(), 3);
         assert_eq!(shell(None), 40);
         assert_eq!(shell(Some(1)), 35);
         assert_eq!(shell(Some(60)), 70);

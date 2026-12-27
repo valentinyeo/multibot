@@ -61,11 +61,11 @@ fn main() -> Result<()> {
     }
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|arg| arg == "sessions") {
+            return sessions::cli(&args[1..]);
+        }
         #[cfg(unix)]
         {
-            if args.first().is_some_and(|arg| arg == "sessions") {
-                return sessions::cli(&args[1..]);
-            }
             if args.first().is_some_and(|arg| arg == "browser") {
                 return browser_bridge::cli(&args[1..]);
             }
@@ -255,7 +255,6 @@ struct Daemon {
     browser_bridge: browser_bridge::BrowserBridge,
     #[cfg(unix)]
     _browser_socket: Option<browser_bridge::SocketGuard>,
-    #[cfg(unix)]
     _session_socket: Option<sessions::SocketGuard>,
 }
 
@@ -287,7 +286,6 @@ impl Daemon {
             process_mgr.clone(),
             events.clone(),
         );
-        #[cfg(unix)]
         let session_socket = sessions
             .listen()
             .await
@@ -328,7 +326,6 @@ impl Daemon {
             browser_bridge,
             #[cfg(unix)]
             _browser_socket: browser_socket,
-            #[cfg(unix)]
             _session_socket: session_socket,
         })
     }

@@ -27,6 +27,29 @@ pub(crate) fn apply_no_window_std(cmd: &mut std::process::Command) {
 #[cfg(not(windows))]
 pub(crate) fn apply_no_window_std(_cmd: &mut std::process::Command) {}
 
+/// The OpenSSH client. Explorer can start programs with a `PATH` that lost it.
+#[cfg(windows)]
+pub(crate) fn ssh_program() -> std::ffi::OsString {
+    use std::path::PathBuf;
+    let on_path = std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join("ssh.exe").is_file()));
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let candidates = [
+        PathBuf::from(system_root).join(r"System32\OpenSSH\ssh.exe"),
+        PathBuf::from(r"C:\Program Files\Git\usr\bin\ssh.exe"),
+    ];
+    if !on_path && let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
+        return path.into_os_string();
+    }
+    "ssh".into()
+}
+
+/// The OpenSSH client.
+#[cfg(not(windows))]
+pub(crate) fn ssh_program() -> std::ffi::OsString {
+    "ssh".into()
+}
+
 /// Returns whether a process with `pid` is currently alive.
 pub(crate) fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {

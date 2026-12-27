@@ -5,6 +5,7 @@
 //! works between the boxes. Nothing here trusts that input: every field is re-validated before it
 //! reaches an `ssh` argument, and no dynamic value is ever placed in a shell argument.
 
+use crate::process::platform::{apply_no_window, ssh_program};
 use anyhow::{Context, Result, ensure};
 use multibot_proto::PeerHost;
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// One SSH argument list and one JSON request: the wire stays far below this.
-#[cfg(unix)]
 const MAX_PEER_WIRE_BYTES: usize = 512 * 1024;
 
 fn registry_path(home: &Path) -> PathBuf {
@@ -41,6 +41,9 @@ pub(crate) fn validate_peer(peer: &PeerHost) -> bool {
         && !peer.user.starts_with('-')
         && !peer.user.chars().any(|c| c.is_control() || c.is_whitespace())
         && peer.port > 0
+        && peer.identity_file.as_deref().is_none_or(|path| {
+            !path.trim().is_empty() && !path.starts_with('-') && !path.chars().any(char::is_control)
+        })
 }
 
 fn validate_self_name(name: &str) -> bool {
@@ -48,7 +51,6 @@ fn validate_self_name(name: &str) -> bool {
 }
 
 /// Which host a `sessions send` target belongs to.
-#[cfg(unix)]
 #[derive(Debug)]
 pub(crate) enum TargetScope<'a> {
     /// `<this host>:<target>`: the prefix names the daemon the CLI already talks to.
@@ -93,7 +95,6 @@ impl PeerRegistry {
     }
 
     /// Never fails: a missing or garbled file just means no peer is known yet.
-    #[cfg(unix)]
     pub(crate) fn load(home: &Path) -> Self {
         let Ok(wire) = std::fs::read(registry_path(home)) else {
             return Self::default();
@@ -111,7 +112,6 @@ impl PeerRegistry {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn find_peer(&self, name: &str) -> Option<&PeerHost> {
         self.peers
             .iter()
@@ -120,7 +120,6 @@ impl PeerRegistry {
 
     /// Splits `<host>:<target>` only when the prefix names this host or a configured peer, so a
     /// title such as `Meeting: Growth Retro` stays a whole title.
-    #[cfg(unix)]
     pub(crate) fn split_target<'a>(&self, raw: &'a str) -> TargetScope<'a> {
         let Some((prefix, target)) = raw.split_once(':') else {
             return TargetScope::SearchAll(raw);
@@ -142,7 +141,6 @@ impl PeerRegistry {
 
     /// The sender handle a peer receives, carrying the host it lives on so its reply can be
     /// routed back. A CLI caller or an already-qualified handle is passed through untouched.
-    #[cfg(unix)]
     pub(crate) fn format_remote_from(&self, local_from: &str) -> String {
         if local_from.is_empty()
             || local_from == "CLI"
@@ -156,12 +154,12 @@ impl PeerRegistry {
     }
 }
 
-fn create_private_dir(directory: &Path) -> Result<()> {
+pub(crate) fn create_private_dir(directory: &Path) -> Result<()> {
     if directory.exists() {
         let metadata = std::fs::symlink_metadata(directory)?;
         ensure!(
             metadata.is_dir() && !metadata.file_type().is_symlink(),
-            "Peer registry directory is redirected"
+            "The Multibot directory is redirected"
         );
         return Ok(());
     }
@@ -179,8 +177,8 @@ fn create_private_dir(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A crash mid-write must never leave a half-parsed registry behind.
-fn write_atomic(path: &Path, wire: &[u8]) -> Result<()> {
+/// A crash mid-write must never leave a half-parsed file behind.
+pub(crate) fn write_atomic(path: &Path, wire: &[u8]) -> Result<()> {
     let temporary = path.with_extension(format!("json.tmp-{}", std::process::id()));
     #[cfg(unix)]
     {
@@ -211,7 +209,6 @@ fn write_atomic(path: &Path, wire: &[u8]) -> Result<()> {
 
 /// One peer request, answered on the peer's own daemon. Every variant reaches local sockets
 /// only, so a peer can never hand work back to a third host and loop.
-#[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum PeerRpcRequest {
@@ -240,7 +237,6 @@ pub(crate) enum PeerRpcRequest {
     },
 }
 
-#[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub(crate) enum PeerRpcReply {
@@ -288,7 +284,6 @@ pub(crate) async fn peer_sessions_of(
 
 /// Asks one peer to do one thing over SSH. Every dynamic value travels as a JSON line on stdin;
 /// the remote command is a fixed string, so no message text or name can reach a shell.
-#[cfg(unix)]
 pub(crate) async fn call_peer(
     peer: &PeerHost,
     request: &PeerRpcRequest,
@@ -306,11 +301,17 @@ pub(crate) async fn call_peer(
     wire.push(b'\n');
     let port = peer.port.to_string();
     let destination = format!("{}@{}", peer.user, peer.hostname);
-    let mut child = tokio::process::Command::new("ssh")
+    let mut command = tokio::process::Command::new(ssh_program());
+    apply_no_window(&mut command);
+    command
         .arg("-T")
         .args(["-o", "BatchMode=yes"])
         .args(["-o", "ConnectTimeout=5"])
-        .args(["-o", "StrictHostKeyChecking=accept-new"])
+        .args(["-o", "StrictHostKeyChecking=accept-new"]);
+    if let Some(path) = &peer.identity_file {
+        command.args(["-i", path.as_str()]);
+    }
+    let mut child = command
         .arg("-p")
         .arg(port.as_str())
         .arg("--")
@@ -359,8 +360,7 @@ pub(crate) async fn call_peer(
     anyhow::bail!("Peer {}: {message}", peer.name)
 }
 
-/// The routing half of this file is Unix-only, so its checks are too.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -370,6 +370,7 @@ mod tests {
             hostname: hostname.into(),
             user: user.into(),
             port,
+            identity_file: None,
         }
     }
 
@@ -415,6 +416,14 @@ mod tests {
             "dev",
             22
         )));
+        let keyed = |path: &str| PeerHost {
+            identity_file: Some(path.into()),
+            ..host("VPS Hetzner", "hetzner.example", "dev", 22)
+        };
+        assert!(validate_peer(&keyed("C:/Users/Example User/key")));
+        for path in ["", " ", "-oProxyCommand=x", "key\nProxyCommand=x"] {
+            assert!(!validate_peer(&keyed(path)), "{path:?}");
+        }
     }
 
     #[test]

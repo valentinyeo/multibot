@@ -1,17 +1,22 @@
-use super::*;
+use super::{
+    transport::{self, Listener},
+    *,
+};
+#[cfg(unix)]
+use crate::host_bridge;
 use crate::peers::{PeerRegistry, PeerRpcReply, PeerRpcRequest, TargetScope, call_peer};
+#[cfg(any(windows, test))]
+use multibot_proto::HostHelperCommand;
 use multibot_proto::PeerHost;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     io::{BufRead, Read, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 
 const MAX_WIRE_BYTES: u64 = 512 * 1024;
@@ -26,12 +31,17 @@ const MAX_QUEUED_CONNECTIONS: usize = 64;
 /// How long an accepted connection waits for a free slot before it is refused.
 const SLOT_WAIT: Duration = Duration::from_secs(5);
 
+/// How long a caller may take to show its token.
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long a listing may wait on one peer, and a forwarded send.
 const PEER_LIST_TIMEOUT: Duration = Duration::from_secs(8);
 const PEER_SEND_TIMEOUT: Duration = Duration::from_secs(55);
 
 /// How long a scan keeps looking for the session socket of a hub it just started.
+#[cfg(unix)]
 const HUB_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(unix)]
 const HUB_DISCOVERY_POLL: Duration = Duration::from_millis(50);
 
 /// How long a client waits for each reply.
@@ -173,53 +183,6 @@ pub(crate) enum Reply {
     },
 }
 
-pub(crate) struct SocketGuard(PathBuf);
-impl Drop for SocketGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn root(home: &Path) -> PathBuf {
-    home.join(".multibot/sessions")
-}
-
-fn paths(home: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<_> = std::fs::read_dir(root(home))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "sock"))
-        .collect();
-    paths.sort();
-    paths
-}
-
-async fn connect(path: &Path) -> std::io::Result<UnixStream> {
-    if let Some(pid) = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.parse::<libc::pid_t>().ok())
-        .filter(|pid| *pid > 0)
-        && unsafe { libc::kill(pid, 0) } == -1
-        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    {
-        let _ = std::fs::remove_file(path);
-        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
-    }
-    let result = UnixStream::connect(path).await;
-    if let Err(error) = &result
-        && matches!(
-            error.kind(),
-            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-        )
-    {
-        let _ = std::fs::remove_file(path);
-    }
-    result
-}
-
 #[derive(Debug)]
 struct StaleSocket(std::io::Error);
 impl std::fmt::Display for StaleSocket {
@@ -235,6 +198,7 @@ fn is_stale_socket_err(error: &anyhow::Error) -> bool {
 }
 
 /// Only an explicit opt-out keeps the CLI from starting a hub of its own.
+#[cfg(unix)]
 fn hub_spawn_disabled() -> bool {
     std::env::var("MULTIBOT_DISABLE_HUB").as_deref() == Ok("1")
 }
@@ -242,7 +206,7 @@ fn hub_spawn_disabled() -> bool {
 async fn rpc(path: &Path, request: &Request) -> Result<Reply> {
     let timeout = rpc_timeout(request);
     tokio::time::timeout(timeout, async {
-        let mut stream = connect(path).await.map_err(|e| {
+        let stream = transport::connect(path).await.map_err(|e| {
             if matches!(
                 e.kind(),
                 std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
@@ -252,51 +216,60 @@ async fn rpc(path: &Path, request: &Request) -> Result<Reply> {
                 anyhow::Error::new(e)
             }
         })?;
-        let mut wire = serde_json::to_vec(request)?;
-        wire.push(b'\n');
-        ensure!(wire.len() as u64 <= MAX_REQUEST_BYTES, "Request too large");
-        stream.write_all(&wire).await?;
-        let mut line = Vec::new();
-        BufReader::new(stream)
-            .take(MAX_WIRE_BYTES + 1)
-            .read_until(b'\n', &mut line)
-            .await?;
-        ensure!(line.len() as u64 <= MAX_WIRE_BYTES, "Response too large");
-        Ok(serde_json::from_slice(&line)?)
+        exchange(stream, request).await
     })
     .await
     .context("Session socket timed out")?
 }
 
+async fn exchange(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    request: &Request,
+) -> Result<Reply> {
+    let mut wire = serde_json::to_vec(request)?;
+    wire.push(b'\n');
+    ensure!(wire.len() as u64 <= MAX_REQUEST_BYTES, "Request too large");
+    stream.write_all(&wire).await?;
+    let mut line = Vec::new();
+    BufReader::new(stream)
+        .take(MAX_WIRE_BYTES + 1)
+        .read_until(b'\n', &mut line)
+        .await?;
+    ensure!(line.len() as u64 <= MAX_WIRE_BYTES, "Response too large");
+    Ok(serde_json::from_slice(&line)?)
+}
+
+/// Reads the first line of a caller and compares it with `token` in constant time.
+async fn shows_token(reader: &mut (impl AsyncBufRead + Unpin), token: &str) -> Result<bool> {
+    let mut line = Vec::new();
+    let mut first = reader.take(token.len() as u64 + 1);
+    tokio::time::timeout(TOKEN_TIMEOUT, first.read_until(b'\n', &mut line)).await??;
+    let shown = line.strip_suffix(b"\n").unwrap_or_default();
+    let difference = shown
+        .iter()
+        .zip(token.as_bytes())
+        .fold(0u8, |sum, (a, b)| sum | (a ^ b));
+    Ok(shown.len() == token.len() && difference == 0)
+}
+
 impl Sessions {
     pub(crate) async fn listen(&self) -> Result<SocketGuard> {
-        for directory in [self.home.join(".multibot"), root(&self.home)] {
-            match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    ensure!(
-                        std::fs::symlink_metadata(&directory)?.is_dir(),
-                        "Session socket directory is redirected"
-                    );
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        std::fs::set_permissions(root(&self.home), std::fs::Permissions::from_mode(0o700))?;
-        for path in paths(&self.home) {
-            let _ = tokio::time::timeout(Duration::from_millis(100), connect(&path)).await;
-        }
-        let path = root(&self.home).join(format!("{}.sock", std::process::id()));
-        let listener = UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let (listener, guard) = transport::bind(&self.home).await?;
+        self.serve(listener);
+        Ok(guard)
+    }
+
+    /// Answers other processes on this computer until the runtime ends.
+    fn serve(&self, listener: impl Listener) {
         let router = self.clone();
         tokio::spawn(async move {
             let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
             let queued = Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_CONNECTIONS));
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
+                let Ok(stream) = listener.accept().await else {
                     break;
                 };
+                let token = listener.token();
                 let (slots, queued, router) = (slots.clone(), queued.clone(), router.clone());
                 // Accepting never blocks and never drops a live burst: each connection waits for
                 // its slot in its own task, and the queue permit keeps that bounded.
@@ -305,9 +278,13 @@ impl Sessions {
                         return;
                     };
                     let _ = tokio::time::timeout(REQUEST_TIMEOUT, async {
-                        let (reader, mut writer) = stream.into_split();
+                        let (reader, mut writer) = tokio::io::split(stream);
+                        let mut reader = BufReader::new(reader);
+                        if let Some(token) = token {
+                            ensure!(shows_token(&mut reader, &token).await?, "Wrong token");
+                        }
                         let mut line = Vec::new();
-                        BufReader::new(reader)
+                        reader
                             .take(MAX_REQUEST_BYTES + 1)
                             .read_until(b'\n', &mut line)
                             .await?;
@@ -502,13 +479,12 @@ impl Sessions {
                 });
             }
         });
-        Ok(SocketGuard(path))
     }
 
     async fn owner_socket(&self, session_id: &str) -> Result<Option<PathBuf>> {
-        let own = root(&self.home).join(format!("{}.sock", std::process::id()));
+        let own = transport::own_path(&self.home);
         let mut failure = None;
-        for path in paths(&self.home).into_iter().filter(|p| p != &own) {
+        for path in transport::paths(&self.home).into_iter().filter(|p| p != &own) {
             let reply = match rpc(&path, &Request::Owned).await {
                 // Older daemons reject the new operation; only they need discovery.
                 Ok(Reply::Error { .. }) => rpc(&path, &Request::List).await,
@@ -611,7 +587,7 @@ impl Local {
     async fn scan(home: &Path) -> Self {
         let mut servers = Vec::new();
         let mut sessions = HashMap::new();
-        for path in paths(home) {
+        for path in transport::paths(home) {
             if let Ok(Reply::List {
                 sessions: list,
                 owned,
@@ -684,6 +660,7 @@ impl Local {
 /// worker finishes, or a peer VPS forwards a message while every laptop and phone is off. Without
 /// a hub there is no session socket to deliver to, so the first wakeup would be dropped. Only an
 /// empty host pays for the start, and `MULTIBOT_DISABLE_HUB=1` keeps the instant error.
+#[cfg(unix)]
 async fn discover_local_servers(home: &Path) -> Result<Local> {
     let local = Local::scan(home).await;
     if !local.servers.is_empty() || hub_spawn_disabled() {
@@ -698,6 +675,12 @@ async fn discover_local_servers(home: &Path) -> Result<Local> {
         }
         tokio::time::sleep(HUB_DISCOVERY_POLL).await;
     }
+}
+
+/// Local sessions and their daemons. Only the desktop starts one here, so there is no hub to start.
+#[cfg(not(unix))]
+async fn discover_local_servers(home: &Path) -> Result<Local> {
+    Ok(Local::scan(home).await)
 }
 
 /// Sends one local message and reports the daemon's detail line.
@@ -759,8 +742,9 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
              multibotd sessions send <target-name-or-id> <message> [--from <sender>]\n\
              multibotd sessions restart [<target-name-or-id>] [--handover <file>]\n\n\
              A target may name the host it lives on: sessions send \"VPS Hetzner:<id>\" \"<message>\"\n\
-             `sessions list` prints peer chats with that host-qualified id, ready to paste back.\n\
-             --local skips peer hosts. restart defaults to the current MULTIBOT_SESSION_ID or self."
+             or a laptop that is connected to this server: sessions send valp1gen7:<id> \"<message>\"\n\
+             `sessions list` prints their chats with that host-qualified id, ready to paste back.\n\
+             --local skips other hosts. restart defaults to the current MULTIBOT_SESSION_ID or self."
         );
         return Ok(());
     }
@@ -886,7 +870,12 @@ async fn list(home: &Path, args: &[String]) -> Result<()> {
     let local = discover_local_servers(home).await?;
     let mut sessions = local.sessions.clone();
     if !local_only {
-        sessions.extend(peer_sessions(home).await);
+        sessions.extend(remote_sessions(home).await.into_iter().map(|(host, session)| {
+            SessionSummary {
+                id: format!("{}:{}", host.name(), session.id),
+                ..session
+            }
+        }));
     }
     ensure!(
         !local.servers.is_empty() || !sessions.is_empty(),
@@ -914,10 +903,77 @@ async fn list(home: &Path, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Sessions every peer reports, each id prefixed with its host so the printed value can be pasted
-/// straight back into `sessions send`. An offline or unreachable peer is skipped: one dead VPS
-/// must never break a local listing.
-async fn peer_sessions(home: &Path) -> Vec<SessionSummary> {
+/// Another computer whose chats this one can reach.
+enum RemoteHost {
+    /// Over SSH, from the hosts the desktop shared.
+    Peer(PeerHost),
+    /// Over the connection the laptop itself keeps to this server.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Laptop(String),
+}
+
+impl RemoteHost {
+    fn name(&self) -> &str {
+        match self {
+            Self::Peer(peer) => &peer.name,
+            Self::Laptop(machine) => machine,
+        }
+    }
+
+    async fn send(
+        &self,
+        home: &Path,
+        from: &str,
+        target: &str,
+        text: &str,
+        depth: u8,
+    ) -> Result<String> {
+        let peer = match self {
+            Self::Peer(peer) => peer,
+            Self::Laptop(machine) => {
+                #[cfg(unix)]
+                return host_bridge::send_bridge_session(home, machine, from, target, text, depth)
+                    .await;
+                #[cfg(not(unix))]
+                bail!("{machine} is connected to a server, not to {}", home.display());
+            }
+        };
+        let request = PeerRpcRequest::SendLocal {
+            from: from.to_string(),
+            target: target.to_string(),
+            text: text.to_string(),
+            depth: Some(depth),
+            from_user: false,
+        };
+        match call_peer(peer, &request, PEER_SEND_TIMEOUT).await? {
+            PeerRpcReply::Sent { detail } => Ok(detail),
+            PeerRpcReply::Error { message } => bail!(message),
+            PeerRpcReply::List { .. } => bail!("Unexpected session response"),
+        }
+    }
+}
+
+/// The chats of every peer and every connected laptop, asked in parallel. A host that is offline
+/// or too slow is skipped: one dead VPS must never break a local listing.
+async fn remote_sessions(home: &Path) -> Vec<(RemoteHost, SessionSummary)> {
+    #[cfg(unix)]
+    {
+        let (mut sessions, laptops) =
+            tokio::join!(peer_sessions(home), host_bridge::list_bridge_sessions(home));
+        sessions.extend(
+            laptops
+                .into_iter()
+                .map(|(machine, session)| (RemoteHost::Laptop(machine), session)),
+        );
+        sessions
+    }
+    #[cfg(not(unix))]
+    {
+        peer_sessions(home).await
+    }
+}
+
+async fn peer_sessions(home: &Path) -> Vec<(RemoteHost, SessionSummary)> {
     let mut tasks = tokio::task::JoinSet::new();
     for peer in PeerRegistry::load(home).peers {
         tasks.spawn(async move {
@@ -925,17 +981,18 @@ async fn peer_sessions(home: &Path) -> Vec<SessionSummary> {
             (peer, reply)
         });
     }
-    let mut sessions = Vec::new();
+    let mut found = Vec::new();
     while let Some(joined) = tasks.join_next().await {
-        let Ok((peer, Ok(PeerRpcReply::List { sessions: remote }))) = joined else {
+        let Ok((peer, Ok(PeerRpcReply::List { sessions }))) = joined else {
             continue;
         };
-        sessions.extend(remote.into_iter().map(|session| SessionSummary {
-            id: format!("{}:{}", peer.name, session.id),
-            ..session
-        }));
+        found.extend(
+            sessions
+                .into_iter()
+                .map(|session| (RemoteHost::Peer(peer.clone()), session)),
+        );
     }
-    sessions
+    found
 }
 
 async fn send(home: &Path, args: &[String]) -> Result<()> {
@@ -966,48 +1023,121 @@ async fn send(home: &Path, args: &[String]) -> Result<()> {
     };
     let registry = PeerRegistry::load(home);
     let text = args[2].clone();
-    match registry.split_target(&args[1]) {
+    let raw = match registry.split_target(&args[1]) {
         TargetScope::Local(target) => {
             let target = resolve(&local.sessions, target, &metadata)?.id.clone();
-            deliver_local(home, &local, from, target, text).await
+            return deliver_local(home, &local, from, target, text).await;
         }
         TargetScope::Peer { peer, target } => {
-            let depth = local.next_depth(home, &from).await?;
-            let remote_from = registry.format_remote_from(&from);
-            send_to_peer(&peer, &remote_from, target, &text, depth).await
+            let host = RemoteHost::Peer(peer);
+            return deliver_remote(home, &local, &registry, &host, &from, target, &text).await;
         }
-        TargetScope::SearchAll(raw) => match resolve(&local.sessions, raw, &metadata) {
-            // A local session costs no SSH round trip at all.
-            Ok(target) => {
-                let target = target.id.clone();
-                deliver_local(home, &local, from, target, text).await
-            }
-            // A local clash is the user's to settle, and with no peers there is nowhere else to
-            // look.
-            Err(error) if is_ambiguous(&error) || registry.peers.is_empty() => Err(error),
-            Err(_) => {
-                let found = find_peer_session(home, raw).await;
-                match found.as_slice() {
-                    [] => bail!("No local or peer session matching '{raw}'"),
-                    [(peer, session)] => {
-                        let depth = local.next_depth(home, &from).await?;
-                        let remote_from = registry.format_remote_from(&from);
-                        send_to_peer(peer, &remote_from, &session.id, &text, depth).await
-                    }
-                    many => {
-                        let options: Vec<String> = many
-                            .iter()
-                            .map(|(peer, session)| format!("{}:{}", peer.name, session.id))
-                            .collect();
-                        bail!(
-                            "Ambiguous target '{raw}' across hosts: {}",
-                            options.join(", ")
-                        )
-                    }
-                }
-            }
-        },
+        TargetScope::SearchAll(raw) => raw,
+    };
+    if let Some((host, target)) = named_laptop(home, raw, true).await? {
+        return deliver_remote(home, &local, &registry, &host, &from, &target, &text).await;
     }
+    let missing = match resolve(&local.sessions, raw, &metadata) {
+        // A local session costs no round trip to another host at all.
+        Ok(target) => {
+            let target = target.id.clone();
+            return deliver_local(home, &local, from, target, text).await;
+        }
+        // A local clash is the user's to settle.
+        Err(error) if is_ambiguous(&error) => return Err(error),
+        Err(error) => error,
+    };
+    // A shortened laptop name comes after local titles, which may have a colon too.
+    if let Some((host, target)) = named_laptop(home, raw, false).await? {
+        return deliver_remote(home, &local, &registry, &host, &from, &target, &text).await;
+    }
+    let found = matching(remote_sessions(home).await, raw);
+    match found.as_slice() {
+        [] => {
+            #[cfg(unix)]
+            if let Some((machine, _)) = split_machine(raw) {
+                bail!(
+                    "Laptop '{machine}' is not connected to this server. Start Multi Bot on it, then retry. `multibotd host-helper machines` lists the connected laptops"
+                );
+            }
+            if registry.peers.is_empty() {
+                return Err(missing);
+            }
+            bail!("No local or peer session matching '{raw}'")
+        }
+        [(host, session)] => {
+            deliver_remote(home, &local, &registry, host, &from, &session.id, &text).await
+        }
+        many => {
+            let options: Vec<String> = many
+                .iter()
+                .map(|(host, session)| format!("{}:{}", host.name(), session.id))
+                .collect();
+            bail!(
+                "Ambiguous target '{raw}' across hosts: {}",
+                options.join(", ")
+            )
+        }
+    }
+}
+
+/// Splits `<machine>:<target>` as `sessions list` prints it for a laptop. A title such as
+/// `Meeting: Growth Retro` has a space after the colon, and a machine name has none at all.
+#[cfg(unix)]
+fn split_machine(raw: &str) -> Option<(&str, &str)> {
+    let (machine, target) = raw.split_once(':')?;
+    let named = !machine.is_empty()
+        && !machine.contains(char::is_whitespace)
+        && !target.is_empty()
+        && !target.starts_with(char::is_whitespace);
+    named.then_some((machine, target))
+}
+
+/// The one connected machine called `wanted`, or without `exact` the one whose name starts so.
+#[cfg(unix)]
+fn match_machine<'a>(
+    machines: &'a [String],
+    wanted: &str,
+    exact: bool,
+) -> Result<Option<&'a String>> {
+    let wanted = multibot_proto::normalize_machine_name(wanted);
+    if exact {
+        return Ok(machines.iter().find(|machine| **machine == wanted));
+    }
+    let matching: Vec<_> = machines
+        .iter()
+        .filter(|machine| machine.starts_with(&wanted))
+        .collect();
+    match matching.as_slice() {
+        [] => Ok(None),
+        [machine] => Ok(Some(*machine)),
+        _ => bail!("Ambiguous laptop name {wanted}. Connected: {}", machines.join(", ")),
+    }
+}
+
+/// The connected laptop that `raw` names, and the target on it.
+#[cfg(unix)]
+async fn named_laptop(
+    home: &Path,
+    raw: &str,
+    exact: bool,
+) -> Result<Option<(RemoteHost, String)>> {
+    let Some((machine, target)) = split_machine(raw) else {
+        return Ok(None);
+    };
+    let machines = host_bridge::list_connected_machines(home).await;
+    let machine = match_machine(&machines, machine, exact)?;
+    Ok(machine.map(|machine| (RemoteHost::Laptop(machine.clone()), target.to_string())))
+}
+
+/// Laptops connect to servers, never to another laptop.
+#[cfg(not(unix))]
+async fn named_laptop(
+    _home: &Path,
+    _raw: &str,
+    _exact: bool,
+) -> Result<Option<(RemoteHost, String)>> {
+    Ok(None)
 }
 
 /// The resolver carries no typed error kind, so this is the one place that reads its message.
@@ -1015,31 +1145,23 @@ fn is_ambiguous(error: &anyhow::Error) -> bool {
     error.to_string().starts_with("Ambiguous")
 }
 
-/// Every peer's copy of a bare-name target. Exact ids win over titles, so a full UUID never loses
-/// to a chat that merely shares its text.
-async fn find_peer_session(home: &Path, raw: &str) -> Vec<(PeerHost, SessionSummary)> {
-    let mut tasks = tokio::task::JoinSet::new();
-    for peer in PeerRegistry::load(home).peers {
-        let raw = raw.to_string();
-        tasks.spawn(async move {
-            let reply = call_peer(&peer, &PeerRpcRequest::ListLocal, PEER_LIST_TIMEOUT).await;
-            (peer, raw, reply)
-        });
-    }
-    let (mut by_id, mut by_title) = (Vec::new(), Vec::new());
-    while let Some(joined) = tasks.join_next().await {
-        let Ok((peer, raw, Ok(PeerRpcReply::List { sessions }))) = joined else {
-            continue;
-        };
-        for session in sessions {
-            if session.id == raw {
-                by_id.push((peer.clone(), session));
-            } else if session.title.eq_ignore_ascii_case(&raw) {
-                by_title.push((peer.clone(), session));
+/// Every copy of a bare-name target. Exact ids win over titles, so a full UUID never loses to a
+/// chat that merely shares its text.
+fn matching(
+    sessions: Vec<(RemoteHost, SessionSummary)>,
+    raw: &str,
+) -> Vec<(RemoteHost, SessionSummary)> {
+    let is_id = sessions.iter().any(|(_, session)| session.id == raw);
+    sessions
+        .into_iter()
+        .filter(|(_, session)| {
+            if is_id {
+                session.id == raw
+            } else {
+                session.title.eq_ignore_ascii_case(raw)
             }
-        }
-    }
-    if by_id.is_empty() { by_title } else { by_id }
+        })
+        .collect()
 }
 
 async fn deliver_local(
@@ -1056,27 +1178,50 @@ async fn deliver_local(
     Ok(())
 }
 
-async fn send_to_peer(
-    peer: &PeerHost,
+/// Sends to a chat on another host, one hop deeper than the message `from` last received.
+async fn deliver_remote(
+    home: &Path,
+    local: &Local,
+    registry: &PeerRegistry,
+    host: &RemoteHost,
     from: &str,
     target: &str,
     text: &str,
-    depth: u8,
 ) -> Result<()> {
-    let request = PeerRpcRequest::SendLocal {
-        from: from.to_string(),
-        target: target.to_string(),
-        text: text.to_string(),
-        depth: Some(depth),
-        from_user: false,
-    };
-    match call_peer(peer, &request, PEER_SEND_TIMEOUT).await? {
-        PeerRpcReply::Sent { detail } => {
-            println!("{detail}");
-            Ok(())
+    let depth = local.next_depth(home, from).await?;
+    let remote_from = registry.format_remote_from(from);
+    let detail = host.send(home, &remote_from, target, text, depth).await?;
+    println!("{detail}");
+    Ok(())
+}
+
+/// Answers a session command that a server sent over this laptop's bridge. It reaches daemons on
+/// this laptop only, so a message can never travel on to a third computer.
+#[cfg(any(windows, test))]
+pub(crate) async fn answer_bridge(
+    home: &Path,
+    command: HostHelperCommand,
+) -> Result<serde_json::Value> {
+    let local = Local::scan(home).await;
+    match command {
+        HostHelperCommand::SessionsList => Ok(serde_json::json!({"sessions": local.sessions})),
+        HostHelperCommand::SessionsSend {
+            from,
+            target,
+            text,
+            depth,
+        } => {
+            ensure!(
+                !local.servers.is_empty(),
+                "Multi Bot is not open on this laptop, or its local chats are turned off"
+            );
+            let metadata = providers::MetadataStore::load(home);
+            let target = resolve(&local.sessions, &target, &metadata)?.id.clone();
+            let detail =
+                send_local(home, &local, &from, &target, &text, Some(depth), false).await?;
+            Ok(serde_json::json!({"detail": detail}))
         }
-        PeerRpcReply::Error { message } => bail!(message),
-        PeerRpcReply::List { .. } => bail!("Unexpected session response"),
+        _ => bail!("Not a session command"),
     }
 }
 
@@ -1164,6 +1309,25 @@ async fn peer_rpc_reply(home: &Path, request: PeerRpcRequest) -> Result<PeerRpcR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sessions::transport::tcp;
+    #[cfg(unix)]
+    use crate::sessions::transport::unix::{connect, paths, root};
+    use std::net::Ipv4Addr;
+    #[cfg(unix)]
+    use tokio::net::UnixListener;
+
+    fn temporary_home(tag: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "multibot-socket-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
 
     fn send_request() -> Request {
         Request::Send {
@@ -1503,6 +1667,7 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn owner_socket_probes_owned_first_and_falls_back_for_legacy_peers() {
         for mode in ["modern", "not-owner", "legacy-error", "legacy-invalid"] {
@@ -1560,6 +1725,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn owner_socket_skips_dead_pid_without_waiting_for_socket() {
         let home = std::env::temp_dir().join(format!("multibot-owner-dead-{}", std::process::id()));
@@ -1586,6 +1752,7 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn ownership_probe_fails_closed_on_live_eof_but_skips_stale_sockets() {
         let home = std::env::temp_dir().join(format!(
@@ -1656,6 +1823,7 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn session_socket_scan_prunes_stale_sockets_and_guard_removes_own() {
         let home =
@@ -1735,4 +1903,194 @@ mod tests {
         assert!(parse_restart_args(&["--bogus".into()]).is_err());
     }
 
+    #[tokio::test]
+    async fn the_loopback_server_answers_only_a_caller_that_shows_its_token() {
+        let home = temporary_home("tcp");
+        let (out, _) = tokio::sync::mpsc::unbounded_channel();
+        let (disk, jobs) = std::sync::mpsc::channel::<DiskJob>();
+        std::thread::spawn(move || {
+            for job in jobs {
+                job();
+            }
+        });
+        let router = Sessions::new(home.clone(), ProcessManager::new(home.clone(), out), disk);
+        let (listener, guard) = tcp::bind(&home).await.unwrap();
+        router.serve(listener);
+        assert_eq!(guard.0, tcp::own_path(&home));
+        assert_eq!(tcp::paths(&home), [guard.0.clone()]);
+
+        let ask = |request: Request| {
+            let path = guard.0.clone();
+            async move { exchange(tcp::connect(&path).await.unwrap(), &request).await }
+        };
+        let depth = Request::NextDepth { from: "hub".into() };
+        assert!(matches!(ask(depth).await.unwrap(), Reply::Depth { depth: 1 }));
+        assert!(matches!(ask(Request::List).await.unwrap(), Reply::List { .. }));
+        assert!(matches!(
+            ask(send_request()).await.unwrap(),
+            Reply::Error { message } if message.contains("No live session named second")
+        ));
+
+        let endpoint: tcp::Endpoint =
+            serde_json::from_slice(&std::fs::read(&guard.0).unwrap()).unwrap();
+        assert_eq!(endpoint.token.len(), 64);
+        let wrong = "0".repeat(64);
+        for first in [
+            String::new(),
+            "\n".into(),
+            format!("{wrong}\n"),
+            format!("{}\n", &endpoint.token[..63]),
+            format!("{}0\n", endpoint.token),
+        ] {
+            let mut stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, endpoint.port))
+                .await
+                .unwrap();
+            stream.write_all(first.as_bytes()).await.unwrap();
+            assert!(exchange(stream, &Request::Owned).await.is_err(), "{first:?}");
+        }
+        assert!(matches!(ask(Request::Owned).await.unwrap(), Reply::Owned { .. }));
+        drop(guard);
+        assert!(tcp::paths(&home).is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_loopback_endpoint_whose_daemon_is_gone_is_removed() {
+        let home = temporary_home("tcp-stale");
+        let directory = home.join(".multibot");
+        std::fs::create_dir(&directory).unwrap();
+        let closed = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = closed.local_addr().unwrap().port();
+        let publish = |name: &str, pid: u32| {
+            let path = directory.join(format!("sessions-{name}.tcp.json"));
+            let endpoint = tcp::Endpoint {
+                port,
+                token: "t".into(),
+                pid,
+            };
+            std::fs::write(&path, serde_json::to_vec(&endpoint).unwrap()).unwrap();
+            path
+        };
+        // The port still accepts, so only the dead process can give this one away.
+        let dead = publish("dead", u32::MAX / 2);
+        assert_eq!(
+            tcp::connect(&dead).await.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(!dead.exists());
+        drop(closed);
+        let refused = publish("refused", std::process::id());
+        assert!(tcp::connect(&refused).await.is_err());
+        assert!(!refused.exists());
+
+        publish("dead", u32::MAX / 2);
+        std::fs::write(directory.join("sessions-broken.tcp.json"), "{").unwrap();
+        let (_listener, guard) = tcp::bind(&home).await.unwrap();
+        assert_eq!(tcp::paths(&home), [guard.0.clone()]);
+        drop(guard);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_can_list_and_message_the_chats_of_this_laptop() {
+        let home = temporary_home("bridge");
+        let message = || HostHelperCommand::SessionsSend {
+            from: "VPS Contabo:abc".into(),
+            target: "laptop chat".into(),
+            text: "ping".into(),
+            depth: 2,
+        };
+        let empty = answer_bridge(&home, HostHelperCommand::SessionsList).await;
+        assert_eq!(empty.unwrap(), serde_json::json!({"sessions": []}));
+        let closed = answer_bridge(&home, message()).await.unwrap_err();
+        assert!(closed.to_string().contains("not open"), "{closed}");
+
+        let (listener, guard) = transport::bind(&home).await.unwrap();
+        let daemon = tokio::spawn(async move {
+            for op in ["list", "list", "send"] {
+                let mut stream = BufReader::new(Listener::accept(&listener).await.unwrap());
+                if let Some(token) = Listener::token(&listener) {
+                    assert!(shows_token(&mut stream, &token).await.unwrap());
+                }
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["op"], op);
+                let reply = if op == "list" {
+                    Reply::List {
+                        sessions: vec![SessionSummary {
+                            id: "abc-123".into(),
+                            title: "Laptop chat".into(),
+                            ..Default::default()
+                        }],
+                        owned: HashSet::from(["abc-123".to_owned()]),
+                    }
+                } else {
+                    assert_eq!(request["from"], "VPS Contabo:abc");
+                    assert_eq!(request["target"], "abc-123");
+                    assert_eq!(request["depth"], 2);
+                    Reply::Sent {
+                        detail: "Delivered".into(),
+                    }
+                };
+                let wire = serde_json::to_string(&reply).unwrap() + "\n";
+                stream.write_all(wire.as_bytes()).await.unwrap();
+            }
+        });
+        let listed = answer_bridge(&home, HostHelperCommand::SessionsList)
+            .await
+            .unwrap();
+        assert_eq!(listed["sessions"][0]["id"], "abc-123");
+        let sent = answer_bridge(&home, message()).await.unwrap();
+        assert_eq!(sent, serde_json::json!({"detail": "Delivered"}));
+        daemon.await.unwrap();
+        drop(guard);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_laptop_target_needs_a_connected_machine_and_never_swallows_a_title() {
+        assert_eq!(split_machine("valp1gen7:abc"), Some(("valp1gen7", "abc")));
+        for title in ["Meeting: Growth Retro", "My chat:abc", "abc-123", ":abc", "valp1gen7:"] {
+            assert_eq!(split_machine(title), None, "{title}");
+        }
+
+        let machines = ["valp1gen7".to_owned(), "valx13s".to_owned()];
+        let found = |wanted, exact| match_machine(&machines, wanted, exact).unwrap();
+        assert_eq!(found("VALP1GEN7", true), Some(&machines[0]));
+        assert_eq!(found("valp", true), None);
+        assert_eq!(found("ValP", false), Some(&machines[0]));
+        assert_eq!(found("other", false), None);
+        let error = match_machine(&machines, "val", false).unwrap_err();
+        assert!(error.to_string().contains("valp1gen7, valx13s"), "{error}");
+    }
+
+    #[test]
+    fn an_exact_id_on_one_host_wins_over_a_title_on_another() {
+        let chat = |host: &str, id: &str, title: &str| {
+            let session = SessionSummary {
+                id: id.into(),
+                title: title.into(),
+                ..Default::default()
+            };
+            (RemoteHost::Laptop(host.into()), session)
+        };
+        let chats = || {
+            vec![
+                chat("a", "abc", "Postbox"),
+                chat("b", "xyz", "abc"),
+                chat("b", "def", "postbox"),
+            ]
+        };
+        let hosts = |raw: &str| -> Vec<String> {
+            matching(chats(), raw)
+                .iter()
+                .map(|(host, session)| format!("{}:{}", host.name(), session.id))
+                .collect()
+        };
+        assert_eq!(hosts("abc"), ["a:abc"]);
+        assert_eq!(hosts("POSTBOX"), ["a:abc", "b:def"]);
+        assert!(hosts("missing").is_empty());
+    }
 }

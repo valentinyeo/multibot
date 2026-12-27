@@ -1074,6 +1074,26 @@ fn session_mentions_route_to_each_target_host_and_keep_same_host_sender_id(
 }
 
 #[gpui_kit::test]
+fn a_mention_from_a_local_chat_carries_the_name_of_this_computer(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, _, cx| {
+        view.update(cx, |v, cx| {
+            let source = SessionSummary { id: "source".into(), title: "Source".into(), ..Default::default() };
+            let target = SessionSummary { id: "postbox".into(), title: "Postbox".into(), ..Default::default() };
+            v.connection.host_sessions = vec![("localhost".into(), source.clone()), ("VPS Contabo".into(), target)];
+            v.connection.host_txs.insert("VPS Contabo".into(), tx);
+            v.selection.selected_session = Some(source.clone());
+            v.selection.selected_session_host = Some("localhost".into());
+            v.dispatch_text_prompt_for_session("localhost", source, "@Postbox hello".into(), None, false, cx);
+            let expected = format!("{}:source", multibot_proto::local_machine_name());
+            assert!(matches!(rx.try_recv(), Ok(ClientRequest::SendCrossSession { from_session_id, target_session_id, .. })
+                if from_session_id == expected && target_session_id == "postbox"));
+        });
+    }).unwrap();
+}
+
+#[gpui_kit::test]
 fn session_mentions_show_delivery_feedback_without_normal_send_notices(cx: &mut TestAppContext) {
     use multibot_proto::ServerEvent;
     let (handle, view) = open_test_chat_window(cx);

@@ -101,7 +101,11 @@ impl MultibotView {
                 if !was_in_sync || self.settings.last_update_etag.is_none() {
                     self.settings.last_update_etag = store.settings.last_update_etag.clone();
                 }
+                let hosts_changed = store.settings.ssh_hosts != self.settings.ssh_hosts;
                 store.settings = self.settings.clone();
+                if hosts_changed {
+                    store.share_peer_hosts();
+                }
                 (store.bump_revision(), was_in_sync)
             };
             if was_in_sync {
