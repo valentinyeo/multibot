@@ -1,6 +1,6 @@
 //! The background process on the laptop: its lock, its settings watch and its `ssh` children.
 
-use super::{Host, configured_hosts, retry_delay, serve_link, try_lock};
+use super::{Bridge, Host, StreamDaemon, configured_hosts, retry_delay, serve_link, try_lock};
 use crate::host_helper::HostHelper;
 use crate::process::platform::{apply_no_window, ssh_program};
 use anyhow::{Context, Result};
@@ -18,6 +18,8 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 const POLL: Duration = Duration::from_secs(10);
 /// Commands this laptop runs at once, across all servers.
 const MAX_CALLS: usize = 8;
+/// Streams this laptop serves at once, across all servers. Each one is a process.
+const MAX_STREAMS: usize = 8;
 
 /// Runs until the process is killed, or until an update replaced this executable. Returns at once
 /// when another bridge is already running.
@@ -27,11 +29,14 @@ pub(crate) fn run() -> Result<()> {
     let settings = data_dir.join("settings.json");
     // Asked once, because an update renames the running executable.
     let exe = std::env::current_exe()?;
+    let daemon = exe.clone();
     let bridge = Arc::new(Bridge {
         machine: local_machine_name(),
         home: dirs::home_dir().context("Home directory unavailable")?,
         helper: HostHelper::new_enabled(),
         calls: Arc::new(Semaphore::new(MAX_CALLS)),
+        streams: Arc::new(Semaphore::new(MAX_STREAMS)),
+        start_daemon: Box::new(move || StreamDaemon::start(tokio::process::Command::new(&daemon))),
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -54,13 +59,6 @@ pub(crate) fn run() -> Result<()> {
             return Ok(());
         }
     }
-}
-
-struct Bridge {
-    machine: String,
-    home: PathBuf,
-    helper: HostHelper,
-    calls: Arc<Semaphore>,
 }
 
 /// Follows the desktop's settings, so an added server or a changed address needs no restart.
@@ -127,15 +125,7 @@ async fn connect(bridge: &Bridge, host: &Host) -> Result<()> {
     let mut ssh = command.spawn()?;
     let output = ssh.stdin.take().context("ssh has no stdin")?;
     let input = ssh.stdout.take().context("ssh has no stdout")?;
-    serve_link(
-        input,
-        output,
-        &bridge.machine,
-        &bridge.home,
-        &bridge.helper,
-        &bridge.calls,
-    )
-    .await
+    serve_link(input, output, bridge).await
 }
 
 /// Modification time and size, or `None` while the file cannot be read.

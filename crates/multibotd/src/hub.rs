@@ -45,6 +45,8 @@ struct ClientConn {
     browser_bindings: HashSet<(String, String)>,
     /// Said in its `Hello` that it decodes `PromptQueueSnapshot`; older desktops would not.
     queue_snapshots: bool,
+    /// Asked in its `Hello` for `BridgeMachines`, and already got the first list.
+    bridge_machines: bool,
 }
 
 enum Input {
@@ -336,6 +338,7 @@ fn deliver(clients: &Clients, origin: Option<ClientId>, event: ServerEvent) {
             | ServerEvent::RoomUpdated { .. }
             | ServerEvent::RoomDeleted { .. }
             | ServerEvent::RoomMessageAppend { .. } => true,
+            ServerEvent::BridgeMachines { .. } => client.bridge_machines,
             ServerEvent::Sessions { .. } if origin.is_none() => client.watching_directory,
             ServerEvent::History { session_id, .. } if origin.is_none() => {
                 client.watched_sessions.contains(session_id)
@@ -361,6 +364,23 @@ fn deliver(clients: &Clients, origin: Option<ClientId>, event: ServerEvent) {
     }
 }
 
+/// Sends one client the current laptops, and from then on every change. Both happen in one step, so
+/// the client cannot miss a change or end up with an older list.
+#[cold]
+#[inline(never)]
+fn announce_machines(clients: &Clients, id: ClientId, host_bridge: &HostBridge) {
+    let machines = host_bridge.machine_infos();
+    let Ok(line) = multibot_proto::encode_line(&ServerEvent::BridgeMachines { machines }) else {
+        return;
+    };
+    if let Some(client) = clients.lock().unwrap().get_mut(&id) {
+        client.bridge_machines = true;
+        if client.tx.try_send(line).is_err() {
+            let _ = client.disconnect.send(());
+        }
+    }
+}
+
 async fn connection(
     stream: tokio::net::UnixStream,
     id: ClientId,
@@ -376,6 +396,7 @@ async fn connection(
         watched_sessions: HashSet::new(),
         browser_bindings: HashSet::new(),
         queue_snapshots: false,
+        bridge_machines: false,
     };
     if input.send(Input::Connected(id, client)).is_err() {
         return;
@@ -507,7 +528,7 @@ async fn serve(
                     }
                     Input::Disconnected(id) => {
                         disconnect(&clients, id, &mut daemon);
-                        host_bridge.disconnect(id);
+                        if let Some(machines) = host_bridge.disconnect(id) { deliver(&clients, None, ServerEvent::BridgeMachines { machines }); }
                         if let Some(tasks) = pending.remove(&id) { for task in tasks { task.abort(); } }
                     }
                     Input::Line(id, line) => {
@@ -551,13 +572,16 @@ async fn serve(
                             Err(error) => { deliver(&clients, Some(id), ServerEvent::Error { code: "bad_request".into(), message: error.to_string() }); continue; }
                         };
                         if matches!(request, ClientRequest::HostHelperRegister { .. } | ClientRequest::HostHelperUnregister { .. }) {
-                            host_bridge.handle(id, &wire, request);
+                            if let Some(machines) = host_bridge.handle(id, &wire, request) { deliver(&clients, None, ServerEvent::BridgeMachines { machines }); }
                             continue;
                         }
                         let (reply, mut replies) = mpsc::unbounded_channel();
                         let targets = clients.clone();
+                        let announce = matches!(request, ClientRequest::Hello { bridge_machines: true, .. }).then(|| host_bridge.clone());
                         let relay = tokio::spawn(async move {
                             while let Some(event) = replies.recv().await { deliver(&targets, Some(id), event); }
+                            // After the `HelloAck`, which clients expect first.
+                            if let Some(host_bridge) = announce { announce_machines(&targets, id, &host_bridge); }
                         });
                         let tasks = pending.entry(id).or_default();
                         tasks.retain(|task| !task.is_finished());
@@ -597,7 +621,13 @@ async fn serve(
                                 for session in removed { release_session(&clients, &mut daemon, &session); }
                                 continue;
                             }
-                            ClientRequest::Hello { queue_snapshots, .. } => { clients.lock().unwrap().get_mut(&id).unwrap().queue_snapshots = *queue_snapshots; }
+                            ClientRequest::Hello { queue_snapshots, .. } => {
+                                let mut clients = clients.lock().unwrap();
+                                let client = clients.get_mut(&id).unwrap();
+                                client.queue_snapshots = *queue_snapshots;
+                                // `announce_machines` turns it on.
+                                client.bridge_machines = false;
+                            }
                             ClientRequest::WatchDirectory => { clients.lock().unwrap().get_mut(&id).unwrap().watching_directory = true; }
                             ClientRequest::UnwatchDirectory => {
                                 clients.lock().unwrap().get_mut(&id).unwrap().watching_directory = false;
@@ -696,6 +726,7 @@ mod room_tests {
                     watched_sessions: HashSet::new(),
                     browser_bindings: HashSet::new(),
                     queue_snapshots: false,
+                    bridge_machines: false,
                 },
             );
             receivers.push(rx);

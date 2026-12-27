@@ -55,11 +55,14 @@ impl Daemon {
     }
 
     fn send(&mut self, id: &str, command: HostHelperCommand) {
-        let request = ClientRequest::HostHelper {
+        self.request(&ClientRequest::HostHelper {
             id: id.into(),
             command,
-        };
-        let line = encode_line(&request).unwrap();
+        });
+    }
+
+    fn request(&mut self, request: &ClientRequest) {
+        let line = encode_line(request).unwrap();
         let stdin = self.stdin.as_mut().unwrap();
         stdin.write_all(line.as_bytes()).unwrap();
         stdin.flush().unwrap();
@@ -110,6 +113,32 @@ fn a_daemon_refuses_host_commands_by_default() {
     let refused = Err("host helper is disabled on this daemon".to_string());
     assert_eq!(daemon.ask("h1", HostHelperCommand::Status), refused);
     assert_eq!(daemon.ask("h2", shell("echo ok")), refused);
+}
+
+#[test]
+fn a_daemon_without_a_hub_reports_no_laptops_and_ignores_stream_messages() {
+    let mut daemon = Daemon::start("no-hub", &[], None);
+    let channel_id = String::from("s1");
+    for request in [
+        ClientRequest::Hello {
+            client_version: "test".into(),
+            queue_snapshots: false,
+            bridge_machines: true,
+        },
+        ClientRequest::BridgeStreamData {
+            channel_id: channel_id.clone(),
+            line: "{}".into(),
+        },
+        ClientRequest::BridgeStreamClose { channel_id },
+        ClientRequest::Ping { nonce: 1 },
+    ] {
+        daemon.request(&request);
+    }
+    let next = || daemon.events.recv_timeout(REPLY_TIMEOUT).unwrap();
+    assert!(matches!(next(), ServerEvent::HelloAck { .. }));
+    let machines = Vec::new();
+    assert_eq!(next(), ServerEvent::BridgeMachines { machines });
+    assert!(matches!(next(), ServerEvent::Pong { nonce: 1, .. }));
 }
 
 #[test]
