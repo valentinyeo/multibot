@@ -26,7 +26,16 @@ pub(crate) trait Listener: Send + Sync + 'static {
     fn token(&self) -> Option<Arc<str>>;
 }
 
-/// Removes the endpoint file of this process when its daemon ends.
+/// Compares what a caller showed with `token` in constant time.
+pub(crate) fn same_token(shown: &[u8], token: &str) -> bool {
+    let difference = shown
+        .iter()
+        .zip(token.as_bytes())
+        .fold(0u8, |sum, (a, b)| sum | (a ^ b));
+    shown.len() == token.len() && difference == 0
+}
+
+/// Removes an endpoint file of this process when its daemon ends.
 pub(crate) struct SocketGuard(pub(crate) PathBuf);
 
 impl Drop for SocketGuard {

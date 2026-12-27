@@ -245,11 +245,7 @@ async fn shows_token(reader: &mut (impl AsyncBufRead + Unpin), token: &str) -> R
     let mut first = reader.take(token.len() as u64 + 1);
     tokio::time::timeout(TOKEN_TIMEOUT, first.read_until(b'\n', &mut line)).await??;
     let shown = line.strip_suffix(b"\n").unwrap_or_default();
-    let difference = shown
-        .iter()
-        .zip(token.as_bytes())
-        .fold(0u8, |sum, (a, b)| sum | (a ^ b));
-    Ok(shown.len() == token.len() && difference == 0)
+    Ok(transport::same_token(shown, token))
 }
 
 impl Sessions {

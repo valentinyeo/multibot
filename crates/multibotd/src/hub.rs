@@ -1,37 +1,51 @@
+//! The one daemon every client on this computer shares, so all of them see the same sessions,
+//! prompt queues and live turns.
+//!
+//! This file is the same on every system. `unix` and `windows` hold what differs: the endpoint,
+//! the lock that keeps the hub single, and how it starts in the background.
+//!
+//! Code that runs once per process is cold, so a daemon without a hub does not page it in.
+
 use crate::{
     Daemon, compute_binary_hash,
-    host_bridge::{self, HostBridge},
+    sessions::{
+        SocketGuard,
+        transport::{Listener, same_token},
+    },
     watcher::{DiskJob, spawn_disk_lane},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use multibot_proto::{ClientRequest, ServerEvent};
-use serde_json::json;
+use platform::HostBridge;
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{
-            fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-            net::UnixStream,
-            process::CommandExt,
-        },
-    },
-    path::{Path, PathBuf},
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt},
-    net::UnixListener,
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::mpsc,
 };
+
+#[cfg(any(windows, test))]
+mod tcp;
+#[cfg(unix)]
+#[path = "hub/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "hub/windows.rs"]
+mod platform;
 
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 /// How often a retiring hub checks whether its last turn ended.
 const RETIRE_POLL: Duration = Duration::from_millis(250);
+/// How long a caller may take to show its token, and the longest line it may show it in.
+const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_GREETING_BYTES: u64 = 16 * 1024;
 /// Starts the shared hub if this host runs none, then exits.
 pub(crate) const ENSURE_FLAG: &str = "--ensure-hub";
 type ClientId = u64;
@@ -55,129 +69,42 @@ enum Input {
     Disconnected(ClientId),
 }
 
-struct SocketGuard(PathBuf);
-impl Drop for SocketGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// Greets the hub on `stream`. Returns whether it serves this client: a hub that runs another
+/// binary and has no turn to finish makes way instead.
+#[cold]
+#[inline(never)]
+fn greet<S>(stream: &S, hello: &Value, hash: &str) -> Result<bool>
+where
+    for<'a> &'a S: Read + Write,
+{
+    let mut writer = stream;
+    writer.write_all(format!("{hello}\n").as_bytes())?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let reply: Value = serde_json::from_str(&line)?;
+    if reply["binary_hash"] != hash && reply["busy"] != true {
+        writer.write_all(format!("{}\n", json!({"__hub_op":"replace"})).as_bytes())?;
+        line.clear();
+        reader.read_line(&mut line)?;
+        let reply: Value = serde_json::from_str(&line)?;
+        return Ok(reply["replacing"] != true);
     }
+    Ok(true)
 }
 
-fn root() -> Result<PathBuf> {
-    let root = dirs::home_dir()
-        .context("HOME is unavailable")?
-        .join(".multibot");
-    match std::fs::DirBuilder::new().mode(0o700).create(&root) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            ensure!(
-                std::fs::symlink_metadata(&root)?.is_dir(),
-                "Hub directory is redirected"
-            );
-        }
-        Err(e) => return Err(e.into()),
-    }
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
-    Ok(root)
-}
-
-fn lock_file(root: &Path) -> Result<File> {
-    Ok(OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(root.join("hub.lock"))?)
-}
-
-fn try_lock(file: &File) -> bool {
-    // flock follows the open file description, so the child can inherit this exact lock.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
-}
-
-fn spawn(root: &Path, lock: File) -> Result<()> {
-    let fd = lock.as_raw_fd();
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .arg("--hub")
-        .arg("--hub-lock-fd")
-        .arg(fd.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if crate::host_helper::is_enabled() {
-        command.arg(crate::host_helper::ENABLE_FLAG);
-    }
-    unsafe {
-        command.pre_exec(move || {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    // Only the lock holder may remove an abandoned socket.
-    match std::fs::remove_file(root.join("hub.sock")) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let mut child = command.spawn()?;
-    // Reap an early failure without tying the hub lifetime to this SSH bridge.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
-}
-
-pub(crate) fn connect() -> Result<UnixStream> {
-    let root = root()?;
-    let path = root.join("hub.sock");
-    ensure!(path.as_os_str().len() < 104, "Hub socket path is too long");
-    let hash = compute_binary_hash();
+#[cold]
+#[inline(never)]
+pub(crate) fn connect() -> Result<platform::Stream> {
+    let mut connector = platform::Connector::new()?;
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
         // A retiring hub can close between connect and handshake. Retry that race
         // under the same deadline instead of silently creating a direct daemon.
-        let attempt = (|| -> Result<Option<UnixStream>> {
-            let mut stream = UnixStream::connect(&path)?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            ensure!(!remaining.is_zero(), "Hub startup deadline elapsed");
-            stream.set_read_timeout(Some(remaining))?;
-            stream.set_write_timeout(Some(remaining))?;
-            writeln!(
-                stream,
-                "{}",
-                json!({"__hub_op":"handshake","binary_hash":hash})
-            )?;
-            let mut reader = BufReader::new(stream.try_clone()?);
-            let mut line = String::new();
-            reader.read_line(&mut line)?;
-            let reply: serde_json::Value = serde_json::from_str(&line)?;
-            if reply["binary_hash"] != hash && reply["busy"] != true {
-                writeln!(stream, "{}", json!({"__hub_op":"replace"}))?;
-                line.clear();
-                reader.read_line(&mut line)?;
-                let reply: serde_json::Value = serde_json::from_str(&line)?;
-                if reply["replacing"] == true {
-                    return Ok(None);
-                }
-            }
-            stream.set_read_timeout(None)?;
-            stream.set_write_timeout(None)?;
-            Ok(Some(stream))
-        })();
-        if let Ok(Some(stream)) = attempt {
+        if let Ok(Some(stream)) = connector.dial(deadline) {
             return Ok(stream);
         }
-        let lock = lock_file(&root)?;
-        if try_lock(&lock) {
-            spawn(&root, lock)?;
-        }
+        connector.start_hub()?;
         if Instant::now() >= deadline {
             bail!("Timed out starting shared hub");
         }
@@ -199,13 +126,18 @@ pub(crate) fn ensure_running() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn bridge(mut stream: UnixStream) -> Result<()> {
+#[cold]
+#[inline(never)]
+pub(crate) fn bridge(mut stream: platform::Stream) -> Result<()> {
     let mut input = stream.try_clone()?;
     let stdin = std::thread::Builder::new().name("hub-stdin".into()).spawn(
         move || -> std::io::Result<()> {
             let stdin = std::io::stdin();
             for line in stdin.lock().lines() {
-                writeln!(input, "{}", line?)?;
+                // One write per line, because a TCP hub gets every write as a packet of its own.
+                let mut line = line?;
+                line.push('\n');
+                input.write_all(line.as_bytes())?;
             }
             writeln!(input, "{}", json!({"__hub_op":"drain"}))?;
             Ok(())
@@ -230,28 +162,31 @@ pub(crate) fn bridge(mut stream: UnixStream) -> Result<()> {
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn run() -> Result<()> {
-    let root = root()?;
-    let args: Vec<_> = std::env::args().collect();
-    let lock = if let Some(index) = args.iter().position(|a| a == "--hub-lock-fd") {
-        let fd: i32 = args
-            .get(index + 1)
-            .context("Missing hub lock fd")?
-            .parse()?;
-        ensure!(fd > 2, "Invalid hub lock fd");
-        let file = unsafe { File::from_raw_fd(fd) };
-        // Agent children must never inherit the hub's lifetime lock.
-        ensure!(
-            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
-            "Cannot protect hub lock"
-        );
-        file
-    } else {
-        lock_file(&root)?
-    };
-    if !try_lock(&lock) {
+    let root = platform::root()?;
+    let Some(lock) = platform::claim(&root)? else {
         return Ok(());
+    };
+    let hash = compute_binary_hash();
+    let replaced = host(&root, &hash, platform::bind(&root, &hash));
+    drop(lock);
+    if replaced? {
+        start_successor(&root, &hash);
     }
+    Ok(())
+}
+
+/// Serves the clients of the endpoint that `bind` opens. Returns whether a newer binary is taking
+/// over.
+#[cold]
+#[inline(never)]
+fn host<L: Listener>(
+    root: &Path,
+    hash: &str,
+    bind: impl Future<Output = Result<(L, SocketGuard)>>,
+) -> Result<bool> {
     let (disk_tx, disk) = spawn_disk_lane(std::thread::Builder::new().name("hub-disk".into()))?;
     let (interactive_tx, interactive) = spawn_disk_lane(
         std::thread::Builder::new()
@@ -261,34 +196,21 @@ pub(crate) fn run() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = rt.block_on(serve(root.clone(), disk_tx, interactive_tx));
+    let result = rt.block_on(async {
+        serve(bind.await?, root, hash, disk_tx, interactive_tx).await
+    });
     drop(rt);
     let _ = disk.join();
     let _ = interactive.join();
-    drop(lock);
-    if result? {
-        start_successor(&root);
-    }
-    Ok(())
-}
-
-/// The installed binary, unless it is the one already running. Relaunching that one could loop,
-/// because a client with a third binary would retire it again.
-#[cold]
-#[inline(never)]
-fn successor_binary(root: &Path) -> Option<PathBuf> {
-    let installed = std::fs::canonicalize(root.join("multibotd")).ok()?;
-    // A binary deleted by the upgrade no longer resolves, which also means it was replaced.
-    let running = std::env::current_exe().and_then(std::fs::canonicalize).ok();
-    (running.as_ref() != Some(&installed)).then_some(installed)
+    result
 }
 
 /// Starts the upgraded hub, so prompts waiting on disk go out even while every client is off.
 /// The caller must have released `hub.lock`.
 #[cold]
 #[inline(never)]
-fn start_successor(root: &Path) {
-    let Some(binary) = successor_binary(root) else {
+fn start_successor(root: &Path, hash: &str) {
+    let Some(binary) = platform::successor_binary(root, hash) else {
         return;
     };
     let mut command = Command::new(&binary);
@@ -296,8 +218,8 @@ fn start_successor(root: &Path) {
         .arg(ENSURE_FLAG)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    platform::detach(&mut command);
     if crate::host_helper::is_enabled() {
         command.arg(crate::host_helper::ENABLE_FLAG);
     }
@@ -381,12 +303,37 @@ fn announce_machines(clients: &Clients, id: ClientId, host_bridge: &HostBridge) 
     }
 }
 
+/// Reads the first line of a caller on an endpoint other users can reach too. Returns it only if
+/// it is a handshake that shows `token`.
+async fn authenticate(reader: &mut (impl AsyncBufRead + Unpin), token: &str) -> Option<String> {
+    let mut line = String::new();
+    let mut first = reader.take(MAX_GREETING_BYTES);
+    let read = tokio::time::timeout(GREETING_TIMEOUT, first.read_line(&mut line)).await;
+    read.ok()?.ok()?;
+    let greeting: Value = serde_json::from_str(&line).ok()?;
+    let shown = greeting["auth"].as_str()?;
+    let valid = greeting["__hub_op"] == "handshake"
+        && greeting["binary_hash"].is_string()
+        && same_token(shown.as_bytes(), token);
+    valid.then_some(line)
+}
+
 async fn connection(
-    stream: tokio::net::UnixStream,
+    stream: impl AsyncRead + AsyncWrite,
+    token: Option<Arc<str>>,
     id: ClientId,
     input: mpsc::UnboundedSender<Input>,
 ) {
-    let (read, mut write) = stream.into_split();
+    let (read, mut write) = tokio::io::split(stream);
+    let mut read = tokio::io::BufReader::new(read);
+    // A caller without the token leaves here, before the hub knows about it.
+    let greeting = match token {
+        Some(token) => match authenticate(&mut read, &token).await {
+            Some(line) => Some(line),
+            None => return,
+        },
+        None => None,
+    };
     let (tx, mut rx) = mpsc::channel::<String>(64);
     let (disconnect, mut disconnected) = mpsc::unbounded_channel();
     let client = ClientConn {
@@ -401,8 +348,11 @@ async fn connection(
     if input.send(Input::Connected(id, client)).is_err() {
         return;
     }
+    if let Some(line) = greeting {
+        let _ = input.send(Input::Line(id, line));
+    }
     let reader = async {
-        let mut lines = tokio::io::BufReader::new(read).lines();
+        let mut lines = read.lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if input.send(Input::Line(id, line)).is_err() {
                 break;
@@ -446,40 +396,26 @@ fn spawn_drain(
     })
 }
 
-/// Binds an owner-only socket at `path`, replacing one a crashed hub left behind.
-fn bind_socket(path: PathBuf) -> Result<(UnixListener, SocketGuard)> {
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let listener = UnixListener::bind(&path)?;
-    let socket = SocketGuard(path);
-    std::fs::set_permissions(&socket.0, std::fs::Permissions::from_mode(0o600))?;
-    Ok((listener, socket))
-}
-
 /// Runs the hub until it is idle or replaced. Returns whether a newer binary is taking over.
-async fn serve(
-    root: PathBuf,
+async fn serve<L: Listener>(
+    (listener, _socket): (L, SocketGuard),
+    root: &Path,
+    hash: &str,
     disk_tx: std::sync::mpsc::Sender<DiskJob>,
     interactive_tx: std::sync::mpsc::Sender<DiskJob>,
 ) -> Result<bool> {
-    let (listener, _socket) = bind_socket(root.join("hub.sock"))?;
     // Only the hub holds this socket. Its lock makes it the one daemon laptops register with.
-    let host_bridge = HostBridge::default();
-    let _host_socket = match bind_socket(root.join(host_bridge::SOCKET_NAME)) {
-        Ok((listener, guard)) => {
-            host_bridge.serve(listener);
-            Some(guard)
-        }
-        Err(error) => {
-            eprintln!("Host helper socket unavailable: {error:#}");
-            None
-        }
-    };
+    let (host_bridge, _host_socket) = platform::host_bridge(root);
+    let home = root.parent().context("The hub directory has no parent")?;
     let (events, mut event_rx) = mpsc::unbounded_channel();
-    let mut daemon = Daemon::new(events.clone(), disk_tx, interactive_tx).await?;
+    let mut daemon = Daemon::new(
+        home.to_path_buf(),
+        hash.to_owned(),
+        events.clone(),
+        disk_tx,
+        interactive_tx,
+    )
+    .await?;
     let clients: Clients = Arc::new(Mutex::new(HashMap::new()));
     let (input, mut inputs) = mpsc::unbounded_channel();
     let mut connections = Vec::new();
@@ -499,10 +435,10 @@ async fn serve(
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let stream = accepted?;
                 next_id += 1;
                 connections.retain(|task: &tokio::task::JoinHandle<()>| !task.is_finished());
-                connections.push(tokio::spawn(connection(stream, next_id, input.clone())));
+                connections.push(tokio::spawn(connection(stream, listener.token(), next_id, input.clone())));
             }
             Some(event) = event_rx.recv() => {
                 deliver(&clients, None, event);
@@ -535,7 +471,7 @@ async fn serve(
                         let Some(wire) = clients.lock().unwrap().get(&id).map(|c| c.tx.clone()) else { continue; };
                         if line.trim().is_empty() { continue; }
                         let Some(line) = host_bridge.take_reply(id, line) else { continue; };
-                        if let Ok(control) = serde_json::from_str::<serde_json::Value>(&line)
+                        if let Ok(control) = serde_json::from_str::<Value>(&line)
                             && let Some(op) = control["__hub_op"].as_str()
                         {
                             let retire = match op {
@@ -551,6 +487,8 @@ async fn serve(
                             }
                             match op {
                                 "handshake" => {
+                                    #[cfg(windows)]
+                                    platform::adopt_projects_dir(&control);
                                     let _ = wire.try_send(format!("{}\n", json!({"binary_hash":daemon.binary_hash,"busy":daemon.process_mgr.has_active_turns()})));
                                 }
                                 "replace" => {
@@ -571,7 +509,8 @@ async fn serve(
                             Ok(request) => request,
                             Err(error) => { deliver(&clients, Some(id), ServerEvent::Error { code: "bad_request".into(), message: error.to_string() }); continue; }
                         };
-                        if matches!(request, ClientRequest::HostHelperRegister { .. } | ClientRequest::HostHelperUnregister { .. }) {
+                        // Only a server has laptops. Elsewhere the daemon refuses these.
+                        if cfg!(unix) && matches!(request, ClientRequest::HostHelperRegister { .. } | ClientRequest::HostHelperUnregister { .. }) {
                             if let Some(machines) = host_bridge.handle(id, &wire, request) { deliver(&clients, None, ServerEvent::BridgeMachines { machines }); }
                             continue;
                         }
@@ -698,6 +637,7 @@ fn disconnect(clients: &Clients, id: ClientId, daemon: &mut Daemon) {
     {
         daemon.watch_mgr.unwatch_directory();
     }
+    #[cfg(unix)]
     for (session_id, binding_id) in client.browser_bindings {
         daemon.browser_bridge.handle(ClientRequest::BrowserUnbind {
             session_id,

@@ -439,7 +439,7 @@ pub(crate) fn cross_session_envelope(sender: &str, text: &str, depth: u8, from: 
 }
 
 mod socket;
-mod transport;
+pub(crate) mod transport;
 
 #[cfg(any(windows, test))]
 pub(crate) use socket::answer_bridge;

@@ -36,6 +36,21 @@ pub(crate) struct TokenListener {
     token: Arc<str>,
 }
 
+impl TokenListener {
+    /// Listens on a free loopback port, with a token of its own.
+    pub(crate) async fn open() -> Result<Self> {
+        Ok(Self {
+            listener: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?,
+            token: random_token()?.into(),
+        })
+    }
+
+    /// The port and token a caller has to know.
+    pub(crate) fn address(&self) -> Result<(u16, String)> {
+        Ok((self.listener.local_addr()?.port(), self.token.to_string()))
+    }
+}
+
 pub(crate) fn own_path(home: &Path) -> PathBuf {
     home.join(".multibot")
         .join(format!("{PREFIX}{}{SUFFIX}", std::process::id()))
@@ -92,18 +107,15 @@ pub(crate) async fn bind(home: &Path) -> Result<(TokenListener, SocketGuard)> {
     for path in paths(home) {
         let _ = live_endpoint(&path);
     }
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let listener = TokenListener::open().await?;
+    let (port, token) = listener.address()?;
     let endpoint = Endpoint {
-        port: listener.local_addr()?.port(),
-        token: random_token()?,
+        port,
+        token,
         pid: std::process::id(),
     };
     let path = own_path(home);
     write_atomic(&path, &serde_json::to_vec(&endpoint)?)?;
-    let listener = TokenListener {
-        listener,
-        token: endpoint.token.into(),
-    };
     Ok((listener, SocketGuard(path)))
 }
 
@@ -113,7 +125,11 @@ impl Listener for TokenListener {
     async fn accept(&self) -> std::io::Result<TcpStream> {
         loop {
             match self.listener.accept().await {
-                Ok((stream, _)) => return Ok(stream),
+                Ok((stream, _)) => {
+                    // Live text arrives in small lines, which TCP would otherwise hold back.
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
                 // Windows reports a caller that hung up while it waited. The port still works.
                 Err(error)
                     if matches!(
