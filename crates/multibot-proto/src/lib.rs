@@ -1007,6 +1007,10 @@ pub enum ClientRequest {
         /// only to clients that opt in, so older desktops never see an event they cannot decode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         queue_snapshots: bool,
+        /// The client understands `ServerEvent::BridgeMachines` and wants one now and after every
+        /// change. Opt-in for the same reason as `queue_snapshots`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bridge_machines: bool,
     },
     Ping {
         nonce: u64,
@@ -1227,6 +1231,15 @@ pub enum ClientRequest {
         data: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// One line the daemon behind the stream `channel_id` printed.
+    BridgeStreamData {
+        channel_id: String,
+        line: String,
+    },
+    /// The daemon behind the stream ended, or the laptop could not start one.
+    BridgeStreamClose {
+        channel_id: String,
     },
     /// Archives a finished voice call and holds it for the session's next human prompt. Never
     /// starts, wakes or steers an agent turn.
@@ -1475,6 +1488,25 @@ pub enum ServerEvent {
         machine: String,
         command: HostHelperCommand,
     },
+    /// Every laptop connected to this server's hub, sorted by name. Sent only to clients that set
+    /// `bridge_machines` in their `Hello`.
+    BridgeMachines {
+        machines: Vec<BridgeMachineInfo>,
+    },
+    /// Asks a registered laptop to start a stdio daemon for `multibotd --bridge-stdio`. Like the
+    /// other stream messages, it goes only to the connection that registered the laptop.
+    BridgeStreamOpen {
+        channel_id: String,
+    },
+    /// One line for the input of the daemon behind the stream `channel_id`.
+    BridgeStreamData {
+        channel_id: String,
+        line: String,
+    },
+    /// The stream is over, so the laptop stops the daemon behind it.
+    BridgeStreamClose {
+        channel_id: String,
+    },
     Error {
         code: String,
         message: String,
@@ -1482,6 +1514,18 @@ pub enum ServerEvent {
     /// An event this build does not know yet, from a newer daemon. Clients ignore it.
     #[serde(other)]
     Unknown,
+}
+
+/// A laptop connected to a server's hub. `multibotd --bridge-stdio <machine>` on that server opens
+/// a session with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeMachineInfo {
+    pub machine: String,
+    pub os: String,
+    pub arch: String,
+    pub daemon_version: String,
+    #[serde(default)]
+    pub connected_at_ms: i64,
 }
 
 /// One prompt waiting in a daemon's server-side queue.
@@ -2441,6 +2485,7 @@ mod tests {
             ClientRequest::Hello {
                 client_version: "0.1.0".into(),
                 queue_snapshots: false,
+                bridge_machines: false,
             }
         );
 
@@ -3346,6 +3391,20 @@ mod host_helper_tests {
                 },
                 json!({"op": "host_helper_reply", "id": "c2", "ok": false, "error": "no"}),
             ),
+            (
+                ClientRequest::BridgeStreamData {
+                    channel_id: "s1".into(),
+                    line: r#"{"event":"pong"}"#.into(),
+                },
+                json!({"op": "bridge_stream_data", "channel_id": "s1",
+                    "line": "{\"event\":\"pong\"}"}),
+            ),
+            (
+                ClientRequest::BridgeStreamClose {
+                    channel_id: "s1".into(),
+                },
+                json!({"op": "bridge_stream_close", "channel_id": "s1"}),
+            ),
         ];
         for (request, wire) in requests {
             let line = encode_line(&request).unwrap();
@@ -3356,18 +3415,75 @@ mod host_helper_tests {
             assert_eq!(decode_line::<ClientRequest>(&line).unwrap(), request);
         }
 
-        let call = ServerEvent::HostHelperCall {
-            id: "c1".into(),
-            machine: "valp1gen7".into(),
-            command: HostHelperCommand::Status,
+        let events = [
+            (
+                ServerEvent::HostHelperCall {
+                    id: "c1".into(),
+                    machine: "valp1gen7".into(),
+                    command: HostHelperCommand::Status,
+                },
+                json!({"event": "host_helper_call", "id": "c1", "machine": "valp1gen7",
+                    "command": {"cmd": "status"}}),
+            ),
+            (
+                ServerEvent::BridgeMachines {
+                    machines: vec![BridgeMachineInfo {
+                        machine: "valp1gen7".into(),
+                        os: "windows".into(),
+                        arch: "x86_64".into(),
+                        daemon_version: "0.1.9".into(),
+                        connected_at_ms: 7,
+                    }],
+                },
+                json!({"event": "bridge_machines", "machines": [{"machine": "valp1gen7",
+                    "os": "windows", "arch": "x86_64", "daemon_version": "0.1.9",
+                    "connected_at_ms": 7}]}),
+            ),
+            (
+                ServerEvent::BridgeStreamOpen {
+                    channel_id: "s1".into(),
+                },
+                json!({"event": "bridge_stream_open", "channel_id": "s1"}),
+            ),
+            (
+                ServerEvent::BridgeStreamData {
+                    channel_id: "s1".into(),
+                    line: r#"{"op":"ping"}"#.into(),
+                },
+                json!({"event": "bridge_stream_data", "channel_id": "s1",
+                    "line": "{\"op\":\"ping\"}"}),
+            ),
+            (
+                ServerEvent::BridgeStreamClose {
+                    channel_id: "s1".into(),
+                },
+                json!({"event": "bridge_stream_close", "channel_id": "s1"}),
+            ),
+        ];
+        for (event, wire) in events {
+            let line = encode_line(&event).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                wire
+            );
+            assert_eq!(decode_line::<ServerEvent>(&line).unwrap(), event);
+        }
+    }
+
+    #[test]
+    fn bridge_machines_are_opt_in() {
+        let hello = |bridge_machines| ClientRequest::Hello {
+            client_version: "0.1.0".into(),
+            queue_snapshots: false,
+            bridge_machines,
         };
-        let line = encode_line(&call).unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
-            json!({"event": "host_helper_call", "id": "c1", "machine": "valp1gen7",
-                "command": {"cmd": "status"}})
-        );
-        assert_eq!(decode_line::<ServerEvent>(&line).unwrap(), call);
+        let line = encode_line(&hello(true)).unwrap();
+        assert!(line.contains("\"bridge_machines\":true"), "{line}");
+        assert_eq!(decode_line::<ClientRequest>(&line).unwrap(), hello(true));
+
+        let old = r#"{"op":"hello","client_version":"0.1.0"}"#;
+        assert_eq!(decode_line::<ClientRequest>(old).unwrap(), hello(false));
+        assert_eq!(encode_line(&hello(false)).unwrap().trim(), old);
     }
 
     #[test]
@@ -3799,11 +3915,13 @@ mod correlation_tests {
         let hello = ClientRequest::Hello {
             client_version: "0.1.0".into(),
             queue_snapshots: true,
+            bridge_machines: false,
         };
         assert_eq!(decode_line::<ClientRequest>(&encode_line(&hello).unwrap()).unwrap(), hello);
         let old_hello = ClientRequest::Hello {
             client_version: "0.1.0".into(),
             queue_snapshots: false,
+            bridge_machines: false,
         };
         assert!(!encode_line(&old_hello).unwrap().contains("queue_snapshots"));
 

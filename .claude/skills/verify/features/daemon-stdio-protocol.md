@@ -9,6 +9,7 @@ The daemon speaks JSON lines in both directions. A client sends one request obje
 - `stdio-cli-versions` `{"op":"list_harnesses"}` answers at once, then a second `harnesses` line carries `cli_versions` once the background check finishes.
 - `stdio-host-helper` `host_helper` requests are refused by default and answered once the daemon is started with `--enable-host-helper`.
 - `stdio-host-bridge` a client that sends `host_helper_register` becomes reachable through `multibotd host-helper`, until its connection ends.
+- `stdio-bridge-stream` `multibotd --bridge-stdio <machine>` on a server speaks this protocol with a daemon on a connected laptop, and a client whose `hello` sets `bridge_machines` gets the list of laptops.
 - `stdio-project-dirs` `list_project_dirs` finds `~/projects`, `~/Documents/GitHub`, `~/GitHub`, and `~/source/repos`, and `MULTIBOT_PROJECTS_DIR` adds a folder and receives new projects.
 - `stdio-proactive` `set_session_proactive` saves, updates and removes a chat's proactive schedule.
 - `stdio-shell-home` a Shell started without a project (`~` or an empty folder) opens in the home folder.
@@ -73,7 +74,6 @@ Preconditions:
 
   Expected: the first run prints `"event":"host_helper_result"` with `"ok":false` and `host helper is disabled on this daemon`. The second prints `"ok":true` with `hostname`, `os`, `daemon_version`, `pid`, and `uptime_secs`. A shared hub that is already running keeps the setting it started with, so the drive turns the hub off.
 
-<<<<<<< HEAD
 - **Host bridge.** Play the laptop on a disposable hub, then call it the way an agent does. Run:
 
   ```sh
@@ -95,6 +95,31 @@ Preconditions:
   ```
 
   Expected: one machine named `proof`, then `exit 0` with `{"ok":true,"data":{"pid":7},"error":null}`, then `[]` once the laptop's input closed.
+
+- **Bridge stream.** Play the laptop again, and open a session with it the way a remote client does. Run:
+
+  ```sh
+  mkfifo "$VERIFY_HOME/laptop2" "$VERIFY_HOME/client"
+  HOME="$VERIFY_HOME" MULTIBOT_HUB_IDLE_MS=2000 ~/.multibot/multibotd --stdio <"$VERIFY_HOME/laptop2" >"$VERIFY_HOME/frames" &
+  exec 9>"$VERIFY_HOME/laptop2"
+  echo '{"op":"hello","client_version":"0","bridge_machines":true}' >&9
+  echo '{"op":"host_helper_register","machine":"PROOF","os":"windows","arch":"x86_64","daemon_version":"0"}' >&9
+  sleep 1
+  HOME="$VERIFY_HOME" ~/.multibot/multibotd --bridge-stdio nobody; echo "exit $?"
+  HOME="$VERIFY_HOME" ~/.multibot/multibotd --bridge-stdio proof <"$VERIFY_HOME/client" >"$VERIFY_HOME/answer2" &
+  CLIENT=$!
+  exec 8>"$VERIFY_HOME/client"
+  echo '{"op":"ping","nonce":1}' >&8
+  sleep 1
+  ID=$(grep -o '"bridge_stream_open","channel_id":"[^"]*' "$VERIFY_HOME/frames" | cut -d'"' -f6)
+  echo "{\"op\":\"bridge_stream_data\",\"channel_id\":\"$ID\",\"line\":\"pong\"}" >&9
+  sleep 1
+  exec 9>&-
+  wait "$CLIENT"; echo "exit $?"; cat "$VERIFY_HOME/answer2" "$VERIFY_HOME/frames"
+  exec 8>&-
+  ```
+
+  Expected: `nobody` fails with `No connected machine is called nobody` and `exit 1`. The client prints `pong` and ends with `exit 0` once the laptop's input closed, while its own input is still open. `frames` holds an empty `bridge_machines`, one with `proof`, a `bridge_stream_open`, and a `bridge_stream_data` whose `line` is the ping.
 
 - **Project folders.** List, then create, with a chosen projects folder. Run:
 

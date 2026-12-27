@@ -1052,6 +1052,132 @@ async fn a_reconnected_laptop_survives_the_end_of_its_old_connection() {
     wait_stopped(&home).await;
 }
 
+/// The next list of laptops, by name.
+async fn machines(client: &mut Client) -> Vec<String> {
+    let event = client.event("bridge_machines").await;
+    event["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|machine| machine["machine"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Starts `multibotd --bridge-stdio <machine>`, which speaks the protocol like any daemon.
+fn bridge_stdio(home: &Home, machine: &str) -> Client {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
+        .args(["--bridge-stdio", machine])
+        .env("HOME", &home.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    Client {
+        input: child.stdin.take(),
+        output: BufReader::new(child.stdout.take().unwrap()).lines(),
+        child,
+    }
+}
+
+/// The error of a `--bridge-stdio` that must not connect.
+async fn bridge_refusal(home: &Home, machine: &str) -> String {
+    let proxy = bridge_stdio(home, machine);
+    let output = tokio::time::timeout(Duration::from_secs(5), proxy.child.wait_with_output())
+        .await
+        .expect("the proxy hangs")
+        .unwrap();
+    assert!(!output.status.success());
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[tokio::test]
+async fn a_client_opens_a_session_with_a_connected_laptop() {
+    let home = Home::new();
+    let error = bridge_refusal(&home, "valp1gen7").await;
+    assert!(error.contains("No laptop is connected"), "{error}");
+
+    let (mut phone, mut old, mut laptop) = (
+        Client::start(&home),
+        Client::start(&home),
+        Client::start(&home),
+    );
+    phone
+        .send(json!({"op":"hello","client_version":"0.1.0","bridge_machines":true}))
+        .await;
+    // The harness skips other events, so this also proves the order.
+    phone.event("hello_ack").await;
+    assert!(machines(&mut phone).await.is_empty());
+    old.hello().await;
+    laptop.hello().await;
+    laptop.send(register("VALP1GEN7")).await;
+    assert_eq!(machines(&mut phone).await, ["valp1gen7"]);
+
+    let error = bridge_refusal(&home, "unknown").await;
+    assert!(error.contains("unknown"), "{error}");
+
+    let mut proxy = bridge_stdio(&home, "valp1gen7");
+    let channel = laptop.event("bridge_stream_open").await["channel_id"].clone();
+    let request = json!({"op":"list_sessions"});
+    proxy.send(request.clone()).await;
+    let data = laptop.event("bridge_stream_data").await;
+    assert_eq!(data["channel_id"], channel);
+    assert_eq!(data["line"], request.to_string());
+
+    let data = |line: String| json!({"op":"bridge_stream_data","channel_id":channel,"line":line});
+    let sessions = json!({"event":"sessions","sessions":[{"id":"abc","title":"bridge_stream_ \u{fc}"}]});
+    laptop.send(data(sessions.to_string())).await;
+    let line = proxy.output.next_line().await.unwrap().unwrap();
+    assert_eq!(line, sessions.to_string());
+
+    // A long answer that arrives in one go comes through whole and in order.
+    let burst: String = (0..200)
+        .map(|nonce| format!("{}\n", data(json!({"event":"pong","nonce":nonce}).to_string())))
+        .collect();
+    let input = laptop.input.as_mut().unwrap();
+    input.write_all(burst.as_bytes()).await.unwrap();
+    for nonce in 0..200 {
+        assert_eq!(proxy.event("pong").await["nonce"], nonce);
+    }
+
+    // Streams do not get in the way of the host helper.
+    let (_, listed) = host_helper(&home, &["machines"]).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+
+    // The end of the client's input ends the stream on the laptop too.
+    let mut second = bridge_stdio(&home, "valp");
+    let other = laptop.event("bridge_stream_open").await["channel_id"].clone();
+    assert_ne!(other, channel);
+    second.input.take();
+    assert_eq!(
+        laptop.event("bridge_stream_close").await["channel_id"],
+        other
+    );
+    second.close().await;
+
+    // The laptop leaves while the client's input is still open.
+    laptop.close().await;
+    let status = tokio::time::timeout(Duration::from_secs(5), proxy.child.wait())
+        .await
+        .expect("the proxy outlived the laptop")
+        .unwrap();
+    assert!(status.success());
+    assert!(machines(&mut phone).await.is_empty());
+
+    old.send(json!({"op":"ping","nonce":1})).await;
+    loop {
+        let line = old.output.next_line().await.unwrap().unwrap();
+        assert!(!line.contains("bridge_"), "{line}");
+        if line.contains("\"pong\"") {
+            break;
+        }
+    }
+    phone.close().await;
+    old.close().await;
+    wait_stopped(&home).await;
+}
+
 /// Peak memory of `pid` since its start, in KiB.
 #[cfg(target_os = "linux")]
 fn peak_kib(pid: u64) -> u64 {

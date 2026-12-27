@@ -146,6 +146,7 @@ async fn multibotd_stdio_full_wire_roundtrip() {
         &ClientRequest::Hello {
             client_version: "0.1.0".into(),
             queue_snapshots: false,
+            bridge_machines: false,
         },
     )
     .await;
@@ -1264,6 +1265,7 @@ async fn pi_cursor_active_discovery_history_live_updates_stay_under_10mb() {
         ClientRequest::Hello {
             client_version: "test".into(),
             queue_snapshots: false,
+            bridge_machines: false,
         },
     )
     .await;

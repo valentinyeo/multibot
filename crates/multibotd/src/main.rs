@@ -72,6 +72,12 @@ fn main() -> Result<()> {
             if args.first().is_some_and(|arg| arg == "host-helper") {
                 return host_bridge::cli(&args[1..]);
             }
+            if args.first().is_some_and(|arg| arg == "--bridge-stdio") {
+                let [_, machine] = args.as_slice() else {
+                    anyhow::bail!("Usage: multibotd --bridge-stdio <machine>");
+                };
+                return host_bridge::bridge_stdio_cli(machine);
+            }
         }
         #[cfg(windows)]
         if args.first().is_some_and(|arg| arg == "--host-bridge") {
@@ -222,7 +228,21 @@ async fn async_main(
             continue;
         }
         match decode_line::<ClientRequest>(&line) {
-            Ok(req) => daemon.handle(req, out_tx.clone()).await,
+            Ok(req) => {
+                let wants_machines = matches!(
+                    req,
+                    ClientRequest::Hello {
+                        bridge_machines: true,
+                        ..
+                    }
+                );
+                daemon.handle(req, out_tx.clone()).await;
+                // Laptops register with a hub, so a daemon without one never has any.
+                if wants_machines {
+                    let machines = Vec::new();
+                    let _ = out_tx.send(ServerEvent::BridgeMachines { machines });
+                }
+            }
             Err(err) => {
                 let _ = out_tx.send(ServerEvent::Error {
                     code: "bad_request".into(),
@@ -1133,6 +1153,8 @@ impl Daemon {
             ClientRequest::HostHelperRegister { .. }
             | ClientRequest::HostHelperUnregister { .. }
             | ClientRequest::HostHelperReply { .. } => refuse_host_bridge(&out_tx),
+            // Only an answer to a stream the hub opened, so without a hub there is nothing to do.
+            ClientRequest::BridgeStreamData { .. } | ClientRequest::BridgeStreamClose { .. } => {}
             ClientRequest::SaveVoiceTranscript {
                 session_id,
                 session_title,

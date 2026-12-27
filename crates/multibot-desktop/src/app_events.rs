@@ -178,6 +178,10 @@ impl MultibotView {
             ServerEvent::CrashRecorded { .. }
             | ServerEvent::HostHelperResult { .. }
             | ServerEvent::HostHelperCall { .. }
+            | ServerEvent::BridgeMachines { .. }
+            | ServerEvent::BridgeStreamOpen { .. }
+            | ServerEvent::BridgeStreamData { .. }
+            | ServerEvent::BridgeStreamClose { .. }
             | ServerEvent::RepoFavicon { .. }
             | ServerEvent::Unknown => {}
             ServerEvent::ProjectDirReady {

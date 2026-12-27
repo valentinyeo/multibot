@@ -1,5 +1,6 @@
 //! The laptop's side of `host_bridge`: keeps one SSH connection to each configured server and runs
-//! the host helper commands that arrive over it.
+//! the host helper commands that arrive over it. It also starts a stdio daemon for each stream a
+//! server opens, so another device can use this laptop's chats.
 //!
 //! It is a process of its own, so closing, updating or crashing the desktop app does not cut agents
 //! off. `multibot-core` has the desktop's own SSH code, but the daemon does not link that crate.
@@ -11,7 +12,8 @@ mod windows;
 pub(crate) use windows::run;
 
 use crate::host_helper::HostHelper;
-use anyhow::{Result, bail};
+use crate::process::platform::apply_no_window;
+use anyhow::{Context, Result, bail};
 use multibot_proto::{
     ClientRequest, HostHelperCommand, MAX_HOST_HELPER_REPLY_BYTES, ServerEvent, build_version,
     decode_line, encode_line,
@@ -21,13 +23,17 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::process::{Child, Command};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(30);
+/// Lines of all streams that may wait for a slow connection. After that the daemons wait too.
+const MAX_WAITING_LINES: usize = 16;
 
 /// One entry of `ssh_hosts` in the desktop's `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
@@ -142,22 +148,138 @@ fn try_lock(path: &Path) -> Result<Option<File>> {
     }
 }
 
-/// Registers `machine` with the daemon behind `input` and `output`, then answers its calls until
-/// the connection ends. `calls` holds a permit for each command that is still running.
+/// What every connection of this laptop shares.
+struct Bridge {
+    machine: String,
+    home: PathBuf,
+    helper: HostHelper,
+    /// Holds a permit for each command that is still running.
+    calls: Arc<Semaphore>,
+    /// Holds a permit for each open stream.
+    streams: Arc<Semaphore>,
+    start_daemon: Box<dyn Fn() -> Result<StreamDaemon> + Send + Sync>,
+}
+
+/// A stdio daemon that serves one stream.
+struct StreamDaemon {
+    input: Box<dyn AsyncWrite + Send + Unpin>,
+    output: Box<dyn AsyncRead + Send + Unpin>,
+    /// Killed on drop.
+    process: Option<Child>,
+}
+
+impl StreamDaemon {
+    fn start(mut command: Command) -> Result<Self> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        apply_no_window(&mut command);
+        let mut process = command.spawn()?;
+        Ok(Self {
+            input: Box::new(process.stdin.take().context("The daemon has no stdin")?),
+            output: Box::new(process.stdout.take().context("The daemon has no stdout")?),
+            process: Some(process),
+        })
+    }
+}
+
+/// An open stream. Dropping it kills its daemon, so none outlives the connection it serves.
+struct OpenStream {
+    lines: mpsc::UnboundedSender<String>,
+    _process: Option<Child>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl OpenStream {
+    /// Starts a daemon and passes what it prints to `frames`. Not opt-in like the diagnostics,
+    /// because using your own chats is what the app is for.
+    fn start(
+        bridge: &Bridge,
+        channel_id: String,
+        frames: mpsc::Sender<ClientRequest>,
+    ) -> Result<Self> {
+        let permit = Arc::clone(&bridge.streams).try_acquire_owned()?;
+        let daemon = (bridge.start_daemon)()?;
+        let (lines, waiting) = mpsc::unbounded_channel();
+        tokio::spawn(relay_daemon(
+            channel_id,
+            daemon.input,
+            daemon.output,
+            waiting,
+            frames,
+        ));
+        Ok(Self {
+            lines,
+            _process: daemon.process,
+            _permit: permit,
+        })
+    }
+}
+
+/// Passes lines to and from a daemon until it exits or its `OpenStream` is dropped.
+async fn relay_daemon(
+    channel_id: String,
+    mut input: Box<dyn AsyncWrite + Send + Unpin>,
+    output: Box<dyn AsyncRead + Send + Unpin>,
+    mut lines: mpsc::UnboundedReceiver<String>,
+    frames: mpsc::Sender<ClientRequest>,
+) {
+    let to_daemon = async {
+        while let Some(mut line) = lines.recv().await {
+            line.push('\n');
+            if input.write_all(line.as_bytes()).await.is_err() || input.flush().await.is_err() {
+                break;
+            }
+        }
+    };
+    let from_daemon = async {
+        let mut printed = BufReader::new(output).lines();
+        while let Ok(Some(line)) = printed.next_line().await {
+            let channel_id = channel_id.clone();
+            let frame = ClientRequest::BridgeStreamData { channel_id, line };
+            if frames.send(frame).await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = to_daemon => {}
+        () = from_daemon => {}
+    }
+    let _ = frames
+        .send(ClientRequest::BridgeStreamClose { channel_id })
+        .await;
+}
+
+async fn send(output: &mut (impl AsyncWrite + Unpin), request: &ClientRequest) -> Result<()> {
+    output.write_all(encode_line(request)?.as_bytes()).await?;
+    output.flush().await?;
+    Ok(())
+}
+
+/// Registers this laptop with the daemon behind `input` and `output`, then answers its calls and
+/// serves its streams until the connection ends.
 async fn serve_link(
     input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
-    machine: &str,
-    home: &Path,
-    helper: &HostHelper,
-    calls: &Arc<Semaphore>,
+    bridge: &Bridge,
 ) -> Result<()> {
+    let Bridge {
+        machine,
+        home,
+        helper,
+        calls,
+        ..
+    } = bridge;
     let hello = encode_line(&ClientRequest::Hello {
         client_version: build_version().into(),
         queue_snapshots: false,
+        bridge_machines: false,
     })?;
     let register = encode_line(&ClientRequest::HostHelperRegister {
-        machine: machine.into(),
+        machine: machine.clone(),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
         daemon_version: build_version().into(),
@@ -166,7 +288,9 @@ async fn serve_link(
     output.flush().await?;
 
     let (replies, mut results) = mpsc::unbounded_channel();
+    let (frames, mut printed) = mpsc::channel(MAX_WAITING_LINES);
     let mut running = HashMap::new();
+    let mut streams: HashMap<String, OpenStream> = HashMap::new();
     let mut lines = BufReader::new(input).lines();
     loop {
         let reply = tokio::select! {
@@ -191,10 +315,33 @@ async fn serve_link(
                             // Chats may always talk to each other. Only the diagnostics are opt-in.
                             HostHelperCommand::SessionsList
                             | HostHelperCommand::SessionsSend { .. } => {
-                                answer_sessions(id, command, home.to_owned(), replies.clone());
+                                answer_sessions(id, command, home.clone(), replies.clone());
                             }
                             _ => helper.dispatch(id, command, machine, replies.clone()),
                         }
+                        continue;
+                    }
+                    Ok(ServerEvent::BridgeStreamOpen { channel_id }) => {
+                        match OpenStream::start(bridge, channel_id.clone(), frames.clone()) {
+                            Ok(stream) => {
+                                streams.insert(channel_id, stream);
+                            }
+                            Err(_) => {
+                                let refusal = ClientRequest::BridgeStreamClose { channel_id };
+                                send(&mut output, &refusal).await?;
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(ServerEvent::BridgeStreamData { channel_id, line }) => {
+                        // A daemon that just exited no longer listens. Its close is on the way.
+                        if let Some(stream) = streams.get(&channel_id) {
+                            let _ = stream.lines.send(line);
+                        }
+                        continue;
+                    }
+                    Ok(ServerEvent::BridgeStreamClose { channel_id }) => {
+                        streams.remove(&channel_id);
                         continue;
                     }
                     // Such as a daemon that is too old to know this request.
@@ -204,6 +351,22 @@ async fn serve_link(
                 }
             }
             Some(result) = results.recv() => result,
+            Some(frame) = printed.recv() => {
+                // Nothing goes out for a stream the server already closed.
+                let open = match &frame {
+                    ClientRequest::BridgeStreamData { channel_id, .. } => {
+                        streams.contains_key(channel_id)
+                    }
+                    ClientRequest::BridgeStreamClose { channel_id } => {
+                        streams.remove(channel_id).is_some()
+                    }
+                    _ => false,
+                };
+                if open {
+                    send(&mut output, &frame).await?;
+                }
+                continue;
+            }
         };
         if let ServerEvent::HostHelperResult {
             id,
@@ -264,8 +427,9 @@ fn reply_line(id: &str, ok: bool, data: Option<Value>, error: Option<String>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::platform::is_pid_alive;
     use serde_json::json;
-    use tokio::io::{DuplexStream, Lines, ReadHalf};
+    use tokio::io::{DuplexStream, Lines, ReadHalf, WriteHalf};
 
     fn host(hostname: &str, user: &str) -> Host {
         Host {
@@ -398,6 +562,18 @@ mod tests {
         assert!(error.unwrap().contains("limit"));
     }
 
+    /// Runs one call and one stream at a time, and has no daemon to start.
+    fn test_bridge(helper: HostHelper, home: PathBuf) -> Bridge {
+        Bridge {
+            machine: "laptop".into(),
+            home,
+            helper,
+            calls: Arc::new(Semaphore::new(1)),
+            streams: Arc::new(Semaphore::new(1)),
+            start_daemon: Box::new(|| Err(anyhow::anyhow!("no daemon in this test"))),
+        }
+    }
+
     async fn next_request(lines: &mut Lines<BufReader<ReadHalf<DuplexStream>>>) -> ClientRequest {
         let line = tokio::time::timeout(Duration::from_secs(20), lines.next_line())
             .await
@@ -430,10 +606,9 @@ mod tests {
         let (laptop, server) = tokio::io::duplex(64 * 1024);
         let (from_server, to_server) = tokio::io::split(laptop);
         let (from_laptop, mut to_laptop) = tokio::io::split(server);
-        let calls = Arc::new(Semaphore::new(1));
-        let helper = HostHelper::new_enabled();
-        let home = std::env::temp_dir();
-        let link = serve_link(from_server, to_server, "laptop", &home, &helper, &calls);
+        let bridge = test_bridge(HostHelper::new_enabled(), std::env::temp_dir());
+        let calls = Arc::clone(&bridge.calls);
+        let link = serve_link(from_server, to_server, &bridge);
 
         let server = async {
             let mut lines = BufReader::new(from_laptop).lines();
@@ -498,11 +673,10 @@ mod tests {
         let (laptop, server) = tokio::io::duplex(64 * 1024);
         let (from_server, to_server) = tokio::io::split(laptop);
         let (from_laptop, mut to_laptop) = tokio::io::split(server);
-        let calls = Arc::new(Semaphore::new(1));
-        let helper = HostHelper::new();
         // No daemon runs in this home.
         let home = std::env::temp_dir().join(format!("mb-no-home-{}", std::process::id()));
-        let link = serve_link(from_server, to_server, "laptop", &home, &helper, &calls);
+        let bridge = test_bridge(HostHelper::new(), home);
+        let link = serve_link(from_server, to_server, &bridge);
 
         let server = async {
             let mut lines = BufReader::new(from_laptop).lines();
@@ -538,5 +712,157 @@ mod tests {
         };
         let (ended, ()) = tokio::join!(link, server);
         assert!(ended.unwrap_err().to_string().contains("done"));
+    }
+
+    /// What a test does as the daemon behind a stream.
+    struct FakeDaemon {
+        input: Lines<BufReader<ReadHalf<DuplexStream>>>,
+        output: WriteHalf<DuplexStream>,
+    }
+
+    impl FakeDaemon {
+        async fn next_line(&mut self) -> Option<String> {
+            tokio::time::timeout(Duration::from_secs(20), self.input.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    async fn send_event(server: &mut (impl AsyncWrite + Unpin), event: ServerEvent) {
+        let line = encode_line(&event).unwrap();
+        server.write_all(line.as_bytes()).await.unwrap();
+    }
+
+    async fn open(server: &mut (impl AsyncWrite + Unpin), channel_id: &str) {
+        let channel_id = channel_id.into();
+        send_event(server, ServerEvent::BridgeStreamOpen { channel_id }).await;
+    }
+
+    fn closed(channel_id: &str) -> ClientRequest {
+        ClientRequest::BridgeStreamClose {
+            channel_id: channel_id.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_reaches_its_daemon_until_either_side_or_the_link_ends() {
+        let (laptop, server) = tokio::io::duplex(64 * 1024);
+        let (from_server, to_server) = tokio::io::split(laptop);
+        let (from_laptop, mut to_laptop) = tokio::io::split(server);
+        let (started, mut daemons) = mpsc::unbounded_channel();
+        // The diagnostics are off, and streams work all the same.
+        let mut bridge = test_bridge(HostHelper::new(), std::env::temp_dir());
+        bridge.start_daemon = Box::new(move || {
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            let (output, input) = tokio::io::split(ours);
+            let (their_input, their_output) = tokio::io::split(theirs);
+            let _ = started.send(FakeDaemon {
+                input: BufReader::new(their_input).lines(),
+                output: their_output,
+            });
+            Ok(StreamDaemon {
+                input: Box::new(input),
+                output: Box::new(output),
+                process: None,
+            })
+        });
+        let link = serve_link(from_server, to_server, &bridge);
+
+        let server = async {
+            let mut lines = BufReader::new(from_laptop).lines();
+            next_request(&mut lines).await;
+            next_request(&mut lines).await;
+
+            open(&mut to_laptop, "s1").await;
+            let mut daemon = daemons.recv().await.unwrap();
+            let request = r#"{"op":"ping","nonce":1}"#;
+            let data = ServerEvent::BridgeStreamData {
+                channel_id: "s1".into(),
+                line: request.into(),
+            };
+            send_event(&mut to_laptop, data).await;
+            assert_eq!(daemon.next_line().await.unwrap(), request);
+            daemon
+                .output
+                .write_all(b"{\"event\":\"pong\"}\n")
+                .await
+                .unwrap();
+            let answer = ClientRequest::BridgeStreamData {
+                channel_id: "s1".into(),
+                line: r#"{"event":"pong"}"#.into(),
+            };
+            assert_eq!(next_request(&mut lines).await, answer);
+
+            // The only place is taken, until the daemon exits on its own.
+            open(&mut to_laptop, "s2").await;
+            assert_eq!(next_request(&mut lines).await, closed("s2"));
+            drop(daemon);
+            assert_eq!(next_request(&mut lines).await, closed("s1"));
+
+            // The server closes this one, which ends the daemon without another message.
+            open(&mut to_laptop, "s3").await;
+            let mut daemon = daemons.recv().await.unwrap();
+            let channel_id = "s3".into();
+            send_event(
+                &mut to_laptop,
+                ServerEvent::BridgeStreamClose { channel_id },
+            )
+            .await;
+            assert_eq!(daemon.next_line().await, None);
+            call(&mut to_laptop, "c1").await;
+            assert!(matches!(
+                next_request(&mut lines).await,
+                ClientRequest::HostHelperReply { .. }
+            ));
+
+            open(&mut to_laptop, "s4").await;
+            let last = daemons.recv().await.unwrap();
+            drop((lines, to_laptop));
+            last
+        };
+        let (ended, mut last) = tokio::join!(link, server);
+        assert!(ended.is_err());
+        assert_eq!(last.next_line().await, None);
+        assert_eq!(bridge.streams.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_link_kills_a_daemon_that_ignores_the_end_of_its_input() {
+        let (laptop, server) = tokio::io::duplex(64 * 1024);
+        let (from_server, to_server) = tokio::io::split(laptop);
+        let (from_laptop, mut to_laptop) = tokio::io::split(server);
+        let (started, mut pids) = mpsc::unbounded_channel();
+        let mut bridge = test_bridge(HostHelper::new(), std::env::temp_dir());
+        bridge.start_daemon = Box::new(move || {
+            let (program, args): (_, &[&str]) = if cfg!(windows) {
+                ("ping", &["-n", "120", "127.0.0.1"])
+            } else {
+                ("sleep", &["120"])
+            };
+            let mut command = Command::new(program);
+            command.args(args);
+            let daemon = StreamDaemon::start(command)?;
+            let _ = started.send(daemon.process.as_ref().unwrap().id().unwrap());
+            Ok(daemon)
+        });
+        let link = serve_link(from_server, to_server, &bridge);
+        let server = async {
+            open(&mut to_laptop, "s1").await;
+            let pid = pids.recv().await.unwrap();
+            assert!(is_pid_alive(pid));
+            drop((from_laptop, to_laptop));
+            pid
+        };
+        let (ended, pid) = tokio::join!(link, server);
+        assert!(ended.is_err());
+        let gone = async {
+            while is_pid_alive(pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), gone)
+            .await
+            .expect("the daemon still runs");
     }
 }
