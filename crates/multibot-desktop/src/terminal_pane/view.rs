@@ -18,18 +18,35 @@ fn terminal_text_color(fg: Rgb) -> gpui_kit::Hsla {
 const CLI_BUSY_NOTICE: &str =
     "Wait for the active turn to finish before opening this session in the CLI.";
 
+/// Shown when `Alt+C` falls back to a plain shell, because a turn is still running.
+const CLI_BUSY_FALLBACK_NOTICE: &str =
+    "Turn is still running; opened a plain shell. Click Open in CLI once it finishes.";
+
 impl crate::app::MultibotView {
     /// `Alt+C` / `Ctrl+K → Toggle Terminal`: opens the pane (spawning the PTY) or closes it
     /// (dropping the PTY, its child and its reader thread).
+    ///
+    /// An idle chat with a resumable CLI opens straight in that CLI. A busy one gets a plain
+    /// shell and a notice, because Multibot and the CLI would both write to the same session.
     pub(crate) fn toggle_terminal_pane(&mut self, cx: &mut Context<Self>) {
         if self.terminal.is_open() {
             self.close_terminal_pane(cx);
         } else {
+            let resume = self.active_cli_resume();
+            let busy = resume.is_some() && self.is_active_session_dispatching_or_busy();
+            self.terminal.mode = match resume {
+                Some(resume) if !busy => TerminalMode::Cli(resume),
+                _ => TerminalMode::Shell,
+            };
             self.open_terminal_pane(cx);
+            if busy {
+                self.notice = Some(CLI_BUSY_FALLBACK_NOTICE.into());
+            }
         }
         cx.notify();
     }
 
+    /// Opens the pane in whatever `terminal.mode` the caller chose.
     pub(crate) fn open_terminal_pane(&mut self, cx: &mut Context<Self>) {
         if self.terminal.is_open() {
             self.terminal.ensure_focus_handle(cx);

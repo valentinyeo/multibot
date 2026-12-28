@@ -261,31 +261,43 @@ fn open_in_cli_resumes_the_chat_and_plain_shell_switches_back(cx: &mut TestAppCo
             select_resumable_chat(&view, agent, false, cx);
             window.render_frame(cx);
             assert!(window.try_find("terminal-open-in-cli").is_none());
+            let cli = TerminalMode::Cli(SessionCliResume::new(agent, NATIVE_ID).unwrap());
+
+            // One press lands in the chat's own CLI, with the shell one click away.
             window.press("alt-c", cx);
             window.render_frame(cx);
-            assert!(window.try_find("terminal-plain-shell").is_none());
-
-            window.click("terminal-open-in-cli", cx);
-            window.render_frame(cx);
-            let resume = SessionCliResume::new(agent, NATIVE_ID).unwrap();
             let terminal = &view.read(cx).terminal;
-            assert_eq!(terminal.mode, TerminalMode::Cli(resume));
+            assert_eq!(terminal.mode, cli);
             assert_eq!(terminal.live_process_count(), 1);
             assert!(terminal.focus_handle.as_ref().unwrap().is_focused(window));
+            assert!(window.try_find("terminal-plain-shell").is_some());
             assert!(window.try_find("terminal-open-in-cli").is_none());
 
             window.click("terminal-plain-shell", cx);
             window.render_frame(cx);
             assert_eq!(view.read(cx).terminal.mode, TerminalMode::Shell);
             assert!(window.try_find("terminal-open-in-cli").is_some());
+            assert!(window.try_find("terminal-plain-shell").is_none());
 
-            // Closing forgets the CLI, so the next Alt+C is a plain shell again.
             window.click("terminal-open-in-cli", cx);
             window.render_frame(cx);
+            let terminal = &view.read(cx).terminal;
+            assert_eq!(terminal.mode, cli);
+            assert_eq!(terminal.live_process_count(), 1);
+            assert!(terminal.focus_handle.as_ref().unwrap().is_focused(window));
+
             window.press("alt-c", cx);
             window.render_frame(cx);
             assert_eq!(view.read(cx).terminal.live_process_count(), 0);
             assert_eq!(view.read(cx).terminal.mode, TerminalMode::Shell);
+
+            // Reopening goes back to the CLI. The last press closes it for the next agent.
+            window.press("alt-c", cx);
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).terminal.mode, cli);
+            assert_eq!(view.read(cx).terminal.live_process_count(), 1);
+            window.press("alt-c", cx);
+            window.render_frame(cx);
         }
     })
     .unwrap();
@@ -306,7 +318,15 @@ fn open_in_cli_waits_for_the_running_turn(cx: &mut TestAppContext) {
 
         window.press("alt-c", cx);
         window.render_frame(cx);
-        view.update(cx, |v, _| v.notice = None);
+        // Alt+C still gives a working pane, and says why it is not the CLI.
+        assert_eq!(view.read(cx).terminal.mode, TerminalMode::Shell);
+        assert_eq!(view.read(cx).terminal.live_process_count(), 1);
+        assert_eq!(
+            view.read(cx).notice.as_deref(),
+            Some(
+                "Turn is still running; opened a plain shell. Click Open in CLI once it finishes."
+            )
+        );
         window.click("terminal-open-in-cli", cx);
         window.render_frame(cx);
         assert_eq!(
@@ -443,6 +463,7 @@ fn open_in_cli_appears_once_the_daemon_reports_the_native_id(cx: &mut TestAppCon
         window.press("alt-c", cx);
         window.render_frame(cx);
         assert!(window.try_find("terminal-pane").is_some());
+        assert_eq!(view.read(cx).terminal.mode, TerminalMode::Shell);
         assert!(window.try_find("terminal-open-in-cli").is_none());
     })
     .unwrap();

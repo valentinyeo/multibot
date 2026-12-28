@@ -123,11 +123,11 @@ pub fn build_remote_shell_command(cwd: Option<&str>) -> String {
 /// Builds the POSIX command that resumes a chat in its CLI, then leaves a login shell behind
 /// so the pane stays usable after the CLI quits.
 ///
-/// `ssh host <command>` runs before any login profile, so `~/.local/bin`, where the agent
-/// CLIs install themselves, has to be put on `PATH` here.
+/// `ssh host <command>` runs before any login profile, so `~/.local/bin` and
+/// `~/.npm-global/bin`, where the agent CLIs are installed, have to be put on `PATH` here.
 pub fn build_remote_cli_resume_command(resume: &SessionCliResume, cwd: Option<&str>) -> String {
     format!(
-        r#"export PATH="$HOME/.local/bin:$PATH"; {}{}; {EXEC_LOGIN_SHELL}"#,
+        r#"export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"; {}{}; {EXEC_LOGIN_SHELL}"#,
         cd_prefix(cwd),
         resume.argv().join(" ")
     )
