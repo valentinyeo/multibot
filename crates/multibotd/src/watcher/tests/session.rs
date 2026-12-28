@@ -755,3 +755,155 @@ async fn blocked_background_lane_does_not_delay_watched_replies() {
     interactive.join().unwrap();
     fs::remove_dir_all(home).unwrap();
 }
+
+/// One chat followed the way `watch_session` follows it, one delta per appended batch.
+struct DeltaFeed {
+    home: PathBuf,
+    path: PathBuf,
+    offset: u64,
+    probe: String,
+    awaiting: bool,
+    pm: Arc<ProcessManager>,
+    tx: mpsc::UnboundedSender<ServerEvent>,
+    rx: mpsc::UnboundedReceiver<ServerEvent>,
+}
+
+impl DeltaFeed {
+    fn new(tag: &str) -> Self {
+        let home = temp_home(tag);
+        let path = home.join("chat.jsonl");
+        fs::write(&path, "").unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            pm: ProcessManager::new(home.clone(), tx.clone()),
+            home,
+            path,
+            offset: 0,
+            probe: crate::providers::sha256_hex(&[]),
+            awaiting: false,
+            tx,
+            rx,
+        }
+    }
+
+    fn append(&mut self, rows: &[serde_json::Value]) -> Vec<ServerEvent> {
+        let mut file = OpenOptions::new().append(true).open(&self.path).unwrap();
+        for row in rows {
+            writeln!(file, "{row}").unwrap();
+        }
+        drop(file);
+        let update = process_file_update(
+            &self.home,
+            "chat",
+            &self.path,
+            AgentKind::Claude,
+            &mut self.offset,
+            &mut self.probe,
+            &mut self.awaiting,
+            &self.pm,
+            &self.tx,
+        );
+        assert!(update.changed);
+        assert_eq!(self.offset, self.path.metadata().unwrap().len());
+        std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
+    }
+}
+
+fn claude_reply(id: &str, part: serde_json::Value, stop_reason: &str) -> serde_json::Value {
+    serde_json::json!({"type":"assistant","uuid":id,"message":{"role":"assistant","model":"claude-opus-5-6","content":[part],"stop_reason":stop_reason}})
+}
+
+fn claude_prose(id: &str, stop_reason: &str) -> serde_json::Value {
+    claude_reply(
+        id,
+        serde_json::json!({"type":"text","text":format!("reply {id}")}),
+        stop_reason,
+    )
+}
+
+fn appended_ids(events: &[ServerEvent]) -> Vec<&str> {
+    match events {
+        [ServerEvent::HistoryAppend { messages, .. }] => {
+            messages.iter().map(|m| m.id.as_str()).collect()
+        }
+        other => panic!("expected one append, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn split_stop_hook_rewrite_replaces_the_draft_only_when_it_lands() {
+    use serde_json::json;
+    let mut feed = DeltaFeed::new("stop-hook-rewrite");
+    assert_eq!(
+        appended_ids(&feed.append(&[claude_prose("m1", "end_turn")])),
+        ["m1"]
+    );
+
+    // Claude logs two markers for one block, and they can land in separate deltas.
+    for marker in [
+        json!({"type":"user","isMeta":true,"uuid":"fb","message":{"role":"user","content":"Stop hook feedback:\ntoo long"}}),
+        json!({"type":"attachment","uuid":"att","attachment":{"type":"hook_blocking_error","hookEvent":"Stop"}}),
+    ] {
+        assert!(feed.append(&[marker]).is_empty());
+        assert!(feed.awaiting);
+    }
+    let thinking = claude_reply(
+        "think",
+        json!({"type":"thinking","thinking":"shorter"}),
+        "end_turn",
+    );
+    assert!(feed.append(&[thinking]).is_empty());
+    assert!(feed.awaiting);
+
+    let events = feed.append(&[claude_prose("m2", "end_turn")]);
+    let [ServerEvent::History { messages, .. }] = events.as_slice() else {
+        panic!("the rewrite must resend the page, got {events:?}");
+    };
+    let ids: Vec<_> = messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["m2"]);
+    assert!(!feed.awaiting);
+    fs::remove_dir_all(&feed.home).unwrap();
+}
+
+#[tokio::test]
+async fn split_stop_hook_continuation_never_retracts_the_answer() {
+    use serde_json::json;
+    let mut feed = DeltaFeed::new("stop-hook-continuation");
+    assert_eq!(
+        appended_ids(&feed.append(&[claude_prose("m1", "end_turn")])),
+        ["m1"]
+    );
+    let block = json!({"type":"user","isMeta":true,"uuid":"fb","message":{"role":"user","content":"Stop hook feedback:\nkeep going"}});
+    assert!(feed.append(&[block]).is_empty());
+    assert!(feed.awaiting);
+
+    let bash = claude_reply(
+        "bash",
+        json!({"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}),
+        "tool_use",
+    );
+    assert_eq!(
+        appended_ids(&feed.append(&[claude_prose("next", "tool_use"), bash])),
+        ["next", "bash"]
+    );
+    assert!(!feed.awaiting);
+    assert_eq!(
+        appended_ids(&feed.append(&[claude_prose("m3", "end_turn")])),
+        ["m3"]
+    );
+
+    let page = crate::continuity::read_page(
+        &feed.home,
+        "chat",
+        AgentKind::Claude,
+        &feed.path,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let ids: Vec<_> = page.messages.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["m1", "next", "bash", "m3"]);
+    fs::remove_dir_all(&feed.home).unwrap();
+}

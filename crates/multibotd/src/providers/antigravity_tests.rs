@@ -1018,8 +1018,66 @@ fn native_stop_hook_block_keeps_the_rejected_drafts_tool_calls() {
 }
 
 #[test]
-fn native_stop_hook_block_forces_a_live_delta_resync() {
-    use crate::providers::{DeltaRead, read_history_delta, read_history_page};
+fn native_tool_work_after_a_stop_hook_keeps_the_answer_before_it() {
+    let hook = json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","content":"<SYSTEM_MESSAGE>\nStop hook blocked termination: BLOCKED by mission_loop_guard: keep going\n</SYSTEM_MESSAGE>"});
+    let mut payload = String::new();
+    for row in [
+        json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\nwhat is wrong with the ad?\n</USER_REQUEST>"}),
+        json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"The headline is cut off."}),
+        hook,
+    ] {
+        payload.push_str(&format!("{row}\n"));
+    }
+    let pending = AntigravityProvider.parse_slice(payload.as_bytes(), 0);
+    assert!(pending.pending_stop_hook_block);
+    assert_eq!(
+        native_assistant_texts(&pending.messages),
+        ["The headline is cut off."]
+    );
+
+    for row in [
+        json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Taking the next two.","tool_calls":[{"id":"call-1","name":"run_command","args":{"command":"ls"}}]}),
+        json!({"type":"GENERIC","status":"DONE","content":"ok"}),
+        json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Both are done."}),
+    ] {
+        payload.push_str(&format!("{row}\n"));
+    }
+    let parsed = AntigravityProvider.parse_slice(payload.as_bytes(), 0);
+    assert_eq!(
+        native_assistant_texts(&parsed.messages),
+        [
+            "The headline is cut off.",
+            "Taking the next two.",
+            "Both are done."
+        ]
+    );
+    assert!(!parsed.suppressed_stop_hook_draft);
+}
+
+#[test]
+fn native_rewrite_keeps_the_background_wake_before_the_new_reply() {
+    let payload: String = [
+        json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\ngo\n</USER_REQUEST>"}),
+        json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Draft."}),
+        json!({"type":"SYSTEM_MESSAGE","source":"SYSTEM","status":"DONE","content":"<SYSTEM_MESSAGE>\nStop hook blocked termination: too long\n</SYSTEM_MESSAGE>"}),
+        json!({"type":"PLANNER_RESPONSE","status":"DONE","thinking":"shorten it","content":"Rewrite."}),
+    ]
+    .iter()
+    .map(|row| format!("{row}\n"))
+    .collect();
+    let parsed = AntigravityProvider.parse_slice(payload.as_bytes(), 0);
+    assert_eq!(native_assistant_texts(&parsed.messages), ["Rewrite."]);
+    let reply = parsed
+        .messages
+        .iter()
+        .position(|m| m.text == "Rewrite.")
+        .unwrap();
+    assert_eq!(parsed.last_background_trigger, Some(reply - 1));
+}
+
+#[test]
+fn native_stop_hook_resync_waits_for_the_direct_rewrite() {
+    use crate::providers::{DeltaRead, FirstTurnOutcome, read_history_delta, read_history_page};
     let dir = std::env::temp_dir().join(format!(
         "multibotd-agy-hook-delta-{}",
         std::process::id()
@@ -1048,6 +1106,47 @@ fn native_stop_hook_block_forces_a_live_delta_resync() {
         &json!({"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\nStop hook blocked termination: BLOCKED by reply_brevity_guard: reply too long\n</SYSTEM_MESSAGE>"}),
     )
     .unwrap();
+    let hook = read_history_delta(
+        AgentKind::Antigravity,
+        &path,
+        latest_offset,
+        Some(&probe_sha256),
+    )
+    .unwrap();
+    let DeltaRead::Appended {
+        latest_offset: after_hook,
+        probe_sha256: hook_probe,
+        pending_stop_hook_block: true,
+        first_turn_outcome: FirstTurnOutcome::None,
+        ..
+    } = hook
+    else {
+        panic!("the block alone must not retract the draft");
+    };
+
+    append_history_record(
+        &path,
+        &json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Accepted reply"}),
+    )
+    .unwrap();
+    let rewrite = read_history_delta(
+        AgentKind::Antigravity,
+        &path,
+        after_hook,
+        Some(&hook_probe),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            rewrite,
+            DeltaRead::Appended {
+                pending_stop_hook_block: false,
+                first_turn_outcome: FirstTurnOutcome::FinalAssistantText,
+                ..
+            }
+        ),
+        "the watcher needs to see the direct rewrite: {rewrite:?}"
+    );
     assert!(
         matches!(
             read_history_delta(
@@ -1061,12 +1160,6 @@ fn native_stop_hook_block_forces_a_live_delta_resync() {
         ),
         "a delta cannot retract the draft it already delivered, so the watcher must re-read"
     );
-
-    append_history_record(
-        &path,
-        &json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Accepted reply"}),
-    )
-    .unwrap();
     let page = read_history_page(AgentKind::Antigravity, &path, None, None, None, None).unwrap();
     assert_eq!(
         native_assistant_texts(&page.messages),

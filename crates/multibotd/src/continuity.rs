@@ -611,6 +611,7 @@ fn empty_history_page() -> HistoryPage {
         tail_activity: crate::providers::TailActivity::Unknown,
         has_pending_question: false,
         model: None,
+        pending_stop_hook_block: false,
     }
 }
 

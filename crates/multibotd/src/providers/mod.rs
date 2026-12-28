@@ -84,6 +84,19 @@ pub struct HeaderMeta {
     pub effort: Option<EffortLevel>,
 }
 
+/// First move of the turn recorded in a slice. The watcher uses it to tell a direct rewrite of a
+/// Stop-hook-blocked draft from an agent that simply carried on working.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FirstTurnOutcome {
+    /// Only metadata, thinking or Stop hook markers so far.
+    #[default]
+    None,
+    /// A completed prose reply with no tool calls.
+    FinalAssistantText,
+    /// A user message, tool activity or a non-final assistant message.
+    Other,
+}
+
 /// Complete output of parsing a byte slice `[slice_start..slice_end)` of a transcript.
 #[derive(Debug, Clone, Default)]
 pub struct ParsedSlice {
@@ -107,9 +120,14 @@ pub struct ParsedSlice {
     pub escalation: Option<EscalationSignal>,
     /// Message position of the last native wake that is not a visible user turn.
     pub last_background_trigger: Option<usize>,
-    /// A Stop hook rejected a draft reply in this slice. An incremental delta cannot retract the
-    /// draft it already delivered, so the watcher must re-read the page instead.
+    /// A Stop hook block in this slice was answered by a direct rewrite in this slice. A delta
+    /// cannot retract the draft it already delivered, so the watcher must re-read the page instead.
     pub suppressed_stop_hook_draft: bool,
+    /// The slice ends with a Stop hook block still waiting for the agent's next move.
+    pub pending_stop_hook_block: bool,
+    pub first_turn_outcome: FirstTurnOutcome,
+    /// Messages before this index outlived an earlier Stop hook block and are never suppressed.
+    stop_hook_draft_floor: usize,
 }
 
 /// Result returned by `read_history_page` for `ClientRequest::ReadHistory` & `WatchSession`.
@@ -129,6 +147,7 @@ pub struct HistoryPage {
     pub has_pending_question: bool,
     #[allow(dead_code)]
     pub model: Option<String>,
+    pub pending_stop_hook_block: bool,
 }
 
 /// Result returned by `read_history_delta` for `watcher.rs` (`inotify` incremental appends).
@@ -150,6 +169,8 @@ pub enum DeltaRead {
         tail_activity: TailActivity,
         #[allow(dead_code)]
         has_pending_question: bool,
+        pending_stop_hook_block: bool,
+        first_turn_outcome: FirstTurnOutcome,
     },
     /// File shrunk, rotated, or boundary 64-byte probe mismatched; caller must re-sync.
     ResetRequired {

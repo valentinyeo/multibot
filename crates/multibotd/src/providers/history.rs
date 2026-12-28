@@ -79,6 +79,7 @@ pub(super) fn finalize_history_page(
         tail_activity: parsed.tail_activity,
         has_pending_question: parsed.has_pending_question,
         model: parsed.model,
+        pending_stop_hook_block: parsed.pending_stop_hook_block,
     })
 }
 
@@ -107,6 +108,7 @@ pub fn read_history_page(
                 tail_activity: TailActivity::Unknown,
                 has_pending_question: false,
                 model: None,
+                pending_stop_hook_block: false,
             });
         }
         Err(err) => return Err(err.into()),
@@ -137,6 +139,7 @@ pub fn read_history_page(
             tail_activity: TailActivity::Unknown,
             has_pending_question: false,
             model: None,
+            pending_stop_hook_block: false,
         });
     }
 
@@ -173,6 +176,7 @@ pub fn read_history_page(
             tail_activity: TailActivity::Unknown,
             has_pending_question: false,
             model: None,
+            pending_stop_hook_block: false,
         });
     }
 
@@ -558,6 +562,8 @@ pub fn read_history_delta(
             todos: parsed.todos,
             tail_activity: parsed.tail_activity,
             has_pending_question: parsed.has_pending_question,
+            pending_stop_hook_block: parsed.pending_stop_hook_block,
+            first_turn_outcome: parsed.first_turn_outcome,
         });
     }
 
@@ -620,6 +626,8 @@ pub fn read_history_delta(
                     todos: parsed.todos,
                     tail_activity: parsed.tail_activity,
                     has_pending_question: parsed.has_pending_question,
+                    pending_stop_hook_block: parsed.pending_stop_hook_block,
+                    first_turn_outcome: parsed.first_turn_outcome,
                 });
             }
             return Ok(DeltaRead::Appended {
@@ -629,6 +637,8 @@ pub fn read_history_delta(
                 todos: Vec::new(),
                 tail_activity: TailActivity::Unknown,
                 has_pending_question: false,
+                pending_stop_hook_block: false,
+                first_turn_outcome: FirstTurnOutcome::None,
             });
         };
 
@@ -651,5 +661,7 @@ pub fn read_history_delta(
         todos: parsed.todos,
         tail_activity: parsed.tail_activity,
         has_pending_question: parsed.has_pending_question,
+        pending_stop_hook_block: parsed.pending_stop_hook_block,
+        first_turn_outcome: parsed.first_turn_outcome,
     })
 }

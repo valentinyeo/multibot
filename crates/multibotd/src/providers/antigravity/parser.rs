@@ -1,5 +1,4 @@
 use super::*;
-use crate::providers::messages::suppress_stop_hook_blocked_draft;
 
 /// Prefix Antigravity writes when a Stop hook rejected the model's draft reply.
 const STOP_HOOK_BLOCKED_PREFIX: &str = "Stop hook blocked termination:";
@@ -11,9 +10,6 @@ impl AntigravityProvider {
         let mut open_tools: HashMap<String, (usize, usize, String)> = HashMap::new();
         let mut native_open_tools: VecDeque<(usize, usize)> = VecDeque::new();
         let mut native_open_thinking: Vec<(usize, usize)> = Vec::new();
-        // A rejected draft can log its Stop hook marker twice; the second marker must not
-        // reach an earlier accepted reply in the same turn.
-        let mut last_draft_suppressed = false;
 
         for line in lines {
             let Ok(line_str) = std::str::from_utf8(line.bytes) else {
@@ -41,13 +37,10 @@ impl AntigravityProvider {
                             || (content.contains("<SYSTEM_MESSAGE>")
                                 && native_user_text(content).is_empty()))));
             if generic || top_type.eq_ignore_ascii_case("CHECKPOINT") || background_wake {
-                if background_wake
-                    && content.contains(STOP_HOOK_BLOCKED_PREFIX)
-                    && !last_draft_suppressed
-                {
-                    suppress_stop_hook_blocked_draft(&mut parsed.messages);
-                    parsed.suppressed_stop_hook_draft = true;
-                    last_draft_suppressed = true;
+                if generic {
+                    parsed.record_other_turn();
+                } else if background_wake && content.contains(STOP_HOOK_BLOCKED_PREFIX) {
+                    parsed.record_stop_hook_block();
                 }
                 let content = val.get("content").unwrap_or(&Value::Null);
                 if top_type.eq_ignore_ascii_case("SYSTEM_MESSAGE")
@@ -214,6 +207,7 @@ impl AntigravityProvider {
                         if !text.is_empty() {
                             let mut blocks = vec![MessageBlock::Text { text: text.clone() }];
                             blocks.extend(extract_image_blocks(&text));
+                            parsed.record_other_turn();
                             parsed.messages.push(ChatMessage {
                                 id: row_id,
                                 role: MessageRole::User,
@@ -244,6 +238,7 @@ impl AntigravityProvider {
                             if !text.is_empty() {
                                 blocks.push(MessageBlock::Text { text: text.clone() });
                                 blocks.extend(extract_image_blocks(&text));
+                                parsed.record_final_reply();
                             }
                             parsed.messages.push(ChatMessage {
                                 id: row_id,
@@ -259,6 +254,7 @@ impl AntigravityProvider {
                         }
                     }
                     "tool" => {
+                        parsed.record_other_turn();
                         let call_id = row
                             .get("call_id")
                             .or_else(|| row.get("id"))
@@ -353,6 +349,7 @@ impl AntigravityProvider {
                         parsed.tail_activity = TailActivity::Working;
                     }
                     "tool_result" => {
+                        parsed.record_other_turn();
                         let call_id = row
                             .get("call_id")
                             .or_else(|| row.get("id"))
@@ -436,6 +433,7 @@ impl AntigravityProvider {
                             }
                         }
                         AgyStreamOutput::UserAccepted { text } => {
+                            parsed.record_other_turn();
                             if let Some(t) = text {
                                 if parsed.title_hint.is_none()
                                     && let Some(first) =
@@ -458,8 +456,8 @@ impl AntigravityProvider {
                             parsed.tail_activity = TailActivity::Working;
                         }
                         AgyStreamOutput::AssistantMessage(msg) => {
+                            parsed.record_final_reply();
                             parsed.messages.push(msg);
-                            last_draft_suppressed = false;
                             parsed.tail_activity = TailActivity::Idle;
                         }
                         AgyStreamOutput::ToolStarted {
@@ -470,6 +468,7 @@ impl AntigravityProvider {
                             diff,
                             todos,
                         } => {
+                            parsed.record_other_turn();
                             if !todos.is_empty() {
                                 parsed.todos = todos.clone();
                             }
@@ -518,6 +517,7 @@ impl AntigravityProvider {
                             detail,
                             diff,
                         } => {
+                            parsed.record_other_turn();
                             if let Some((msg_idx, blk_idx, _)) = open_tools.remove(&call_id)
                                 && let Some(msg) = parsed.messages.get_mut(msg_idx)
                                 && let Some(MessageBlock::ToolUse {
@@ -544,8 +544,8 @@ impl AntigravityProvider {
                             fallback_message, ..
                         } => {
                             if let Some(msg) = fallback_message {
+                                parsed.record_final_reply();
                                 parsed.messages.push(msg);
-                                last_draft_suppressed = false;
                             }
                             parsed.tail_activity = TailActivity::Idle;
                         }
@@ -676,8 +676,15 @@ impl AntigravityProvider {
                     blocks.extend(extract_image_blocks(&text));
                 }
                 if !blocks.is_empty() {
-                    if !is_user && !text.is_empty() {
-                        last_draft_suppressed = false;
+                    // A failed or cancelled row is not a rewrite, so it must not replace the answer.
+                    let succeeded = val
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s == "DONE");
+                    if is_user || has_tools || (!text.is_empty() && !succeeded) {
+                        parsed.record_other_turn();
+                    } else if !text.is_empty() {
+                        parsed.record_final_reply();
                     }
                     if !is_user && (!completed || has_tools) {
                         parsed
@@ -730,6 +737,11 @@ impl AntigravityProvider {
             let ts = parse_row_timestamp(&val);
             let mut blocks = vec![MessageBlock::Text { text: text.clone() }];
             blocks.extend(extract_image_blocks(&text));
+            if role == MessageRole::User {
+                parsed.record_other_turn();
+            } else {
+                parsed.record_final_reply();
+            }
             parsed.messages.push(ChatMessage {
                 id: format!("agy-{}", line.start_offset),
                 role,
@@ -739,9 +751,6 @@ impl AntigravityProvider {
                 source_byte_range: byte_range,
                 ..Default::default()
             });
-            if role == MessageRole::Assistant {
-                last_draft_suppressed = false;
-            }
             parsed.tail_activity = match role {
                 MessageRole::User => TailActivity::Working,
                 _ => TailActivity::Idle,
@@ -752,6 +761,7 @@ impl AntigravityProvider {
         for msg in stream_acc.flush_pending_text() {
             parsed.tail_activity = TailActivity::Working;
             parsed.non_final_assistant_ids.insert(msg.id.clone());
+            parsed.record_other_turn();
             parsed.messages.push(msg);
         }
 
