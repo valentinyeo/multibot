@@ -1369,7 +1369,8 @@ fn session_meta_visit_merge_keeps_only_the_newest_cap_and_respects_tombstones() 
     assert_eq!(merged, merge_sidebar_state(&deleted_state, &live));
 }
 
-/// `General`, `Hypertask` with its `grp-2` section, and one more real workspace.
+/// `General`, `Hypertask` with its `grp-2` section, and one more real workspace. The section has
+/// a member because moving any chat prunes empty sections.
 fn hypertask_store() -> WorkspaceStore {
     let mut store = WorkspaceStore::new();
     store.workspaces.push(workspace("ws-hypertask-1", 1));
@@ -1378,6 +1379,14 @@ fn hypertask_store() -> WorkspaceStore {
         workspace_id: "ws-hypertask-1".into(),
         ..group("grp-2")
     });
+    store.session_meta.insert(
+        "VPS:claude:member".into(),
+        SessionMeta {
+            workspace_id: Some("ws-hypertask-1".into()),
+            group_id: Some("grp-2".into()),
+            ..Default::default()
+        },
+    );
     store
 }
 
@@ -1601,9 +1610,6 @@ fn manual_move_to_general_sticks_through_sync_and_repair() {
     let mut store = hypertask_store();
     store.assign_session_workspace(chat, "ws-hypertask-1");
     assert!(store.assign_session_group(chat, Some("grp-2")));
-    // A second member keeps the section alive after the move.
-    store.assign_session_workspace("VPS:claude:member", "ws-hypertask-1");
-    assert!(store.assign_session_group("VPS:claude:member", Some("grp-2")));
     let baseline = export_sidebar_metadata(&store, &[], &Default::default(), 100);
     let mut other = store.clone();
 
