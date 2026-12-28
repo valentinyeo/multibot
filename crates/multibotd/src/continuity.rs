@@ -296,20 +296,69 @@ fn fallback_token_file(home: &Path, title: Option<&str>) -> Option<String> {
     }
 }
 
+const AGENT_LOOP_DIR: &str = ".local/state/agent-loop";
+const BOARD_PULSE_DIR: &str = ".local/state/board-pulse";
+
+/// Loop and pulse files are at most a few KB. Anything bigger is not ours, so it is skipped.
+const AUTOMATION_FILE_MAX_BYTES: u64 = 64 * 1024;
+
+/// Points a chat's `agent-loop` timers and board pulse at the chat id that replaces it.
+///
+/// Best effort: the switch is already saved, so a file that cannot move is logged and skipped.
+/// The timers read their session from these files on every tick, so systemd needs no change.
+#[inline(never)]
+pub(crate) fn transfer_session_automation(home: &Path, old_id: &str, new_id: &str) {
+    use crate::board_pulse::valid_id;
+    if old_id == new_id || !valid_id(old_id) || !valid_id(new_id) {
+        return;
+    }
+    let moved_to_new_id = |path: &Path| {
+        let mut value = read_json_limited(path, AUTOMATION_FILE_MAX_BYTES)?;
+        let session = value.as_object_mut()?;
+        let owner = session.insert("session".into(), new_id.into());
+        Some((value, owner))
+    };
+    let write = |path: &Path, value: &serde_json::Value| {
+        write_json_atomic(path, value)
+            .inspect_err(|err| eprintln!("failed to move {} to {new_id}: {err:#}", path.display()))
+            .is_ok()
+    };
+    if let Ok(entries) = std::fs::read_dir(home.join(AGENT_LOOP_DIR)) {
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some((value, Some(owner))) = moved_to_new_id(&path)
+                && owner.as_str() == Some(old_id)
+            {
+                write(&path, &value);
+            }
+        }
+    }
+    let pulses = home.join(BOARD_PULSE_DIR);
+    let old_pulse = pulses.join(format!("session-{old_id}.json"));
+    if let Some((value, _)) = moved_to_new_id(&old_pulse)
+        && write(&pulses.join(format!("session-{new_id}.json")), &value)
+        && let Err(err) = std::fs::remove_file(&old_pulse)
+    {
+        eprintln!("failed to remove {}: {err}", old_pulse.display());
+    }
+}
+
 #[inline(never)]
 fn agent_loop_details(home: &Path, session_id: &str) -> (Vec<String>, Option<String>) {
-    let dir = home.join(".local/state/agent-loop");
+    let dir = home.join(AGENT_LOOP_DIR);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (Vec::new(), None);
     };
     let mut names = Vec::new();
     let mut token_file = None;
-    for entry in entries.flatten().take(64) {
+    for entry in entries.flatten().take(1024) {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let Some(value) = read_json_limited(&path, 8 * 1024) else {
+        let Some(value) = read_json_limited(&path, AUTOMATION_FILE_MAX_BYTES) else {
             continue;
         };
         if value.get("session").and_then(|v| v.as_str()) != Some(session_id) {
@@ -365,9 +414,9 @@ fn build_operational_card(home: &Path, session_id: &str, handover: &Handover) ->
         card.insert("workspace".into(), serde_json::json!(workspace));
     }
     let pulse_path = home
-        .join(".local/state/board-pulse")
+        .join(BOARD_PULSE_DIR)
         .join(format!("session-{session_id}.json"));
-    if let Some(pulse) = read_json_limited(&pulse_path, 16 * 1024) {
+    if let Some(pulse) = read_json_limited(&pulse_path, AUTOMATION_FILE_MAX_BYTES) {
         let mut snapshot = serde_json::Map::new();
         for key in ["board", "board_title", "open", "loop"] {
             if let Some(value) = pulse.get(key) {
@@ -1884,6 +1933,99 @@ mod tests {
             prompt_for_session(&home, "op-card", &handover, &with_voice_call).unwrap();
         strip_context(&mut messages);
         assert_eq!(messages[0].text, "Next step");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn transfer_moves_only_the_chats_own_loops_and_pulse() {
+        let home = std::env::temp_dir().join(format!(
+            "multibot-transfer-automation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        // A host without either directory is left alone.
+        transfer_session_automation(&home, "old", "new");
+        assert!(!home.exists());
+
+        let loops = home.join(AGENT_LOOP_DIR);
+        let pulses = home.join(BOARD_PULSE_DIR);
+        std::fs::create_dir_all(&loops).unwrap();
+        std::fs::create_dir_all(&pulses).unwrap();
+        let mine = serde_json::json!({
+            "name": "mine", "session": "old", "every": "5m", "check": "true",
+            "armed_at": 1_766_900_000.25, "once": false, "extra": {"kept": [1, null]}
+        });
+        std::fs::write(loops.join("mine.json"), mine.to_string()).unwrap();
+        let huge = format!(
+            r#"{{"session":"old","pad":"{}"}}"#,
+            "x".repeat(AUTOMATION_FILE_MAX_BYTES as usize)
+        );
+        let untouched = [
+            ("other.json", r#"{"name":"other",  "session":"someone-else"}"#),
+            ("broken.json", r#"{"session":"old""#),
+            ("list.json", r#"["old"]"#),
+            ("ownerless.json", r#"{"name":"ownerless"}"#),
+            ("notes.txt", r#"{"session":"old"}"#),
+            ("huge.json", huge.as_str()),
+        ];
+        for (name, body) in untouched {
+            std::fs::write(loops.join(name), body).unwrap();
+        }
+        let pulse = serde_json::json!({
+            "board": "15", "session": "old", "updated_at": 1_766_900_000.5,
+            "filters": {"view": {"slug": "ops"}}, "loop": {"armed": true}
+        });
+        std::fs::write(pulses.join("session-old.json"), pulse.to_string()).unwrap();
+
+        for (old, new) in [("old", "old"), ("old", "../new"), ("old", ""), ("a/b", "new")] {
+            transfer_session_automation(&home, old, new);
+        }
+        let read = |path: PathBuf| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        assert_eq!(read(loops.join("mine.json")), mine);
+        assert_eq!(read(pulses.join("session-old.json")), pulse);
+
+        transfer_session_automation(&home, "old", "new");
+        let with_new_id = |mut value: serde_json::Value| {
+            value["session"] = "new".into();
+            value
+        };
+        assert_eq!(read(loops.join("mine.json")), with_new_id(mine));
+        assert_eq!(read(pulses.join("session-new.json")), with_new_id(pulse));
+        assert!(!pulses.join("session-old.json").exists());
+        for (name, body) in untouched {
+            assert_eq!(
+                std::fs::read_to_string(loops.join(name)).unwrap(),
+                body,
+                "{name}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&loops).unwrap().count(), 7);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn operational_card_finds_a_loop_among_many() {
+        let home = std::env::temp_dir().join(format!(
+            "multibot-many-loops-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let loops = home.join(AGENT_LOOP_DIR);
+        std::fs::create_dir_all(&loops).unwrap();
+        for n in 0..100 {
+            std::fs::write(
+                loops.join(format!("loop-{n}.json")),
+                serde_json::json!({"session": format!("chat-{n}"), "name": format!("loop-{n}")})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        for n in 0..100 {
+            let (names, _) = agent_loop_details(&home, &format!("chat-{n}"));
+            assert_eq!(names, [format!("loop-{n}")]);
+        }
         std::fs::remove_dir_all(home).unwrap();
     }
 

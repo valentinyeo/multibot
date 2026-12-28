@@ -780,6 +780,117 @@ async fn owned_codex_interrupted_exit_does_not_write_an_error() {
     fs::remove_dir_all(home).unwrap();
 }
 
+/// One timer, board pulse and proactive schedule owned by `id`, plus a timer of another chat.
+fn seed_automation(home: &Path, id: &str) -> Vec<(PathBuf, Vec<u8>)> {
+    let state = home.join(".local/state");
+    let files = [
+        (
+            state.join("agent-loop/mine.json"),
+            json!({"name": "mine", "session": id, "every": "5m", "check": "true",
+                "armed_at": 1_766_900_000.25, "once": false}),
+        ),
+        (
+            state.join("agent-loop/other.json"),
+            json!({"name": "other", "session": "someone-else", "every": "1h"}),
+        ),
+        (
+            state.join(format!("board-pulse/session-{id}.json")),
+            json!({"board": "15", "session": id, "open": 4, "updated_at": 1_766_900_000.5,
+                "filters": {"view": {"slug": "ops-view"}},
+                "loop": {"armed": true, "name": "mine"}}),
+        ),
+        (
+            home.join(format!(".multibot/proactive/{id}.json")),
+            json!({"enabled": true, "interval_mins": 60, "goal": "Watch CI",
+                "last_run_ms": 42, "next_run_ms": 4_000_000_000_000_i64}),
+        ),
+    ];
+    files
+        .into_iter()
+        .map(|(path, value)| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let body = value.to_string().into_bytes();
+            fs::write(&path, &body).unwrap();
+            (path, body)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn switch_harness_moves_timers_board_pulse_and_schedule_to_the_new_chat() {
+    use multibot_proto::{HandoverContext, HarnessChoice};
+    use serde_json::Value;
+    for target in HarnessChoice::defaults() {
+        let home = temp_home("switch-automation");
+        let source = home.join("original.jsonl");
+        fs::write(&source, "").unwrap();
+        let previous = SessionSummary {
+            id: "original".into(),
+            agent: AgentKind::Claude,
+            cwd: Some(home.to_string_lossy().into()),
+            source_path: source.to_string_lossy().into(),
+            ..Default::default()
+        };
+        let seeded = seed_automation(&home, "original");
+        let schedule = crate::proactive::load(&home, "original").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = ProcessManager::new(home.clone(), tx);
+        mgr.set_test_bin_override(Some(std::env::current_exe().unwrap()));
+        let id = mgr
+            .switch_harness(
+                &mgr.out_tx,
+                previous,
+                target.clone(),
+                HandoverContext { turns: Vec::new() },
+            )
+            .await
+            .unwrap();
+        let ServerEvent::HarnessSwitched { session, .. } = rx.try_recv().unwrap() else {
+            panic!("missing switch acknowledgement")
+        };
+        assert_eq!(session.id, id);
+        if target.agent == AgentKind::Claude {
+            // The same provider keeps the chat id, so every file stays as it was.
+            assert_eq!(id, "original");
+            for (path, body) in &seeded {
+                assert_eq!(&fs::read(path).unwrap(), body, "{}", path.display());
+            }
+            fs::remove_dir_all(home).unwrap();
+            continue;
+        }
+
+        let read = |path: &Path| -> Value {
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+        };
+        let moved = |body: &[u8]| -> Value {
+            let mut value: Value = serde_json::from_slice(body).unwrap();
+            value["session"] = json!(id);
+            value
+        };
+        let [mine, other, pulse, proactive] = seeded.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(read(&mine.0), moved(&mine.1));
+        assert_eq!(fs::read(&other.0).unwrap(), other.1);
+        assert!(!pulse.0.exists());
+        assert_eq!(
+            read(&pulse.0.with_file_name(format!("session-{id}.json"))),
+            moved(&pulse.1)
+        );
+        assert!(!proactive.0.exists());
+        assert_eq!(crate::proactive::load(&home, &id), Some(schedule.clone()));
+        assert_eq!(session.proactive, Some(schedule));
+
+        let handover = crate::continuity::load(&home, &id).unwrap().unwrap();
+        let prompt =
+            crate::continuity::prompt_for_session(&home, &id, &handover, "Next step").unwrap();
+        assert!(prompt.contains(r#""agent_loops":["mine"]"#), "{prompt}");
+        assert!(prompt.contains(r#""board_pulse":{"#), "{prompt}");
+        assert!(prompt.contains(r#""view":"ops-view""#), "{prompt}");
+        fs::remove_dir_all(home).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn switch_harness_rolls_back_handover_on_storage_failure() {
     use multibot_proto::{HandoverContext, HarnessChoice};
@@ -801,6 +912,7 @@ async fn switch_harness_rolls_back_handover_on_storage_failure() {
         };
         fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
         fs::write(&corrupt_path, b"{invalid").unwrap();
+        let seeded = seed_automation(&home, "original");
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mgr = ProcessManager::new(home.clone(), tx);
         mgr.set_test_bin_override(Some(std::env::current_exe().unwrap()));
@@ -819,6 +931,16 @@ async fn switch_harness_rolls_back_handover_on_storage_failure() {
         );
         assert!(rx.try_recv().is_err());
         assert_eq!(fs::read(corrupt_path).unwrap(), b"{invalid");
+        for (path, body) in &seeded {
+            assert_eq!(&fs::read(path).unwrap(), body, "{}", path.display());
+        }
+        for (dir, files) in [
+            (".local/state/agent-loop", 2),
+            (".local/state/board-pulse", 1),
+            (".multibot/proactive", 1),
+        ] {
+            assert_eq!(fs::read_dir(home.join(dir)).unwrap().count(), files, "{dir}");
+        }
         assert_eq!(
             fs::read_dir(home.join(".multibot/handovers"))
                 .unwrap()

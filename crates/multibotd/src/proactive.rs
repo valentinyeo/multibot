@@ -94,6 +94,31 @@ fn edit(
     })
 }
 
+/// Moves a schedule to the chat id that replaces `old_id`, keeping its due time. Returns the
+/// moved config, or `None` when there was none.
+pub(crate) fn transfer_session(
+    home: &Path,
+    old_id: &str,
+    new_id: &str,
+) -> Result<Option<ProactiveConfig>> {
+    let old_path = require_path(home, old_id)?;
+    require_path(home, new_id)?;
+    if old_id == new_id || !old_path.exists() {
+        return Ok(None);
+    }
+    with_file_lock(&old_path, || {
+        let Some(config) = load(home, old_id) else {
+            return Ok(None);
+        };
+        save(home, new_id, &config)?;
+        // Not `remove`, which would wait for the lock held here.
+        if let Err(err) = std::fs::remove_file(&old_path) {
+            eprintln!("failed to remove moved proactive schedule for {old_id}: {err}");
+        }
+        Ok(Some(config))
+    })
+}
+
 /// Fills `proactive` on every session that has a stored config.
 pub(crate) fn populate(home: &Path, sessions: &mut [SessionSummary]) {
     let ids = stored_ids(home);
@@ -300,6 +325,21 @@ impl ProactiveManager {
                 }
             });
         }
+    }
+
+    /// Starts running a schedule that `transfer_session` moved to this chat id on disk.
+    pub(crate) fn adopt_session(&self, session_id: &str) {
+        let Some(config) = load(&self.scheduler.home, session_id) else {
+            return;
+        };
+        let enabled = config.enabled;
+        self.scheduler
+            .configs()
+            .insert(session_id.to_string(), config);
+        if enabled {
+            self.ensure_task_started();
+        }
+        self.scheduler.wake.notify_one();
     }
 
     /// Ends proactive mode for a chat that was archived.
@@ -679,6 +719,44 @@ mod tests {
         manager.disable_session("s1");
         assert!(!manager.has_enabled_sessions());
         assert_eq!(load(&home, "s1"), None);
+        manager.shutdown().await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_moved_schedule_keeps_its_due_time_and_runs_under_the_new_id() {
+        let home = temp_home("transfer");
+        let mut manager = manager(&home);
+        set(&manager, AgentKind::Claude, Some(config("Watch CI")));
+        manager.scheduler.record_run("s1", 42);
+        let before = load(&home, "s1").unwrap();
+
+        assert_eq!(transfer_session(&home, "s1", "s1").unwrap(), None);
+        assert!(transfer_session(&home, "s1", "../escape").is_err());
+        assert_eq!(load(&home, "s1"), Some(before.clone()));
+
+        let moved = transfer_session(&home, "s1", "s2").unwrap();
+        assert_eq!(moved, Some(before.clone()));
+        manager.disable_session("s1");
+        assert!(!manager.has_enabled_sessions());
+        manager.adopt_session("s2");
+        assert!(manager.has_enabled_sessions());
+        assert_eq!(load(&home, "s1"), None);
+        assert_eq!(load(&home, "s2"), Some(before.clone()));
+        {
+            let configs = manager.scheduler.configs();
+            assert_eq!(configs.len(), 1);
+            assert_eq!(configs["s2"], before);
+        }
+        assert!(
+            manager
+                .scheduler
+                .claim("s2", before.next_run_ms.unwrap())
+        );
+
+        assert_eq!(transfer_session(&home, "s1", "s3").unwrap(), None);
+        manager.adopt_session("s3");
+        assert_eq!(manager.scheduler.configs().len(), 1);
         manager.shutdown().await;
         std::fs::remove_dir_all(home).unwrap();
     }
