@@ -19,13 +19,9 @@ fn composer_models(agent: AgentKind) -> &'static [(&'static str, &'static str)] 
         AgentKind::Antigravity => &[
             ("Gemini 4 Neon", "gemini-4-neon"),
             ("Gemini 4 Carbon", "gemini-4-carbon"),
-            ("Gemini 4 Argon", "gemini-4-argon"),
+            ("Gemini Helium", "gemini-helium"),
             ("Gemini 4 Hydrogen", "gemini-4-hydrogen"),
-            ("Gemini 3.8 Flash", "gemini-3.8-flash"),
-            ("Opus 5.5", "claude-opus-5-5"),
-            ("Sonnet 5.5", "claude-sonnet-5-5"),
             ("Orchestrator", "gemini-pro-orchestrator-neon"),
-            ("GPT-OSS 120B", "gpt-oss-120b-medium"),
         ],
         AgentKind::Shell | AgentKind::Pi | AgentKind::Cursor => &[],
     }
@@ -147,7 +143,7 @@ fn effective_composer_effort(
         // Keep these defaults aligned with multibotd's resolve_antigravity_model.
         if matches!(
             effective_composer_model(agent, session, options, available),
-            "gemini-4-neon" | "gemini-4-hydrogen" | "claude-opus-5-5"
+            "gemini-4-neon" | "gemini-helium" | "gemini-4-hydrogen" | "claude-opus-5-5"
         ) {
             return EffortLevel::High;
         }
@@ -1332,6 +1328,20 @@ mod active_options_tests {
     }
 
     #[test]
+    fn composer_offers_only_current_antigravity_models() {
+        assert_eq!(
+            composer_models(AgentKind::Antigravity),
+            [
+                ("Gemini 4 Neon", "gemini-4-neon"),
+                ("Gemini 4 Carbon", "gemini-4-carbon"),
+                ("Gemini Helium", "gemini-helium"),
+                ("Gemini 4 Hydrogen", "gemini-4-hydrogen"),
+                ("Orchestrator", "gemini-pro-orchestrator-neon"),
+            ]
+        );
+    }
+
+    #[test]
     fn composer_model_prefers_the_host_default_over_list_order() {
         let available = resolved_composer_models(
             AgentKind::Codex,
@@ -1384,6 +1394,7 @@ mod active_options_tests {
     fn composer_effort_precedence_and_agent_defaults() {
         for (model, expected) in [
             ("gemini-4-neon", EffortLevel::High),
+            ("gemini-helium", EffortLevel::High),
             ("gemini-4-hydrogen", EffortLevel::High),
             ("claude-opus-5-5", EffortLevel::High),
             ("gemini-4-carbon", EffortLevel::Medium),

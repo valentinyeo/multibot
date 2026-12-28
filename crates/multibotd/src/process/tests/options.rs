@@ -728,6 +728,7 @@ fn antigravity_models_resolve_families_concrete_ids_and_effort_defaults() {
     for (family, default, max) in [
         ("gemini-4-neon", "high", "xhigh"),
         ("gemini-4-carbon", "medium", "high"),
+        ("gemini-helium", "high", "xhigh"),
         ("gemini-4-argon", "medium", "high"),
         ("gemini-4-hydrogen", "high", "xhigh"),
         ("gemini-3.8-flash", "medium", "high"),
