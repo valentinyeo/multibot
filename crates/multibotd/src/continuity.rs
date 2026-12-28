@@ -855,6 +855,7 @@ const RETIRED_ANTIGRAVITY_FAMILIES: &[&str] = &[
 ];
 
 /// Live models of every harness whose binary is installed, read from local caches only.
+#[cold]
 #[inline(never)]
 pub(crate) fn models(home: &Path) -> Vec<ModelChoice> {
     let mut models = discover_models_in_home(home);
@@ -866,6 +867,7 @@ pub(crate) fn models(home: &Path) -> Vec<ModelChoice> {
 }
 
 /// Every model named by a local provider cache, installed binary or not.
+#[cold]
 #[inline(never)]
 fn discover_models_in_home(home: &Path) -> Vec<ModelChoice> {
     let mut models = Vec::new();
@@ -891,6 +893,7 @@ fn read_json_limited(path: &Path, max_bytes: u64) -> Option<serde_json::Value> {
     serde_json::from_slice(&read_limited(path, max_bytes)?).ok()
 }
 
+#[cold]
 #[inline(never)]
 fn push_unique(out: &mut Vec<ModelChoice>, agent: AgentKind, id: &str, label: &str) {
     fn clean(text: &str) -> Option<&str> {
@@ -919,6 +922,7 @@ fn push_unique(out: &mut Vec<ModelChoice>, agent: AgentKind, id: &str, label: &s
 
 /// Marks the model the host itself is configured to run, clearing any earlier default for
 /// that harness. Returns whether the model was already in the catalog.
+#[cold]
 #[inline(never)]
 fn mark_default(out: &mut [ModelChoice], agent: AgentKind, id: &str) -> bool {
     let key = id.trim().to_ascii_lowercase();
@@ -963,6 +967,7 @@ pub(crate) fn codex_config_defaults(home: &Path) -> (Option<String>, Option<Stri
 }
 
 /// The catalog entry a Claude `model` setting names by family alias, such as `opus`.
+#[cold]
 #[inline(never)]
 fn claude_alias_catalog_id(out: &[ModelChoice], model: &str) -> Option<String> {
     let lowered = model.to_ascii_lowercase();
@@ -983,6 +988,7 @@ fn claude_alias_catalog_id(out: &[ModelChoice], model: &str) -> Option<String> {
         .map(|entry| entry.id.clone())
 }
 
+#[cold]
 #[inline(never)]
 fn push_codex_models(home: &Path, out: &mut Vec<ModelChoice>) {
     let cache = read_json_limited(&home.join(".codex/models_cache.json"), 2 * 1024 * 1024);
@@ -1014,6 +1020,7 @@ fn push_codex_models(home: &Path, out: &mut Vec<ModelChoice>) {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn push_claude_models(home: &Path, out: &mut Vec<ModelChoice>) {
     let Ok(entries) = std::fs::read_dir(home.join(".claude/cache/model-catalog")) else {
@@ -1107,6 +1114,7 @@ fn push_claude_models(home: &Path, out: &mut Vec<ModelChoice>) {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn push_antigravity_models(home: &Path, out: &mut Vec<ModelChoice>) {
     for (id, label) in ANTIGRAVITY_MODELS {
@@ -1128,6 +1136,7 @@ fn push_antigravity_models(home: &Path, out: &mut Vec<ModelChoice>) {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn push_pi_models(home: &Path, out: &mut Vec<ModelChoice>) {
     let agent_dir = home.join(".pi/agent");
