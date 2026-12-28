@@ -20,17 +20,56 @@ pub fn populate_last_assistant_fields(parsed: &mut ParsedSlice) {
     }
 }
 
-/// Drops visible prose (`MessageBlock::Text`) from the immediately preceding assistant message
-/// when a Stop hook rejected that draft reply and forced a rewrite, while keeping any tool calls.
+/// Stop hook transitions shared by every provider. Call each one before pushing its message.
 ///
-/// The walk stops at the nearest human turn, so a blocked draft can never reach past it, and it
-/// suppresses only that one draft: activity-only bubbles between the draft and the marker stay.
-/// Callers must not fire it twice for the same marker pair (`Stop hook feedback:` plus
-/// `hook_blocking_error`); the second call would reach an earlier reply in the same turn.
-pub(super) fn suppress_stop_hook_blocked_draft(messages: &mut Vec<ChatMessage>) {
-    for idx in (0..messages.len()).rev() {
-        if messages[idx].role == MessageRole::User {
+/// A blocked reply stays visible until the agent directly rewrites it. If the agent carries on
+/// working, or the user speaks first, that reply was a real answer and is kept for good.
+impl ParsedSlice {
+    /// Safe to repeat: providers can log two markers for one block.
+    pub(super) fn record_stop_hook_block(&mut self) {
+        self.pending_stop_hook_block = true;
+    }
+
+    /// A completed prose reply with no tool calls.
+    pub(super) fn record_final_reply(&mut self) {
+        if self.first_turn_outcome == FirstTurnOutcome::None {
+            self.first_turn_outcome = FirstTurnOutcome::FinalAssistantText;
+        }
+        if !std::mem::take(&mut self.pending_stop_hook_block) {
             return;
+        }
+        self.suppressed_stop_hook_draft = true;
+        let removed =
+            suppress_stop_hook_blocked_draft(&mut self.messages, self.stop_hook_draft_floor);
+        if let (Some(removed), Some(wake)) = (removed, self.last_background_trigger.as_mut())
+            && removed < *wake
+        {
+            *wake -= 1;
+        }
+    }
+
+    /// A user message, tool activity or a non-final assistant message.
+    pub(super) fn record_other_turn(&mut self) {
+        if self.first_turn_outcome == FirstTurnOutcome::None {
+            self.first_turn_outcome = FirstTurnOutcome::Other;
+        }
+        if std::mem::take(&mut self.pending_stop_hook_block) {
+            self.stop_hook_draft_floor = self.messages.len();
+        }
+    }
+}
+
+/// Drops visible prose (`MessageBlock::Text`) from the latest assistant reply at or after `floor`,
+/// keeping any tool calls. Returns the index of the message when it was removed entirely.
+///
+/// The walk stops at the nearest human turn, so a blocked draft can never reach past it.
+fn suppress_stop_hook_blocked_draft(
+    messages: &mut Vec<ChatMessage>,
+    floor: usize,
+) -> Option<usize> {
+    for idx in (floor..messages.len()).rev() {
+        if messages[idx].role == MessageRole::User {
+            return None;
         }
         if messages[idx].role != MessageRole::Assistant {
             continue;
@@ -52,9 +91,11 @@ pub(super) fn suppress_stop_hook_blocked_draft(messages: &mut Vec<ChatMessage>) 
             .any(|block| matches!(block, MessageBlock::ToolUse { .. }))
         {
             messages.remove(idx);
+            return Some(idx);
         }
-        return;
+        return None;
     }
+    None
 }
 
 pub(super) fn parse_escalation(mut text: &str) -> (&str, Option<EscalationSignal>) {

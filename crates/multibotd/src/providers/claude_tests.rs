@@ -736,3 +736,150 @@ fn stop_hook_block_drops_only_the_rejected_draft() {
         Some("Short final reply.")
     );
 }
+
+fn stop_hook_rows(tag: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"user","isMeta":true,"uuid":format!("fb-{tag}"),"message":{"role":"user","content":"Stop hook feedback:\nkeep going"}}),
+        json!({"type":"attachment","uuid":format!("att-{tag}"),"attachment":{"type":"hook_blocking_error","hookName":"Stop","hookEvent":"Stop","blockingError":{"blockingError":"keep going"}}}),
+    ]
+}
+
+fn claude_user(id: &str, text: &str) -> Value {
+    json!({"type":"user","uuid":id,"message":{"role":"user","content":text}})
+}
+
+fn claude_text(id: &str, text: &str, stop_reason: &str) -> Value {
+    json!({"type":"assistant","uuid":id,"message":{"role":"assistant","model":"claude-opus-5-6","content":[{"type":"text","text":text}],"stop_reason":stop_reason}})
+}
+
+fn claude_tool(id: &str, call: &str) -> Value {
+    json!({"type":"assistant","uuid":id,"message":{"role":"assistant","model":"claude-opus-5-6","content":[{"type":"tool_use","id":call,"name":"Bash","input":{"command":"ls"}}],"stop_reason":"tool_use"}})
+}
+
+fn claude_tool_result(id: &str, call: &str) -> Value {
+    json!({"type":"user","uuid":id,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":call,"content":"ok"}]}})
+}
+
+fn parse_claude_rows(rows: &[Value]) -> crate::providers::ParsedSlice {
+    let payload: String = rows.iter().map(|v| format!("{v}\n")).collect();
+    ClaudeProvider.parse_slice(payload.as_bytes(), 0)
+}
+
+fn message_ids(parsed: &crate::providers::ParsedSlice) -> Vec<&str> {
+    parsed.messages.iter().map(|m| m.id.as_str()).collect()
+}
+
+#[test]
+fn stop_hook_continuation_keeps_the_answer_before_it() {
+    let mut rows = vec![
+        claude_user("u1", "what si wrong with the ad?"),
+        claude_text("m1", "The headline is cut off.", "end_turn"),
+    ];
+    rows.extend(stop_hook_rows("1"));
+    rows.extend([
+        claude_text("next", "Taking the next two in the view.", "tool_use"),
+        claude_tool("bash", "t1"),
+        claude_tool_result("r1", "t1"),
+        claude_text("m3", "Both are done.", "end_turn"),
+    ]);
+    let parsed = parse_claude_rows(&rows);
+    assert_eq!(message_ids(&parsed), ["u1", "m1", "next", "bash", "m3"]);
+    assert_eq!(parsed.messages[1].text, "The headline is cut off.");
+    assert!(!parsed.suppressed_stop_hook_draft);
+    assert!(!parsed.pending_stop_hook_block);
+}
+
+#[test]
+fn a_second_stop_hook_cannot_reach_an_answer_that_already_survived_one() {
+    let mut rows = vec![
+        claude_user("u1", "explain it"),
+        claude_text("m1", "The real answer.", "end_turn"),
+    ];
+    rows.extend(stop_hook_rows("1"));
+    rows.extend([claude_tool("bash", "t1"), claude_tool_result("r1", "t1")]);
+    rows.extend(stop_hook_rows("2"));
+    rows.push(claude_text("m3", "Work finished.", "end_turn"));
+    assert_eq!(
+        message_ids(&parse_claude_rows(&rows)),
+        ["u1", "m1", "bash", "m3"]
+    );
+}
+
+#[test]
+fn stop_hook_without_a_follow_up_keeps_the_reply_visible() {
+    use crate::providers::{DeltaRead, FirstTurnOutcome, read_history_delta, read_history_page};
+    let mut rows = vec![
+        claude_user("u1", "explain it"),
+        claude_text("m1", "The answer.", "end_turn"),
+    ];
+    let before: String = rows.iter().map(|v| format!("{v}\n")).collect();
+    let hook: String = stop_hook_rows("1")
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect();
+    rows.extend(stop_hook_rows("1"));
+    let parsed = parse_claude_rows(&rows);
+    assert_eq!(message_ids(&parsed), ["u1", "m1"]);
+    assert!(parsed.pending_stop_hook_block);
+    assert!(!parsed.suppressed_stop_hook_draft);
+    assert_eq!(parsed.tail_activity, TailActivity::Working);
+
+    let home = crate::providers::tests::unique_temp_dir("claude-stop-hook-pending");
+    fs::create_dir_all(&home).unwrap();
+    let path = home.join("session.jsonl");
+    fs::write(&path, format!("{before}{hook}")).unwrap();
+    let delta = read_history_delta(AgentKind::Claude, &path, before.len() as u64, None).unwrap();
+    assert!(
+        matches!(
+            delta,
+            DeltaRead::Appended {
+                pending_stop_hook_block: true,
+                first_turn_outcome: FirstTurnOutcome::None,
+                ..
+            }
+        ),
+        "{delta:?}"
+    );
+    let page = read_history_page(AgentKind::Claude, &path, None, None, None, None).unwrap();
+    assert!(page.pending_stop_hook_block);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_user_message_or_interrupt_after_a_stop_hook_keeps_the_reply() {
+    for interruption in ["never mind, look at this", "[Request interrupted by user]"] {
+        let mut rows = vec![
+            claude_user("u1", "explain it"),
+            claude_text("m1", "The answer.", "end_turn"),
+        ];
+        rows.extend(stop_hook_rows("1"));
+        rows.push(claude_user("u2", interruption));
+        let parsed = parse_claude_rows(&rows);
+        assert!(!parsed.pending_stop_hook_block, "{interruption}");
+        let interrupted = interruption.starts_with('[');
+        assert_eq!(
+            parsed.tail_activity,
+            if interrupted {
+                TailActivity::Idle
+            } else {
+                TailActivity::Working
+            },
+            "{interruption}"
+        );
+        rows.push(claude_text("m2", "New answer.", "end_turn"));
+        let parsed = parse_claude_rows(&rows);
+        assert!(message_ids(&parsed).contains(&"m1"), "{interruption}");
+        assert!(message_ids(&parsed).contains(&"m2"), "{interruption}");
+    }
+}
+
+#[test]
+fn an_api_error_after_a_stop_hook_does_not_replace_the_reply() {
+    let mut rows = vec![
+        claude_user("u1", "explain it"),
+        claude_text("m1", "The answer.", "end_turn"),
+    ];
+    rows.extend(stop_hook_rows("1"));
+    rows.push(json!({"type":"assistant","uuid":"err","isApiErrorMessage":true,"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: Overloaded"}],"stop_reason":"stop_sequence"}}));
+    assert_eq!(message_ids(&parse_claude_rows(&rows)), ["u1", "m1", "err"]);
+}
