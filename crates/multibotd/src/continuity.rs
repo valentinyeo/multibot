@@ -840,16 +840,22 @@ const PI_MODEL_CAP: usize = 120;
 const ANTIGRAVITY_MODELS: &[(&str, &str)] = &[
     ("gemini-4-neon", "Gemini 4 Neon"),
     ("gemini-4-carbon", "Gemini 4 Carbon"),
-    ("gemini-4-argon", "Gemini 4 Argon"),
+    ("gemini-helium", "Gemini Helium"),
     ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
-    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-    ("claude-opus-5-5", "Opus 5.5"),
-    ("claude-sonnet-5-5", "Sonnet 5.5"),
     ("gemini-pro-orchestrator-neon", "Orchestrator"),
-    ("gpt-oss-120b-medium", "GPT-OSS 120B"),
+];
+
+/// Older Antigravity families the picker no longer offers, even when the settings file names one.
+const RETIRED_ANTIGRAVITY_FAMILIES: &[&str] = &[
+    "gemini-4-argon",
+    "gemini-3.8-flash",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "gpt-oss-120b",
 ];
 
 /// Live models of every harness whose binary is installed, read from local caches only.
+#[cold]
 #[inline(never)]
 pub(crate) fn models(home: &Path) -> Vec<ModelChoice> {
     let mut models = discover_models_in_home(home);
@@ -861,6 +867,7 @@ pub(crate) fn models(home: &Path) -> Vec<ModelChoice> {
 }
 
 /// Every model named by a local provider cache, installed binary or not.
+#[cold]
 #[inline(never)]
 fn discover_models_in_home(home: &Path) -> Vec<ModelChoice> {
     let mut models = Vec::new();
@@ -886,6 +893,7 @@ fn read_json_limited(path: &Path, max_bytes: u64) -> Option<serde_json::Value> {
     serde_json::from_slice(&read_limited(path, max_bytes)?).ok()
 }
 
+#[cold]
 #[inline(never)]
 fn push_unique(out: &mut Vec<ModelChoice>, agent: AgentKind, id: &str, label: &str) {
     fn clean(text: &str) -> Option<&str> {
@@ -914,6 +922,7 @@ fn push_unique(out: &mut Vec<ModelChoice>, agent: AgentKind, id: &str, label: &s
 
 /// Marks the model the host itself is configured to run, clearing any earlier default for
 /// that harness. Returns whether the model was already in the catalog.
+#[cold]
 #[inline(never)]
 fn mark_default(out: &mut [ModelChoice], agent: AgentKind, id: &str) -> bool {
     let key = id.trim().to_ascii_lowercase();
@@ -958,6 +967,7 @@ pub(crate) fn codex_config_defaults(home: &Path) -> (Option<String>, Option<Stri
 }
 
 /// The catalog entry a Claude `model` setting names by family alias, such as `opus`.
+#[cold]
 #[inline(never)]
 fn claude_alias_catalog_id(out: &[ModelChoice], model: &str) -> Option<String> {
     let lowered = model.to_ascii_lowercase();
@@ -978,6 +988,7 @@ fn claude_alias_catalog_id(out: &[ModelChoice], model: &str) -> Option<String> {
         .map(|entry| entry.id.clone())
 }
 
+#[cold]
 #[inline(never)]
 fn push_codex_models(home: &Path, out: &mut Vec<ModelChoice>) {
     let cache = read_json_limited(&home.join(".codex/models_cache.json"), 2 * 1024 * 1024);
@@ -1009,6 +1020,7 @@ fn push_codex_models(home: &Path, out: &mut Vec<ModelChoice>) {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn push_claude_models(home: &Path, out: &mut Vec<ModelChoice>) {
     let Ok(entries) = std::fs::read_dir(home.join(".claude/cache/model-catalog")) else {
@@ -1059,22 +1071,30 @@ fn push_claude_models(home: &Path, out: &mut Vec<ModelChoice>) {
     else {
         return;
     };
-    for wants_main in [true, false] {
-        for model in models {
-            let is_main = model.get("section").and_then(|v| v.as_str()) == Some("main");
-            if is_main != wants_main {
-                continue;
-            }
-            let Some(id) = model.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let label = model
-                .get("name")
-                .and_then(|v| v.as_str())
-                .or_else(|| model.get("short_name").and_then(|v| v.as_str()))
-                .unwrap_or(id);
-            push_unique(out, AgentKind::Claude, id, label);
+    let in_section = |model: &serde_json::Value, section: &str| {
+        model.get("section").and_then(|v| v.as_str()) == Some(section)
+    };
+    // Only the latest generation is offered. A catalog without a `main` section still lists
+    // everything that is not deprecated, so the picker never goes empty.
+    let has_main = models.iter().any(|model| in_section(model, "main"));
+    for model in models {
+        let offered = if has_main {
+            in_section(model, "main")
+        } else {
+            !in_section(model, "deprecated")
+        };
+        if !offered {
+            continue;
         }
+        let Some(id) = model.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let label = model
+            .get("name")
+            .and_then(|v| v.as_str())
+            .or_else(|| model.get("short_name").and_then(|v| v.as_str()))
+            .unwrap_or(id);
+        push_unique(out, AgentKind::Claude, id, label);
     }
     if let Some(settings) = read_json_limited(&home.join(".claude/settings.json"), 256 * 1024)
         && let Some(model) = settings
@@ -1094,6 +1114,7 @@ fn push_claude_models(home: &Path, out: &mut Vec<ModelChoice>) {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn push_antigravity_models(home: &Path, out: &mut Vec<ModelChoice>) {
     for (id, label) in ANTIGRAVITY_MODELS {
@@ -1104,11 +1125,18 @@ fn push_antigravity_models(home: &Path, out: &mut Vec<ModelChoice>) {
         256 * 1024,
     ) && let Some(model) = settings.get("model").and_then(|v| v.as_str())
         && !model.contains(' ')
+        // Prefixes, because a slug can carry an effort suffix such as `-high`.
+        && !ANTIGRAVITY_MODELS
+            .iter()
+            .map(|(id, _)| id)
+            .chain(RETIRED_ANTIGRAVITY_FAMILIES)
+            .any(|family| model.starts_with(family))
     {
         push_unique(out, AgentKind::Antigravity, model, model);
     }
 }
 
+#[cold]
 #[inline(never)]
 fn push_pi_models(home: &Path, out: &mut Vec<ModelChoice>) {
     let agent_dir = home.join(".pi/agent");
@@ -1602,7 +1630,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_models_reads_newest_claude_catalog_main_then_overflow() {
+    fn discover_models_reads_only_main_models_from_the_newest_claude_catalog() {
         let home = models_home("claude-models");
         let dir = home.join(".claude/cache/model-catalog");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1622,9 +1650,10 @@ mod tests {
             serde_json::json!({
                 "fetchedAt": 2,
                 "catalog": {"config": {"models": [
-                    {"id": "claude-haiku-4-5", "name": "Haiku 4.5", "section": "overflow"},
-                    {"id": "claude-opus-5-5", "name": "Opus 5.5", "section": "main"},
-                    {"id": "claude-sonnet-5-5", "short_name": "Sonnet 5.5", "section": "main"}
+                    {"id": "claude-opus-5-5", "name": "Opus 5.5", "section": "overflow"},
+                    {"id": "claude-opus-5-6", "name": "Opus 5.6", "section": "main"},
+                    {"id": "claude-sonnet-4-6", "name": "Sonnet 4.6", "section": "deprecated"},
+                    {"id": "claude-sonnet-5-6", "short_name": "Sonnet 5.6", "section": "main"}
                 ]}}
             })
             .to_string(),
@@ -1636,9 +1665,76 @@ mod tests {
         let models = discovered(&home, AgentKind::Claude);
         assert_eq!(
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"]
+            ["claude-opus-5-6", "claude-sonnet-5-6"]
         );
-        assert_eq!(models[1].label, "Sonnet 5.5");
+        assert_eq!(models[1].label, "Sonnet 5.6");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn discover_models_without_main_claude_models_skips_only_deprecated_ones() {
+        let home = models_home("claude-models-no-main");
+        let dir = home.join(".claude/cache/model-catalog");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("fresh-cc.json"),
+            serde_json::json!({
+                "fetchedAt": 1,
+                "catalog": {"config": {"models": [
+                    {"id": "claude-opus-5-5", "name": "Opus 5.5", "section": "overflow"},
+                    {"id": "claude-sonnet-4-6", "name": "Sonnet 4.6", "section": "deprecated"},
+                    {"id": "claude-haiku-5-5", "name": "Haiku 5.5"}
+                ]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            discovered(&home, AgentKind::Claude)
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["claude-opus-5-5", "claude-haiku-5-5"]
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn discover_models_lists_only_current_antigravity_models() {
+        let home = models_home("antigravity-models");
+        let dir = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&dir).unwrap();
+        let current = [
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-pro-orchestrator-neon",
+        ];
+        for configured in [
+            "Gemini 4 Neon (High)",
+            "gemini-helium",
+            "gemini-4-neon-high",
+            "gemini-4-argon",
+            "gemini-3.8-flash-medium",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5",
+            "gpt-oss-120b-medium",
+        ] {
+            std::fs::write(
+                dir.join("settings.json"),
+                serde_json::json!({"model": configured}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                discovered(&home, AgentKind::Antigravity)
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>(),
+                current,
+                "{configured}"
+            );
+        }
         std::fs::remove_dir_all(home).unwrap();
     }
 

@@ -610,7 +610,7 @@ fn antigravity_composer_chips_and_palette_forward_options(cx: &mut TestAppContex
         window.render_frame(cx);
         window.click("attach-file-btn", cx);
         window.render_frame(cx);
-        for (prefix, count) in [("model", 9), ("effort", 4), ("permission", 3)] {
+        for (prefix, count) in [("model", 5), ("effort", 4), ("permission", 3)] {
             for index in 0..count {
                 let chip = window.find(format!("composer-{prefix}-{index}"));
                 assert_ne!(chip.disabled(), Some(true));

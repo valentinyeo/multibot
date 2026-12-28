@@ -190,7 +190,9 @@ pub(super) fn resolve_antigravity_model(
 ) -> Option<String> {
     let model = model.or(effort.map(|_| "gemini-4-neon"))?;
     let default_effort = match model {
-        "gemini-4-neon" | "gemini-4-hydrogen" | "claude-opus-5-5" => Some(EffortLevel::High),
+        "gemini-4-neon" | "gemini-helium" | "gemini-4-hydrogen" | "claude-opus-5-5" => {
+            Some(EffortLevel::High)
+        }
         "gemini-4-carbon" | "gemini-4-argon" | "gemini-3.8-flash" | "claude-sonnet-5-5" => {
             Some(EffortLevel::Medium)
         }
@@ -213,7 +215,14 @@ pub(super) fn resolve_antigravity_model(
         EffortLevel::Low => "low",
         EffortLevel::Medium => "medium",
         EffortLevel::High => "high",
-        EffortLevel::Max if matches!(family, "gemini-4-neon" | "gemini-4-hydrogen") => "xhigh",
+        EffortLevel::Max
+            if matches!(
+                family,
+                "gemini-4-neon" | "gemini-helium" | "gemini-4-hydrogen"
+            ) =>
+        {
+            "xhigh"
+        }
         EffortLevel::Max => "high",
     };
     Some(format!("{family}-{suffix}"))
