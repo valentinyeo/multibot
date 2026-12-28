@@ -189,8 +189,8 @@ impl TerminalPaneState {
         self.session.is_some() || self.error.is_some()
     }
 
-    /// Drops the PTY, its child, its reader thread and the wake task with its channel. The
-    /// next open starts from a plain shell on a fresh channel pair.
+    /// Drops the PTY, its child, its reader thread and the wake task with its channel, and
+    /// forgets the CLI. The next open picks its own mode on a fresh channel pair.
     pub(crate) fn close(&mut self) {
         self.stop_session();
         self.mode = TerminalMode::Shell;

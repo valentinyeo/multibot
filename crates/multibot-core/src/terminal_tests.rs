@@ -177,7 +177,7 @@ fn cli_resume_runs_each_agents_own_command_then_leaves_a_login_shell() {
         assert_eq!(
             build_remote_cli_resume_command(&resume, Some("/srv/it's; rm -rf ~")),
             format!(
-                "export PATH=\"$HOME/.local/bin:$PATH\"; \
+                "export PATH=\"$HOME/.local/bin:$HOME/.npm-global/bin:$PATH\"; \
                  cd -- '/srv/it'\\''s; rm -rf ~' 2>/dev/null; \
                  {cli} {NATIVE_ID}; exec \"${{SHELL:-/bin/sh}}\" -l"
             )
