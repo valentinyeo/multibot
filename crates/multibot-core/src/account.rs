@@ -492,7 +492,18 @@ impl AccountClient {
             bytes.len() as u64 <= MAX_SYNC_BYTES,
             "Sidebar sync exceeds 4 MiB."
         );
-        let (status, bytes) = self.sync_request("/v1/multibot/sync", Some(&bytes), false)?;
+        let (mut status, mut bytes) =
+            self.sync_request("/v1/multibot/sync", Some(&bytes), false)?;
+        // An older sync Worker rejects fields it does not know; keep syncing without move clocks.
+        if status == 400
+            && let Some(state) = state.without_workspace_clocks()
+        {
+            (status, bytes) = self.sync_request(
+                "/v1/multibot/sync",
+                Some(&serde_json::to_vec(&state)?),
+                false,
+            )?;
+        }
         require_ok(status)?;
         decode_sidebar(&bytes)
     }

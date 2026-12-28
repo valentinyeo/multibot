@@ -331,6 +331,33 @@ fn unavailable_endpoints_never_replace_local_state_or_persisted_data_and_recover
 }
 
 #[test]
+fn older_account_server_still_accepts_moves_without_the_workspace_clock() {
+    let temp = Temp::new();
+    let server = MockSync::new();
+    server.status.store(400, Ordering::SeqCst);
+    let mut client = server.client(&temp.0.join("account"));
+    let icons = temp.0.join("icons");
+    let state = export_sidebar_state(&sidebar(), &[], &icons, &Default::default(), 100);
+    let synced = client.sync_sidebar(&state, &icons).unwrap();
+    assert_eq!(
+        synced.session_meta["vps:claude:session"]
+            .value
+            .as_ref()
+            .unwrap()
+            .workspace_id
+            .as_deref(),
+        Some("project")
+    );
+    let stored = server.state.lock().unwrap();
+    let meta = stored.session_meta["vps:claude:session"]
+        .value
+        .as_ref()
+        .unwrap();
+    assert_eq!(meta.workspace_id.as_deref(), Some("project"));
+    assert_eq!(meta.workspace_updated_at_ms, None);
+}
+
+#[test]
 fn corrupt_oversized_and_non_png_blobs_are_rejected_without_poisoning_cache() {
     let temp = Temp::new();
     let server = MockSync::new();

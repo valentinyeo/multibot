@@ -268,6 +268,21 @@ fn sync_round(
     client.sync_sidebar(&local, icons)
 }
 
+/// Without a journal nothing says when the local sidebar last changed, so it is stamped older
+/// than any real edit: other devices win, and items only this device has still upload.
+fn initial_sync_state(
+    store: &SharedAppStore,
+    baseline: &SyncedSidebarState,
+) -> SyncedSidebarState {
+    let now_ms = if baseline.is_empty() { 1 } else { now_unix_ms() };
+    export_sidebar_metadata(
+        &store.workspace_store,
+        &store.settings.ssh_hosts,
+        baseline,
+        now_ms,
+    )
+}
+
 fn start_sidebar_sync(cx: &mut App, runtime: Arc<tokio::runtime::Runtime>) {
     let store = cx.global_mut::<SharedAppStore>();
     if !store.persist_to_disk || store.account.sync_tx.is_some() {
@@ -282,12 +297,7 @@ fn start_sidebar_sync(cx: &mut App, runtime: Arc<tokio::runtime::Runtime>) {
             return;
         }
     };
-    let initial = export_sidebar_metadata(
-        &store.workspace_store,
-        &store.settings.ssh_hosts,
-        &baseline,
-        now_unix_ms(),
-    );
+    let initial = initial_sync_state(store, &baseline);
     let (tx, mut rx) = watch::channel(initial.clone());
     store.account.sync_state = Some(initial);
     store.account.sync_tx = Some(tx);

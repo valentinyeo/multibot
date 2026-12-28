@@ -1368,3 +1368,256 @@ fn session_meta_visit_merge_keeps_only_the_newest_cap_and_respects_tombstones() 
     assert_eq!(merged.session_meta[chat].deleted_at_ms, Some(400));
     assert_eq!(merged, merge_sidebar_state(&deleted_state, &live));
 }
+
+/// `General`, `Hypertask` with its `grp-2` section, and one more real workspace.
+fn hypertask_store() -> WorkspaceStore {
+    let mut store = WorkspaceStore::new();
+    store.workspaces.push(workspace("ws-hypertask-1", 1));
+    store.workspaces.push(workspace("ws-other", 2));
+    store.groups.push(SessionGroup {
+        workspace_id: "ws-hypertask-1".into(),
+        ..group("grp-2")
+    });
+    store
+}
+
+#[test]
+fn activity_on_another_device_never_reverts_a_workspace_move() {
+    let chat = "VPS:claude:moved";
+    let mut device_a = hypertask_store();
+    device_a.assign_session_workspace(chat, "general");
+    // The shared journal comes from an older build, so nothing carries a workspace clock yet.
+    let baseline = export_sidebar_metadata(&device_a, &[], &Default::default(), 100)
+        .without_workspace_clocks()
+        .unwrap();
+    let mut device_b = device_a.clone();
+
+    device_a.assign_session_workspace(chat, "ws-hypertask-1");
+    let a = export_sidebar_metadata(&device_a, &[], &baseline, 1_000);
+    let meta = device_b.session_meta.get_mut(chat).unwrap();
+    meta.last_used_ms = 2_000;
+    meta.last_input_ms = Some(1_990);
+    meta.frequent_visits_ms = vec![2_000];
+    let b = export_sidebar_metadata(&device_b, &[], &baseline, 2_000);
+    assert_eq!(b.session_meta[chat].updated_at_ms, 2_000);
+
+    let merged = roundtrip(&merge_sidebar_state(&a, &b));
+    assert_eq!(merged, merge_sidebar_state(&b, &a));
+    let value = merged.session_meta[chat].value.as_ref().unwrap();
+    assert_eq!(value.workspace_id.as_deref(), Some("ws-hypertask-1"));
+    assert_eq!(value.workspace_updated_at_ms, Some(1_000));
+    assert_eq!(value.last_used_ms, 2_000);
+    assert_eq!(value.last_input_ms, Some(1_990));
+    assert_eq!(value.frequent_visits_ms, vec![2_000]);
+}
+
+#[test]
+fn first_visit_on_another_device_never_reverts_a_workspace_move() {
+    let chat = "VPS:claude:new";
+    let mut device_a = hypertask_store();
+    let baseline = export_sidebar_metadata(&device_a, &[], &Default::default(), 100);
+    let mut device_b = device_a.clone();
+    device_a.assign_session_workspace(chat, "ws-hypertask-1");
+    device_b.record_session_view(chat, 2_000);
+    let a = export_sidebar_metadata(&device_a, &[], &baseline, 1_000);
+    let b = export_sidebar_metadata(&device_b, &[], &baseline, 2_000);
+    let merged = merge_sidebar_state(&a, &b);
+    assert_eq!(
+        merged.session_meta[chat]
+            .value
+            .as_ref()
+            .unwrap()
+            .workspace_id
+            .as_deref(),
+        Some("ws-hypertask-1")
+    );
+}
+
+#[test]
+fn workspace_clock_advances_only_when_the_assignment_changes() {
+    let chat = "VPS:claude:chat";
+    let clock = |state: &SyncedSidebarState| {
+        state.session_meta[chat]
+            .value
+            .as_ref()
+            .unwrap()
+            .workspace_updated_at_ms
+    };
+    let mut store = hypertask_store();
+    store.assign_session_workspace(chat, "ws-hypertask-1");
+    let first = export_sidebar_metadata(&store, &[], &Default::default(), 100);
+    assert_eq!(clock(&first), Some(100));
+
+    let meta = store.session_meta.get_mut(chat).unwrap();
+    meta.pinned = true;
+    meta.muted = true;
+    meta.hibernated_indefinitely = true;
+    meta.last_used_ms = 200;
+    let visited = export_sidebar_metadata(&store, &[], &first, 200);
+    assert_eq!(visited.session_meta[chat].updated_at_ms, 200);
+    assert_eq!(clock(&visited), Some(100));
+
+    assert!(store.assign_session_group(chat, Some("grp-2")));
+    let grouped = export_sidebar_metadata(&store, &[], &visited, 300);
+    assert_eq!(clock(&grouped), Some(300));
+    store.assign_session_workspace(chat, "ws-other");
+    // A clock that ran backwards still records the move after the previous one.
+    let moved = export_sidebar_metadata(&store, &[], &grouped, 50);
+    assert_eq!(clock(&moved), Some(301));
+
+    apply_sidebar_state(&moved, &mut store, &mut Vec::new()).unwrap();
+    assert_eq!(export_sidebar_metadata(&store, &[], &moved, 900), moved);
+}
+
+#[test]
+fn session_meta_merge_is_a_lattice_across_workspace_clock_combinations() {
+    let chat = "VPS:claude:chat";
+    let mut states = Vec::new();
+    for updated_at_ms in [100, 200] {
+        for clock in [None, Some(50), Some(100), Some(150)] {
+            for (workspace_id, group_id, pinned) in [
+                (Some("a"), Some("g"), true),
+                (Some("b"), None, false),
+                (None, None, true),
+            ] {
+                states.push(meta_state(vec![meta_entity(
+                    chat,
+                    updated_at_ms,
+                    SessionMeta {
+                        workspace_id: workspace_id.map(str::to_string),
+                        group_id: group_id.map(str::to_string),
+                        workspace_updated_at_ms: clock,
+                        pinned,
+                        last_used_ms: updated_at_ms,
+                        frequent_visits_ms: vec![updated_at_ms],
+                        ..Default::default()
+                    },
+                )]));
+            }
+        }
+    }
+    for a in &states {
+        assert_eq!(&merge_sidebar_state(a, a), a);
+        for b in &states {
+            let ab = merge_sidebar_state(a, b);
+            assert_eq!(ab, merge_sidebar_state(b, a));
+            assert_eq!(ab, merge_sidebar_state(&ab, b));
+            for c in &states {
+                assert_eq!(
+                    merge_sidebar_state(&ab, c),
+                    merge_sidebar_state(a, &merge_sidebar_state(b, c))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn snapshots_without_a_workspace_clock_stay_readable_and_unchanged() {
+    let value: SessionMeta = serde_json::from_str(r#"{"workspace_id":"a"}"#).unwrap();
+    assert_eq!(value.workspace_id.as_deref(), Some("a"));
+    assert_eq!(value.workspace_updated_at_ms, None);
+    let json = serde_json::to_string(&value).unwrap();
+    assert!(!json.contains("workspace_updated_at_ms"));
+
+    let state = meta_state(vec![meta_entity("VPS:claude:a", 100, value)]);
+    assert!(state.without_workspace_clocks().is_none());
+    let mut store = WorkspaceStore::new();
+    let mut previous = export_sidebar_metadata(&store, &[], &Default::default(), 100);
+    previous.session_meta = state.session_meta;
+    apply_sidebar_state(&previous, &mut store, &mut Vec::new()).unwrap();
+    assert_eq!(export_sidebar_metadata(&store, &[], &previous, 900), previous);
+}
+
+#[test]
+fn empty_baseline_ignores_only_the_schema_version() {
+    let mut state = SyncedSidebarState::default();
+    assert!(state.is_empty());
+    state.schema_version = 2;
+    assert!(state.is_empty());
+    state.favicon_hashes.insert("a.png".into(), "a".repeat(64));
+    assert!(!state.is_empty());
+    assert!(
+        !export_sidebar_metadata(&WorkspaceStore::new(), &[], &Default::default(), 1).is_empty()
+    );
+}
+
+#[test]
+fn reconcile_heals_chats_whose_section_belongs_to_another_workspace() {
+    let mut store = hypertask_store();
+    store.groups.push(SessionGroup {
+        workspace_id: "general".into(),
+        ..group("grp-general")
+    });
+    for (key, workspace_id, group_id) in [
+        ("corrupt", Some("general"), "grp-2"),
+        ("unassigned", None, "grp-2"),
+        ("mismatched", Some("ws-other"), "grp-2"),
+        ("valid", Some("ws-hypertask-1"), "grp-2"),
+        ("general-section", None, "grp-general"),
+    ] {
+        store.session_meta.insert(
+            key.into(),
+            SessionMeta {
+                workspace_id: workspace_id.map(str::to_string),
+                group_id: Some(group_id.into()),
+                ..Default::default()
+            },
+        );
+    }
+    let corrupt = store.clone();
+    let expected = [
+        ("corrupt", Some("ws-hypertask-1"), Some("grp-2")),
+        ("unassigned", Some("ws-hypertask-1"), Some("grp-2")),
+        ("mismatched", Some("ws-other"), None),
+        ("valid", Some("ws-hypertask-1"), Some("grp-2")),
+        ("general-section", None, Some("grp-general")),
+    ];
+    let check = |store: &WorkspaceStore| {
+        for (key, workspace_id, group_id) in expected {
+            let meta = &store.session_meta[key];
+            assert_eq!(meta.workspace_id.as_deref(), workspace_id, "{key}");
+            assert_eq!(meta.group_id.as_deref(), group_id, "{key}");
+        }
+    };
+    let state = export_sidebar_metadata(&store, &[], &Default::default(), 100);
+    assert!(reconcile_synced_workspaces(&state, &mut store));
+    check(&store);
+    assert!(!reconcile_synced_workspaces(&state, &mut store));
+    // The repair is a real move, so it beats the corrupted copy on every other device.
+    let healed = export_sidebar_metadata(&store, &[], &state, 200);
+    let merged = merge_sidebar_state(&state, &healed);
+    assert_eq!(merged.session_meta["corrupt"], healed.session_meta["corrupt"]);
+
+    let dir = TestDir::new();
+    let path = dir.0.join("workspaces.json");
+    corrupt.save_to(&path).unwrap();
+    check(&WorkspaceStore::load_from(&path).unwrap());
+}
+
+#[test]
+fn manual_move_to_general_sticks_through_sync_and_repair() {
+    let chat = "VPS:claude:chat";
+    let mut store = hypertask_store();
+    store.assign_session_workspace(chat, "ws-hypertask-1");
+    assert!(store.assign_session_group(chat, Some("grp-2")));
+    // A second member keeps the section alive after the move.
+    store.assign_session_workspace("VPS:claude:member", "ws-hypertask-1");
+    assert!(store.assign_session_group("VPS:claude:member", Some("grp-2")));
+    let baseline = export_sidebar_metadata(&store, &[], &Default::default(), 100);
+    let mut other = store.clone();
+
+    store.assign_session_workspace(chat, "general");
+    let moved = export_sidebar_metadata(&store, &[], &baseline, 200);
+    other.record_session_view(chat, 300);
+    let visited = export_sidebar_metadata(&other, &[], &baseline, 300);
+    let merged = merge_sidebar_state(&visited, &moved);
+    for device in [&mut store, &mut other] {
+        apply_sidebar_state(&merged, device, &mut Vec::new()).unwrap();
+        assert!(!reconcile_synced_workspaces(&merged, device));
+        let meta = &device.session_meta[chat];
+        assert_eq!(meta.workspace_id.as_deref(), Some("general"));
+        assert_eq!(meta.group_id, None);
+        assert_eq!(meta.last_used_ms, 300);
+    }
+}

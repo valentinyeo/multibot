@@ -11,7 +11,7 @@ use crate::settings::SshHostConfig;
 use crate::workspaces::{
     ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, FREQUENT_MAX_VISITS, InboxSplitSettings,
     STARRED_WORKSPACE_ID, SessionGroup, SessionMeta, UnreadBoundary, WaitingEntry, Workspace,
-    WorkspaceStore,
+    WorkspaceAssignmentSource, WorkspaceStore,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +91,32 @@ impl Default for SyncedSidebarState {
     }
 }
 
+impl SyncedSidebarState {
+    /// True when this device has no sync history, so its local clocks mean nothing.
+    pub fn is_empty(&self) -> bool {
+        *self
+            == Self {
+                schema_version: self.schema_version,
+                ..Self::default()
+            }
+    }
+
+    /// The same snapshot for an account server that predates `workspace_updated_at_ms`, or
+    /// `None` when no chat carries one.
+    pub(crate) fn without_workspace_clocks(&self) -> Option<Self> {
+        let mut state = self.clone();
+        let mut stripped = false;
+        for meta in state
+            .session_meta
+            .values_mut()
+            .filter_map(|entity| entity.value.as_mut())
+        {
+            stripped |= meta.workspace_updated_at_ms.take().is_some();
+        }
+        stripped.then_some(state)
+    }
+}
+
 fn merge_entity<T: Clone + Serialize>(
     local: &SyncEntity<T>,
     remote: &SyncEntity<T>,
@@ -143,41 +169,123 @@ fn merge_visit_timestamps(local: &[i64], remote: &[i64]) -> Vec<i64> {
     merged
 }
 
-/// Merges `session_meta` without letting a device that only pinned or moved a chat erase
-/// another device's newer human activity.
+/// The fields that move together when a chat changes workspace or section.
+fn workspace_assignment(
+    meta: &SessionMeta,
+) -> (Option<&str>, WorkspaceAssignmentSource, Option<&str>) {
+    (
+        meta.workspace_id.as_deref(),
+        meta.workspace_source,
+        meta.group_id.as_deref(),
+    )
+}
+
+/// Snapshots from clients without a workspace clock fall back to the entity clock.
+fn workspace_clock(entity: &SyncEntity<SessionMeta>, meta: &SessionMeta) -> i64 {
+    meta.workspace_updated_at_ms.unwrap_or(entity.updated_at_ms)
+}
+
+fn live_value<T>(entity: &SyncEntity<T>) -> Option<&T> {
+    entity
+        .value
+        .as_ref()
+        .filter(|_| entity.deleted_at_ms.is_none())
+}
+
+/// Canonical JSON of the last-write-wins fields only. Fields with their own merge rule must not
+/// decide an entity clock tie: merging rewrites them, which would make the winner depend on
+/// merge order.
+fn session_config_json(meta: &SessionMeta) -> Vec<u8> {
+    let config = SessionMeta {
+        workspace_id: None,
+        workspace_source: WorkspaceAssignmentSource::Manual,
+        workspace_updated_at_ms: None,
+        group_id: None,
+        last_used_ms: 0,
+        last_input_ms: None,
+        frequent_visits_ms: Vec::new(),
+        ..meta.clone()
+    };
+    serde_json::to_vec(&config).expect("serializable session metadata")
+}
+
+/// Merges one chat without letting a device that only opened, pinned or typed in it undo another
+/// device's workspace move or erase its newer human activity.
 ///
-/// Configuration fields (`workspace_id`, `pinned`, `group_id`, `muted`, ...) keep whole-struct
-/// last-write-wins. Activity fields are monotonic instead: `last_input_ms` and `last_used_ms`
-/// take the maximum, and `frequent_visits_ms` unions both sides. The result stays commutative,
-/// associative and idempotent, because each field is merged with a symmetric operator and the
-/// LWW winner already breaks clock ties by canonical JSON.
+/// Each part has its own symmetric rule, so the result is commutative, associative and
+/// idempotent across live snapshots:
+/// - configuration (`pinned`, `muted`, ...) is last-write-wins on `updated_at_ms`;
+/// - the workspace assignment is last-write-wins on its own clock, copied as one unit;
+/// - activity is monotonic: newest stamps win and visits are unioned.
+///
+/// `docs/sync-worker.mjs` implements the same rules and must change with this function.
+fn merge_session_meta_entity(
+    local: &SyncEntity<SessionMeta>,
+    remote: &SyncEntity<SessionMeta>,
+) -> SyncEntity<SessionMeta> {
+    let (Some(local_meta), Some(remote_meta)) = (live_value(local), live_value(remote)) else {
+        return merge_entity(local, remote);
+    };
+    let remote_config_wins = remote
+        .updated_at_ms
+        .cmp(&local.updated_at_ms)
+        .then_with(|| session_config_json(remote_meta).cmp(&session_config_json(local_meta)))
+        .is_gt();
+    let assignment_json = |meta: &SessionMeta| {
+        serde_json::to_vec(&workspace_assignment(meta)).expect("serializable workspace assignment")
+    };
+    let local_clock = workspace_clock(local, local_meta);
+    let remote_clock = workspace_clock(remote, remote_meta);
+    let remote_assignment_wins = remote_clock
+        .cmp(&local_clock)
+        .then_with(|| assignment_json(remote_meta).cmp(&assignment_json(local_meta)))
+        .is_gt();
+    let assignment = if remote_assignment_wins {
+        remote_meta
+    } else {
+        local_meta
+    };
+    // Written out unless neither side has one: the merged entity can carry a newer
+    // `updated_at_ms`, and falling back to that would promote an old move.
+    let has_workspace_clock = local_meta.workspace_updated_at_ms.is_some()
+        || remote_meta.workspace_updated_at_ms.is_some();
+
+    let (winner, config) = if remote_config_wins {
+        (remote, remote_meta)
+    } else {
+        (local, local_meta)
+    };
+    SyncEntity {
+        id: winner.id.clone(),
+        updated_at_ms: winner.updated_at_ms,
+        deleted_at_ms: None,
+        value: Some(SessionMeta {
+            workspace_id: assignment.workspace_id.clone(),
+            workspace_source: assignment.workspace_source,
+            group_id: assignment.group_id.clone(),
+            workspace_updated_at_ms: has_workspace_clock.then_some(local_clock.max(remote_clock)),
+            last_input_ms: local_meta.last_input_ms.max(remote_meta.last_input_ms),
+            last_used_ms: local_meta.last_used_ms.max(remote_meta.last_used_ms),
+            frequent_visits_ms: merge_visit_timestamps(
+                &local_meta.frequent_visits_ms,
+                &remote_meta.frequent_visits_ms,
+            ),
+            ..config.clone()
+        }),
+    }
+}
+
 fn merge_session_meta_entities(
     local: &BTreeMap<String, SyncEntity<SessionMeta>>,
     remote: &BTreeMap<String, SyncEntity<SessionMeta>>,
 ) -> BTreeMap<String, SyncEntity<SessionMeta>> {
     let mut merged = local.clone();
     for (id, remote_entity) in remote {
-        let Some(local_entity) = local.get(id) else {
-            merged.insert(id.clone(), remote_entity.clone());
-            continue;
+        let entity = match local.get(id) {
+            Some(local_entity) => merge_session_meta_entity(local_entity, remote_entity),
+            None => remote_entity.clone(),
         };
-        let mut winner = merge_entity(local_entity, remote_entity);
-        if winner.deleted_at_ms.is_none()
-            && let (Some(local_value), Some(remote_value)) =
-                (local_entity.value.as_ref(), remote_entity.value.as_ref())
-            && let Some(value) = winner.value.as_mut()
-        {
-            value.last_input_ms = [local_value.last_input_ms, remote_value.last_input_ms]
-                .into_iter()
-                .flatten()
-                .max();
-            value.last_used_ms = local_value.last_used_ms.max(remote_value.last_used_ms);
-            value.frequent_visits_ms = merge_visit_timestamps(
-                &local_value.frequent_visits_ms,
-                &remote_value.frequent_visits_ms,
-            );
-        }
-        merged.insert(id.clone(), winner);
+        merged.insert(id.clone(), entity);
     }
     merged
 }
@@ -249,6 +357,47 @@ fn export_entities<T: Clone + PartialEq>(
         );
     }
     entities
+}
+
+/// Exports chats with a workspace clock that only an actual move advances.
+///
+/// The clock comes from `previous`, never from the store, so opening, pinning or typing in a chat
+/// keeps the time of its last move even though `updated_at_ms` advances.
+fn export_session_meta_entities(
+    store: &WorkspaceStore,
+    previous: &BTreeMap<String, SyncEntity<SessionMeta>>,
+    now_ms: i64,
+) -> BTreeMap<String, SyncEntity<SessionMeta>> {
+    let values = store
+        .session_meta
+        .iter()
+        .map(|(id, meta)| {
+            let mut meta = meta.clone();
+            let old = previous
+                .get(id)
+                .and_then(|entity| live_value(entity).map(|value| (entity, value)));
+            meta.workspace_updated_at_ms = match old {
+                Some((entity, value)) => {
+                    let clock = workspace_clock(entity, value);
+                    if workspace_assignment(&meta) != workspace_assignment(value) {
+                        Some(now_ms.max(clock.saturating_add(1)))
+                    } else {
+                        meta.workspace_updated_at_ms = value.workspace_updated_at_ms;
+                        if meta == *value {
+                            value.workspace_updated_at_ms
+                        } else {
+                            Some(clock)
+                        }
+                    }
+                }
+                None if meta.workspace_id.is_some() || meta.group_id.is_some() => Some(now_ms),
+                // Never assigned here, so any device that did assign it wins.
+                None => Some(0),
+            };
+            (id.clone(), meta)
+        })
+        .collect();
+    export_entities(values, previous, now_ms)
 }
 
 /// Export changes against the last snapshot applied on THIS device (empty for first export).
@@ -328,15 +477,7 @@ pub fn export_sidebar_metadata(
             &previous.groups,
             now_ms,
         ),
-        session_meta: export_entities(
-            store
-                .session_meta
-                .iter()
-                .map(|(id, m)| (id.clone(), m.clone()))
-                .collect(),
-            &previous.session_meta,
-            now_ms,
-        ),
+        session_meta: export_session_meta_entities(store, &previous.session_meta, now_ms),
         favorites: export_entities(
             store
                 .favorites
@@ -486,10 +627,14 @@ pub fn apply_sidebar_state(
         .sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
     for (id, entity) in &state.session_meta {
         store.session_meta.remove(id);
-        if entity.deleted_at_ms.is_none() {
-            store
-                .session_meta
-                .extend(entity.value.clone().map(|value| (id.clone(), value)));
+        if let Some(value) = live_value(entity) {
+            // The workspace clock belongs to the sync journal; a copy here would go stale on
+            // the next local move.
+            let meta = SessionMeta {
+                workspace_updated_at_ms: None,
+                ..value.clone()
+            };
+            store.session_meta.insert(id.clone(), meta);
         }
     }
     for (id, entity) in &state.favorites {
@@ -589,7 +734,8 @@ fn synced_workspace_name_key(name: &str) -> Option<String> {
 ///
 /// Consolidates live real workspaces sharing the same case-insensitive name into one
 /// deterministic survivor, migrating sessions, groups, folders, browser-profile flags, and
-/// inbox `split_order` entries without losing data.
+/// inbox `split_order` entries without losing data. Then returns chats stranded in `General` to
+/// the workspace that owns their section, see [`WorkspaceStore::repair_cross_workspace_groups`].
 ///
 /// Tombstones only ever delete their own exact ID, in [`apply_sidebar_state`] and here. This
 /// pass never matches a tombstone ID against a live workspace name, so the tombstone that
@@ -709,7 +855,8 @@ pub fn reconcile_synced_workspaces(
     if changed {
         store.normalize_workspace_positions();
     }
-    changed
+    // Step 2: after the merge above, so migrated sections already name the survivor.
+    store.repair_cross_workspace_groups() || changed
 }
 
 /// Normalized `(hostname, user, port)` endpoint, or `None` when the entry is not addressable.
