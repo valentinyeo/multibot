@@ -702,7 +702,7 @@ fn claude_header_title_ignores_subagent_hand_back_messages() {
 }
 
 #[test]
-fn stop_hook_block_drops_only_the_rejected_draft() {
+fn stop_hook_block_hides_only_the_hook_rows() {
     let lines = vec![
         json!({"type":"user","uuid":"u1","timestamp":"2026-11-26T10:00:00Z","message":{"role":"user","content":"do the thing"}}),
         json!({"type":"assistant","uuid":"a1","timestamp":"2026-11-26T10:00:01Z","message":{"role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"Let me check the file."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/x"}}],"stop_reason":"tool_use"}}),
@@ -715,21 +715,10 @@ fn stop_hook_block_drops_only_the_rejected_draft() {
     let payload: String = lines.into_iter().map(|v| format!("{v}\n")).collect();
     let parsed = ClaudeProvider.parse_slice(payload.as_bytes(), 0);
 
-    let assistant: Vec<(&str, &str)> = parsed
-        .messages
-        .iter()
-        .filter(|m| m.role == MessageRole::Assistant)
-        .map(|m| (m.id.as_str(), m.text.as_str()))
-        .collect();
+    assert_eq!(message_ids(&parsed), ["u1", "a1", "a2", "a3"]);
     assert_eq!(
-        assistant,
-        vec![("a1", "Let me check the file."), ("a3", "Short final reply.")],
-        "{:?}",
-        parsed.messages
-    );
-    assert!(
-        !parsed.messages.iter().any(|m| m.id == "a2"),
-        "the rejected draft reply must not survive"
+        parsed.messages[2].text,
+        "**First draft that rambles on for three paragraphs.**"
     );
     assert_eq!(
         parsed.last_assistant_preview.as_deref(),
@@ -785,29 +774,31 @@ fn stop_hook_continuation_keeps_the_answer_before_it() {
     let parsed = parse_claude_rows(&rows);
     assert_eq!(message_ids(&parsed), ["u1", "m1", "next", "bash", "m3"]);
     assert_eq!(parsed.messages[1].text, "The headline is cut off.");
-    assert!(!parsed.suppressed_stop_hook_draft);
-    assert!(!parsed.pending_stop_hook_block);
 }
 
 #[test]
-fn a_second_stop_hook_cannot_reach_an_answer_that_already_survived_one() {
+fn prose_replies_to_repeated_stop_hooks_keep_every_answer() {
     let mut rows = vec![
         claude_user("u1", "explain it"),
         claude_text("m1", "The real answer.", "end_turn"),
     ];
     rows.extend(stop_hook_rows("1"));
-    rows.extend([claude_tool("bash", "t1"), claude_tool_result("r1", "t1")]);
+    rows.push(claude_text(
+        "m2",
+        "This extra message is the same check firing again. My answer above still stands.",
+        "end_turn",
+    ));
     rows.extend(stop_hook_rows("2"));
-    rows.push(claude_text("m3", "Work finished.", "end_turn"));
-    assert_eq!(
-        message_ids(&parse_claude_rows(&rows)),
-        ["u1", "m1", "bash", "m3"]
-    );
+    rows.push(claude_text("m3", "Nothing to add.", "end_turn"));
+    let parsed = parse_claude_rows(&rows);
+    assert_eq!(message_ids(&parsed), ["u1", "m1", "m2", "m3"]);
+    assert_eq!(parsed.messages[1].text, "The real answer.");
+    assert_eq!(parsed.tail_activity, TailActivity::Idle);
 }
 
 #[test]
 fn stop_hook_without_a_follow_up_keeps_the_reply_visible() {
-    use crate::providers::{DeltaRead, FirstTurnOutcome, read_history_delta, read_history_page};
+    use crate::providers::{DeltaRead, read_history_delta};
     let mut rows = vec![
         claude_user("u1", "explain it"),
         claude_text("m1", "The answer.", "end_turn"),
@@ -820,8 +811,6 @@ fn stop_hook_without_a_follow_up_keeps_the_reply_visible() {
     rows.extend(stop_hook_rows("1"));
     let parsed = parse_claude_rows(&rows);
     assert_eq!(message_ids(&parsed), ["u1", "m1"]);
-    assert!(parsed.pending_stop_hook_block);
-    assert!(!parsed.suppressed_stop_hook_draft);
     assert_eq!(parsed.tail_activity, TailActivity::Working);
 
     let home = crate::providers::tests::unique_temp_dir("claude-stop-hook-pending");
@@ -829,19 +818,16 @@ fn stop_hook_without_a_follow_up_keeps_the_reply_visible() {
     let path = home.join("session.jsonl");
     fs::write(&path, format!("{before}{hook}")).unwrap();
     let delta = read_history_delta(AgentKind::Claude, &path, before.len() as u64, None).unwrap();
-    assert!(
-        matches!(
-            delta,
-            DeltaRead::Appended {
-                pending_stop_hook_block: true,
-                first_turn_outcome: FirstTurnOutcome::None,
-                ..
-            }
-        ),
-        "{delta:?}"
-    );
-    let page = read_history_page(AgentKind::Claude, &path, None, None, None, None).unwrap();
-    assert!(page.pending_stop_hook_block);
+    let DeltaRead::Appended {
+        messages,
+        tail_activity,
+        ..
+    } = delta
+    else {
+        panic!("the hook rows must not force a reset: {delta:?}");
+    };
+    assert!(messages.is_empty(), "{messages:?}");
+    assert_eq!(tail_activity, TailActivity::Working);
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -855,7 +841,6 @@ fn a_user_message_or_interrupt_after_a_stop_hook_keeps_the_reply() {
         rows.extend(stop_hook_rows("1"));
         rows.push(claude_user("u2", interruption));
         let parsed = parse_claude_rows(&rows);
-        assert!(!parsed.pending_stop_hook_block, "{interruption}");
         let interrupted = interruption.starts_with('[');
         assert_eq!(
             parsed.tail_activity,
@@ -871,15 +856,4 @@ fn a_user_message_or_interrupt_after_a_stop_hook_keeps_the_reply() {
         assert!(message_ids(&parsed).contains(&"m1"), "{interruption}");
         assert!(message_ids(&parsed).contains(&"m2"), "{interruption}");
     }
-}
-
-#[test]
-fn an_api_error_after_a_stop_hook_does_not_replace_the_reply() {
-    let mut rows = vec![
-        claude_user("u1", "explain it"),
-        claude_text("m1", "The answer.", "end_turn"),
-    ];
-    rows.extend(stop_hook_rows("1"));
-    rows.push(json!({"type":"assistant","uuid":"err","isApiErrorMessage":true,"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: Overloaded"}],"stop_reason":"stop_sequence"}}));
-    assert_eq!(message_ids(&parse_claude_rows(&rows)), ["u1", "m1", "err"]);
 }

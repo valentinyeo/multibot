@@ -762,7 +762,6 @@ struct DeltaFeed {
     path: PathBuf,
     offset: u64,
     probe: String,
-    awaiting: bool,
     pm: Arc<ProcessManager>,
     tx: mpsc::UnboundedSender<ServerEvent>,
     rx: mpsc::UnboundedReceiver<ServerEvent>,
@@ -780,7 +779,6 @@ impl DeltaFeed {
             path,
             offset: 0,
             probe: crate::providers::sha256_hex(&[]),
-            awaiting: false,
             tx,
             rx,
         }
@@ -799,13 +797,27 @@ impl DeltaFeed {
             AgentKind::Claude,
             &mut self.offset,
             &mut self.probe,
-            &mut self.awaiting,
             &self.pm,
             &self.tx,
         );
         assert!(update.changed);
         assert_eq!(self.offset, self.path.metadata().unwrap().len());
         std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
+    }
+
+    fn page_ids(&self) -> Vec<String> {
+        let page = crate::continuity::read_page(
+            &self.home,
+            "chat",
+            AgentKind::Claude,
+            &self.path,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        page.messages.into_iter().map(|m| m.id).collect()
     }
 }
 
@@ -831,9 +843,9 @@ fn appended_ids(events: &[ServerEvent]) -> Vec<&str> {
 }
 
 #[tokio::test]
-async fn split_stop_hook_rewrite_replaces_the_draft_only_when_it_lands() {
+async fn split_stop_hook_prose_reply_never_retracts_the_answer() {
     use serde_json::json;
-    let mut feed = DeltaFeed::new("stop-hook-rewrite");
+    let mut feed = DeltaFeed::new("stop-hook-prose");
     assert_eq!(
         appended_ids(&feed.append(&[claude_prose("m1", "end_turn")])),
         ["m1"]
@@ -845,7 +857,6 @@ async fn split_stop_hook_rewrite_replaces_the_draft_only_when_it_lands() {
         json!({"type":"attachment","uuid":"att","attachment":{"type":"hook_blocking_error","hookEvent":"Stop"}}),
     ] {
         assert!(feed.append(&[marker]).is_empty());
-        assert!(feed.awaiting);
     }
     let thinking = claude_reply(
         "think",
@@ -853,15 +864,12 @@ async fn split_stop_hook_rewrite_replaces_the_draft_only_when_it_lands() {
         "end_turn",
     );
     assert!(feed.append(&[thinking]).is_empty());
-    assert!(feed.awaiting);
 
-    let events = feed.append(&[claude_prose("m2", "end_turn")]);
-    let [ServerEvent::History { messages, .. }] = events.as_slice() else {
-        panic!("the rewrite must resend the page, got {events:?}");
-    };
-    let ids: Vec<_> = messages.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["m2"]);
-    assert!(!feed.awaiting);
+    assert_eq!(
+        appended_ids(&feed.append(&[claude_prose("m2", "end_turn")])),
+        ["m2"]
+    );
+    assert_eq!(feed.page_ids(), ["m1", "m2"]);
     fs::remove_dir_all(&feed.home).unwrap();
 }
 
@@ -875,7 +883,6 @@ async fn split_stop_hook_continuation_never_retracts_the_answer() {
     );
     let block = json!({"type":"user","isMeta":true,"uuid":"fb","message":{"role":"user","content":"Stop hook feedback:\nkeep going"}});
     assert!(feed.append(&[block]).is_empty());
-    assert!(feed.awaiting);
 
     let bash = claude_reply(
         "bash",
@@ -886,24 +893,11 @@ async fn split_stop_hook_continuation_never_retracts_the_answer() {
         appended_ids(&feed.append(&[claude_prose("next", "tool_use"), bash])),
         ["next", "bash"]
     );
-    assert!(!feed.awaiting);
     assert_eq!(
         appended_ids(&feed.append(&[claude_prose("m3", "end_turn")])),
         ["m3"]
     );
 
-    let page = crate::continuity::read_page(
-        &feed.home,
-        "chat",
-        AgentKind::Claude,
-        &feed.path,
-        None,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
-    let ids: Vec<_> = page.messages.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["m1", "next", "bash", "m3"]);
+    assert_eq!(feed.page_ids(), ["m1", "next", "bash", "m3"]);
     fs::remove_dir_all(&feed.home).unwrap();
 }

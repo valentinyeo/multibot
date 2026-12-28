@@ -56,7 +56,6 @@ impl ClaudeProvider {
                 continue;
             };
             if is_claude_stop_hook_block(&val) {
-                parsed.record_stop_hook_block();
                 // The block makes the agent continue; a later interrupt still sets Idle.
                 parsed.tail_activity = TailActivity::Working;
                 continue;
@@ -134,14 +133,12 @@ impl ClaudeProvider {
                         match clean_claude_user_text(prompt) {
                             UserCleanOutcome::Drop { interrupted } => {
                                 if interrupted {
-                                    parsed.record_other_turn();
                                     parsed.tail_activity = TailActivity::Idle;
                                 }
                             }
                             UserCleanOutcome::Keep { text, quoted_id } => {
                                 let mut blocks = vec![MessageBlock::Text { text: text.clone() }];
                                 blocks.extend(extract_image_blocks(&text));
-                                parsed.record_other_turn();
                                 parsed.messages.push(ChatMessage {
                                     id: msg_id,
                                     role: MessageRole::User,
@@ -304,18 +301,13 @@ impl ClaudeProvider {
                         _ => {}
                     }
 
-                    if had_tool_result {
-                        parsed.record_other_turn();
-                    }
                     let joined_user = user_text_parts.join("\n");
                     if !joined_user.is_empty() || !user_image_blocks.is_empty() {
                         match clean_claude_user_text(&joined_user) {
                             UserCleanOutcome::Drop { interrupted } => {
                                 if interrupted {
-                                    parsed.record_other_turn();
                                     parsed.tail_activity = TailActivity::Idle;
                                 } else if !user_image_blocks.is_empty() {
-                                    parsed.record_other_turn();
                                     parsed.messages.push(ChatMessage {
                                         id: msg_id,
                                         role: MessageRole::User,
@@ -335,7 +327,6 @@ impl ClaudeProvider {
                                 let mut blocks = vec![MessageBlock::Text { text: text.clone() }];
                                 blocks.extend(user_image_blocks);
                                 blocks.extend(extract_image_blocks(&text));
-                                parsed.record_other_turn();
                                 parsed.messages.push(ChatMessage {
                                     id: msg_id,
                                     role: MessageRole::User,
@@ -679,12 +670,6 @@ impl ClaudeProvider {
                             text_segments.join("\n\n")
                         };
                         let non_final = parsed.non_final_assistant_ids.contains(&msg_id);
-                        // An API error is not a rewrite, so it must not replace the real answer.
-                        if !non_final && !is_synthetic && !is_api_error && !text.is_empty() {
-                            parsed.record_final_reply();
-                        } else {
-                            parsed.record_other_turn();
-                        }
                         parsed.messages.push(ChatMessage {
                             id: msg_id,
                             role: MessageRole::Assistant,

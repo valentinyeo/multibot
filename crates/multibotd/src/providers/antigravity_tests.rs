@@ -941,7 +941,7 @@ fn native_assistant_texts(messages: &[ChatMessage]) -> Vec<String> {
 }
 
 #[test]
-fn native_stop_hook_block_drops_the_rejected_draft_reply() {
+fn native_stop_hook_block_keeps_both_replies() {
     let lines = [
         json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-27T16:24:09Z","content":"<USER_REQUEST>\nkeep it short\n</USER_REQUEST>"}),
         json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T16:24:10Z","content":"**First draft that rambles on for three paragraphs.**"}),
@@ -953,11 +953,18 @@ fn native_stop_hook_block_drops_the_rejected_draft_reply() {
 
     assert_eq!(
         native_assistant_texts(&parsed.messages),
-        vec!["Short final reply.".to_string()],
+        [
+            "**First draft that rambles on for three paragraphs.**",
+            "Short final reply."
+        ],
         "{:?}",
         parsed.messages
     );
-    assert_eq!(parsed.messages[0].role, MessageRole::User);
+    let users = parsed
+        .messages
+        .iter()
+        .filter(|m| m.role == MessageRole::User);
+    assert_eq!(users.count(), 1, "the hook must not look like a user turn");
     assert_eq!(
         parsed.last_assistant_preview.as_deref(),
         Some("Short final reply.")
@@ -981,7 +988,7 @@ fn native_multi_bubble_reply_without_a_stop_hook_keeps_every_bubble() {
 }
 
 #[test]
-fn native_stop_hook_block_keeps_the_rejected_drafts_tool_calls() {
+fn native_stop_hook_block_keeps_a_reply_with_its_tool_calls() {
     let lines = [
         json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-27T16:24:09Z","content":"<USER_REQUEST>\nfix the parser\n</USER_REQUEST>"}),
         json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-27T16:24:10Z","content":"**Rewriting the parser now, and explaining every step in detail.**","tool_calls":[{"id":"call-1","name":"edit_file","args":{"file_path":"src/parser.rs"}}]}),
@@ -993,7 +1000,10 @@ fn native_stop_hook_block_keeps_the_rejected_drafts_tool_calls() {
 
     assert_eq!(
         native_assistant_texts(&parsed.messages),
-        vec!["Parser fixed.".to_string()],
+        [
+            "**Rewriting the parser now, and explaining every step in detail.**",
+            "Parser fixed."
+        ],
         "{:?}",
         parsed.messages
     );
@@ -1005,15 +1015,10 @@ fn native_stop_hook_block_keeps_the_rejected_drafts_tool_calls() {
                 .iter()
                 .any(|b| matches!(b, MessageBlock::ToolUse { name, .. } if name == "edit_file"))
         })
-        .expect("rejected draft keeps its tool call");
-    assert!(tool_owner.text.is_empty());
-    assert!(
-        !tool_owner
-            .blocks
-            .iter()
-            .any(|b| matches!(b, MessageBlock::Text { .. })),
-        "{:?}",
-        tool_owner.blocks
+        .expect("the reply keeps its tool call");
+    assert_eq!(
+        tool_owner.text,
+        "**Rewriting the parser now, and explaining every step in detail.**"
     );
 }
 
@@ -1029,7 +1034,7 @@ fn native_tool_work_after_a_stop_hook_keeps_the_answer_before_it() {
         payload.push_str(&format!("{row}\n"));
     }
     let pending = AntigravityProvider.parse_slice(payload.as_bytes(), 0);
-    assert!(pending.pending_stop_hook_block);
+    assert_eq!(pending.tail_activity, TailActivity::Working);
     assert_eq!(
         native_assistant_texts(&pending.messages),
         ["The headline is cut off."]
@@ -1051,11 +1056,10 @@ fn native_tool_work_after_a_stop_hook_keeps_the_answer_before_it() {
             "Both are done."
         ]
     );
-    assert!(!parsed.suppressed_stop_hook_draft);
 }
 
 #[test]
-fn native_rewrite_keeps_the_background_wake_before_the_new_reply() {
+fn native_stop_hook_wake_sits_between_the_two_replies() {
     let payload: String = [
         json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\ngo\n</USER_REQUEST>"}),
         json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Draft."}),
@@ -1066,7 +1070,10 @@ fn native_rewrite_keeps_the_background_wake_before_the_new_reply() {
     .map(|row| format!("{row}\n"))
     .collect();
     let parsed = AntigravityProvider.parse_slice(payload.as_bytes(), 0);
-    assert_eq!(native_assistant_texts(&parsed.messages), ["Rewrite."]);
+    assert_eq!(
+        native_assistant_texts(&parsed.messages),
+        ["Draft.", "Rewrite."]
+    );
     let reply = parsed
         .messages
         .iter()
@@ -1076,94 +1083,73 @@ fn native_rewrite_keeps_the_background_wake_before_the_new_reply() {
 }
 
 #[test]
-fn native_stop_hook_resync_waits_for_the_direct_rewrite() {
-    use crate::providers::{DeltaRead, FirstTurnOutcome, read_history_delta, read_history_page};
+fn native_stop_hook_deltas_append_without_a_reset() {
+    use crate::providers::{DeltaRead, read_history_delta, read_history_page};
     let dir = std::env::temp_dir().join(format!(
         "multibotd-agy-hook-delta-{}",
         std::process::id()
     ));
     let path = seed_native_brain_transcript(&dir, "4d5d5535-249c-4f10-90d9-7ec49c2eeb53");
     let page = read_history_page(AgentKind::Antigravity, &path, None, None, None, None).unwrap();
-    let offset = page.latest_offset;
-
-    append_history_record(
-        &path,
-        &json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Draft reply to hide"}),
-    )
-    .unwrap();
-    let DeltaRead::Appended {
-        latest_offset,
-        probe_sha256,
-        ..
-    } = read_history_delta(AgentKind::Antigravity, &path, offset, Some(&page.probe_sha256))
-        .unwrap()
-    else {
-        panic!("the rejected draft arrives as a live delta first");
+    let start = (page.latest_offset, page.probe_sha256);
+    let read = |(offset, probe): &(u64, String)| {
+        let delta =
+            read_history_delta(AgentKind::Antigravity, &path, *offset, Some(probe)).unwrap();
+        let DeltaRead::Appended {
+            messages,
+            latest_offset,
+            probe_sha256,
+            tail_activity,
+            ..
+        } = delta
+        else {
+            panic!("a Stop hook must not force a reset: {delta:?}");
+        };
+        (
+            native_assistant_texts(&messages),
+            tail_activity,
+            (latest_offset, probe_sha256),
+        )
     };
 
-    append_history_record(
-        &path,
-        &json!({"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\nStop hook blocked termination: BLOCKED by reply_brevity_guard: reply too long\n</SYSTEM_MESSAGE>"}),
-    )
-    .unwrap();
-    let hook = read_history_delta(
-        AgentKind::Antigravity,
-        &path,
-        latest_offset,
-        Some(&probe_sha256),
-    )
-    .unwrap();
-    let DeltaRead::Appended {
-        latest_offset: after_hook,
-        probe_sha256: hook_probe,
-        pending_stop_hook_block: true,
-        first_turn_outcome: FirstTurnOutcome::None,
-        ..
-    } = hook
-    else {
-        panic!("the block alone must not retract the draft");
-    };
+    let mut cursor = start.clone();
+    for (row, texts, activity) in [
+        (
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"The real answer."}),
+            vec!["The real answer."],
+            TailActivity::Idle,
+        ),
+        (
+            json!({"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\nStop hook blocked termination: keep going\n</SYSTEM_MESSAGE>"}),
+            vec![],
+            TailActivity::Working,
+        ),
+        (
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"My answer above still stands."}),
+            vec!["My answer above still stands."],
+            TailActivity::Idle,
+        ),
+    ] {
+        append_history_record(&path, &row).unwrap();
+        let (got, tail_activity, next) = read(&cursor);
+        assert_eq!(got, texts);
+        assert_eq!(tail_activity, activity);
+        cursor = next;
+    }
 
-    append_history_record(
-        &path,
-        &json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Accepted reply"}),
-    )
-    .unwrap();
-    let rewrite = read_history_delta(
-        AgentKind::Antigravity,
-        &path,
-        after_hook,
-        Some(&hook_probe),
-    )
-    .unwrap();
-    assert!(
-        matches!(
-            rewrite,
-            DeltaRead::Appended {
-                pending_stop_hook_block: false,
-                first_turn_outcome: FirstTurnOutcome::FinalAssistantText,
-                ..
-            }
-        ),
-        "the watcher needs to see the direct rewrite: {rewrite:?}"
-    );
-    assert!(
-        matches!(
-            read_history_delta(
-                AgentKind::Antigravity,
-                &path,
-                latest_offset,
-                Some(&probe_sha256)
-            )
-            .unwrap(),
-            DeltaRead::ResetRequired { .. }
-        ),
-        "a delta cannot retract the draft it already delivered, so the watcher must re-read"
+    let (batched, _, _) = read(&start);
+    assert_eq!(
+        batched,
+        ["The real answer.", "My answer above still stands."]
     );
     let page = read_history_page(AgentKind::Antigravity, &path, None, None, None, None).unwrap();
     assert_eq!(
         native_assistant_texts(&page.messages),
-        vec!["On it.".to_string(), "Accepted reply".to_string()]
+        [
+            "On it.",
+            "The real answer.",
+            "My answer above still stands."
+        ]
     );
 
     let _ = fs::remove_dir_all(&dir);

@@ -1,7 +1,6 @@
 use super::*;
 use crate::providers::{
-    FirstTurnOutcome, activity::is_oneshot_or_worker_claude_process,
-    claude::is_subagent_transcript_path,
+    activity::is_oneshot_or_worker_claude_process, claude::is_subagent_transcript_path,
 };
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -234,7 +233,6 @@ pub(super) fn process_file_update(
     agent: AgentKind,
     consumed_offset: &mut u64,
     last_probe: &mut String,
-    awaiting_stop_hook_rewrite: &mut bool,
     process_mgr: &Arc<ProcessManager>,
     out_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) -> FileUpdate {
@@ -250,116 +248,96 @@ pub(super) fn process_file_update(
             Err(_) => break,
         };
 
-        let must_reload = match &delta {
+        match delta {
             DeltaRead::Unchanged { .. } => break,
-            DeltaRead::ResetRequired { .. } => true,
-            // The draft went out in an earlier delta, and only a full page can retract it.
+            DeltaRead::ResetRequired { .. } => {
+                if let Ok(page) = crate::continuity::read_page(
+                    home,
+                    session_id,
+                    agent,
+                    path,
+                    None,
+                    Some(DEFAULT_HISTORY_MAX_BYTES),
+                    Some(200),
+                    None,
+                ) {
+                    *consumed_offset = page
+                        .latest_offset
+                        .saturating_sub(crate::continuity::base(home, session_id));
+                    *last_probe = page.probe_sha256.clone();
+                    let _ = out_tx.send(ServerEvent::History {
+                        session_id: session_id.to_string(),
+                        messages: page.messages,
+                        oldest_offset: Some(page.oldest_offset),
+                        latest_offset: Some(page.latest_offset),
+                        has_more: page.has_more,
+                        file_size: Some(page.file_size),
+                        file_mtime_ms: Some(page.file_mtime_ms),
+                        probe_sha256: Some(page.probe_sha256),
+                        todos: page.todos,
+                    });
+                    update.changed = true;
+                }
+                return update;
+            }
             DeltaRead::Appended {
-                first_turn_outcome, ..
-            } => {
-                *awaiting_stop_hook_rewrite
-                    && *first_turn_outcome == FirstTurnOutcome::FinalAssistantText
-            }
-        };
-        if must_reload {
-            if let Ok(page) = crate::continuity::read_page(
-                home,
-                session_id,
-                agent,
-                path,
-                None,
-                Some(DEFAULT_HISTORY_MAX_BYTES),
-                Some(200),
-                None,
-            ) {
-                *consumed_offset = page
-                    .latest_offset
-                    .saturating_sub(crate::continuity::base(home, session_id));
-                *last_probe = page.probe_sha256.clone();
-                *awaiting_stop_hook_rewrite = page.pending_stop_hook_block;
-                let _ = out_tx.send(ServerEvent::History {
-                    session_id: session_id.to_string(),
-                    messages: page.messages,
-                    oldest_offset: Some(page.oldest_offset),
-                    latest_offset: Some(page.latest_offset),
-                    has_more: page.has_more,
-                    file_size: Some(page.file_size),
-                    file_mtime_ms: Some(page.file_mtime_ms),
-                    probe_sha256: Some(page.probe_sha256),
-                    todos: page.todos,
-                });
-                update.changed = true;
-            }
-            return update;
-        }
-        let DeltaRead::Appended {
-            mut messages,
-            latest_offset,
-            probe_sha256,
-            todos,
-            tail_activity,
-            pending_stop_hook_block,
-            first_turn_outcome,
-            ..
-        } = delta
-        else {
-            break;
-        };
-
-        // Thinking and metadata alone leave the wait as it was.
-        if pending_stop_hook_block {
-            *awaiting_stop_hook_rewrite = true;
-        } else if first_turn_outcome != FirstTurnOutcome::None {
-            *awaiting_stop_hook_rewrite = false;
-        }
-        *consumed_offset = latest_offset;
-        *last_probe = probe_sha256.clone();
-        update.changed = true;
-
-        let meta = path.metadata().ok();
-        let file_size = meta.as_ref().map(|m| m.len()).unwrap_or(latest_offset);
-        let mtime_ms = meta
-            .and_then(|m| m.modified().ok())
-            .map(system_time_ms)
-            .unwrap_or_else(now_ms);
-        let working = compute_semantic_working(
-            process_mgr.is_session_busy(session_id),
-            tail_activity,
-            mtime_ms,
-            now_ms(),
-        );
-        let handover = crate::continuity::load(home, session_id).ok().flatten();
-        let base = handover.as_ref().map_or(0, |h| h.previous_end);
-        crate::continuity::strip_context(&mut messages);
-        if agent == AgentKind::Antigravity {
-            crate::providers::antigravity::merge_delivered_prompts(
-                home,
-                path,
-                prev_offset,
-                &mut messages,
-            );
-        }
-        for message in &mut messages {
-            if let Some((start, end)) = message.source_byte_range {
-                message.source_byte_range = Some((start + base, end + base));
-            }
-        }
-        if !messages.is_empty() || !todos.is_empty() {
-            let _ = out_tx.send(ServerEvent::HistoryAppend {
-                session_id: session_id.to_string(),
-                messages,
-                latest_offset: Some(latest_offset + base),
-                working: Some(working),
+                mut messages,
+                latest_offset,
+                probe_sha256,
                 todos,
-                probe_sha256: Some(probe_sha256),
-            });
-        }
+                tail_activity,
+                ..
+            } => {
+                *consumed_offset = latest_offset;
+                *last_probe = probe_sha256.clone();
+                update.changed = true;
 
-        if latest_offset <= prev_offset || latest_offset >= file_size {
-            break;
-        }
-        if chunk_idx + 1 == MAX_DELTA_CHUNKS_PER_WAKEUP {
-            update.needs_more = true;
+                let meta = path.metadata().ok();
+                let file_size = meta.as_ref().map(|m| m.len()).unwrap_or(latest_offset);
+                let mtime_ms = meta
+                    .and_then(|m| m.modified().ok())
+                    .map(system_time_ms)
+                    .unwrap_or_else(now_ms);
+                let working = compute_semantic_working(
+                    process_mgr.is_session_busy(session_id),
+                    tail_activity,
+                    mtime_ms,
+                    now_ms(),
+                );
+                let handover = crate::continuity::load(home, session_id).ok().flatten();
+                let base = handover.as_ref().map_or(0, |h| h.previous_end);
+                crate::continuity::strip_context(&mut messages);
+                if agent == AgentKind::Antigravity {
+                    crate::providers::antigravity::merge_delivered_prompts(
+                        home,
+                        path,
+                        prev_offset,
+                        &mut messages,
+                    );
+                }
+                for message in &mut messages {
+                    if let Some((start, end)) = message.source_byte_range {
+                        message.source_byte_range = Some((start + base, end + base));
+                    }
+                }
+                if !messages.is_empty() || !todos.is_empty() {
+                    let _ = out_tx.send(ServerEvent::HistoryAppend {
+                        session_id: session_id.to_string(),
+                        messages,
+                        latest_offset: Some(latest_offset + base),
+                        working: Some(working),
+                        todos,
+                        probe_sha256: Some(probe_sha256),
+                    });
+                }
+
+                if latest_offset <= prev_offset || latest_offset >= file_size {
+                    break;
+                }
+                if chunk_idx + 1 == MAX_DELTA_CHUNKS_PER_WAKEUP {
+                    update.needs_more = true;
+                }
+            }
         }
     }
 
