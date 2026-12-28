@@ -464,6 +464,11 @@
           ],
           "default": "manual"
         },
+        "workspace_updated_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
         "pinned": {
           "type": "boolean",
           "default": false

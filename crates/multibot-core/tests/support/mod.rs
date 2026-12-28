@@ -74,6 +74,13 @@ impl MockSync {
                     let parts: Vec<_> = first.split_whitespace().collect();
                     let mut code = status.load(Ordering::SeqCst);
                     let mut response = Vec::new();
+                    // 400 stands for an older Worker: it rejects the workspace clock it does not
+                    // know and accepts everything else.
+                    if code == 400
+                        && !String::from_utf8_lossy(&body).contains("workspace_updated_at_ms")
+                    {
+                        code = 200;
+                    }
                     if code == 200 {
                         if parts[1] == "/v1/multibot/sync" {
                             if parts[0] == "put" {

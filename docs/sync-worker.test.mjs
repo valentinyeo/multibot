@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import worker, { SidebarSync } from "./sync-worker.mjs";
+import worker, { SidebarSync, merge } from "./sync-worker.mjs";
 
 const empty = () => ({ schema_version: 1, hosts: {}, workspaces: {}, groups: {}, session_meta: {}, favorites: {}, inbox_splits: null, section_collapse: null, unread_boundaries: {}, waiting_sessions: {}, inbox_excluded: {}, favicon_hashes: {} });
 const entity = (id, value, clock = 100) => ({ id, updated_at_ms: clock, deleted_at_ms: null, value });
@@ -393,4 +393,79 @@ test("woke_at_ms defaults to null, round-trips a Unix ms timestamp and rejects n
     assert.equal((await call(instance, undefined, "PUT", snapshot)).status, 400);
     assert.deepEqual(await (await call(instance)).json(), state);
   }
+});
+
+const session = (clock, value) => {
+  const state = empty();
+  state.session_meta.chat = entity("chat", value, clock);
+  return state;
+};
+const put = async (instance, state) => {
+  const response = await call(instance, undefined, "PUT", state);
+  assert.equal(response.status, 200);
+  return (await response.json()).session_meta.chat;
+};
+
+test("workspace move clock is optional, round-trips and rejects non-integers", async () => {
+  const instance = object();
+  const older = await put(instance, session(100, { workspace_id: "a" }));
+  assert.equal(Object.hasOwn(older.value, "workspace_updated_at_ms"), false);
+  assert.equal((await put(instance, session(200, { workspace_id: "b", workspace_updated_at_ms: 200 }))).value.workspace_updated_at_ms, 200);
+  for (const value of [-1, 1.5, "200", null]) {
+    assert.equal((await call(instance, undefined, "PUT", session(300, { workspace_updated_at_ms: value }))).status, 400);
+  }
+});
+
+test("newer activity from another device never undoes a workspace move in either order", async () => {
+  const moved = session(1000, { workspace_id: "ws-hypertask-1", workspace_updated_at_ms: 1000, last_used_ms: 10, frequent_visits_ms: [10] });
+  const visited = session(2000, { workspace_id: "general", workspace_updated_at_ms: 500, last_used_ms: 2000, last_input_ms: 1990, frequent_visits_ms: [2000] });
+  for (const order of [[moved, visited], [visited, moved]]) {
+    const instance = object();
+    await put(instance, order[0]);
+    const chat = await put(instance, order[1]);
+    assert.equal(chat.updated_at_ms, 2000);
+    assert.equal(chat.value.workspace_id, "ws-hypertask-1");
+    assert.equal(chat.value.workspace_updated_at_ms, 1000);
+    assert.equal(chat.value.last_used_ms, 2000);
+    assert.equal(chat.value.last_input_ms, 1990);
+    assert.deepEqual(chat.value.frequent_visits_ms, [10, 2000]);
+  }
+});
+
+test("session merge is commutative, associative and idempotent with mixed workspace clocks", () => {
+  const states = [];
+  for (const updated of [100, 200]) for (const clock of [undefined, 50, 100, 150]) for (const [workspace_id, pinned] of [["a", true], ["b", false], [null, true]]) {
+    const value = { workspace_id, workspace_source: "manual", pinned, group_id: null, last_used_ms: updated, last_input_ms: null, frequent_visits_ms: [updated] };
+    if (clock !== undefined) value.workspace_updated_at_ms = clock;
+    states.push(session(updated, value));
+  }
+  for (const a of states) {
+    assert.deepEqual(merge(a, a), merge(a, empty()));
+    for (const b of states) {
+      const ab = merge(a, b);
+      assert.deepEqual(ab, merge(b, a));
+      for (const c of states) assert.deepEqual(merge(ab, c), merge(a, merge(b, c)));
+    }
+  }
+});
+
+test("a phone move that copies the old workspace clock and section still sticks", async () => {
+  const instance = object();
+  const desktop = session(1000, { workspace_id: "ws-hypertask-1", group_id: "grp-2", workspace_updated_at_ms: 1000 });
+  desktop.groups["grp-2"] = entity("grp-2", { id: "grp-2", name: "Advisor", workspace_id: "ws-hypertask-1" });
+  const stored = await put(instance, desktop);
+
+  const visited = await put(instance, session(1500, { ...stored.value, last_used_ms: 1500 }));
+  assert.equal(visited.value.group_id, "grp-2");
+  assert.equal(visited.value.workspace_updated_at_ms, 1000);
+
+  const moved = await put(instance, session(2000, { ...visited.value, workspace_id: "general" }));
+  assert.equal(moved.value.workspace_id, "general");
+  assert.equal(moved.value.group_id, null);
+  assert.equal(moved.value.workspace_updated_at_ms, 2001);
+  assert.equal(moved.updated_at_ms, 2001);
+  // The other device's stale copy, newer only through activity, cannot bring the section back.
+  const stale = await put(instance, session(3000, { ...visited.value, last_used_ms: 3000 }));
+  assert.equal(stale.value.workspace_id, "general");
+  assert.equal(stale.value.group_id, null);
 });

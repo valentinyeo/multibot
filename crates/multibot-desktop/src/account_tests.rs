@@ -584,3 +584,57 @@ fn desktop_sync_reconciles_duplicate_host_endpoints_and_propagates_tombstones() 
         .collect();
     assert_eq!(b_names, vec!["VPS Contabo"]);
 }
+
+#[test]
+fn missing_sync_journal_never_overwrites_a_newer_remote_workspace_move() {
+    const CHAT: &str = "vps contabo:antigravity:5f521dc6";
+    const LOCAL_ONLY: &str = "vps contabo:antigravity:9063b0b0";
+    let hypertask = Workspace {
+        id: "ws-hypertask-1".into(),
+        name: "Hypertask".into(),
+        ..Default::default()
+    };
+    let (mut remote_device, _) = device();
+    remote_device.workspace_store.workspaces.push(hypertask);
+    remote_device
+        .workspace_store
+        .assign_session_workspace(CHAT, "ws-hypertask-1");
+    let remote = export_sidebar_metadata(
+        &remote_device.workspace_store,
+        &[],
+        &Default::default(),
+        1_700_000_000_000,
+    );
+
+    let (mut fresh, _) = device();
+    fresh
+        .workspace_store
+        .assign_session_workspace(CHAT, DEFAULT_WORKSPACE_ID);
+    fresh
+        .workspace_store
+        .assign_session_workspace(LOCAL_ONLY, DEFAULT_WORKSPACE_ID);
+    let temp = tempfile::tempdir().unwrap();
+    let baseline = load_sidebar_baseline(&temp.path().join("sidebar-sync.json")).unwrap();
+    let initial = initial_sync_state(&fresh, &baseline);
+    assert_eq!(initial.session_meta[CHAT].updated_at_ms, 1);
+    fresh.account.sync_state = Some(initial.clone());
+
+    assert!(apply_sync_result(&mut fresh, &remote).unwrap());
+    assert_eq!(
+        fresh.workspace_store.session_meta[CHAT]
+            .workspace_id
+            .as_deref(),
+        Some("ws-hypertask-1")
+    );
+    let uploaded = merge_sidebar_state(&remote, &initial);
+    assert_eq!(uploaded.session_meta[CHAT], remote.session_meta[CHAT]);
+    assert!(uploaded.session_meta.contains_key(LOCAL_ONLY));
+
+    // With a journal, a local edit made while the app was closed still gets a current clock.
+    fresh
+        .workspace_store
+        .assign_session_workspace(CHAT, DEFAULT_WORKSPACE_ID);
+    let journal = fresh.account.sync_state.clone().unwrap();
+    let restarted = initial_sync_state(&fresh, &journal);
+    assert!(restarted.session_meta[CHAT].updated_at_ms > 1_700_000_000_000);
+}

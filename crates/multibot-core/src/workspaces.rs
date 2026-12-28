@@ -425,6 +425,10 @@ pub struct SessionMeta {
     pub workspace_id: Option<String>,
     #[serde(default)]
     pub workspace_source: WorkspaceAssignmentSource,
+    /// When `(workspace_id, workspace_source, group_id)` last changed, on the wire and in the
+    /// sync journal only. `None` in a snapshot means "same as the entity's `updated_at_ms`".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_updated_at_ms: Option<i64>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -468,6 +472,7 @@ impl Default for SessionMeta {
             woke_at_ms: None,
             workspace_id: None,
             workspace_source: WorkspaceAssignmentSource::Manual,
+            workspace_updated_at_ms: None,
             pinned: false,
             starred_pinned: false,
             pin_overridden: false,
@@ -1225,7 +1230,54 @@ impl WorkspaceStore {
             parsed.ensure_default_workspace();
         }
         parsed.sanitize_general_workspace();
+        parsed.repair_cross_workspace_groups();
         Ok(parsed)
+    }
+
+    /// Repairs chats whose section belongs to a different workspace than the chat itself.
+    ///
+    /// Moving a chat always clears its section, so `General` plus a section of a real workspace
+    /// is a synced overwrite: the section still names the right workspace, and the chat returns
+    /// there. Between two real workspaces the chat's workspace wins and the section is dropped.
+    pub fn repair_cross_workspace_groups(&mut self) -> bool {
+        let group_workspaces: HashMap<&str, &str> = self
+            .groups
+            .iter()
+            .filter(|group| {
+                group.workspace_id != STARRED_WORKSPACE_ID
+                    && self
+                        .workspaces
+                        .iter()
+                        .any(|w| w.id == group.workspace_id && !w.archived)
+            })
+            .map(|group| (group.id.as_str(), group.workspace_id.as_str()))
+            .collect();
+        let mut changed = false;
+        for meta in self.session_meta.values_mut() {
+            let Some(&group_workspace) = meta
+                .group_id
+                .as_deref()
+                .and_then(|group_id| group_workspaces.get(group_id))
+            else {
+                continue;
+            };
+            // An unassigned chat, or one whose workspace is gone, is shown in `General`, so a
+            // `General` section is valid for it.
+            let workspace = meta.workspace_id.as_deref().unwrap_or(DEFAULT_WORKSPACE_ID);
+            if workspace == group_workspace
+                || (group_workspace == DEFAULT_WORKSPACE_ID
+                    && !self.workspaces.iter().any(|w| w.id == workspace))
+            {
+                continue;
+            }
+            if workspace == DEFAULT_WORKSPACE_ID {
+                meta.workspace_id = Some(group_workspace.to_string());
+            } else {
+                meta.group_id = None;
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// `General` is the unassigned catch-all bucket, so a favicon or folder rule

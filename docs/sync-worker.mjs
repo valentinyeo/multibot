@@ -3,6 +3,7 @@ import schema from "./sync-schema.json" with { type: "json" };
 
 const MAX_SNAPSHOT = 4 * 1024 * 1024;
 const MAX_ICON = 64 * 1024;
+const MAX_VISITS = 128; // FREQUENT_MAX_VISITS in crates/multibot-core/src/workspaces.rs
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const collections = ["hosts", "workspaces", "groups", "session_meta", "favorites", "unread_boundaries", "waiting_sessions", "inbox_excluded"];
@@ -109,12 +110,55 @@ function winner(a, b) {
   if ((a.deleted_at_ms !== null) !== (b.deleted_at_ms !== null)) return a.deleted_at_ms !== null ? a : b;
   return compareBytes(encoder.encode(JSON.stringify(a)), encoder.encode(JSON.stringify(b))) >= 0 ? a : b;
 }
+
+const live = entity => entity && entity.deleted_at_ms === null && entity.value !== null;
+const canonicalOrder = (a, b) => compareBytes(encoder.encode(JSON.stringify(a)), encoder.encode(JSON.stringify(b)));
+const assignment = meta => [meta.workspace_id, meta.workspace_source, meta.group_id];
+const workspaceClock = entity => entity.value.workspace_updated_at_ms ?? entity.updated_at_ms;
+function sessionConfig(meta) {
+  const { workspace_id, workspace_source, workspace_updated_at_ms, group_id, last_used_ms, last_input_ms, frequent_visits_ms, ...config } = meta;
+  return config;
+}
+// Same rules as merge_session_meta_entity in crates/multibot-core/src/sync_store.rs: settings are
+// last-write-wins, the workspace assignment has its own clock, and activity only moves forward.
+function mergeSession(a, b) {
+  if (!live(a) || !live(b)) return winner(a, b);
+  const config = (a.updated_at_ms - b.updated_at_ms || canonicalOrder(sessionConfig(a.value), sessionConfig(b.value))) >= 0 ? a : b;
+  const assigned = (workspaceClock(a) - workspaceClock(b) || canonicalOrder(assignment(a.value), assignment(b.value))) >= 0 ? a : b;
+  const value = { ...config.value };
+  [value.workspace_id, value.workspace_source, value.group_id] = assignment(assigned.value);
+  if (a.value.workspace_updated_at_ms !== undefined || b.value.workspace_updated_at_ms !== undefined) value.workspace_updated_at_ms = workspaceClock(assigned);
+  const inputs = [a.value.last_input_ms, b.value.last_input_ms].filter(input => input !== null);
+  value.last_input_ms = inputs.length ? Math.max(...inputs) : null;
+  value.last_used_ms = Math.max(a.value.last_used_ms, b.value.last_used_ms);
+  value.frequent_visits_ms = [...new Set([...a.value.frequent_visits_ms, ...b.value.frequent_visits_ms])].sort((x, y) => x - y).slice(-MAX_VISITS);
+  return { ...config, value };
+}
+// Android copies fields it does not know, so its moves arrive with the previous move's clock, and
+// it leaves the old section on the chat. Give such a move its own clock and drop a section that
+// belongs to another workspace. The entity clock advances so the phone adopts the stamped copy.
+function stampUnclockedMoves(current, incoming) {
+  for (const [key, next] of Object.entries(incoming.session_meta)) {
+    const previous = Object.hasOwn(current.session_meta, key) ? current.session_meta[key] : null;
+    if (!live(previous) || !live(next) || next.updated_at_ms <= previous.updated_at_ms) continue;
+    const before = previous.value, meta = next.value;
+    if (meta.workspace_updated_at_ms !== before.workspace_updated_at_ms || canonicalOrder(assignment(before), assignment(meta)) === 0) continue;
+    const groups = [incoming.groups, current.groups].find(groups => meta.group_id !== null && Object.hasOwn(groups, meta.group_id));
+    const home = groups?.[meta.group_id].value?.workspace_id;
+    const strayGroup = meta.workspace_id !== before.workspace_id && meta.group_id === before.group_id && home !== undefined && home !== (meta.workspace_id ?? "general");
+    if (strayGroup) meta.group_id = null;
+    if (!strayGroup && meta.workspace_updated_at_ms === undefined) continue;
+    next.updated_at_ms = Math.min(next.updated_at_ms + 1, Number.MAX_SAFE_INTEGER);
+    meta.workspace_updated_at_ms = next.updated_at_ms;
+  }
+}
 export function merge(a, b) {
   const result = empty();
   for (const collection of collections) {
     result[collection] = Object.create(null);
     const local = a[collection] ?? {}, remote = b[collection] ?? {};
-    for (const key of new Set([...Object.keys(local), ...Object.keys(remote)])) result[collection][key] = winner(Object.hasOwn(local, key) ? local[key] : null, Object.hasOwn(remote, key) ? remote[key] : null);
+    const pick = collection === "session_meta" ? mergeSession : winner;
+    for (const key of new Set([...Object.keys(local), ...Object.keys(remote)])) result[collection][key] = pick(Object.hasOwn(local, key) ? local[key] : null, Object.hasOwn(remote, key) ? remote[key] : null);
   }
   result.inbox_splits = winner(a.inbox_splits, b.inbox_splits) ?? null;
   result.section_collapse = winner(a.section_collapse, b.section_collapse) ?? null;
@@ -155,6 +199,7 @@ export class SidebarSync {
         const incoming = validate(JSON.parse(decoder.decode(await boundedBody(request, MAX_SNAPSHOT))));
         const merged = await this.storage.transaction(async storage => {
           const current = await this.readSnapshot(storage);
+          stampUnclockedMoves(current, incoming);
           const merged = merge(current, incoming);
           // Never publish a manifest that references blobs the account has not uploaded.
           for (const hash of new Set(Object.values(merged.favicon_hashes))) if (!await storage.get(`favicon:${hash}`)) throw new TypeError();
