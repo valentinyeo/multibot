@@ -909,10 +909,10 @@ impl Daemon {
                 context,
             } => {
                 let previous_id = session.id.clone();
-                if let Err(err) = process_mgr
+                let switched = process_mgr
                     .switch_harness(&out_tx, session, target, context)
-                    .await
-                {
+                    .await;
+                if let Err(err) = &switched {
                     let _ = out_tx.send(ServerEvent::Error {
                         code: "switch_harness_failed".into(),
                         message: err.to_string(),
@@ -931,10 +931,15 @@ impl Daemon {
                         message: err.to_string(),
                     });
                 }
-                // Another harness gets a new chat id and archives this one. A same-harness
-                // restart keeps the id, and with it the schedule.
+                // Another harness gets a new chat id and archives this one, so the schedule moved
+                // to the new id. A same-harness restart keeps the id, and with it the schedule.
                 if ArchiveStore::load(home).is_archived(&previous_id) {
                     proactive_mgr.disable_session(&previous_id);
+                }
+                if let Ok(session_id) = switched
+                    && session_id != previous_id
+                {
+                    proactive_mgr.adopt_session(&session_id);
                 }
             }
             ClientRequest::SpawnSession {

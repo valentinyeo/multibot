@@ -7,11 +7,12 @@ impl ProcessManager {
         previous: SessionSummary,
         target: multibot_proto::HarnessChoice,
         context: multibot_proto::HandoverContext,
-    ) -> Result<()> {
+    ) -> Result<String> {
         self.switch_harness_with_note(reply, previous, target, context, None)
             .await
     }
 
+    /// Returns the id the chat has now: a new one for another provider, the same one otherwise.
     pub(crate) async fn switch_harness_with_note(
         self: &Arc<Self>,
         reply: &mpsc::UnboundedSender<ServerEvent>,
@@ -19,7 +20,7 @@ impl ProcessManager {
         mut target: multibot_proto::HarnessChoice,
         context: multibot_proto::HandoverContext,
         handover_note: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<String> {
         if previous.agent == AgentKind::Shell || target.agent == AgentKind::Shell {
             return Err(anyhow!("Shell sessions cannot switch harness"));
         }
@@ -81,9 +82,10 @@ impl ProcessManager {
             None,
         )?;
         if target.agent == previous.agent {
-            return self
-                .switch_harness_in_place(reply, previous, target, context, handover_note, previous_page)
-                .await;
+            let id = previous.id.clone();
+            self.switch_harness_in_place(reply, previous, target, context, handover_note, previous_page)
+                .await?;
+            return Ok(id);
         }
         let id = mint_uuid_v4(self.next_seq(), cwd);
         let source_path = if target.agent == AgentKind::Codex {
@@ -111,7 +113,7 @@ impl ProcessManager {
             effort: None,
             context_tokens: None,
             context_limit: None,
-            // The schedule belongs to the previous chat id, which this switch archives.
+            // Filled in once the switch is saved and the schedule moved to this chat id.
             proactive: None,
             ..previous.clone()
         };
@@ -179,6 +181,13 @@ impl ProcessManager {
             rollback?;
             return Err(err);
         }
+        // Before the first await: the scheduler deletes the schedule of an archived chat.
+        crate::continuity::transfer_session_automation(&self.home, &previous.id, &id);
+        session.proactive = crate::proactive::transfer_session(&self.home, &previous.id, &id)
+            .unwrap_or_else(|err| {
+                eprintln!("failed to move proactive schedule to {id}: {err:#}");
+                None
+            });
         self.stop_session(&previous.id).await;
         if previous.agent == AgentKind::Claude {
             self.stop_external_claude_processes(&previous.id).await;
@@ -193,7 +202,7 @@ impl ProcessManager {
             session_id: previous_id,
             archived: true,
         });
-        Ok(())
+        Ok(id)
     }
 
     async fn switch_harness_in_place(
