@@ -215,7 +215,7 @@ impl CachedSession {
 pub type CachedSessionSnapshot = CachedSession;
 
 /// Keeps older messages already loaded for the same, untruncated transcript when a live
-/// tail page slides forward (for example a Stop-hook reset re-reading the newest 200).
+/// tail page slides forward (for example a reset re-reading the newest 200).
 /// Truncated or rotated transcripts are replaced wholesale by the caller.
 fn merge_sliding_tail_prefix(existing: &CachedSession, incoming: &mut CachedSession) {
     if existing.source_path.is_empty()
@@ -2323,7 +2323,7 @@ mod tests {
             ReconcileOutcome::AppliedToActive
         );
 
-        // A Stop-hook reset re-reads the newest tail with a later oldest_offset.
+        // A reset re-reads the newest tail with a later oldest_offset.
         let reload = CachedSession {
             source_path: "/history/slide.jsonl".into(),
             file_size: 6400,

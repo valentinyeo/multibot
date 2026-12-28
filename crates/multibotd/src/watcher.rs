@@ -245,7 +245,6 @@ impl WatchManager {
             .latest_offset
             .saturating_sub(crate::continuity::base(&self.home, &session_id));
         let initial_probe = page.probe_sha256.clone();
-        let initial_awaiting_rewrite = page.pending_stop_hook_block;
         // The read stays in place so `consumed_offset` and `last_probe` are exact either way;
         // only the duplicate snapshot frame is dropped when the client already asked for it.
         if !skip_initial_history {
@@ -274,7 +273,6 @@ impl WatchManager {
             let mut source_path = source_path;
             let mut consumed_offset = initial_offset;
             let mut last_probe = initial_probe;
-            let mut awaiting_stop_hook_rewrite = initial_awaiting_rewrite;
             let mut summary_queued = Arc::new(AtomicBool::new(false));
 
             loop {
@@ -314,7 +312,6 @@ impl WatchManager {
                             // Offsets from the mirror have no meaning in the native file.
                             consumed_offset = u64::MAX;
                             last_probe.clear();
-                            awaiting_stop_hook_rewrite = false;
                             // A summary already queued describes the old file.
                             summary_queued = Arc::default();
                         }
@@ -326,9 +323,8 @@ impl WatchManager {
                         let out_c = out_tx.clone();
                         let mut off = consumed_offset;
                         let mut probe = last_probe.clone();
-                        let mut awaiting = awaiting_stop_hook_rewrite;
 
-                        let Some((new_off, new_probe, new_awaiting, update)) =
+                        let Some((new_off, new_probe, update)) =
                             run_on_disk(interactive_tx.as_ref(), move || {
                                 let update = process_file_update(
                                     &home_c,
@@ -337,11 +333,10 @@ impl WatchManager {
                                     agent,
                                     &mut off,
                                     &mut probe,
-                                    &mut awaiting,
                                     &pm_c,
                                     &out_c,
                                 );
-                                (off, probe, awaiting, update)
+                                (off, probe, update)
                             })
                             .await
                         else {
@@ -349,7 +344,6 @@ impl WatchManager {
                         };
                         consumed_offset = new_off;
                         last_probe = new_probe;
-                        awaiting_stop_hook_rewrite = new_awaiting;
                         if update.changed {
                             queue_session_updated(
                                 disk_tx.as_ref(),
