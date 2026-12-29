@@ -77,6 +77,7 @@ fn ssh_pty_argv_uses_dash_dash_port_and_validated_identity_file() {
     assert!(args.contains(&"-p".to_string()));
     assert!(args.contains(&"2222".to_string()));
     assert!(!args.contains(&"-i".to_string()));
+    assert!(!args.contains(&"IdentitiesOnly=yes".to_string()));
     // The remote command is one argv element and never shell-interpolated locally.
     assert!(
         args.last()
@@ -95,6 +96,7 @@ fn ssh_pty_argv_passes_identity_file_as_its_own_argument() {
     .unwrap();
     let index = args.iter().position(|arg| arg == "-i").unwrap();
     assert_eq!(args[index + 1], "C:/Users/Example User/.ssh/id_ed25519");
+    assert_eq!(args[index - 2..index], ["-o", "IdentitiesOnly=yes"]);
     let dash = args.iter().position(|arg| arg == "--").unwrap();
     assert!(index < dash, "-i must come before the argv terminator");
 }

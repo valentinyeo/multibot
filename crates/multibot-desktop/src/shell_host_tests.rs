@@ -640,10 +640,27 @@ fn launch_is_exact_quoted_and_uses_host_identity() {
          tty > \"$HOME/.multibot/clients/mb-client_1.tty\" && \
          exec tmux set-option -w -t '=term-'\\''$(echo nope)'\\'':' window-size latest \\; attach-session -t '=term-'\\''$(echo nope)'\\''')"
     );
+    let options = spec.args.split(|arg| arg == "--").next().unwrap();
     assert!(
-        spec.args
-            .windows(2)
-            .any(|w| w == ["-i", "C:/Users/A B/ZigShell/key"])
+        options.windows(4).any(|w| w
+            == [
+                "-o",
+                "IdentitiesOnly=yes",
+                "-i",
+                "C:/Users/A B/ZigShell/key"
+            ]),
+        "{options:?}"
+    );
+    let keyless = SshHostConfig {
+        identity_file: None,
+        ..host.clone()
+    };
+    let keyless = ShellLaunchSpec::from_host_and_session(&keyless, "mb-client_1", "ok").unwrap();
+    assert!(
+        !keyless
+            .args
+            .iter()
+            .any(|arg| arg == "-i" || arg == "IdentitiesOnly=yes")
     );
     assert!(spec.args.windows(2).any(|w| w == ["-p", "2222"]));
     assert_eq!(spec.args[spec.args.len() - 2], "valentin@example.com");

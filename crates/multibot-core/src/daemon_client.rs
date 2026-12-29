@@ -818,7 +818,8 @@ fn format_ssh_stderr_summary(bytes: &[u8]) -> String {
 }
 
 /// Builds the `ssh` argv for launching the remote `multibotd --stdio` process.
-/// Appends `-i <identity_file>` before `--` when configured and valid (never shell-interpolated).
+/// Appends `-o IdentitiesOnly=yes -i <identity_file>` before `--` when configured and valid
+/// (never shell-interpolated).
 pub fn build_ssh_daemon_args(host: &SshHostConfig) -> Result<Vec<String>> {
     build_ssh_session_args(host, build_remote_launch_command().to_string())
 }
@@ -840,10 +841,7 @@ fn build_ssh_session_args(host: &SshHostConfig, remote_cmd: String) -> Result<Ve
         "-o".to_string(),
         "ServerAliveCountMax=2".to_string(),
     ];
-    if let Some(identity) = host.validated_identity_file()? {
-        args.push("-i".to_string());
-        args.push(identity.to_string());
-    }
+    host.push_ssh_identity_args(&mut args)?;
     args.push("-p".to_string());
     args.push(host.port.to_string());
     args.push("--".to_string());
@@ -853,7 +851,8 @@ fn build_ssh_session_args(host: &SshHostConfig, remote_cmd: String) -> Result<Ve
 }
 
 /// Builds the `ssh` argv for one-shot remote `multibotd` probe/check or atomic upload commands.
-/// Appends `-i <identity_file>` before `--` when configured and valid (never shell-interpolated).
+/// Appends `-o IdentitiesOnly=yes -i <identity_file>` before `--` when configured and valid
+/// (never shell-interpolated).
 pub fn build_ssh_exec_args(host: &SshHostConfig, remote_cmd: &str) -> Result<Vec<String>> {
     validate_ssh_host(host)?;
     let mut args = vec![
@@ -868,10 +867,7 @@ pub fn build_ssh_exec_args(host: &SshHostConfig, remote_cmd: &str) -> Result<Vec
         "-o".to_string(),
         "ServerAliveCountMax=3".to_string(),
     ];
-    if let Some(identity) = host.validated_identity_file()? {
-        args.push("-i".to_string());
-        args.push(identity.to_string());
-    }
+    host.push_ssh_identity_args(&mut args)?;
     args.push("-p".to_string());
     args.push(host.port.to_string());
     args.push("--".to_string());
@@ -1385,7 +1381,9 @@ mod tests {
         let daemon_none = build_ssh_daemon_args(&base).unwrap();
         let exec_none = build_ssh_exec_args(&base, "true").unwrap();
         assert!(!daemon_none.contains(&"-i".to_string()));
+        assert!(!daemon_none.contains(&"IdentitiesOnly=yes".to_string()));
         assert!(!exec_none.contains(&"-i".to_string()));
+        assert!(!exec_none.contains(&"IdentitiesOnly=yes".to_string()));
         assert!(
             exec_none
                 .windows(2)
@@ -1446,6 +1444,7 @@ mod tests {
                 .iter()
                 .position(|a| a == "-i")
                 .expect("expected -i flag");
+            assert_eq!(args[i_pos - 2..i_pos], ["-o", "IdentitiesOnly=yes"]);
             let dd_pos = args
                 .iter()
                 .position(|a| a == "--")

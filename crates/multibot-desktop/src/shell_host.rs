@@ -180,9 +180,7 @@ impl ShellLaunchSpec {
             "-p".into(),
             host.port.to_string(),
         ];
-        if let Some(key) = host.validated_identity_file()? {
-            args.extend(["-i".into(), key.into()]);
-        }
+        host.push_ssh_identity_args(&mut args)?;
         args.extend([
             "--".into(),
             host.ssh_target(),
