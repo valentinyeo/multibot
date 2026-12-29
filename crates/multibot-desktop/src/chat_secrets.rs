@@ -26,6 +26,7 @@ pub(crate) struct PendingSecret {
 }
 
 /// The one `StageSecrets` request in flight. Dropping it cancels the hand-over.
+#[derive(Debug)]
 pub(crate) struct SecretStage {
     request_id: String,
     host: String,
