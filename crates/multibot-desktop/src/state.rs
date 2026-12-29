@@ -173,6 +173,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         last_update_etag: _,
         auto_check_updates: a_auto,
         theme: a_theme,
+        keep_running_in_tray: a_tray,
         slash_command_usage: _,
     } = a;
     let MultibotSettings {
@@ -193,6 +194,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         last_update_etag: _,
         auto_check_updates: b_auto,
         theme: b_theme,
+        keep_running_in_tray: b_tray,
         slash_command_usage: _,
     } = b;
     a_split == b_split
@@ -211,6 +213,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         && a_dis == b_dis
         && a_auto == b_auto
         && a_theme == b_theme
+        && a_tray == b_tray
 }
 
 /// Shared multi-window GPUI `Global` store synchronized across all OS windows (`Ctrl+N`).
@@ -297,6 +300,7 @@ pub(crate) struct SharedAppStore {
     pub startup_chat_cache_dir_override: Option<PathBuf>,
     pub startup_snapshot_writer: Option<crate::startup_snapshot_writer::StartupSnapshotWriter>,
     pub window_count: usize,
+    pub tray: crate::tray_policy::TrayState,
     pub revision: u64,
 }
 
@@ -399,6 +403,7 @@ impl SharedAppStore {
             startup_chat_cache_dir_override: None,
             startup_snapshot_writer: None,
             window_count: 0,
+            tray: Default::default(),
             revision: 0,
         }
     }
@@ -460,6 +465,7 @@ impl SharedAppStore {
             startup_chat_cache_dir_override: None,
             startup_snapshot_writer: None,
             window_count: 0,
+            tray: Default::default(),
             revision: 0,
         };
         if let Some(snapshot) = multibot_core::startup_snapshot::load_from_path(
