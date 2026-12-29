@@ -80,12 +80,10 @@ pub(crate) fn reply_harnesses(
     out_tx: &UnboundedSender<ServerEvent>,
     events: WeakUnboundedSender<ServerEvent>,
 ) {
-    let choices = crate::continuity::harnesses(home);
-    let models = crate::continuity::models(home);
     let cache = load_cache(home);
     let _ = out_tx.send(ServerEvent::Harnesses {
-        choices: choices.clone(),
-        models: models.clone(),
+        choices: crate::continuity::harnesses(home),
+        models: crate::continuity::models(home),
         cli_versions: cache.versions.clone(),
     });
     let allow_auto_update = auto_update_enabled();
@@ -113,9 +111,10 @@ pub(crate) fn reply_harnesses(
         if refreshed.versions != cache.versions
             && let Some(events) = events.upgrade()
         {
+            // Read again, because an update can add models and takes long enough for them to change.
             let _ = events.send(ServerEvent::Harnesses {
-                choices,
-                models,
+                choices: crate::continuity::harnesses(&home),
+                models: crate::continuity::models(&home),
                 cli_versions: refreshed.versions,
             });
         }
