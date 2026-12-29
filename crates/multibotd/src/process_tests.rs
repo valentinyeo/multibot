@@ -513,6 +513,8 @@ mod acp;
 mod antigravity;
 #[path = "process/tests/archive.rs"]
 mod archive;
+#[path = "process/tests/fork.rs"]
+mod fork;
 #[path = "process/tests/harness.rs"]
 mod harness;
 #[path = "process/tests/lifecycle.rs"]

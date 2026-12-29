@@ -237,9 +237,9 @@ fn session_ids(event: &ServerEvent) -> Option<Vec<&str>> {
         | ServerEvent::SessionArchived { session_id, .. }
         | ServerEvent::PermissionResolved { session_id, .. } => Some(vec![session_id]),
         ServerEvent::PermissionRequest { prompt } => Some(vec![&prompt.session_id]),
-        ServerEvent::SessionUpdated { session } | ServerEvent::SessionSpawned { session } => {
-            Some(vec![&session.id])
-        }
+        ServerEvent::SessionUpdated { session }
+        | ServerEvent::SessionSpawned { session }
+        | ServerEvent::SessionForked { session, .. } => Some(vec![&session.id]),
         ServerEvent::HarnessSwitched { previous, session } => Some(vec![&previous.id, &session.id]),
         _ => None,
     }

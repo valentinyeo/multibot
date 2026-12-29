@@ -518,6 +518,36 @@ impl SharedAppStore {
         self.bump_revision();
     }
 
+    /// Lists a fork in its source's workspace. Safe to repeat, since every window applies it.
+    pub(crate) fn apply_session_forked(
+        &mut self,
+        host: &str,
+        source_id: &str,
+        session: &SessionSummary,
+    ) {
+        let source = canonical_session_key(host, session.agent, source_id);
+        let fork = canonical_session_key(host, session.agent, &session.id);
+        let connection = self.host_connections.get_mut(host);
+        let on_host = connection.is_some();
+        let sessions = connection.map_or(&mut self.sessions, |connection| &mut connection.sessions);
+        if let Some(known) = sessions
+            .iter_mut()
+            .find(|known| known.id == session.id && known.agent == session.agent)
+        {
+            *known = session.clone();
+        } else {
+            sessions.insert(0, session.clone());
+        }
+        self.workspace_store.copy_session_workspace(&source, &fork);
+        if on_host {
+            self.rebuild_merged_sessions();
+        }
+        if self.persist_to_disk {
+            let _ = crate::workspace_persistence::save(&self.workspace_store);
+        }
+        self.bump_revision();
+    }
+
     pub(crate) fn apply_permission_event(&mut self, host: &str, event: &ServerEvent) -> bool {
         let session_id = match event {
             ServerEvent::PermissionRequest { prompt } => {

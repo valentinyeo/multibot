@@ -1054,6 +1054,10 @@ impl MultibotView {
                     self.restart_active_session(cx);
                     return;
                 }
+                if id == "pal-cmd-fork-chat" {
+                    self.fork_selected_session(None, cx);
+                    return;
+                }
                 if self.execute_update_palette_command(&id, cx) {
                     cx.notify();
                     return;

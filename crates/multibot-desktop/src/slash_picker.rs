@@ -649,6 +649,9 @@ fn make_builtin(name: &str, description: &str, opens_in_terminal: bool) -> Slash
     }
 }
 
+const FORK_DESCRIPTION: &str =
+    "Fork a fresh chat from the last reply without touching this session";
+
 /// Offline built-in command catalog per agent (used when `multibotd` commands
 /// have not arrived yet or as a fallback merged underneath daemon items).
 pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
@@ -656,6 +659,7 @@ pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
         AgentKind::Shell => vec![],
         AgentKind::Claude => vec![
             make_builtin("rename", "Rename this chat session", false),
+            make_builtin("fork", FORK_DESCRIPTION, false),
             make_builtin("clear", "Clear conversation and start fresh", false),
             make_builtin("plan", "Switch to or toggle Plan mode", false),
             make_builtin("compact", "Summarize conversation to free context", false),
@@ -678,7 +682,6 @@ pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
             make_builtin("exit", "Exit the CLI session", true),
             make_builtin("export", "Export conversation transcript", true),
             make_builtin("feedback", "Send feedback", true),
-            make_builtin("fork", "Fork current conversation", true),
             make_builtin("help", "Show help", true),
             make_builtin("hooks", "Manage hooks", true),
             make_builtin("ide", "Connect IDE integration", true),
@@ -699,6 +702,7 @@ pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
         ],
         AgentKind::Codex => vec![
             make_builtin("rename", "Rename this chat session", false),
+            make_builtin("fork", FORK_DESCRIPTION, false),
             make_builtin("clear", "Clear conversation and start fresh", false),
             make_builtin("plan", "Switch to or toggle Plan mode", false),
             make_builtin("compact", "Summarize conversation to free context", false),
@@ -724,7 +728,6 @@ pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
             make_builtin("ide", "Connect IDE", true),
             make_builtin("new", "Start a new session", true),
             make_builtin("resume", "Resume a prior session", true),
-            make_builtin("fork", "Fork current session", true),
             make_builtin("archive", "Archive session", true),
             make_builtin("delete", "Delete session", true),
             make_builtin("goal", "Run toward a goal", true),
@@ -734,10 +737,14 @@ pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
             make_builtin("personality", "Configure assistant style", true),
             make_builtin("subagents", "Inspect subagents", true),
         ],
-        AgentKind::Pi => vec![make_builtin("rename", "Rename this chat session", false)],
-        AgentKind::Cursor => vec![],
+        AgentKind::Pi => vec![
+            make_builtin("rename", "Rename this chat session", false),
+            make_builtin("fork", FORK_DESCRIPTION, false),
+        ],
+        AgentKind::Cursor => vec![make_builtin("fork", FORK_DESCRIPTION, false)],
         AgentKind::Antigravity => vec![
             make_builtin("rename", "Rename this chat session", false),
+            make_builtin("fork", FORK_DESCRIPTION, false),
             make_builtin("clear", "Clear conversation and start fresh", false),
             make_builtin(
                 "plan",
@@ -1246,7 +1253,7 @@ mod tests {
         // Zulu and Yankee tie on score, so the later use wins.
         assert_eq!(
             ranked(&mut picker, "/"),
-            ["zulu", "yankee", "alpha", "Bravo", "charlie", "delta"]
+            ["zulu", "yankee", "alpha", "Bravo", "charlie", "delta", "fork"]
         );
     }
 
@@ -1327,8 +1334,21 @@ mod tests {
             assert!(names.contains(&"clear"));
             assert!(names.contains(&"plan"));
         }
-        // Cursor keeps no builtins at all.
-        assert!(builtin_commands_for(AgentKind::Cursor).is_empty());
+        for agent in [
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::Antigravity,
+            AgentKind::Cursor,
+        ] {
+            let forks: Vec<_> = builtin_commands_for(agent)
+                .into_iter()
+                .filter(|c| c.name == "fork")
+                .collect();
+            assert_eq!(forks.len(), 1, "{agent:?}");
+            assert!(!forks[0].opens_in_terminal, "{agent:?}");
+        }
+        assert!(builtin_commands_for(AgentKind::Shell).is_empty());
 
         // Antigravity specific builtins present offline.
         let agy_names: Vec<String> = builtin_commands_for(AgentKind::Antigravity)

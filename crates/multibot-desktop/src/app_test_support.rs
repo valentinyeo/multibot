@@ -34,7 +34,7 @@ impl MultibotView {
         let list_event = match &event {
             UiBridgeEvent::Server(ev @ (ServerEvent::HelloAck { .. } | ServerEvent::Sessions { .. }
                 | ServerEvent::SessionUpdated { .. } | ServerEvent::SessionArchived { .. }
-                | ServerEvent::SessionSpawned { .. })) => Some(ev.clone()),
+                | ServerEvent::SessionSpawned { .. } | ServerEvent::SessionForked { .. })) => Some(ev.clone()),
             _ => None,
         };
         match event {
@@ -374,6 +374,9 @@ impl MultibotView {
                     let host = self.active_session_host().to_string();
                     self.apply_harness_switch(&host, previous, session, cx);
                 }
+                ServerEvent::SessionForked { source_id, session } => {
+                    self.apply_session_forked(&event_host, source_id, session, cx);
+                }
                 ServerEvent::SessionSpawned { session } => {
                     if let Some(existing) = self
                         .connection
@@ -587,6 +590,9 @@ impl MultibotView {
                     }
                     if code == "switch_harness_failed" {
                         self.chat_state.pending_harness_switch = None;
+                    }
+                    if code == "fork_session_failed" || code == "bad_request" {
+                        self.chat_state.pending_fork = None;
                     }
                     if code == "create_project_failed" {
                         self.on_create_project_failed(&event_host);
