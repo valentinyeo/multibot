@@ -7,7 +7,7 @@
 #[cfg(any(windows, test))]
 mod processes;
 mod registry_guard;
-mod runner;
+pub(crate) mod runner;
 #[cfg(windows)]
 mod windows;
 

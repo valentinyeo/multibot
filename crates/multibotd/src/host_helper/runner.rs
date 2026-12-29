@@ -146,9 +146,13 @@ fn supervise(
     })
 }
 
-fn kill_tree(child: &mut Child) {
-    // SAFETY: plain signal call. `run` made the child the leader of its own process group, and it
-    // is not reaped yet, so the group id cannot belong to anyone else.
+/// Kills `child` and everything it started. On Unix the caller must have started it as the leader
+/// of its own process group.
+#[cold]
+#[inline(never)]
+pub(crate) fn kill_tree(child: &mut Child) {
+    // SAFETY: plain signal call. The caller made the child the leader of its own process group, and
+    // it is not reaped yet, so the group id cannot belong to anyone else.
     #[cfg(unix)]
     unsafe {
         libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);

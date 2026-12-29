@@ -1182,3 +1182,67 @@ fn collapsed_slash_quote_echo_confirms_delivery_and_renders_blockquote(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn plugin_prefixed_slash_echo_replaces_optimistic_bubble(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    for via_append in [true, false] {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let session = SessionSummary {
+                    id: format!("slash-plugin-prefix-{via_append}"),
+                    agent: AgentKind::Claude,
+                    ..Default::default()
+                };
+                v.connection.sessions = vec![session.clone()];
+                v.selection.selected_session = Some(session.clone());
+                let host = v.active_session_host().to_string();
+                let key = v.session_key_for(&session);
+                let mut transcript = vec![delivery_user("u0", "start"), delivery_reply("r0", "ok")];
+                v.handle_daemon_server_event_with_hint(
+                    &host,
+                    delivery_history(&session.id, transcript.clone()),
+                    false,
+                    cx,
+                );
+                v.record_pending_sent_message(
+                    &host,
+                    &session,
+                    "local-plugin-prefix".into(),
+                    "/poteto-mode https://screencast2.com/GMgsJ.png fix active card border".into(),
+                );
+                assert_eq!(v.history.pending_sent_messages[&key].len(), 1);
+
+                let echoed = vec![
+                    delivery_user(
+                        "echo",
+                        "/pstack:poteto-mode https://screencast2.com/GMgsJ.png fix active card border",
+                    ),
+                    delivery_reply("reply", "Fixed."),
+                ];
+                let event = if via_append {
+                    multibot_proto::ServerEvent::HistoryAppend {
+                        session_id: session.id.clone(),
+                        messages: echoed,
+                        latest_offset: None,
+                        working: Some(true),
+                        todos: vec![],
+                        probe_sha256: None,
+                    }
+                } else {
+                    transcript.extend(echoed);
+                    delivery_history(&session.id, transcript)
+                };
+                v.handle_daemon_server_event_with_hint(&host, event, false, cx);
+                assert!(!v.history.pending_sent_messages.contains_key(&key));
+                assert!(v.chat_state.failed_sends.is_empty());
+                assert_eq!(message_ids(v), ["u0", "r0", "echo", "reply"]);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let texts = gpui_kit::base::test_support::texts(window);
+            assert!(!texts.iter().any(|t| t.text().contains("Not delivered")));
+        })
+        .unwrap();
+    }
+}

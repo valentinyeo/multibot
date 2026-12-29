@@ -58,11 +58,11 @@ Preconditions:
 - **CLI versions.** Ask a fresh profile for its harnesses. Run:
 
   ```sh
-  { printf '%s\n' '{"op":"list_harnesses"}'; sleep 20; } | HOME="$VERIFY_HOME" timeout 30 ~/.multibot/multibotd --stdio | grep -o '"cli_versions":.*'
+  { printf '%s\n' '{"op":"list_harnesses"}'; sleep 20; } | HOME="$VERIFY_HOME" MULTIBOT_DISABLE_HUB=1 MULTIBOT_DISABLE_CLI_AUTO_UPDATE=1 timeout 30 ~/.multibot/multibotd --stdio | grep -o '"cli_versions":.*'
   cat "$VERIFY_HOME/.multibot/cli-versions-cache.json"
   ```
 
-  The `sleep` holds stdin open; the daemon exits at end of input and may drop the check. Expected: one `cli_versions` object naming each harness found on `PATH` with its `installed` version, plus `latest` for Codex and Pi when npm is reachable. The cache file holds the same versions. A second run answers from the cache in its only line. `MULTIBOT_DISABLE_CLI_VERSIONS=1` keeps the field absent on a fresh profile.
+  The `sleep` holds stdin open; the daemon exits at end of input and may drop the check. Expected: one `cli_versions` object naming each harness found on `PATH` with its `installed` version, plus `latest` for Codex and Pi when npm is reachable. The cache file holds the same versions. A second run answers from the cache in its only line. `MULTIBOT_DISABLE_CLI_VERSIONS=1` keeps the field absent on a fresh profile. Keep both variables in this command. Without `MULTIBOT_DISABLE_CLI_AUTO_UPDATE=1` a fresh profile runs `claude update`, `agy update`, and `npm install -g` on the host's real CLIs. Without `MULTIBOT_DISABLE_HUB=1` a hub left running by an earlier recipe answers instead, and it ignores the first variable.
 
 - **Host helper.** Ask a default daemon, then an enabled one. Run:
 
