@@ -2035,6 +2035,7 @@ mod tests {
             started: false,
             previous_segments: Vec::new(),
             handover_note: Some("/ship\n  /compact".into()),
+            is_fork: false,
         };
         let prompt = prompt_for_session(&home, "op-card", &handover, "Next step").unwrap();
         assert!(prompt.starts_with("[Multibot handover]\n"), "{prompt}");
