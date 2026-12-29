@@ -186,6 +186,9 @@ pub struct MultibotSettings {
     /// Agents on connected hosts may read the remaining subscription quotas.
     #[serde(default)]
     pub allow_agent_usage_limits: bool,
+    /// Old short replies to automated pings shrink to one line once a newer reply arrives.
+    #[serde(default = "default_true")]
+    pub fold_old_background_updates: bool,
     /// Slash command and skill use counts, keyed by lowercase name without `/` or `$`.
     #[serde(default)]
     pub slash_command_usage: BTreeMap<String, SlashCommandUsage>,
@@ -213,6 +216,7 @@ impl Default for MultibotSettings {
             theme: ThemePreference::Night,
             keep_running_in_tray: false,
             allow_agent_usage_limits: false,
+            fold_old_background_updates: true,
             slash_command_usage: BTreeMap::new(),
         }
     }
@@ -631,6 +635,27 @@ mod tests {
         let json = serde_json::to_string(&settings).unwrap();
         let loaded: MultibotSettings = serde_json::from_str(&json).unwrap();
         assert!(loaded.allow_agent_usage_limits);
+    }
+
+    #[test]
+    fn fold_old_background_updates_defaults_on_and_roundtrips_both_choices() {
+        let legacy: MultibotSettings = serde_json::from_str(r#"{"sidebar_mode":"open"}"#).unwrap();
+        assert!(legacy.fold_old_background_updates);
+        assert!(MultibotSettings::default().fold_old_background_updates);
+        let dir = std::env::temp_dir().join(format!("multibot-fold-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let mut settings = MultibotSettings::default();
+        for fold in [false, true] {
+            settings.fold_old_background_updates = fold;
+            settings.save_to(&path).unwrap();
+            assert_eq!(
+                MultibotSettings::load_from(&path)
+                    .unwrap()
+                    .fold_old_background_updates,
+                fold
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

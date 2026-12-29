@@ -177,6 +177,8 @@ mod ctrl_k_toggle;
 mod daemon;
 #[path = "app_tests/dictation.rs"]
 mod dictation;
+#[path = "app_tests/fold_updates.rs"]
+mod fold_updates;
 #[path = "app_tests/history_pagination.rs"]
 mod history_pagination;
 #[path = "app_tests/hosts.rs"]

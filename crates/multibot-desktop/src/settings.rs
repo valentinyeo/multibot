@@ -153,6 +153,11 @@ impl MultibotView {
     ) {
         self.settings.theme = preference;
         theme::apply_theme_preference(preference, system, cx);
+        self.share_and_save_settings(cx);
+    }
+
+    /// Hands changed settings to every open window and writes them to disk.
+    fn share_and_save_settings(&mut self, cx: &mut Context<Self>) {
         self.sync_settings_to_shared(cx);
         let saved = match self.update_ui.settings_path_override.as_deref() {
             Some(path) => self.settings.save_to(path),
@@ -168,18 +173,14 @@ impl MultibotView {
     /// Saves the choice and adds or removes the tray icon right away.
     pub(crate) fn set_keep_running_in_tray(&mut self, keep: bool, cx: &mut Context<Self>) {
         self.settings.keep_running_in_tray = keep;
-        self.sync_settings_to_shared(cx);
+        self.share_and_save_settings(cx);
         #[cfg(windows)]
         crate::windows_tray::sync_icon(cx);
-        let saved = match self.update_ui.settings_path_override.as_deref() {
-            Some(path) => self.settings.save_to(path),
-            None if self.is_disk_persistence_enabled(cx) => self.settings.save(),
-            None => Ok(()),
-        };
-        if let Err(err) = saved {
-            self.notice = Some(format!("Failed to save settings: {err}"));
-        }
-        cx.notify();
+    }
+
+    pub(crate) fn set_fold_old_background_updates(&mut self, fold: bool, cx: &mut Context<Self>) {
+        self.settings.fold_old_background_updates = fold;
+        self.share_and_save_settings(cx);
     }
 
     pub(crate) fn add_ssh_host_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -572,7 +573,17 @@ impl MultibotView {
                         .child(Switch::new("keep-running-in-tray")
                             .accessibility_label("Keep running in tray")
                             .checked(self.settings.keep_running_in_tray)
-                            .on_click(cx.listener(|this, keep: &bool, _, cx| this.set_keep_running_in_tray(*keep, cx)))));
+                            .on_click(cx.listener(|this, keep: &bool, _, cx| this.set_keep_running_in_tray(*keep, cx)))))
+                    .child(h_flex().justify_between().items_center().gap_4().p_4().rounded(RADIUS_BUBBLE)
+                        .bg(theme::bg_surface()).border_1().border_color(theme::border_subtle())
+                        .child(v_flex().flex_1().min_w_0().gap_1()
+                            .child(div().text_sm().child("Fold old background updates"))
+                            .child(div().text_xs().text_color(theme::text_secondary())
+                                .child("Short replies to workers, loops and other chats shrink to one line once a newer reply arrives. Click a line to open it.")))
+                        .child(Switch::new("fold-old-background-updates")
+                            .accessibility_label("Fold old background updates")
+                            .checked(self.settings.fold_old_background_updates)
+                            .on_click(cx.listener(|this, fold: &bool, _, cx| this.set_fold_old_background_updates(*fold, cx)))));
             }
             SettingsTab::Hosts => {
                 let local_active = self

@@ -11,12 +11,14 @@ Every running chat, terminal, and background runner reports itself to the daemon
 - `sessions-windows` runs `sessions list` and `sessions send` on the laptop itself, for its own chats and those on the servers.
 - `sessions-envelope` the target receives the message wrapped with the sender name and a bounded chain depth.
 - `sessions-mention-mark` the desktop sidebar shows unread and mention state for a session that received a message.
+- `fold-old-updates` with `fold_old_background_updates` on (the default), an old short reply to an automated message shows as one `Background update` line once a newer reply arrives. The newest reply, answers to a person, problems and questions stay open.
 
 ## How to get to it (user POV)
 
 - Read the list in the desktop sidebar, or run `~/.multibot/multibotd sessions list` in a terminal.
 - Type a message in one Multibot chat and address another session by name.
 - Watch the sidebar blue dot appear on the chat that received the message.
+- Send a chat two messages with `sessions send` and wait for both replies. The first reply folds; click its line to open it and Collapse update to close it. Turn folding off in Settings, General, or from `Ctrl+K`.
 - On Windows, the sidebar and inbox are reachable with `Alt+I` and with `Ctrl+K` in Multibot Desktop.
 
 ## Driving it with multibotd
