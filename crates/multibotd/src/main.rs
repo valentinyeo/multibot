@@ -258,6 +258,8 @@ struct Daemon {
     home: PathBuf,
     binary_hash: String,
     hostname: String,
+    /// Weak, so work that outlives the daemon never keeps its output open.
+    events: mpsc::WeakUnboundedSender<ServerEvent>,
     process_mgr: Arc<ProcessManager>,
     proactive_mgr: proactive::ProactiveManager,
     sessions: sessions::Sessions,
@@ -331,6 +333,7 @@ impl Daemon {
             home,
             binary_hash,
             hostname,
+            events: events.downgrade(),
             process_mgr,
             proactive_mgr,
             sessions,
@@ -353,6 +356,7 @@ impl Daemon {
             home,
             binary_hash,
             hostname,
+            events,
             process_mgr,
             proactive_mgr,
             sessions,
@@ -902,7 +906,9 @@ impl Daemon {
                     }
                 }
             }
-            ClientRequest::ListHarnesses => cli_versions::reply_harnesses(home, &out_tx),
+            ClientRequest::ListHarnesses => {
+                cli_versions::reply_harnesses(home, &out_tx, events.clone())
+            }
             ClientRequest::SwitchHarness {
                 session,
                 target,

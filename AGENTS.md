@@ -49,6 +49,7 @@
 | Theme tokens only, no hardcoded `rgb(0x...)` in views | `scripts/verify.sh` Check A |
 | `gpui-kit` stays on `default-features = false` (no assets, no tree-sitter) | `scripts/verify.sh` Check B |
 | `multibotd` stays lean (peak RSS < 10 MB, no HTTP/TLS/WebSocket/DB crates) | `scripts/verify.sh` Check C |
+| `multibotd` owns auto-updating installed harness CLIs (`claude`, `agy`, `codex`, `pi`) every 6h across every connected host | `crates/multibotd/src/cli_versions.rs` unit tests in GitHub CI |
 | Legacy `ZigShell` stays read-only (comment-only mentions ignored, allowlist enforced) | `scripts/verify.sh` Check D |
 | Account secrets stay typed and deployed on `account.multiprompt.dev` before shipping clients | `AccountSecret` enum in `crates/multibot-core/src/account.rs` + `scripts/verify.sh` Check E + `multiprompt/service/test/secrets.test.js` |
 | 100% keyboard shortcuts preserved | `crates/multibot-keys/src/lib.rs` unit tests in GitHub CI |
