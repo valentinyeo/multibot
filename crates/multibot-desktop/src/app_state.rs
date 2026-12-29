@@ -80,6 +80,7 @@ pub(crate) struct ViewSyncState {
 pub(crate) struct ViewSubscriptions {
     pub(crate) _shared_store_sub: Subscription,
     pub(crate) _prompt_focus_sub: Subscription,
+    pub(crate) _prompt_blur_sub: Subscription,
     pub(crate) _prompt_change_sub: Subscription,
     pub(crate) _window_activation_sub: Subscription,
     pub(crate) _appearance_sub: Subscription,

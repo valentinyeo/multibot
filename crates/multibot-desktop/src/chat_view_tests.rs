@@ -80,6 +80,8 @@ mod chat_favicons;
 mod cli_versions;
 #[path = "chat_view_tests/composer.rs"]
 mod composer;
+#[path = "chat_view_tests/composer_focus.rs"]
+mod composer_focus;
 #[path = "chat_view_tests/composer_options.rs"]
 mod composer_options;
 #[path = "chat_view_tests/delivery.rs"]

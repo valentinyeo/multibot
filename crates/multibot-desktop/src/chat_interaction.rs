@@ -1216,6 +1216,8 @@ impl MultibotView {
                                 window,
                                 cx,
                             );
+                            this.chat_state.leave_message_menu();
+                            cx.notify();
                         }),
                     ),
             );
@@ -1233,7 +1235,7 @@ impl MultibotView {
             .border_1()
             .border_color(theme::border_subtle())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.chat_state.close_message_menu();
+                this.chat_state.leave_message_menu();
                 cx.notify();
             }))
             .child(reactions);
@@ -1261,7 +1263,7 @@ impl MultibotView {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.chat_state.close_message_menu();
+                            this.chat_state.leave_message_menu();
                             this.prompt_download_gallery_item(
                                 download_path.clone(),
                                 download_name.clone(),
@@ -1313,6 +1315,8 @@ impl MultibotView {
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.execute_focused_message_action(action, window, cx);
+                                this.chat_state.leave_message_menu();
+                                cx.notify();
                             }),
                         ),
                 );

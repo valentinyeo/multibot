@@ -806,13 +806,15 @@ impl ChatViewState {
         self.cached_uploaded_files.get_mut().clear();
     }
 
-    pub(crate) fn stop_drag_selection(&mut self) {
-        self.drag_armed = false;
+    /// Returns whether a press was being tracked.
+    pub(crate) fn stop_drag_selection(&mut self) -> bool {
+        let was_armed = std::mem::take(&mut self.drag_armed);
         self.drag_selecting = false;
         self.drag_pointer = None;
         self.drag_scroll_task = None;
         self.drag_scroll_reproject = false;
         self.drag_generation = self.drag_generation.wrapping_add(1);
+        was_armed
     }
 
     pub(super) fn drag_selection_viewport(&self) -> Option<gpui_kit::Bounds<Pixels>> {
@@ -870,6 +872,13 @@ impl ChatViewState {
         self.message_action_index = 0;
         self.message_context_position = None;
         self.reaction_picker_open = false;
+    }
+
+    /// Closes the menu after a mouse click and drops the message highlight with it, so the
+    /// composer gets the keyboard back. Escape keeps the highlight for arrow-key navigation.
+    pub(super) fn leave_message_menu(&mut self) {
+        self.close_message_menu();
+        self.focused_message_idx = None;
     }
 
     pub(crate) fn active_menu_actions(
