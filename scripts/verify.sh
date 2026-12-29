@@ -194,18 +194,6 @@ echo "==> Running Clippy across the workspace (warnings as errors)..."
 # --no-deps keeps patched third-party crates (patches/gpui-pre-windows) out of our lint gate.
 cargo clippy --workspace --all-targets --no-deps -- -D warnings
 
-echo "==> Running full workspace tests (unit + headless GPUI Kit UI journeys)..."
-if command -v cargo-nextest >/dev/null 2>&1; then
-    nextest_args=()
-    if [[ -z "${NEXTEST_TEST_THREADS:-}" && -n "${RUST_TEST_THREADS:-}" ]]; then
-        nextest_args+=(--test-threads "${RUST_TEST_THREADS}")
-    fi
-    cargo nextest run --workspace --no-fail-fast --status-level fail --final-status-level slow "${nextest_args[@]}"
-    # Workspace crates have no runnable doctests; skip the separate doctest pass.
-else
-    cargo test --workspace --no-fail-fast
-fi
-
 echo "==> Building release multibotd & verifying --version and --stdio protocol..."
 cargo build --release -p multibotd
 
@@ -219,5 +207,18 @@ out="$(printf '{"op":"hello","client_version":"0.1.0"}\n{"op":"ping","nonce":1}\
 grep -q '"hello_ack"' <<< "${out}"
 grep -Eq '"binary_hash":"[0-9a-f]{12}"' <<< "${out}"
 grep -q '"pong"' <<< "${out}"
+
+echo "==> Running full workspace tests (unit + headless GPUI Kit UI journeys)..."
+export MULTIBOTD_RSS_BIN="${REPO_ROOT}/target/release/multibotd"
+if command -v cargo-nextest >/dev/null 2>&1; then
+    nextest_args=()
+    if [[ -z "${NEXTEST_TEST_THREADS:-}" && -n "${RUST_TEST_THREADS:-}" ]]; then
+        nextest_args+=(--test-threads "${RUST_TEST_THREADS}")
+    fi
+    cargo nextest run --workspace --no-fail-fast --status-level fail --final-status-level slow "${nextest_args[@]}"
+    # Workspace crates have no runnable doctests; skip the separate doctest pass.
+else
+    cargo test --workspace --no-fail-fast
+fi
 
 echo "==> PASS: all Multibot verification journeys succeeded."
