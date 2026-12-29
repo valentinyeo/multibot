@@ -54,6 +54,7 @@ use permissions::PendingPermission;
 mod sessions;
 mod shell;
 mod stream;
+mod turn_ownership;
 mod watchdog;
 
 use args::*;
@@ -1088,6 +1089,7 @@ impl ProcessManager {
     fn promote_child(
         self: &Arc<Self>,
         session_id: &str,
+        agent: AgentKind,
         token: u64,
         process: ActiveProcess,
         mut child: Child,
@@ -1106,6 +1108,7 @@ impl ProcessManager {
             state
                 .active
                 .insert(session_id.into(), ActiveSlot::Running(process));
+            turn_ownership::record_active_child(&self.home, session_id, agent, pid);
             if let Some(steer) = state
                 .deferred_steers
                 .get_mut(session_id)
@@ -1128,6 +1131,7 @@ impl ProcessManager {
     fn register_one_shot_child(
         self: &Arc<Self>,
         session_id: String,
+        agent: AgentKind,
         cwd: Option<String>,
         source_path: PathBuf,
         child: Child,
@@ -1136,6 +1140,7 @@ impl ProcessManager {
         let pid = child.id().unwrap_or(0);
         let mut child = self.promote_child(
             &session_id,
+            agent,
             token,
             ActiveProcess {
                 options: SessionOptions::default(),
@@ -1242,6 +1247,7 @@ impl ProcessManager {
     }
 
     fn on_process_exit(self: &Arc<Self>, session_id: &str, exited_pid: u32) {
+        turn_ownership::clear_active_child(&self.home, session_id, exited_pid);
         let removed_matching = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.background_turns.remove(&exited_pid);

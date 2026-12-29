@@ -5,7 +5,7 @@ struct KillTarget {
     pid: libc::pid_t,
     group: Option<libc::pid_t>,
     #[cfg(target_os = "linux")]
-    started: String,
+    started: u64,
 }
 
 #[cfg(unix)]
@@ -25,18 +25,13 @@ impl KillTarget {
     }
 
     #[cfg(target_os = "linux")]
-    fn identity(pid: libc::pid_t) -> Option<String> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-        if matches!(fields.next()?, "Z" | "X") {
-            return None;
-        }
-        fields.nth(18).map(str::to_owned)
+    fn identity(pid: libc::pid_t) -> Option<u64> {
+        turn_ownership::process_start(u32::try_from(pid).ok()?)
     }
 
     fn alive(&self) -> bool {
         #[cfg(target_os = "linux")]
-        if Self::identity(self.pid).as_ref() != Some(&self.started) {
+        if Self::identity(self.pid) != Some(self.started) {
             return false;
         }
         unsafe { libc::kill(self.pid, 0) == 0 }

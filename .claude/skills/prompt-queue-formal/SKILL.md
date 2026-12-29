@@ -23,7 +23,7 @@ If the checker reports a violation, the sequence it prints is a path through the
 
 ## Coverage record
 
-Sync commit: `a6115c5` plus the MBRU-554 change that added `retiring` to the model
+Sync commit: `a6115c5` plus the MBRU-554 change that added `retiring` to the model. Rechecked for MBRU-557, which needed no model change: the process ownership check runs inside `starting`, and its refusal ends the launch like any other failed one
 
 This model describes these functions at that point:
 
@@ -59,6 +59,7 @@ TLC, from `tla2tools.jar`, on Java 11 or newer. Java 21 is what this box runs.
 Out of scope, and not something a pass here covers:
 
 - Scheduling across several sessions. The model is one session.
+- Launch failures, including the refusal in `process/turn_ownership.rs` when another live daemon still runs the chat. The prompt is reported failed to the sender. Unit tests cover that refusal.
 - Disk failures, corrupt queue files, and crash recovery. `queue_store::save` and `load_all` are modeled as durable, and a lost write is not tested. A retiring hub refuses a prompt it cannot save; a unit test covers that.
 - Whether the replacement process really starts. The model says what holds once it does; `tests/hub_integration.rs` covers the start.
 - The ACP handshake timing race beyond `DELIVERY_GRACE`. The model treats delivery as an event, so it cannot catch a turn that never answers at all.

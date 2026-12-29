@@ -216,6 +216,7 @@ async fn cancelled_promotion_reaps_child_without_removing_replacement_slot() {
         .insert("cancel".into(), ActiveSlot::Starting { token: 2 });
     let result = mgr.promote_child(
         "cancel",
+        AgentKind::Claude,
         1,
         ActiveProcess {
             options: SessionOptions::default(),
