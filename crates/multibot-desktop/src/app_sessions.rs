@@ -120,6 +120,7 @@ impl MultibotView {
         if outgoing == incoming && incoming.is_some() {
             return;
         }
+        self.chat_state.clear_secrets();
         self.chat_state.sidebar_notify_timer = None;
         self.chat_state.last_composer_keystroke_at = None;
         self.chat_state.markdown_cache.borrow_mut().clear();

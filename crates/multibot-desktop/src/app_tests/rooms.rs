@@ -1342,6 +1342,33 @@ fn room_composer_sends_room_message_with_mention_text(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+fn the_secret_command_in_a_room_never_becomes_a_room_message(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    open_sample_room(cx, handle, &rt, &mut rx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.inputs.prompt_input.update(cx, |input, cx| {
+                input.set_value("/secret op://prod/stripe/key", window, cx)
+            });
+            v.send_current_prompt(window, cx);
+        });
+    })
+    .unwrap();
+    let requests = drain(&mut rx);
+    assert!(
+        requests
+            .iter()
+            .any(|r| matches!(r, ClientRequest::StageSecrets { .. }))
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| matches!(r, ClientRequest::SendRoomMessage { .. }))
+    );
+}
+
 /// Opens the sample room with `bot-a` live under the `F2` title "HT Product Lead".
 fn open_renamed_room(
     cx: &mut TestAppContext,

@@ -963,6 +963,9 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         self.apply_pending_draft(window, cx);
+        if self.hold_send_for_secrets(force, window, cx) {
+            return;
+        }
         if self.send_room_message(window, cx) {
             return;
         }

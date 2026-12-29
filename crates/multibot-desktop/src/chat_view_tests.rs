@@ -112,6 +112,8 @@ mod reactions;
 mod rendering;
 #[path = "chat_view_tests/scrolling.rs"]
 mod scrolling;
+#[path = "chat_view_tests/secrets.rs"]
+mod secret_chips;
 
 #[path = "chat_view_tests/draft_session.rs"]
 mod draft_session;

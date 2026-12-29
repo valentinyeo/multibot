@@ -18,6 +18,7 @@ pub(crate) struct FocusLayoutSignature {
     pub(super) sidebar_workspace_draft_active: bool,
     pub(super) reply_quote_active: bool,
     pub(super) has_pending_attachments: bool,
+    pub(super) pending_secret_count: usize,
     pub(super) message_action_menu_open: bool,
     pub(super) focused_message_idx: Option<usize>,
     pub(super) message_count: usize,
@@ -79,6 +80,7 @@ impl MultibotView {
                 && self.chat_state.reply_quote.is_some(),
             has_pending_attachments: self.main_surface == MainSurface::Chat
                 && !self.chat_state.pending_attachments.is_empty(),
+            pending_secret_count: self.chat_state.pending_secrets.len(),
             message_action_menu_open: self.main_surface == MainSurface::Chat
                 && self.chat_state.message_action_menu_open,
             focused_message_idx: if self.main_surface == MainSurface::Chat {

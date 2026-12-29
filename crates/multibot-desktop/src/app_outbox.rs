@@ -412,6 +412,7 @@ impl MultibotView {
         }
         if !self.inputs.prompt_input.read(cx).value().trim().is_empty()
             || !self.chat_state.pending_attachments.is_empty()
+            || !self.chat_state.pending_secrets.is_empty()
         {
             self.send_current_prompt_with_force(true, window, cx);
             return;

@@ -327,6 +327,39 @@ async fn replies_are_private_but_renames_and_archives_reach_all_subscribers() {
     wait_stopped(&home).await;
 }
 
+#[tokio::test]
+async fn staged_secrets_are_announced_only_to_the_client_that_sent_them() {
+    let home = Home::new();
+    let (mut a, mut b) = (Client::start(&home), Client::start(&home));
+    a.hello().await;
+    b.hello().await;
+    b.send(json!({"op":"watch_directory"})).await;
+    settle(&mut b).await;
+    a.send(json!({"op":"stage_secrets","request_id":"r1","secrets":[{"name":"DB_URL","value":"a private value"}]}))
+        .await;
+    let staged = a.event("secrets_staged").await;
+    assert_eq!(staged["request_id"], "r1");
+    assert!(!staged.to_string().contains("a private value"));
+    let path = staged["references"][0]["path"].as_str().unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "a private value");
+    b.send(json!({"op":"ping","nonce":2})).await;
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(2), b.output.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let event: Value = serde_json::from_str(&line).unwrap();
+        assert_ne!(event["event"], "secrets_staged");
+        if event["event"] == "pong" && event["nonce"] == 2 {
+            break;
+        }
+    }
+    a.close().await;
+    b.close().await;
+    wait_stopped(&home).await;
+}
+
 /// A runnable daemon whose hash differs from the one under test.
 fn old_binary(home: &Home) -> PathBuf {
     use std::io::Write;

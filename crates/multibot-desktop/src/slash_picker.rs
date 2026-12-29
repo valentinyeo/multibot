@@ -654,7 +654,20 @@ const FORK_DESCRIPTION: &str =
 
 /// Offline built-in command catalog per agent (used when `multibotd` commands
 /// have not arrived yet or as a fallback merged underneath daemon items).
+/// `/secret` is Multibot's own, so every harness lists it and none of them ever receives it.
 pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
+    let mut commands = harness_commands_for(agent);
+    if agent != AgentKind::Shell {
+        commands.push(make_builtin(
+            "secret",
+            "Stage a masked API key or 1Password op:// secret into a private host file",
+            false,
+        ));
+    }
+    commands
+}
+
+fn harness_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
     match agent {
         AgentKind::Shell => vec![],
         AgentKind::Claude => vec![
@@ -1253,7 +1266,7 @@ mod tests {
         // Zulu and Yankee tie on score, so the later use wins.
         assert_eq!(
             ranked(&mut picker, "/"),
-            ["zulu", "yankee", "alpha", "Bravo", "charlie", "delta", "fork"]
+            ["zulu", "yankee", "alpha", "Bravo", "charlie", "delta", "fork", "secret"]
         );
     }
 
@@ -1334,6 +1347,7 @@ mod tests {
             assert!(names.contains(&"clear"));
             assert!(names.contains(&"plan"));
         }
+        // `/fork` and `/secret` are Multibot's own commands, so every agent has them and a shell does not.
         for agent in [
             AgentKind::Claude,
             AgentKind::Codex,
@@ -1341,10 +1355,10 @@ mod tests {
             AgentKind::Antigravity,
             AgentKind::Cursor,
         ] {
-            let forks: Vec<_> = builtin_commands_for(agent)
-                .into_iter()
-                .filter(|c| c.name == "fork")
-                .collect();
+            let catalog = builtin_commands_for(agent);
+            let secret = catalog.iter().find(|c| c.name == "secret");
+            assert!(secret.is_some_and(|c| !c.opens_in_terminal), "{agent:?}");
+            let forks: Vec<_> = catalog.iter().filter(|c| c.name == "fork").collect();
             assert_eq!(forks.len(), 1, "{agent:?}");
             assert!(!forks[0].opens_in_terminal, "{agent:?}");
         }
