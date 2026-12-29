@@ -351,6 +351,7 @@ impl MultibotView {
                 this.chat_state.draft_upload_task = None;
                 this.chat_state.draft_options = SessionOptions::default();
                 this.chat_state.pending_attachments.clear();
+                this.chat_state.clear_secrets();
                 this.chat_state.pending_draft_content = None;
                 this.inputs
                     .prompt_input

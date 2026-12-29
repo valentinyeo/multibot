@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
 
 mod model_family;
+mod secrets;
 pub use model_family::{
     is_newer_model, model_family, strip_antigravity_effort_suffix, upgrade_model_choice,
     upgrade_model_id,
 };
+pub use secrets::{SecretInput, StagedSecretRef, is_valid_op_ref, is_valid_secret_name};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_BROWSER_RESULT_BYTES: usize = 2 * 1024 * 1024;
@@ -1366,6 +1368,13 @@ pub enum ClientRequest {
         session_title: String,
         turns: Vec<VoiceTranscriptEntry>,
     },
+    /// Stores each secret in its own private file on this host for 24 hours. The daemon answers
+    /// with `SecretsStaged`, or with a `stage_secrets_failed` error whose message starts with
+    /// `<request_id>: `.
+    StageSecrets {
+        request_id: String,
+        secrets: Vec<SecretInput>,
+    },
 }
 
 /// One turn of a voice call. `role` is `user`, `assistant` or `system`.
@@ -1634,6 +1643,12 @@ pub enum ServerEvent {
     /// The stream is over, so the laptop stops the daemon behind it.
     BridgeStreamClose {
         channel_id: String,
+    },
+    /// The private files that hold the secrets of the `StageSecrets` request with the same
+    /// `request_id`, in request order. Never carries a secret value.
+    SecretsStaged {
+        request_id: String,
+        references: Vec<StagedSecretRef>,
     },
     Error {
         code: String,

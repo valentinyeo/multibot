@@ -21,6 +21,11 @@ impl MultibotView {
 
         let mut should_flush = false;
         let event_host = self.current_host_label().to_string();
+        if let UiBridgeEvent::Server(ref server_event) = event
+            && self.handle_secret_stage_event(&event_host, server_event)
+        {
+            return;
+        }
         if let UiBridgeEvent::Server(ref server_event) = event {
             let host = self.current_host_label().to_string();
             if let Ok(mut shared) = self.outbox.shared_chat_outbox.lock() {
@@ -79,6 +84,7 @@ impl MultibotView {
                 | ServerEvent::BridgeStreamData { .. }
                 | ServerEvent::BridgeStreamClose { .. }
                 | ServerEvent::RepoFavicon { .. }
+                | ServerEvent::SecretsStaged { .. }
                 | ServerEvent::UsageLimits { .. }
                 | ServerEvent::Unknown => {}
                 ServerEvent::VoiceTurnReply {

@@ -973,6 +973,9 @@ impl MultibotView {
             self.focus_active_surface_default(window, cx);
             return;
         }
+        if self.hold_send_for_secrets(force, window, cx) {
+            return;
+        }
         if self.send_room_message(window, cx) {
             return;
         }

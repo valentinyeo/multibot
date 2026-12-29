@@ -21,6 +21,7 @@ mod project_dirs;
 mod providers;
 mod rooms;
 mod search;
+mod secrets;
 mod server_workspaces;
 mod sessions;
 mod shell_watch;
@@ -1203,6 +1204,10 @@ impl Daemon {
                 session_title,
                 turns,
             ),
+            ClientRequest::StageSecrets {
+                request_id,
+                secrets,
+            } => secrets::stage_in_background(home, out_tx, request_id, secrets),
         }
     }
 

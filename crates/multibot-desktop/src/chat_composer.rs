@@ -1171,6 +1171,9 @@ impl MultibotView {
                         .when(!self.chat_state.pending_attachments.is_empty(), |el| {
                             el.child(self.render_staged_attachments(cx))
                         })
+                        .when(!self.chat_state.pending_secrets.is_empty(), |el| {
+                            el.child(self.render_pending_secrets(cx))
+                        })
                         .child(h_flex().w_full().px_3().py_1p5().gap_2().items_center()
                         .child(
                             div()
