@@ -260,6 +260,8 @@ fn deliver(clients: &Clients, origin: Option<ClientId>, event: ServerEvent) {
             | ServerEvent::RoomUpdated { .. }
             | ServerEvent::RoomDeleted { .. }
             | ServerEvent::RoomMessageAppend { .. } => true,
+            // Without an origin this is a background version check, true for every client.
+            ServerEvent::Harnesses { .. } if origin.is_none() => true,
             ServerEvent::BridgeMachines { .. } => client.bridge_machines,
             ServerEvent::Sessions { .. } if origin.is_none() => client.watching_directory,
             ServerEvent::History { session_id, .. } if origin.is_none() => {
@@ -651,7 +653,7 @@ mod room_tests {
     use super::*;
 
     #[test]
-    fn room_appends_reach_all_clients_without_session_subscriptions() {
+    fn room_appends_and_version_checks_reach_all_clients_without_subscriptions() {
         let clients: Clients = Arc::new(Mutex::new(HashMap::new()));
         let mut receivers = Vec::new();
         for id in [1, 2, 3] {
@@ -671,7 +673,7 @@ mod room_tests {
             );
             receivers.push(rx);
         }
-        let event = ServerEvent::RoomMessageAppend {
+        let room_append = ServerEvent::RoomMessageAppend {
             room_id: "room".into(),
             message: multibot_proto::RoomMessage {
                 id: "message".into(),
@@ -686,13 +688,21 @@ mod room_tests {
                 timestamp_ms: 42,
             },
         };
-        deliver(&clients, None, event.clone());
-        for receiver in &mut receivers {
-            assert_eq!(
-                multibot_proto::decode_line::<ServerEvent>(&receiver.try_recv().unwrap()).unwrap(),
-                event
-            );
-            assert!(receiver.try_recv().is_err());
+        let harnesses = ServerEvent::Harnesses {
+            choices: Vec::new(),
+            models: Vec::new(),
+            cli_versions: Default::default(),
+        };
+        for event in [room_append, harnesses] {
+            deliver(&clients, None, event.clone());
+            for receiver in &mut receivers {
+                assert_eq!(
+                    multibot_proto::decode_line::<ServerEvent>(&receiver.try_recv().unwrap())
+                        .unwrap(),
+                    event
+                );
+                assert!(receiver.try_recv().is_err());
+            }
         }
         let history = ServerEvent::RoomHistory {
             room_id: "room".into(),
