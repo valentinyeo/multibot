@@ -174,6 +174,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         auto_check_updates: a_auto,
         theme: a_theme,
         keep_running_in_tray: a_tray,
+        fold_old_background_updates: a_fold,
         slash_command_usage: _,
     } = a;
     let MultibotSettings {
@@ -195,6 +196,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         auto_check_updates: b_auto,
         theme: b_theme,
         keep_running_in_tray: b_tray,
+        fold_old_background_updates: b_fold,
         slash_command_usage: _,
     } = b;
     a_split == b_split
@@ -214,6 +216,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         && a_auto == b_auto
         && a_theme == b_theme
         && a_tray == b_tray
+        && a_fold == b_fold
 }
 
 /// Shared multi-window GPUI `Global` store synchronized across all OS windows (`Ctrl+N`).

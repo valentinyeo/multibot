@@ -22,7 +22,7 @@ fn closes(handle: gpui_kit::AnyWindowHandle, cx: &mut TestAppContext) -> bool {
     VisualTestContext::from_window(handle, cx).simulate_close()
 }
 
-fn run_command(
+pub(super) fn run_command(
     id: &'static str,
     handle: gpui_kit::AnyWindowHandle,
     view: &Entity<MultibotView>,

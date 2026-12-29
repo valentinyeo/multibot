@@ -9,6 +9,8 @@ mod attachments;
 mod blocks;
 #[path = "chat_composer.rs"]
 mod composer;
+#[path = "chat_folding.rs"]
+mod folding;
 #[path = "chat_gallery.rs"]
 pub(crate) mod gallery;
 #[path = "chat_image_viewer.rs"]
@@ -37,6 +39,7 @@ mod text;
 #[path = "chat_view_state.rs"]
 mod view_state;
 pub(crate) use attachments::*;
+use folding::foldable_visible_ids;
 pub(crate) use gallery::*;
 use incoming::classify_incoming;
 pub(crate) use markdown::*;
@@ -256,6 +259,22 @@ impl MultibotView {
         );
         let trailing_prose_options = detect_trailing_prose_options(&self.history.messages);
         let active_find_idx = self.chat_state.active_find_message_index();
+        if !self.settings.fold_old_background_updates {
+            self.chat_state.foldable_updates.clear();
+        } else if !self.chat_state.drag_selecting {
+            // Held still during a drag, so a new reply never folds text under the pointer.
+            self.chat_state.foldable_updates = foldable_visible_ids(
+                &self.history.messages,
+                &visible_messages,
+                &self.chat_state.find_matches,
+            );
+        }
+        let focus_opened_update = self
+            .chat_state
+            .focused_message_idx
+            .and_then(|idx| visible_messages.get(idx))
+            .map(|vis| vis.message.id.clone())
+            .filter(|id| self.chat_state.foldable_updates.contains(id));
 
         let unread_visible_idx = self
             .chat_state
@@ -413,7 +432,7 @@ impl MultibotView {
                 this.load_history_near_top(cx);
                 cx.notify();
             }))
-            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+            .capture_any_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 if ev.button == MouseButton::Left {
                     this.chat_state.stop_drag_selection();
                     this.chat_state.drag_armed = true;
@@ -424,6 +443,10 @@ impl MultibotView {
                     // Clicking the transcript ends message navigation. An open menu still needs
                     // the message its rows act on.
                     if !this.chat_state.message_action_menu_open {
+                        // Folding it again now would move the text under the pointer.
+                        if let Some(id) = &focus_opened_update {
+                            this.chat_state.expanded_folded_updates.insert(id.clone());
+                        }
                         this.chat_state.focused_message_idx = None;
                     }
                 }
@@ -445,9 +468,14 @@ impl MultibotView {
                 let is_focused = self.chat_state.focused_message_idx == Some(vis_idx);
                 let is_find_hit = active_find_idx == Some(vis_idx);
                 let failed_send = self.chat_state.failed_sends.get(&msg.id);
+                let foldable = self.chat_state.foldable_updates.contains(&msg.id);
+                let folded = foldable
+                    && !is_focused
+                    && !self.chat_state.expanded_folded_updates.contains(&msg.id);
 
                 let msg_id_down = msg.id.clone();
                 let msg_id_up = msg.id.clone();
+                let msg_id_press = (!is_user && !folded).then(|| msg.id.clone());
                 let msg_visible_text = message_visible_text(msg);
                 let msg_text_up = msg_visible_text.clone();
                 let has_timestamp = msg.timestamp_ms.is_some();
@@ -455,14 +483,18 @@ impl MultibotView {
                     .then(|| classify_incoming(&msg_visible_text))
                     .flatten();
                 let user_bubble = is_user && incoming.is_none();
+                let full_body = incoming.is_none() && !folded;
 
                 let mut body_col = v_flex().w_full().min_w_0().gap_2();
-                let uploaded_files = if incoming.is_none() {
+                if foldable && !folded {
+                    body_col = body_col.child(self.render_collapse_update(msg, vis_idx, cx));
+                }
+                let uploaded_files = if full_body {
                     message_uploaded_files(msg)
                 } else {
                     Vec::new()
                 };
-                let rendered_image_urls: Vec<String> = if incoming.is_none() {
+                let rendered_image_urls: Vec<String> = if full_body {
                     message_image_urls(msg)
                         .into_iter()
                         .filter(|url| {
@@ -485,8 +517,7 @@ impl MultibotView {
                 };
 
                 // Compact 1-line clickable quote header when message quotes an earlier turn.
-                let parsed_quote = parse_quoted_message(&msg_visible_text)
-                    .filter(|_| incoming.is_none());
+                let parsed_quote = parse_quoted_message(&msg_visible_text).filter(|_| full_body);
                 if let Some(ref pq) = parsed_quote {
                     let quoted_id_target = msg.quoted_message_id.clone();
                     let quoted_source_target = pq.source.clone();
@@ -537,7 +568,7 @@ impl MultibotView {
                     );
                 }
 
-                if incoming.is_none() && !msg.blocks.is_empty() {
+                if full_body && !msg.blocks.is_empty() {
                     let mut saw_primary_active_prompt = false;
                     let mut stripped_quote_prefix = false;
                     let tool_count = msg
@@ -685,7 +716,7 @@ impl MultibotView {
                             }
                         }
                     }
-                } else if incoming.is_none() {
+                } else if full_body {
                     let mut display_text = parsed_quote
                         .as_ref()
                         .map(|pq| pq.body.clone())
@@ -718,7 +749,7 @@ impl MultibotView {
                     }
                 }
 
-                if incoming.is_none() {
+                if full_body {
                     for (image_idx, url) in rendered_image_urls.iter().enumerate() {
                         body_col = body_col.child(self.render_image_block(
                             Some(url),
@@ -764,7 +795,9 @@ impl MultibotView {
                     theme::border_subtle()
                 };
 
-                let bubble = if let Some(incoming) = incoming {
+                let bubble = if folded {
+                    self.render_folded_update(msg, vis_idx, cx)
+                } else if let Some(incoming) = incoming {
                     self.render_incoming_message(
                         msg,
                         orig_idx,
@@ -902,6 +935,13 @@ impl MultibotView {
                     .capture_any_mouse_down(cx.listener(
                         move |this, ev: &MouseDownEvent, window, cx| {
                             if ev.button != MouseButton::Right {
+                                // A reply the user is selecting from must not fold later.
+                                if ev.button == MouseButton::Left
+                                    && !this.chat_state.message_action_menu_open
+                                    && let Some(id) = &msg_id_press
+                                {
+                                    this.chat_state.expanded_folded_updates.insert(id.clone());
+                                }
                                 return;
                             }
                             let selected = TextSelection::selected_text(window, cx);

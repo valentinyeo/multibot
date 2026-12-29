@@ -5,7 +5,7 @@ use super::*;
 use gpui_kit::{Div, FontWeight, Stateful, base::ObservedElement};
 
 const PREVIEW_MAX_CHARS: usize = 90;
-const ROUTING_FOOTER: &str = "[Multibot cross-session depth ";
+pub(super) const ROUTING_FOOTER: &str = "[Multibot cross-session depth ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IncomingKind {
@@ -101,7 +101,7 @@ fn strip_routing_footer(body: &str) -> &str {
     }
 }
 
-fn one_line_preview(text: &str) -> String {
+pub(super) fn one_line_preview(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= PREVIEW_MAX_CHARS {
         return collapsed;

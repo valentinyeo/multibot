@@ -687,6 +687,16 @@ impl MultibotView {
                 global: true,
             },
             PaletteCommandSpec {
+                id: "pal-cmd-fold-updates".into(),
+                label: "Fold old background updates".into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: vec!["collapse status replies".into()],
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
                 id: "pal-cmd-quit".into(),
                 label: "Quit Multibot".into(),
                 chord: String::new(),

@@ -1379,6 +1379,14 @@ impl MultibotView {
                         ));
                         self.set_keep_running_in_tray(keep, cx);
                     }
+                    "pal-cmd-fold-updates" => {
+                        let fold = !self.settings.fold_old_background_updates;
+                        self.notice = Some(format!(
+                            "Fold old background updates is {}.",
+                            if fold { "on" } else { "off" }
+                        ));
+                        self.set_fold_old_background_updates(fold, cx);
+                    }
                     "pal-cmd-quit" => {
                         crate::tray_policy::quit_app(cx);
                         return;
