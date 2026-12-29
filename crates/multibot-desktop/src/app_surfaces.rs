@@ -158,6 +158,7 @@ impl MultibotView {
             self.chat_state.draft_upload_task = None;
             self.chat_state.draft_options = SessionOptions::default();
             self.chat_state.pending_attachments.clear();
+            self.chat_state.clear_secrets();
             self.chat_state.pending_draft_content =
                 Some(gpui_kit::component::input::InputContent::new(""));
         }

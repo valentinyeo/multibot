@@ -651,7 +651,20 @@ fn make_builtin(name: &str, description: &str, opens_in_terminal: bool) -> Slash
 
 /// Offline built-in command catalog per agent (used when `multibotd` commands
 /// have not arrived yet or as a fallback merged underneath daemon items).
+/// `/secret` is Multibot's own, so every harness lists it and none of them ever receives it.
 pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
+    let mut commands = harness_commands_for(agent);
+    if agent != AgentKind::Shell {
+        commands.push(make_builtin(
+            "secret",
+            "Stage a masked API key or 1Password op:// secret into a private host file",
+            false,
+        ));
+    }
+    commands
+}
+
+fn harness_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
     match agent {
         AgentKind::Shell => vec![],
         AgentKind::Claude => vec![
@@ -1246,7 +1259,7 @@ mod tests {
         // Zulu and Yankee tie on score, so the later use wins.
         assert_eq!(
             ranked(&mut picker, "/"),
-            ["zulu", "yankee", "alpha", "Bravo", "charlie", "delta"]
+            ["zulu", "yankee", "alpha", "Bravo", "charlie", "delta", "secret"]
         );
     }
 
@@ -1327,8 +1340,19 @@ mod tests {
             assert!(names.contains(&"clear"));
             assert!(names.contains(&"plan"));
         }
-        // Cursor keeps no builtins at all.
-        assert!(builtin_commands_for(AgentKind::Cursor).is_empty());
+        // `/secret` is Multibot's own command, so every agent has it and a shell does not.
+        for agent in [
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::Antigravity,
+            AgentKind::Cursor,
+        ] {
+            let catalog = builtin_commands_for(agent);
+            let secret = catalog.iter().find(|c| c.name == "secret");
+            assert!(secret.is_some_and(|c| !c.opens_in_terminal), "{agent:?}");
+        }
+        assert!(builtin_commands_for(AgentKind::Shell).is_empty());
 
         // Antigravity specific builtins present offline.
         let agy_names: Vec<String> = builtin_commands_for(AgentKind::Antigravity)

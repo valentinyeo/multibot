@@ -709,7 +709,9 @@ impl MultibotView {
             }
         }
         if paths.is_empty() {
-            return false;
+            return item
+                .text()
+                .is_some_and(|text| self.hold_pasted_secrets(&text, window, cx));
         }
         self.stage_dropped_paths(&paths, window, cx);
         true
