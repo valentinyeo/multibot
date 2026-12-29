@@ -583,6 +583,12 @@ impl MultibotView {
         })
         .detach();
 
+        let closing_view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let hidden = closing_view.update(cx, |view, cx| view.hide_to_tray(window, cx));
+            !hidden.unwrap_or(false)
+        });
+
         // Lightweight 5-second single-PID footprint refresh (zero GPU/CPU spin).
         // Hard Invariant #4: only update & call cx.notify() when formatted RAM/CPU text changes.
         cx.spawn(async move |this, cx| {

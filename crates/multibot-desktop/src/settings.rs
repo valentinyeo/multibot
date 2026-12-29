@@ -10,6 +10,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         h_flex,
         input::Input,
+        switch::Switch,
         v_flex,
     },
     div,
@@ -146,6 +147,23 @@ impl MultibotView {
         self.settings.theme = preference;
         theme::apply_theme_preference(preference, system, cx);
         self.sync_settings_to_shared(cx);
+        let saved = match self.update_ui.settings_path_override.as_deref() {
+            Some(path) => self.settings.save_to(path),
+            None if self.is_disk_persistence_enabled(cx) => self.settings.save(),
+            None => Ok(()),
+        };
+        if let Err(err) = saved {
+            self.notice = Some(format!("Failed to save settings: {err}"));
+        }
+        cx.notify();
+    }
+
+    /// Saves the choice and adds or removes the tray icon right away.
+    pub(crate) fn set_keep_running_in_tray(&mut self, keep: bool, cx: &mut Context<Self>) {
+        self.settings.keep_running_in_tray = keep;
+        self.sync_settings_to_shared(cx);
+        #[cfg(windows)]
+        crate::windows_tray::sync_icon(cx);
         let saved = match self.update_ui.settings_path_override.as_deref() {
             Some(path) => self.settings.save_to(path),
             None if self.is_disk_persistence_enabled(cx) => self.settings.save(),
@@ -537,7 +555,17 @@ impl MultibotView {
                     .child(div().id("composer-send-help").test_support().text_xs().text_color(theme::text_muted()).child("Enter sends a message. Shift+Enter adds a new line. Ctrl+Enter force sends."))
                     .child(div().text_sm().child("Queued messages"))
                     .child(div().text_xs().text_color(theme::text_secondary())
-                        .child("Messages queue while the agent works. Use Send now beside a queued message to interrupt and send it immediately. Offline messages wait for reconnecting.")));
+                        .child("Messages queue while the agent works. Use Send now beside a queued message to interrupt and send it immediately. Offline messages wait for reconnecting.")))
+                    .child(h_flex().justify_between().items_center().gap_4().p_4().rounded(RADIUS_BUBBLE)
+                        .bg(theme::bg_surface()).border_1().border_color(theme::border_subtle())
+                        .child(v_flex().flex_1().min_w_0().gap_1()
+                            .child(div().text_sm().child("Keep running in tray"))
+                            .child(div().text_xs().text_color(theme::text_secondary())
+                                .child("Closing the last window hides Multibot to the Windows system tray so local agents and laptop links stay running.")))
+                        .child(Switch::new("keep-running-in-tray")
+                            .accessibility_label("Keep running in tray")
+                            .checked(self.settings.keep_running_in_tray)
+                            .on_click(cx.listener(|this, keep: &bool, _, cx| this.set_keep_running_in_tray(*keep, cx)))));
             }
             SettingsTab::Hosts => {
                 let local_active = self

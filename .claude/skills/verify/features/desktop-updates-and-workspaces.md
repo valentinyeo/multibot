@@ -10,11 +10,13 @@ Multibot Desktop updates itself from the published GitHub Release and keeps its 
 - `workspace-persist` `%APPDATA%\Multibot\workspaces.json` survives closing and reopening the app.
 - `profile-isolation` `%APPDATA%\ZigShell` is unchanged after an update and after a restart.
 - `settings-persist` the theme and other saved settings live in `%APPDATA%\Multibot\settings.json`, not in the legacy folder.
+- `keep-in-tray` with `keep_running_in_tray` on, closing the last window hides it to the Windows tray and `multibot.exe` stays running; tray Quit, `Ctrl+K` Quit Multibot, and an update restart end the process and remove the icon.
 
 ## How to get to it (user POV)
 
 - Launch Multibot Desktop on `laptop1`; a newer release prompts, verifies the hash, swaps the binary, and relaunches.
 - Add a workspace with `Ctrl+N`, close the app, reopen it, and the workspace is still listed.
+- Turn on Keep running in tray in Settings, General, or from `Ctrl+K`. Close the window, then click the tray icon to bring it back, or right-click it to quit.
 - Open the changelog from the app menu to read the notes embedded at build time.
 - The legacy `multiprompt` app keeps its own `%APPDATA%\ZigShell` profile and must look exactly as it did before.
 

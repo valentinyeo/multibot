@@ -678,7 +678,7 @@ impl MultibotView {
             }
             UpdateBridgeEvent::ApplySucceeded | UpdateBridgeEvent::RestartSucceeded => {
                 cx.global_mut::<SharedAppStore>().update_in_flight = false;
-                cx.quit();
+                crate::tray_policy::quit_app(cx);
             }
             UpdateBridgeEvent::Failed { message, retryable } => {
                 let store = cx.global_mut::<SharedAppStore>();

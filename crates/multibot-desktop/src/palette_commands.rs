@@ -1371,6 +1371,18 @@ impl MultibotView {
                             .map_or_else(|| cx.window_appearance(), |w| w.appearance());
                         self.set_theme_preference(preference, system, cx);
                     }
+                    "pal-cmd-keep-in-tray" => {
+                        let keep = !self.settings.keep_running_in_tray;
+                        self.notice = Some(format!(
+                            "Keep running in tray is {}.",
+                            if keep { "on" } else { "off" }
+                        ));
+                        self.set_keep_running_in_tray(keep, cx);
+                    }
+                    "pal-cmd-quit" => {
+                        crate::tray_policy::quit_app(cx);
+                        return;
+                    }
                     "pal-cmd-toggle-terminal" => {
                         self.toggle_terminal_pane(cx);
                         return;

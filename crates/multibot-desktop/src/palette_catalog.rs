@@ -674,6 +674,29 @@ impl MultibotView {
                 global: true,
             },
             PaletteCommandSpec {
+                id: "pal-cmd-keep-in-tray".into(),
+                label: "Keep running in tray".into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: ["system tray", "minimize to tray", "background"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-quit".into(),
+                label: "Quit Multibot".into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: vec!["exit".into(), "close app".into()],
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
                 id: "pal-cmd-shortcuts".into(),
                 label: "Show Keyboard Shortcuts".into(),
                 chord: "F1".into(),

@@ -209,6 +209,8 @@ mod shortcuts_2;
 mod startup_snapshot;
 #[path = "app_tests/terminal.rs"]
 mod terminal;
+#[path = "app_tests/tray.rs"]
+mod tray;
 #[path = "app_tests/updates.rs"]
 mod updates;
 #[path = "app_tests/voice_call.rs"]
