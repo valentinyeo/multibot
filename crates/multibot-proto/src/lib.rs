@@ -1801,9 +1801,38 @@ pub fn prompt_text_matches_delivered(sent_text: &str, delivered_text: &str) -> b
     if sent_norm.is_empty() {
         return false;
     }
-    sent_norm == delivered_norm
-        || ((sent_text.trim_end().ends_with('…') || sent_text.trim_end().ends_with("..."))
-            && delivered_norm.starts_with(&sent_norm))
+    let truncated = sent_text.trim_end().ends_with('…') || sent_text.trim_end().ends_with("...");
+    if sent_norm == delivered_norm || (truncated && delivered_norm.starts_with(&sent_norm)) {
+        return true;
+    }
+    let (sent_cmd, sent_rest) = sent_norm
+        .split_once(' ')
+        .unwrap_or((sent_norm.as_str(), ""));
+    let (delivered_cmd, delivered_rest) = delivered_norm
+        .split_once(' ')
+        .unwrap_or((delivered_norm.as_str(), ""));
+    leading_slash_command_matches(sent_cmd, delivered_cmd)
+        && (sent_rest == delivered_rest || (truncated && delivered_rest.starts_with(sent_rest)))
+}
+
+/// Matches two `/command` tokens, ignoring a plugin prefix that only one side carries:
+/// Claude echoes `/poteto-mode` as `/pstack:poteto-mode`. Different plugins never match.
+fn leading_slash_command_matches(sent_cmd: &str, delivered_cmd: &str) -> bool {
+    fn command_name(token: &str) -> Option<&str> {
+        token
+            .strip_prefix('/')
+            .filter(|name| !name.is_empty() && name.bytes().all(is_skill_token_byte))
+    }
+    let (Some(sent), Some(delivered)) = (command_name(sent_cmd), command_name(delivered_cmd))
+    else {
+        return false;
+    };
+    let (bare, plugin, name) = match (sent.split_once(':'), delivered.split_once(':')) {
+        (None, Some((plugin, name))) => (sent, plugin, name),
+        (Some((plugin, name)), None) => (delivered, plugin, name),
+        _ => return sent.eq_ignore_ascii_case(delivered),
+    };
+    !plugin.is_empty() && bare.eq_ignore_ascii_case(name)
 }
 
 /// Matches delivery evidence, allowing clock skew but never an older repeated prompt.
@@ -4069,6 +4098,58 @@ mod correlation_tests {
             "/tmp/foo\n> quoted\n\nbody",
             "> quoted\n\n/tmp/foo body",
         ));
+    }
+
+    #[test]
+    fn prompt_text_matches_delivered_plugin_prefixed_slash_commands() {
+        // MBRU-586: Claude echoes an unqualified skill command with its plugin prefix.
+        for (left, right) in [
+            (
+                "/poteto-mode https://screencast2.com/GMgsJ.png some text",
+                "/pstack:poteto-mode https://screencast2.com/GMgsJ.png some text",
+            ),
+            ("/poteto-mode", "/pstack:poteto-mode"),
+            (
+                "/poteto-mode\n> quoted\n\nbody",
+                "> quoted\n\n/pstack:poteto-mode body",
+            ),
+        ] {
+            assert!(prompt_text_matches_delivered(left, right), "{left}");
+            assert!(prompt_text_matches_delivered(right, left), "{right}");
+        }
+        for (sent, delivered) in [
+            (
+                "/poteto-mode some long text…",
+                "/pstack:poteto-mode some long text with more words",
+            ),
+            (
+                "/poteto-mode some long text...",
+                "/pstack:poteto-mode some long text with more words",
+            ),
+            ("/poteto-mode…", "/pstack:poteto-mode body"),
+        ] {
+            assert!(prompt_text_matches_delivered(sent, delivered), "{sent}");
+        }
+    }
+
+    #[test]
+    fn prompt_text_matches_delivered_rejects_other_plugin_prefixed_commands() {
+        for (sent, delivered) in [
+            ("/pstack:poteto-mode body", "/other:poteto-mode body"),
+            ("/plan body", "/pstack:review body"),
+            ("/poteto-mode body a", "/pstack:poteto-mode body b"),
+            ("/poteto-mode some text", "/pstack:poteto-mode some text more"),
+            ("/pot…", "/pstack:poteto-mode body"),
+            ("poteto-mode body", "/pstack:poteto-mode body"),
+            ("/plan body", "/a:b:plan body"),
+            ("/plan body", "/:plan body"),
+            (
+                "/poteto-mode\n> quoted one\n\nbody",
+                "> quoted two\n\n/pstack:poteto-mode body",
+            ),
+        ] {
+            assert!(!prompt_text_matches_delivered(sent, delivered), "{sent}");
+        }
     }
 
     #[test]
