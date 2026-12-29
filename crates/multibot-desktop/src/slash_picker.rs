@@ -1253,7 +1253,7 @@ mod tests {
         // Zulu and Yankee tie on score, so the later use wins.
         assert_eq!(
             ranked(&mut picker, "/"),
-            ["zulu", "yankee", "alpha", "Bravo", "charlie", "delta"]
+            ["zulu", "yankee", "alpha", "Bravo", "charlie", "delta", "fork"]
         );
     }
 
