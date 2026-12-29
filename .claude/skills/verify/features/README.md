@@ -49,3 +49,4 @@ Keep implementation detail out. Name only user paths, stable handles, commands, 
 - [Desktop updates and workspaces](./desktop-updates-and-workspaces.md): release assets and manifest checksums, Windows profile persistence, and legacy isolation.
 - [Desktop Computer View](./computer-view.md): the pane's own SSH forward to the host's noVNC desktop, its scaled load, and its full teardown on close.
 - [Live voice agent](./voice-agent.md): live voice call pill, deterministic `voice_turn` daemon round-trip, empty-prompt error, and daemon memory budget.
+- [Subscription usage limits](./usage-limits.md): 5-hour and weekly quotas per account, the agent opt-in, and the Usage tab.

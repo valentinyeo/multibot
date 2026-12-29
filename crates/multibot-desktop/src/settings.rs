@@ -21,6 +21,8 @@ use multibot_core::voice::VoiceProvider;
 use multibot_core::{MultibotSettings, SshHostConfig, ThemePreference};
 use multibot_gpu::GpuPreference;
 
+#[path = "settings_usage.rs"]
+pub(crate) mod usage;
 #[path = "settings_workspaces.rs"]
 pub(crate) mod workspaces;
 #[path = "settings_workspace_browser.rs"]
@@ -34,18 +36,20 @@ pub(crate) enum SettingsTab {
     Voice,
     Hosts,
     Workspaces,
+    Usage,
     Gpu,
     Shortcuts,
     Updates,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::General,
         Self::Account,
         Self::Voice,
         Self::Hosts,
         Self::Workspaces,
+        Self::Usage,
         Self::Gpu,
         Self::Shortcuts,
         Self::Updates,
@@ -58,6 +62,7 @@ impl SettingsTab {
             Self::Voice => "settings-tab-voice",
             Self::Hosts => "settings-tab-hosts",
             Self::Workspaces => "settings-tab-workspaces",
+            Self::Usage => "settings-tab-usage",
             Self::Gpu => "settings-tab-gpu",
             Self::Shortcuts => "settings-tab-shortcuts",
             Self::Updates => "settings-tab-updates",
@@ -71,6 +76,7 @@ impl SettingsTab {
             Self::Voice => "Voice",
             Self::Hosts => "Hosts",
             Self::Workspaces => "Workspaces",
+            Self::Usage => "Usage",
             Self::Gpu => "GPU & Performance",
             Self::Shortcuts => "Shortcuts",
             Self::Updates => "Updates",
@@ -86,6 +92,7 @@ impl SettingsTab {
             }
             Self::Hosts => "Connect locally or over SSH. Your legacy app stays untouched.",
             Self::Workspaces => "Drag to reorder splits and sidebar. Changes sync to Android.",
+            Self::Usage => "Pooled 5-hour and weekly headroom across connected hosts",
             Self::Gpu => "Keep rendering efficient. Auto never selects NVIDIA.",
             Self::Shortcuts => "The complete Multibot keyboard reference.",
             Self::Updates => "Windows releases arrive here automatically.",
@@ -697,6 +704,7 @@ impl MultibotView {
             }
             // Rendered by `render_settings_workspaces` in place of the shared scroller.
             SettingsTab::Workspaces => {}
+            SettingsTab::Usage => content = content.child(self.render_usage_limits(cx)),
             SettingsTab::Gpu => {
                 let (gpu, _) = self.active_gpu_summary();
                 content =
@@ -837,6 +845,7 @@ impl MultibotView {
                     .selected(self.settings_tab == tab)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.settings_tab = tab;
+                        this.request_visible_usage_limits(cx);
                         window.focus(&this.focus.settings_focus_handle, cx);
                         cx.notify();
                     })),
@@ -914,7 +923,12 @@ impl MultibotView {
                                                     .text_lg()
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(theme::text_primary())
-                                                    .child(self.settings_tab.title()),
+                                                    .child(match self.settings_tab {
+                                                        SettingsTab::Usage => {
+                                                            "Subscription usage limits"
+                                                        }
+                                                        tab => tab.title(),
+                                                    }),
                                             )
                                             .child(
                                                 Button::new("settings-close")

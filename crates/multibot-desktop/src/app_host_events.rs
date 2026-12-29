@@ -135,6 +135,7 @@ impl MultibotView {
                 store
                     .repo_favicon_requests
                     .retain(|_, request| request.host != host_label);
+                store.usage_limits.forget_host(host_label);
                 let entry = store.host_connections.get_mut(host_label).unwrap();
                 entry.daemon_tx = Some(req_tx);
                 entry.connected = true;
@@ -265,6 +266,11 @@ impl MultibotView {
                             .host_cli_versions
                             .insert(host_label.to_string(), cli_versions.clone());
                     }
+                    ServerEvent::UsageLimits { snapshots, .. } => {
+                        cx.global_mut::<SharedAppStore>()
+                            .usage_limits
+                            .set_host(host_label, snapshots.clone());
+                    }
                     ServerEvent::CrashRecorded { report_id } => {
                         crate::crash_capture::recorded(host_label, report_id);
                     }
@@ -290,6 +296,14 @@ impl MultibotView {
                             crate::crash_capture::upload_pending(host_label, tx);
                             // Pre-load this host's live model catalog before the composer opens.
                             let _ = tx.send(ClientRequest::ListHarnesses);
+                            if daemon_version.as_str() == multibot_proto::build_version() {
+                                let _ = tx.send(ClientRequest::SetAgentUsageLimitsVisible {
+                                    enabled: cx
+                                        .global::<SharedAppStore>()
+                                        .settings
+                                        .allow_agent_usage_limits,
+                                });
+                            }
                             // A daemon from another build cannot decode this operation and is about
                             // to be replaced anyway, so the next connection shares the hosts.
                             if !is_bridge

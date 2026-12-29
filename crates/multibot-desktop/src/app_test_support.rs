@@ -79,6 +79,7 @@ impl MultibotView {
                 | ServerEvent::BridgeStreamData { .. }
                 | ServerEvent::BridgeStreamClose { .. }
                 | ServerEvent::RepoFavicon { .. }
+                | ServerEvent::UsageLimits { .. }
                 | ServerEvent::Unknown => {}
                 ServerEvent::VoiceTurnReply {
                     request_id,

@@ -380,6 +380,85 @@ pub struct CliVersionInfo {
     pub latest: Option<String>,
 }
 
+/// How long a subscription quota window lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaWindowKind {
+    FiveHour,
+    Weekly,
+    #[serde(other)]
+    Other,
+}
+
+/// How much of one subscription quota window is used and left.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    pub label: String,
+    pub window_kind: QuotaWindowKind,
+    pub used_percent: f32,
+    pub remaining_percent: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<u64>,
+    /// What the provider printed when its reset time could not be read as a time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_text: Option<String>,
+    /// Set when this window was read earlier than the snapshot that carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at_ms: Option<u64>,
+}
+
+impl QuotaWindow {
+    pub fn from_used(
+        label: impl Into<String>,
+        window_kind: QuotaWindowKind,
+        used_percent: f32,
+        resets_at_ms: Option<u64>,
+    ) -> Self {
+        let used_percent = used_percent.clamp(0.0, 100.0);
+        Self {
+            label: label.into(),
+            window_kind,
+            used_percent,
+            remaining_percent: 100.0 - used_percent,
+            resets_at_ms,
+            resets_text: None,
+            read_at_ms: None,
+        }
+    }
+
+    /// The window at `now_ms`. Once its reset time has passed, the old percentage is wrong, so the
+    /// window reads as full again.
+    pub fn as_of(mut self, now_ms: u64) -> Self {
+        if self.resets_at_ms.is_some_and(|at| at <= now_ms) {
+            self.used_percent = 0.0;
+            self.remaining_percent = 100.0;
+            self.resets_at_ms = None;
+            self.resets_text = Some("Reset since the last reading".into());
+        }
+        self
+    }
+}
+
+/// One subscription quota pool as a single host last read it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderQuotaSnapshot {
+    pub agent: AgentKind,
+    pub pool_label: String,
+    /// Hash of a non-secret account id, equal on every host signed in to that account. `None`
+    /// means the host cannot tell which account it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_label: Option<String>,
+    #[serde(default)]
+    pub windows: Vec<QuotaWindow>,
+    /// When the provider reported these numbers, not when the host was asked. `0` means never.
+    pub updated_at_ms: u64,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// The first standalone `MAJOR.MINOR.PATCH` in `raw`, with an optional `v` prefix.
 fn semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
     raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
@@ -1219,6 +1298,15 @@ pub enum ClientRequest {
         self_name: String,
         peers: Vec<PeerHost>,
     },
+    /// Asks for this host's subscription quotas. `refresh` skips the daemon's short cache.
+    GetUsageLimits {
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Lets agents on this host read the quotas with `multibotd usage-limits`, or stops it.
+    SetAgentUsageLimitsVisible {
+        enabled: bool,
+    },
     /// One-shot text turn for the secondary voice call conversation. Runs isolated from every
     /// live session and never queues into or interrupts the target session.
     VoiceTurn {
@@ -1303,7 +1391,7 @@ pub struct GitHubRepoSummary {
 }
 
 // Wire protocol enum: boxing a variant would ripple through every caller.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum ServerEvent {
@@ -1429,6 +1517,12 @@ pub enum ServerEvent {
         models: Vec<ModelChoice>,
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         cli_versions: std::collections::BTreeMap<AgentKind, CliVersionInfo>,
+    },
+    UsageLimits {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_label: Option<String>,
+        #[serde(default)]
+        snapshots: Vec<ProviderQuotaSnapshot>,
     },
     HarnessSwitched {
         previous: SessionSummary,
@@ -2245,6 +2339,58 @@ mod tests {
             serde_json::json!({"event":"repo_favicon", "cwd":"/missing"})
         );
         roundtrip(missing);
+    }
+
+    #[test]
+    fn usage_limits_wire_format_roundtrips() {
+        let request: ClientRequest = serde_json::from_str(r#"{"op":"get_usage_limits"}"#).unwrap();
+        assert_eq!(request, ClientRequest::GetUsageLimits { refresh: false });
+        let visible = ClientRequest::SetAgentUsageLimitsVisible { enabled: true };
+        assert_eq!(
+            serde_json::to_value(&visible).unwrap(),
+            serde_json::json!({"op":"set_agent_usage_limits_visible", "enabled":true})
+        );
+        let event = ServerEvent::UsageLimits {
+            host_label: Some("contabo".into()),
+            snapshots: vec![ProviderQuotaSnapshot {
+                agent: AgentKind::Codex,
+                pool_label: "Codex".into(),
+                account_key: None,
+                plan_label: Some("plus".into()),
+                windows: vec![QuotaWindow::from_used(
+                    "5-hour",
+                    QuotaWindowKind::FiveHour,
+                    7.0,
+                    Some(1_798_540_527_000),
+                )],
+                updated_at_ms: 1,
+                source: "rollout".into(),
+                error: None,
+            }],
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["event"], "usage_limits");
+        let window = &json["snapshots"][0]["windows"][0];
+        assert_eq!(window["window_kind"], "five_hour");
+        assert_eq!(window["remaining_percent"], 93.0);
+        assert_eq!(serde_json::from_value::<ServerEvent>(json).unwrap(), event);
+        assert_eq!(
+            serde_json::from_str::<QuotaWindowKind>(r#""monthly""#).unwrap(),
+            QuotaWindowKind::Other
+        );
+    }
+
+    #[test]
+    fn a_quota_window_is_full_again_once_its_reset_time_has_passed() {
+        let window = QuotaWindow::from_used("Weekly", QuotaWindowKind::Weekly, 120.0, Some(1_000));
+        assert_eq!(
+            (window.used_percent, window.remaining_percent),
+            (100.0, 0.0)
+        );
+        assert_eq!(window.clone().as_of(999), window);
+        let reset = window.as_of(1_000);
+        assert_eq!((reset.used_percent, reset.remaining_percent), (0.0, 100.0));
+        assert_eq!(reset.resets_at_ms, None);
     }
 
     #[test]

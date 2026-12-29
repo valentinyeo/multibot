@@ -174,6 +174,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         auto_check_updates: a_auto,
         theme: a_theme,
         keep_running_in_tray: a_tray,
+        allow_agent_usage_limits: a_agent_usage,
         slash_command_usage: _,
     } = a;
     let MultibotSettings {
@@ -195,6 +196,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         auto_check_updates: b_auto,
         theme: b_theme,
         keep_running_in_tray: b_tray,
+        allow_agent_usage_limits: b_agent_usage,
         slash_command_usage: _,
     } = b;
     a_split == b_split
@@ -214,6 +216,7 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         && a_auto == b_auto
         && a_theme == b_theme
         && a_tray == b_tray
+        && a_agent_usage == b_agent_usage
 }
 
 /// Shared multi-window GPUI `Global` store synchronized across all OS windows (`Ctrl+N`).
@@ -230,6 +233,8 @@ pub(crate) struct SharedAppStore {
     pub(crate) host_rooms: HashMap<String, Vec<RoomSummary>>,
     /// Harness CLI versions per host, so a new `Ctrl+N` window starts with what is known.
     pub(crate) host_cli_versions: crate::provider_switch::HostCliVersions,
+    /// Subscription quotas per host, read by `Settings → Usage` in every window.
+    pub(crate) usage_limits: crate::settings::usage::UsageLimitsUi,
     /// Windows currently watching each `(host, session_id)` over the shared daemon connection.
     pub(crate) watched_session_refs: HashMap<(String, String), usize>,
     /// Open docked browser panes per view: `view_id -> [(session_key, active_url)]`.
@@ -358,6 +363,7 @@ impl SharedAppStore {
             host_sessions: Vec::new(),
             host_rooms: HashMap::new(),
             host_cli_versions: HashMap::new(),
+            usage_limits: Default::default(),
             watched_session_refs: HashMap::new(),
             open_browser_sessions: HashMap::new(),
             browser_close_all_seq: 0,
@@ -420,6 +426,7 @@ impl SharedAppStore {
             host_sessions: Vec::new(),
             host_rooms: HashMap::new(),
             host_cli_versions: HashMap::new(),
+            usage_limits: Default::default(),
             watched_session_refs: HashMap::new(),
             open_browser_sessions: HashMap::new(),
             browser_close_all_seq: 0,

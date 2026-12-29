@@ -493,6 +493,9 @@ impl ProcessManager {
                 last_error = Some(error);
             }
             self.record_claude_init(session_id, pid, requested_bypass, &value);
+            if value["type"] == "rate_limit_event" {
+                crate::usage_limits::record_claude_event(&self.home, &value);
+            }
             self.room_output(session_id, pid, &value);
             if value["type"] == "result" {
                 let failed = value["is_error"] == true

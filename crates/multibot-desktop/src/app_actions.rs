@@ -257,6 +257,7 @@ impl MultibotView {
                 MainSurface::Settings
             };
             this.set_main_surface(next);
+            this.request_visible_usage_limits(cx);
             this.focus_active_surface_default(window, cx);
             cx.notify();
         }))

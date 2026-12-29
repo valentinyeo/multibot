@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const VISIBLE_ROWS: usize = 8;
 const SKILL_TOKEN_PREFIX: &str = "skill:";
+const USAGE_LIMITS_DESCRIPTION: &str = "Show 5-hour and weekly subscription limits";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerMode {
@@ -660,6 +661,7 @@ pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
         AgentKind::Claude => vec![
             make_builtin("rename", "Rename this chat session", false),
             make_builtin("fork", FORK_DESCRIPTION, false),
+            make_builtin("usage-limits", USAGE_LIMITS_DESCRIPTION, false),
             make_builtin("clear", "Clear conversation and start fresh", false),
             make_builtin("plan", "Switch to or toggle Plan mode", false),
             make_builtin("compact", "Summarize conversation to free context", false),
@@ -703,6 +705,7 @@ pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
         AgentKind::Codex => vec![
             make_builtin("rename", "Rename this chat session", false),
             make_builtin("fork", FORK_DESCRIPTION, false),
+            make_builtin("usage-limits", USAGE_LIMITS_DESCRIPTION, false),
             make_builtin("clear", "Clear conversation and start fresh", false),
             make_builtin("plan", "Switch to or toggle Plan mode", false),
             make_builtin("compact", "Summarize conversation to free context", false),
@@ -740,11 +743,13 @@ pub fn builtin_commands_for(agent: AgentKind) -> Vec<SlashCommandItem> {
         AgentKind::Pi => vec![
             make_builtin("rename", "Rename this chat session", false),
             make_builtin("fork", FORK_DESCRIPTION, false),
+            make_builtin("usage-limits", USAGE_LIMITS_DESCRIPTION, false),
         ],
         AgentKind::Cursor => vec![make_builtin("fork", FORK_DESCRIPTION, false)],
         AgentKind::Antigravity => vec![
             make_builtin("rename", "Rename this chat session", false),
             make_builtin("fork", FORK_DESCRIPTION, false),
+            make_builtin("usage-limits", USAGE_LIMITS_DESCRIPTION, false),
             make_builtin("clear", "Clear conversation and start fresh", false),
             make_builtin(
                 "plan",
@@ -1327,6 +1332,10 @@ mod tests {
             assert_eq!(rename.trigger, "/");
             assert_eq!(rename.source, "builtin");
             assert!(!rename.opens_in_terminal, "{agent:?} /rename stays live");
+            assert!(
+                catalog.iter().any(|c| c.name == "usage-limits"),
+                "{agent:?}"
+            );
         }
         for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity] {
             let catalog = builtin_commands_for(agent);

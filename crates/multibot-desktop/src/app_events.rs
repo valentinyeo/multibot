@@ -185,6 +185,7 @@ impl MultibotView {
             | ServerEvent::BridgeStreamClose { .. }
             | ServerEvent::RepoFavicon { .. }
             | ServerEvent::Unknown => {}
+            ServerEvent::UsageLimits { .. } => changed |= self.is_usage_tab_visible(),
             ServerEvent::ProjectDirReady {
                 path,
                 created,
@@ -221,6 +222,7 @@ impl MultibotView {
                 self.request_project_dirs();
                 self.rebind_browsers(host_label);
                 self.flush_outbox_for_host(host_label);
+                self.request_visible_usage_limits(cx);
                 if matches_active_host && let Some(ref sel) = self.selection.selected_session {
                     self.request_daemon_commands(sel.agent, sel.cwd.clone());
                 } else if matches_active_host {

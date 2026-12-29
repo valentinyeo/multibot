@@ -183,6 +183,9 @@ pub struct MultibotSettings {
     /// Closing the last window hides Multibot to the Windows tray instead of quitting.
     #[serde(default)]
     pub keep_running_in_tray: bool,
+    /// Agents on connected hosts may read the remaining subscription quotas.
+    #[serde(default)]
+    pub allow_agent_usage_limits: bool,
     /// Slash command and skill use counts, keyed by lowercase name without `/` or `$`.
     #[serde(default)]
     pub slash_command_usage: BTreeMap<String, SlashCommandUsage>,
@@ -209,6 +212,7 @@ impl Default for MultibotSettings {
             auto_check_updates: true,
             theme: ThemePreference::Night,
             keep_running_in_tray: false,
+            allow_agent_usage_limits: false,
             slash_command_usage: BTreeMap::new(),
         }
     }
@@ -613,6 +617,20 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agent_usage_limits_default_off_and_roundtrip() {
+        let legacy: MultibotSettings = serde_json::from_str(r#"{"sidebar_mode":"open"}"#).unwrap();
+        assert!(!legacy.allow_agent_usage_limits);
+        assert!(!MultibotSettings::default().allow_agent_usage_limits);
+        let settings = MultibotSettings {
+            allow_agent_usage_limits: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded: MultibotSettings = serde_json::from_str(&json).unwrap();
+        assert!(loaded.allow_agent_usage_limits);
     }
 
     #[test]

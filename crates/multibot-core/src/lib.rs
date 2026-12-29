@@ -10,6 +10,7 @@ pub mod outbox;
 pub mod settings;
 pub mod startup_snapshot;
 pub mod sync_store;
+pub mod usage_limits;
 pub mod voice;
 pub mod voice_call;
 pub mod workspace_writer;
