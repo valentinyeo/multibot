@@ -302,8 +302,8 @@ pub fn find_bundled_daemon_binary(exe_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Builds the `ssh` argv for remote `multibotd` check-and-link / atomic upload commands.
-/// Re-validates `host` (including optional `identity_file`) before appending `-i <path>`
-/// ahead of `--` (never shell-interpolated).
+/// Re-validates `host` (including optional `identity_file`) before appending
+/// `-o IdentitiesOnly=yes -i <path>` ahead of `--` (never shell-interpolated).
 pub fn build_ssh_deploy_args(host: &SshHostConfig, remote_cmd: &str) -> Result<Vec<String>> {
     validate_ssh_host(host)?;
     let mut args = vec![
@@ -314,10 +314,7 @@ pub fn build_ssh_deploy_args(host: &SshHostConfig, remote_cmd: &str) -> Result<V
         "-o".to_string(),
         "ConnectTimeout=10".to_string(),
     ];
-    if let Some(identity) = host.validated_identity_file()? {
-        args.push("-i".to_string());
-        args.push(identity.to_string());
-    }
+    host.push_ssh_identity_args(&mut args)?;
     args.push("-p".to_string());
     args.push(host.port.to_string());
     args.push("--".to_string());
@@ -1140,6 +1137,7 @@ mod tests {
         // Verify build_ssh_deploy_args passes -i <path> strictly before -- and rejects injection.
         let args_none = build_ssh_deploy_args(&good_host, "true").unwrap();
         assert!(!args_none.contains(&"-i".to_string()));
+        assert!(!args_none.contains(&"IdentitiesOnly=yes".to_string()));
         let accept_new_pos = args_none
             .windows(2)
             .position(|pair| pair == ["-o", "StrictHostKeyChecking=accept-new"])
@@ -1157,6 +1155,7 @@ mod tests {
         let i_pos = args_key.iter().position(|a| a == "-i").unwrap();
         let dd_pos = args_key.iter().position(|a| a == "--").unwrap();
         assert!(i_pos + 1 < dd_pos);
+        assert_eq!(args_key[i_pos - 2..i_pos], ["-o", "IdentitiesOnly=yes"]);
         assert_eq!(
             args_key[i_pos + 1],
             "C:/Users/Val/ZigShell/ssh-key/multibot_ed25519"

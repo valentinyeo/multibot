@@ -105,13 +105,10 @@ pub(crate) fn build_computer_vnc_auth_ssh_args(host: &SshHostConfig) -> anyhow::
     Ok(args)
 }
 
-/// Appends `-i`, `-p`, `--` and `user@hostname` after validating the whole host entry.
+/// Appends the identity options, `-p`, `--` and `user@hostname` after validating the whole host entry.
 fn push_ssh_destination(args: &mut Vec<String>, host: &SshHostConfig) -> anyhow::Result<()> {
     validate_ssh_host(host)?;
-    if let Some(identity) = host.validated_identity_file()? {
-        args.push("-i".to_string());
-        args.push(identity.to_string());
-    }
+    host.push_ssh_identity_args(args)?;
     args.push("-p".to_string());
     args.push(host.port.to_string());
     args.push("--".to_string());
@@ -368,11 +365,33 @@ mod tests {
             ..host()
         };
         let args = build_computer_tunnel_ssh_args(&with_key, 41000, 6080).unwrap();
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "-i" && pair[1] == "C:/Users/Example User/id_ed25519")
-        );
         assert!(args.windows(2).any(|pair| pair[0] == "-p" && pair[1] == "2222"));
+        for args in [args, build_computer_vnc_auth_ssh_args(&with_key).unwrap()] {
+            let options = args.split(|arg| arg == "--").next().unwrap();
+            assert!(
+                options.windows(4).any(|window| window
+                    == [
+                        "-o",
+                        "IdentitiesOnly=yes",
+                        "-i",
+                        "C:/Users/Example User/id_ed25519"
+                    ]),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn args_leave_key_choice_to_ssh_without_an_identity_file() {
+        for args in [
+            build_computer_tunnel_ssh_args(&host(), 41000, 6080).unwrap(),
+            build_computer_vnc_auth_ssh_args(&host()).unwrap(),
+        ] {
+            assert!(
+                !args.iter().any(|arg| arg == "-i" || arg == "IdentitiesOnly=yes"),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

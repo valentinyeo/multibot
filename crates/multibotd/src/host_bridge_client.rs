@@ -89,7 +89,8 @@ impl Host {
         .flat_map(|option| ["-o".to_owned(), (*option).to_owned()])
         .collect();
         if let Some(path) = &self.identity_file {
-            args.extend(["-i".to_owned(), path.clone()]);
+            // Without `IdentitiesOnly`, ssh offers every agent key first and can prompt to unlock it.
+            args.extend(["-o", "IdentitiesOnly=yes", "-i", path.as_str()].map(str::to_owned));
         }
         let target = if self.user.is_empty() {
             self.hostname.clone()
@@ -502,10 +503,12 @@ mod tests {
         for option in ["BatchMode=yes", "ServerAliveInterval=15", "ServerAliveCountMax=3"] {
             assert!(args.windows(2).any(|pair| pair == ["-o", option]));
         }
-        let tail = &args[args.len() - 7..];
+        let tail = &args[args.len() - 9..];
         assert_eq!(
             tail,
             [
+                "-o",
+                "IdentitiesOnly=yes",
                 "-i",
                 "C:/Users/Example User/key",
                 "-p",
@@ -518,6 +521,7 @@ mod tests {
 
         let args = host("vps", "").ssh_args();
         assert!(!args.contains(&"-i".to_owned()));
+        assert!(!args.contains(&"IdentitiesOnly=yes".to_owned()));
         assert_eq!(args[args.len() - 2], "vps");
     }
 

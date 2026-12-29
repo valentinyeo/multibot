@@ -282,6 +282,35 @@ pub(crate) async fn peer_sessions_of(
     found
 }
 
+/// Builds the `ssh` argv for one peer request. The caller validates `peer` first.
+fn build_peer_rpc_ssh_args(peer: &PeerHost) -> Vec<String> {
+    let mut args = [
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if let Some(path) = &peer.identity_file {
+        // Without `IdentitiesOnly`, ssh offers every agent key first and can prompt to unlock it.
+        args.extend(["-o", "IdentitiesOnly=yes", "-i", path.as_str()].map(str::to_owned));
+    }
+    args.extend([
+        "-p".to_owned(),
+        peer.port.to_string(),
+        "--".to_owned(),
+        format!("{}@{}", peer.user, peer.hostname),
+        "~/.multibot/multibotd".to_owned(),
+        "sessions".to_owned(),
+        "peer-rpc".to_owned(),
+    ]);
+    args
+}
+
 /// Asks one peer to do one thing over SSH. Every dynamic value travels as a JSON line on stdin;
 /// the remote command is a fixed string, so no message text or name can reach a shell.
 pub(crate) async fn call_peer(
@@ -299,25 +328,10 @@ pub(crate) async fn call_peer(
         "Peer request is too large"
     );
     wire.push(b'\n');
-    let port = peer.port.to_string();
-    let destination = format!("{}@{}", peer.user, peer.hostname);
     let mut command = tokio::process::Command::new(ssh_program());
     apply_no_window(&mut command);
-    command
-        .arg("-T")
-        .args(["-o", "BatchMode=yes"])
-        .args(["-o", "ConnectTimeout=5"])
-        .args(["-o", "StrictHostKeyChecking=accept-new"]);
-    if let Some(path) = &peer.identity_file {
-        command.args(["-i", path.as_str()]);
-    }
     let mut child = command
-        .arg("-p")
-        .arg(port.as_str())
-        .arg("--")
-        .arg(destination.as_str())
-        .arg("~/.multibot/multibotd")
-        .args(["sessions", "peer-rpc"])
+        .args(build_peer_rpc_ssh_args(peer))
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -424,6 +438,42 @@ mod tests {
         for path in ["", " ", "-oProxyCommand=x", "key\nProxyCommand=x"] {
             assert!(!validate_peer(&keyed(path)), "{path:?}");
         }
+    }
+
+    #[test]
+    fn peer_rpc_ssh_args_use_only_the_configured_key() {
+        let keyless = host("Inne CRO", "cro.example", "root", 2222);
+        let keyed = PeerHost {
+            identity_file: Some("C:/Users/Example User/key".into()),
+            ..keyless.clone()
+        };
+        let options = [
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+        ];
+        let identity = ["-o", "IdentitiesOnly=yes", "-i", "C:/Users/Example User/key"];
+        let command = [
+            "-p",
+            "2222",
+            "--",
+            "root@cro.example",
+            "~/.multibot/multibotd",
+            "sessions",
+            "peer-rpc",
+        ];
+        assert_eq!(
+            build_peer_rpc_ssh_args(&keyed),
+            [&options[..], &identity, &command].concat()
+        );
+        assert_eq!(
+            build_peer_rpc_ssh_args(&keyless),
+            [&options[..], &command].concat()
+        );
     }
 
     #[test]

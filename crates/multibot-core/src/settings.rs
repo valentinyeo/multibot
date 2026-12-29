@@ -115,6 +115,17 @@ impl SshHostConfig {
             Some(raw) => validate_identity_file_str(raw).map(Some),
         }
     }
+
+    /// Appends `-o IdentitiesOnly=yes -i <identity_file>` when a key is configured, and nothing
+    /// otherwise. Without `IdentitiesOnly`, OpenSSH offers every SSH agent key before this one,
+    /// so a locked agent such as 1Password asks to be unlocked for a key the host never needed.
+    /// Callers must append these before `--`.
+    pub fn push_ssh_identity_args(&self, args: &mut Vec<String>) -> Result<()> {
+        if let Some(identity) = self.validated_identity_file()? {
+            args.extend(["-o", "IdentitiesOnly=yes", "-i", identity].map(str::to_string));
+        }
+        Ok(())
+    }
 }
 
 /// How often, and when last, a slash command or skill was used.
@@ -813,6 +824,42 @@ mod tests {
             );
             assert!(sanitize_identity_file(bad).is_none());
         }
+    }
+
+    #[test]
+    fn ssh_identity_args_limit_ssh_to_the_configured_key() {
+        let args_for = |identity_file: Option<&str>| {
+            let host = SshHostConfig {
+                name: "vps".into(),
+                hostname: "example.com".into(),
+                user: "ubuntu".into(),
+                port: 22,
+                identity_file: identity_file.map(str::to_string),
+            };
+            let mut args = vec!["-T".to_string()];
+            let result = host.push_ssh_identity_args(&mut args);
+            (result.is_ok(), args)
+        };
+        assert_eq!(
+            args_for(Some("  C:/Users/Example User/key  ")),
+            (
+                true,
+                [
+                    "-T",
+                    "-o",
+                    "IdentitiesOnly=yes",
+                    "-i",
+                    "C:/Users/Example User/key"
+                ]
+                .map(str::to_string)
+                .to_vec()
+            )
+        );
+        assert_eq!(args_for(None), (true, vec!["-T".to_string()]));
+        assert_eq!(
+            args_for(Some("-oProxyCommand=evil")),
+            (false, vec!["-T".to_string()])
+        );
     }
 
     #[test]

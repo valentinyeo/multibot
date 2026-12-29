@@ -149,7 +149,7 @@ pub fn local_cli_resume_command(resume: &SessionCliResume) -> (String, Vec<Strin
 /// Builds the `ssh` argv for an interactive PTY (`ssh -tt ...`): a login shell, or the
 /// agent's own CLI when `resume` is set.
 ///
-/// The identity file is validated by [`SshHostConfig::validated_identity_file`] and passed
+/// The identity file is validated by [`SshHostConfig::push_ssh_identity_args`] and passed
 /// as its own argv element, never interpolated. `--` terminates option parsing before the
 /// destination so a hostile hostname can never become an ssh flag.
 pub fn build_ssh_pty_args(
@@ -173,10 +173,7 @@ pub fn build_ssh_pty_args(
         "-o".to_string(),
         "ServerAliveCountMax=3".to_string(),
     ];
-    if let Some(identity) = host.validated_identity_file()? {
-        args.push("-i".to_string());
-        args.push(identity.to_string());
-    }
+    host.push_ssh_identity_args(&mut args)?;
     args.push("-p".to_string());
     args.push(host.port.to_string());
     args.push("--".to_string());
