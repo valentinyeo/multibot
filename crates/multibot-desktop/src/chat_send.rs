@@ -963,6 +963,16 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         self.apply_pending_draft(window, cx);
+        // The app answers this one itself, in a chat, a draft and a room alike.
+        if self.inputs.prompt_input.read(cx).value().trim() == "/usage-limits" {
+            self.inputs
+                .prompt_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.slash_picker_state.close();
+            self.open_usage_limits(cx);
+            self.focus_active_surface_default(window, cx);
+            return;
+        }
         if self.hold_send_for_secrets(force, window, cx) {
             return;
         }

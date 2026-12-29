@@ -1487,7 +1487,9 @@ impl MultibotView {
                         self.sidebar_state.rename = None;
                         self.sidebar_state.new_workspace_draft = None;
                         self.set_main_surface(MainSurface::Settings);
+                        self.request_visible_usage_limits(cx);
                     }
+                    "pal-cmd-usage-limits" => self.open_usage_limits(cx),
                     "pal-cmd-sidebar" => {
                         self.cycle_sidebar_mode_synced(cx);
                         if let Some(win) = window

@@ -27,6 +27,7 @@ mod sessions;
 mod shell_watch;
 mod subworkers;
 mod subworkers_native;
+mod usage_limits;
 mod voice_transcript;
 mod voice_turn;
 mod watcher;
@@ -86,6 +87,9 @@ fn main() -> Result<()> {
         // Feedback is recorded on every host, including one without a session socket.
         if args.first().is_some_and(|arg| arg == "feedback") {
             return feedback::cli(&args[1..]);
+        }
+        if args.first().is_some_and(|arg| arg == "usage-limits") {
+            return usage_limits::cli(&args[1..]);
         }
     }
     if std::env::args()
@@ -909,6 +913,12 @@ impl Daemon {
             }
             ClientRequest::ListHarnesses => {
                 cli_versions::reply_harnesses(home, &out_tx, events.clone())
+            }
+            ClientRequest::GetUsageLimits { refresh } => {
+                usage_limits::reply_in_background(home, hostname, out_tx, refresh)
+            }
+            ClientRequest::SetAgentUsageLimitsVisible { enabled } => {
+                usage_limits::set_agent_visibility(home, enabled)
             }
             ClientRequest::SwitchHarness {
                 session,

@@ -215,6 +215,8 @@ mod terminal;
 mod tray;
 #[path = "app_tests/updates.rs"]
 mod updates;
+#[path = "app_tests/usage_limits.rs"]
+mod usage_limits;
 #[path = "app_tests/voice_call.rs"]
 mod voice_call;
 #[path = "app_tests/workspaces.rs"]

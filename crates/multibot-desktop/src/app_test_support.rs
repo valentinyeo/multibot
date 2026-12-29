@@ -85,6 +85,7 @@ impl MultibotView {
                 | ServerEvent::BridgeStreamClose { .. }
                 | ServerEvent::RepoFavicon { .. }
                 | ServerEvent::SecretsStaged { .. }
+                | ServerEvent::UsageLimits { .. }
                 | ServerEvent::Unknown => {}
                 ServerEvent::VoiceTurnReply {
                     request_id,

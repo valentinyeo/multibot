@@ -687,6 +687,19 @@ impl MultibotView {
                 global: true,
             },
             PaletteCommandSpec {
+                id: "pal-cmd-usage-limits".into(),
+                label: "Usage limits".into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: ["quota", "subscription", "5-hour", "weekly", "rate limit"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
                 id: "pal-cmd-fold-updates".into(),
                 label: "Fold old background updates".into(),
                 chord: String::new(),

@@ -442,17 +442,17 @@ fn parse_latest_tag(raw: &str) -> Option<String> {
         .and_then(parse_cli_version)
 }
 
-/// Runs one short command and parses the version it prints. Failure or timeout gives `None`.
+/// Runs one short command and parses what it prints. Failure or timeout gives `None`.
 #[cold]
 #[inline(never)]
-fn run_and_parse(
+pub(crate) fn run_and_parse<T>(
     bin: &Path,
     home: &Path,
     args: &[&str],
     timeout: Duration,
     max_bytes: u64,
-    parse: fn(&str) -> Option<String>,
-) -> Option<String> {
+    parse: fn(&str) -> Option<T>,
+) -> Option<T> {
     let mut command = Command::new(bin);
     crate::process::platform::apply_no_window_std(&mut command);
     let mut child = command
