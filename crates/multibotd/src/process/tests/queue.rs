@@ -109,8 +109,15 @@ async fn assert_force_interrupts_and_dispatches_first(existing_id: Option<&str>)
                 });
         }
     }
-    mgr.register_one_shot_child(sid.into(), None, home.join("history.jsonl"), child, 1)
-        .unwrap();
+    mgr.register_one_shot_child(
+        sid.into(),
+        AgentKind::Claude,
+        None,
+        home.join("history.jsonl"),
+        child,
+        1,
+    )
+    .unwrap();
     let reply = if let Some(id) = existing_id {
         mgr.force_send_queued_prompt(sid.into(), id.into()).await
     } else {

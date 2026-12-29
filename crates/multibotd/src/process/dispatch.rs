@@ -28,6 +28,8 @@ impl ProcessManager {
             return Err(anyhow!("Working folder does not exist: {dir}"));
         }
 
+        turn_ownership::reclaim_or_guard_prior_owner(&self.home, session_id, agent)?;
+
         match agent {
             AgentKind::Shell => Err(anyhow!("Use the embedded terminal for shell input")),
             AgentKind::Claude => {
@@ -87,6 +89,7 @@ impl ProcessManager {
                 let _ = stdin_tx.send(wire);
                 let mut child = self.promote_child(
                     session_id,
+                    agent,
                     token,
                     ActiveProcess {
                         options: effective_options,
@@ -253,6 +256,7 @@ impl ProcessManager {
                     let sink = source_path.clone();
                     child = self.promote_child(
                         session_id,
+                        agent,
                         token,
                         ActiveProcess {
                             options: effective_options,
@@ -341,6 +345,7 @@ impl ProcessManager {
                 }
                 self.register_one_shot_child(
                     session_id.to_string(),
+                    agent,
                     cwd.map(String::from),
                     source_path,
                     child,
@@ -417,6 +422,7 @@ impl ProcessManager {
                     let sink = source_path.clone();
                     child = self.promote_child(
                         session_id,
+                        agent,
                         token,
                         ActiveProcess {
                             options: options.cloned().unwrap_or_default(),
@@ -459,6 +465,7 @@ impl ProcessManager {
                 }
                 self.register_one_shot_child(
                     session_id.to_string(),
+                    agent,
                     cwd.map(String::from),
                     source_path,
                     child,
@@ -548,6 +555,7 @@ impl ProcessManager {
                 let stderr = child.stderr.take().expect("piped Antigravity stderr");
                 let child = self.promote_child(
                     session_id,
+                    agent,
                     token,
                     ActiveProcess {
                         options,

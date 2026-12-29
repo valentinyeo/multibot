@@ -323,6 +323,7 @@ async fn interrupt_unowned_returns_false_and_real_child_receives_sigint() {
     };
     mgr.register_one_shot_child(
         "live-sleep".into(),
+        AgentKind::Claude,
         None,
         home.join("live.jsonl"),
         child,

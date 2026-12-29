@@ -501,6 +501,7 @@ impl ProcessManager {
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<String>();
         let child = self.promote_child(
             session_id,
+            AgentKind::Antigravity,
             token,
             ActiveProcess {
                 options: options.clone(),
