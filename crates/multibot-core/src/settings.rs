@@ -183,6 +183,9 @@ pub struct MultibotSettings {
     /// Closing the last window hides Multibot to the Windows tray instead of quitting.
     #[serde(default)]
     pub keep_running_in_tray: bool,
+    /// Old short replies to automated pings shrink to one line once a newer reply arrives.
+    #[serde(default = "default_true")]
+    pub fold_old_background_updates: bool,
     /// Slash command and skill use counts, keyed by lowercase name without `/` or `$`.
     #[serde(default)]
     pub slash_command_usage: BTreeMap<String, SlashCommandUsage>,
@@ -209,6 +212,7 @@ impl Default for MultibotSettings {
             auto_check_updates: true,
             theme: ThemePreference::Night,
             keep_running_in_tray: false,
+            fold_old_background_updates: true,
             slash_command_usage: BTreeMap::new(),
         }
     }
@@ -610,6 +614,27 @@ mod tests {
                     .unwrap()
                     .keep_running_in_tray,
                 keep
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fold_old_background_updates_defaults_on_and_roundtrips_both_choices() {
+        let legacy: MultibotSettings = serde_json::from_str(r#"{"sidebar_mode":"open"}"#).unwrap();
+        assert!(legacy.fold_old_background_updates);
+        assert!(MultibotSettings::default().fold_old_background_updates);
+        let dir = std::env::temp_dir().join(format!("multibot-fold-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let mut settings = MultibotSettings::default();
+        for fold in [false, true] {
+            settings.fold_old_background_updates = fold;
+            settings.save_to(&path).unwrap();
+            assert_eq!(
+                MultibotSettings::load_from(&path)
+                    .unwrap()
+                    .fold_old_background_updates,
+                fold
             );
         }
         std::fs::remove_dir_all(dir).unwrap();

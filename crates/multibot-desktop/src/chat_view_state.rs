@@ -630,6 +630,10 @@ pub(crate) struct ChatViewState {
     pub tool_cluster_overrides: HashMap<(String, String), bool>,
     /// Automated incoming messages the user opened, keyed by chat and message.
     pub expanded_incoming_messages: HashSet<String>,
+    /// Replies the user opened or pressed on, by message id. They stay open until collapsed.
+    pub expanded_folded_updates: HashSet<String>,
+    /// Old background replies that may fold, by message id, as of the last frame.
+    pub foldable_updates: HashSet<String>,
     pub expanded_diffs: HashSet<String>,
     /// Mermaid blocks switched to their source, keyed by chat, view and source hash.
     pub mermaid_source_blocks: HashSet<String>,
@@ -740,6 +744,8 @@ impl Default for ChatViewState {
             show_all_tools: HashSet::new(),
             tool_cluster_overrides: HashMap::new(),
             expanded_incoming_messages: HashSet::new(),
+            expanded_folded_updates: HashSet::new(),
+            foldable_updates: HashSet::new(),
             expanded_diffs: HashSet::new(),
             mermaid_source_blocks: HashSet::new(),
             todo_drawer_open: HashMap::new(),
@@ -869,6 +875,7 @@ impl ChatViewState {
             return;
         }
         self.interaction_session_key = Some(session_key);
+        self.expanded_folded_updates.clear();
         self.selection_quote_popover = None;
         self.stop_drag_selection();
         self.close_message_menu();
