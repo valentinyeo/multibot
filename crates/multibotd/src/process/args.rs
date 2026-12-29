@@ -184,48 +184,40 @@ pub(super) fn effort_value(effort: EffortLevel, codex: bool) -> &'static str {
     }
 }
 
+/// The model an Antigravity effort override applies to when the chat names none.
+pub(super) const DEFAULT_ANTIGRAVITY_MODEL: &str = "gemini-4-neon";
+
 pub(super) fn resolve_antigravity_model(
     model: Option<&str>,
     effort: Option<EffortLevel>,
 ) -> Option<String> {
-    let model = model.or(effort.map(|_| "gemini-4-neon"))?;
-    let default_effort = match model {
-        "gemini-4-neon" | "gemini-helium" | "gemini-4-hydrogen" | "claude-opus-5-5" => {
+    let model = model.or(effort.map(|_| DEFAULT_ANTIGRAVITY_MODEL))?;
+    let (base, own_effort) = strip_antigravity_effort_suffix(model);
+    // A display name takes no suffix, and a concrete id already carries its effort.
+    if model.contains(' ') || (own_effort.is_some() && effort.is_none()) {
+        return Some(model.to_string());
+    }
+    let family = model_family(AgentKind::Antigravity, base);
+    let default_effort = match (family, base) {
+        (Some("neon" | "helium" | "hydrogen"), _) | (_, "claude-opus-5-5") => {
             Some(EffortLevel::High)
         }
-        "gemini-4-carbon" | "gemini-4-argon" | "gemini-3.8-flash" | "claude-sonnet-5-5" => {
+        (Some("carbon"), _) | (_, "gemini-4-argon" | "gemini-3.8-flash" | "claude-sonnet-5-5") => {
             Some(EffortLevel::Medium)
         }
         _ => None,
     };
-    let family = if default_effort.is_some() {
-        model
-    } else if effort.is_some() {
-        ["-xhigh", "-high", "-medium", "-low"]
-            .iter()
-            .find_map(|suffix| model.strip_suffix(suffix))
-            .unwrap_or(model)
-    } else {
-        return Some(model.to_string());
-    };
-    if default_effort.is_none() && family == model {
+    if default_effort.is_none() && own_effort.is_none() {
         return Some(model.to_string());
     }
     let suffix = match effort.or(default_effort)? {
         EffortLevel::Low => "low",
         EffortLevel::Medium => "medium",
         EffortLevel::High => "high",
-        EffortLevel::Max
-            if matches!(
-                family,
-                "gemini-4-neon" | "gemini-helium" | "gemini-4-hydrogen"
-            ) =>
-        {
-            "xhigh"
-        }
+        EffortLevel::Max if matches!(family, Some("neon" | "helium" | "hydrogen")) => "xhigh",
         EffortLevel::Max => "high",
     };
-    Some(format!("{family}-{suffix}"))
+    Some(format!("{base}-{suffix}"))
 }
 
 pub(super) fn build_antigravity_args(

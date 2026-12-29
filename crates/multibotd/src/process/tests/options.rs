@@ -367,7 +367,7 @@ async fn codex_model_override_persists_records_turn_context_and_replays_on_resum
 }
 
 #[cfg(unix)]
-fn fake_claude_args_recorder(home: &Path) -> (PathBuf, PathBuf) {
+pub(super) fn fake_claude_args_recorder(home: &Path) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let log = home.join("argv");
     let script = home.join("fake-claude");
@@ -727,7 +727,9 @@ fn antigravity_models_resolve_families_concrete_ids_and_effort_defaults() {
     assert_eq!(resolve_antigravity_model(None, None), None);
     for (family, default, max) in [
         ("gemini-4-neon", "high", "xhigh"),
+        ("gemini-5-neon", "high", "xhigh"),
         ("gemini-4-carbon", "medium", "high"),
+        ("gemini-5-carbon", "medium", "high"),
         ("gemini-helium", "high", "xhigh"),
         ("gemini-4-argon", "medium", "high"),
         ("gemini-4-hydrogen", "high", "xhigh"),

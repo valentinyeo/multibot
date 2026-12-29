@@ -239,7 +239,10 @@ pub fn summarize_session(
     let reported_model = tail.model.or(header.model);
     let model = match (reported_model, persisted_model) {
         (Some(reported), Some(persisted)) => {
-            if model_family_matches(provider.kind(), &reported, &persisted) {
+            // A chat moved to a newer release shows it before the next turn writes it down.
+            if model_family_matches(provider.kind(), &reported, &persisted)
+                && !is_newer_model(provider.kind(), &persisted, &reported)
+            {
                 Some(reported)
             } else {
                 Some(persisted)
@@ -616,6 +619,16 @@ pub(super) fn read_tail_slice_for_summary(
         populate_last_assistant_fields(&mut parsed);
     }
     parsed
+}
+
+/// The model the transcript at `path` last ran on, read from its bounded tail and header only.
+#[cold]
+#[inline(never)]
+pub(crate) fn last_recorded_model(agent: AgentKind, path: &Path) -> Option<String> {
+    let provider = provider_for(agent);
+    let (tail, _) = read_summary_slice_before(provider.as_ref(), path, None);
+    tail.model
+        .or_else(|| provider.extract_header_meta(path).model)
 }
 
 fn read_summary_slice_before(

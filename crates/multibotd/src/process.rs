@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use multibot_proto::{
     AgentKind, EffortLevel, LocalWindowsShell, PermissionDecision, PermissionLevel,
     PermissionPrompt, QueuedPromptSummary, ServerEvent, SessionOptions, SessionSummary, ToolStatus,
+    model_family, strip_antigravity_effort_suffix,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -41,6 +42,7 @@ mod dispatch;
 mod external_claude;
 mod harness_rename;
 mod interrupt;
+mod model_upgrade;
 mod permissions;
 pub(crate) mod platform;
 mod queue_store;
@@ -56,6 +58,7 @@ mod watchdog;
 
 use args::*;
 pub(crate) use args::{agent_binary_name, is_binary_installed, resolve_binary_with_path};
+use model_upgrade::LiveOptions;
 #[cfg(all(test, unix))]
 use shell::switch_shell_client_at;
 #[cfg(test)]
@@ -183,6 +186,8 @@ struct ProcessState {
     /// Force Sends waiting for their target turn to take its prompt before stopping it.
     deferred_steers: HashMap<String, interrupt::DeferredSteer>,
     room_turns: HashMap<String, rooms::RoomCapture>,
+    /// ACP hosts by pid whose reply landed while background work keeps their turn open.
+    background_turns: HashSet<u32>,
     watchdogs: HashMap<String, watchdog::AuthQuotaWatchdog>,
     pub(crate) cached_telemetry: HashMap<
         String,
@@ -236,6 +241,7 @@ impl ProcessManager {
                 dispatching: HashMap::new(),
                 deferred_steers: HashMap::new(),
                 room_turns: HashMap::new(),
+                background_turns: HashSet::new(),
                 watchdogs: HashMap::new(),
                 cached_telemetry: HashMap::new(),
             })),
@@ -716,11 +722,20 @@ impl ProcessManager {
                 let live = !p.interrupted
                     && (agent == AgentKind::Antigravity
                         || (agent == AgentKind::Codex && p.acp));
-                let same_options = options.is_none_or(|o| o == &p.options);
+                let live_options = if live && agent == AgentKind::Antigravity {
+                    let idle = !p.busy
+                        && !p.awaiting_result
+                        && !state.background_turns.contains(&p.pid);
+                    self.live_antigravity_options(session_id, &p.options, options, idle)
+                } else if options.is_none_or(|o| o == &p.options) {
+                    LiveOptions::Same
+                } else {
+                    LiveOptions::Changed
+                };
                 // `agy` only reads stdin once the active turn emitted `result`. Writing
                 // earlier fills an unread pipe buffer and loses the message.
                 if live
-                    && same_options
+                    && live_options == LiveOptions::Same
                     && let Some(tx) = p.stdin_tx.clone()
                 {
                     if p.busy || p.awaiting_result {
@@ -747,8 +762,9 @@ impl ProcessManager {
                     });
                 }
                 // An option change replaces a live host even mid-turn so the next turn uses
-                // the new settings. Every other running turn keeps the prompt in the queue.
-                if slot.busy() && !(live && !same_options) {
+                // the new settings. Every other running turn keeps the prompt in the queue. A
+                // newer model release only replaces an idle host.
+                if slot.busy() && !(live && live_options == LiveOptions::Changed) {
                     return None;
                 }
             } else if slot.busy() {
@@ -1228,6 +1244,7 @@ impl ProcessManager {
     fn on_process_exit(self: &Arc<Self>, session_id: &str, exited_pid: u32) {
         let removed_matching = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.background_turns.remove(&exited_pid);
             if guard
                 .active
                 .get(session_id)

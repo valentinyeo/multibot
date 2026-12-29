@@ -2,7 +2,7 @@ use crate::providers::{HistoryPage, read_history_page, write_json_atomic};
 use anyhow::{Result, bail};
 use multibot_proto::{
     AgentKind, ChatMessage, HandoverContext, HarnessChoice, MessageBlock, ModelChoice,
-    SessionSummary,
+    SessionSummary, is_newer_model, model_family, strip_antigravity_effort_suffix,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -914,6 +914,22 @@ pub(crate) fn models(home: &Path) -> Vec<ModelChoice> {
     models
 }
 
+/// The models a launch of `agent` may be upgraded to.
+///
+/// Runs on every turn, so unlike [`models`] it reads only this harness's own small caches. The
+/// caller already resolved the binary.
+#[cold]
+#[inline(never)]
+pub(crate) fn upgrade_catalog(home: &Path, agent: AgentKind) -> Vec<ModelChoice> {
+    let mut models = Vec::new();
+    match agent {
+        AgentKind::Claude => push_claude_models(home, &mut models),
+        AgentKind::Antigravity => push_antigravity_models(home, &mut models),
+        _ => {}
+    }
+    models
+}
+
 /// Every model named by a local provider cache, installed binary or not.
 #[cold]
 #[inline(never)]
@@ -1162,17 +1178,85 @@ fn push_claude_models(home: &Path, out: &mut Vec<ModelChoice>) {
     }
 }
 
+/// The model id a configured Antigravity model stands for, without its effort.
+///
+/// `agy` saves either a slug such as `gemini-5-neon-high` or a name such as
+/// `Gemini 5 Neon (High)`. A name maps to an id only in the `gemini-<version>-<family>` shape,
+/// so an unusual one never becomes an id the CLI does not know.
+#[cold]
+#[inline(never)]
+fn antigravity_model_id(configured: &str, family: &str) -> Option<String> {
+    let (base, _) = strip_antigravity_effort_suffix(configured);
+    let id = base.to_ascii_lowercase().replace(' ', "-");
+    let is_slug = id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    let is_release = id
+        .strip_prefix("gemini-")
+        .and_then(|rest| rest.strip_suffix(family))
+        .and_then(|rest| rest.strip_suffix('-'))
+        .is_some_and(|version| {
+            version.starts_with(|c: char| c.is_ascii_digit())
+                && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        });
+    (is_slug && (is_release || !base.contains(' '))).then_some(id)
+}
+
+/// `gemini-5-neon` as `Gemini 5 Neon`.
+#[cold]
+#[inline(never)]
+fn antigravity_model_label(id: &str) -> String {
+    let words: Vec<String> = id
+        .split('-')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_ascii_uppercase().to_string() + chars.as_str()
+            })
+        })
+        .collect();
+    words.join(" ")
+}
+
 #[cold]
 #[inline(never)]
 fn push_antigravity_models(home: &Path, out: &mut Vec<ModelChoice>) {
     for (id, label) in ANTIGRAVITY_MODELS {
         push_unique(out, AgentKind::Antigravity, id, label);
     }
-    if let Some(settings) = read_json_limited(
+    let Some(settings) = read_json_limited(
         &home.join(".gemini/antigravity-cli/settings.json"),
         256 * 1024,
-    ) && let Some(model) = settings.get("model").and_then(|v| v.as_str())
-        && !model.contains(' ')
+    ) else {
+        return;
+    };
+    let Some(model) = settings.get("model").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let family = model_family(AgentKind::Antigravity, model);
+    if let Some(family) = family
+        && let Some(id) = antigravity_model_id(model, family)
+        && let Some(entry) = out.iter_mut().find(|entry| {
+            entry.agent == AgentKind::Antigravity
+                && model_family(AgentKind::Antigravity, &entry.id) == Some(family)
+        })
+        && is_newer_model(AgentKind::Antigravity, &id, &entry.id)
+        // Helium ids carry no version, so its display name says nothing about the id.
+        && (!model.contains(' ') || entry.id.bytes().any(|b| b.is_ascii_digit()))
+    {
+        entry.label = antigravity_model_label(&id);
+        entry.id.clone_from(&id);
+        mark_default(out, AgentKind::Antigravity, &id);
+        return;
+    }
+    // Any other release of a family the picker already offers is the same or an older one. The
+    // orchestrators are separate models, not releases of each other.
+    if family.is_some_and(|family| family != "orchestrator") {
+        return;
+    }
+    if !model.contains(' ')
         // Prefixes, because a slug can carry an effort suffix such as `-high`.
         && !ANTIGRAVITY_MODELS
             .iter()
@@ -1748,6 +1832,45 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_configured_antigravity_release_replaces_the_older_entry() {
+        let home = models_home("antigravity-newer");
+        let dir = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (configured, id, label, index) in [
+            ("gemini-5-neon-high", "gemini-5-neon", "Gemini 5 Neon", 0),
+            ("Gemini 5 Neon (High)", "gemini-5-neon", "Gemini 5 Neon", 0),
+            (
+                "gemini-4.5-carbon-medium",
+                "gemini-4.5-carbon",
+                "Gemini 4.5 Carbon",
+                1,
+            ),
+            ("gemini-5-helium", "gemini-5-helium", "Gemini 5 Helium", 2),
+        ] {
+            std::fs::write(
+                dir.join("settings.json"),
+                serde_json::json!({"model": configured}).to_string(),
+            )
+            .unwrap();
+            let models = discovered(&home, AgentKind::Antigravity);
+            assert_eq!(models.len(), 5, "{configured} must not add a second entry");
+            assert_eq!(models[index].id, id);
+            assert_eq!(models[index].label, label);
+            assert_eq!(
+                models
+                    .iter()
+                    .filter(|m| m.is_default)
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>(),
+                [id]
+            );
+            let upgrades = upgrade_catalog(&home, AgentKind::Antigravity);
+            assert_eq!(upgrades[index].id, id);
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn discover_models_lists_only_current_antigravity_models() {
         let home = models_home("antigravity-models");
         let dir = home.join(".gemini/antigravity-cli");
@@ -1761,6 +1884,9 @@ mod tests {
         ];
         for configured in [
             "Gemini 4 Neon (High)",
+            "Gemini Neon (High)",
+            "Gemini 5 Neon Preview (High)",
+            "gemini-3-neon-high",
             "gemini-helium",
             "gemini-4-neon-high",
             "gemini-4-argon",

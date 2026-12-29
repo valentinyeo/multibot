@@ -368,6 +368,24 @@ fn summaries_prefer_persisted_model_and_effort_over_stale_transcript() {
         Some("Opus 4.6"),
         "a same-family alias keeps the reported version label"
     );
+    let mut newer = MetadataStore::default();
+    newer.sessions.insert(
+        "same-family".into(),
+        SessionMetaEntry {
+            model: Some("claude-opus-5-6".into()),
+            ..Default::default()
+        },
+    );
+    let ctx = DiscoveryContext {
+        metadata: &newer,
+        ..ctx
+    };
+    let upgraded = summarize_session(&ClaudeProvider, &same_family, 0, &ctx);
+    assert_eq!(
+        upgraded.model.as_deref(),
+        Some("Opus 5.6"),
+        "a chat moved to a newer release shows it before its next turn"
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 

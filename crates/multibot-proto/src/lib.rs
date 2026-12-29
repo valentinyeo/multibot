@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+mod model_family;
+pub use model_family::{
+    is_newer_model, model_family, strip_antigravity_effort_suffix, upgrade_model_choice,
+    upgrade_model_id,
+};
+
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_BROWSER_RESULT_BYTES: usize = 2 * 1024 * 1024;
 /// Largest `HostHelperReply` line a laptop may send. The hub holds a reply in memory on its way to

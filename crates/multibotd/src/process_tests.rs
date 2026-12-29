@@ -517,6 +517,8 @@ mod archive;
 mod harness;
 #[path = "process/tests/lifecycle.rs"]
 mod lifecycle;
+#[path = "process/tests/model_upgrade.rs"]
+mod model_upgrade;
 #[path = "process/tests/options.rs"]
 mod options;
 #[path = "process/tests/queue.rs"]
