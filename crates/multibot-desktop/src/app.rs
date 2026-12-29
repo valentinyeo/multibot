@@ -458,6 +458,10 @@ impl MultibotView {
                 gpui_kit::base::TextSelection::end(window, cx);
             }
             this.restore_embedded_shell_focus(window, cx);
+            // Also when the composer already has focus, so the cursor starts out visible.
+            if this.should_enforce_chat_composer_focus(window, cx) {
+                this.focus_chat_composer(window, cx);
+            }
         });
         let _prompt_change_sub = cx.subscribe(&prompt_input, |this, input, event, cx| {
             if matches!(event, gpui_kit::component::input::InputEvent::Change) {
@@ -493,6 +497,14 @@ impl MultibotView {
                 this.sidebar_state.new_workspace_draft = None;
                 cx.notify();
             }
+        });
+        // Deferred, so the click that took the focus decides first whether it opened something
+        // that keeps the keyboard.
+        let _prompt_blur_sub = cx.on_blur(&prompt_fh, window, |_, window, cx| {
+            let view = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = view.update(cx, |this, cx| this.enforce_chat_composer_focus(window, cx));
+            });
         });
         let host_fh = host_input.read(cx).focus_handle(cx);
         let _host_focus_sub = cx.on_focus(&host_fh, window, |this, _window, cx| {
@@ -718,6 +730,7 @@ impl MultibotView {
             _subscriptions: ViewSubscriptions {
                 _shared_store_sub,
                 _prompt_focus_sub,
+                _prompt_blur_sub,
                 _prompt_change_sub,
                 _window_activation_sub,
                 _appearance_sub,
@@ -1102,20 +1115,7 @@ impl Render for MultibotView {
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.focus_active_surface_default(window, cx);
         }
-        if std::mem::take(&mut self.focus.pending_focus_input)
-            && self.main_surface == MainSurface::Chat
-            && self.active_modal == ActiveModal::None
-            && !self.table_modal_state.is_open()
-            && !self.chat_state.find_open
-            && self.chat_state.focused_message_idx.is_none()
-            && !self.chat_state.message_action_menu_open
-            && self.sidebar_state.rename.is_none()
-            && self.sidebar_state.group_rename.is_none()
-            && self.sidebar_state.new_workspace_draft.is_none()
-            && !self.computer.is_open()
-        {
-            self.focus_active_surface_default(window, cx);
-        }
+        self.apply_pending_focus(window, cx);
         let stale_sidebar_focus = self.active_modal == ActiveModal::None
             && !self.table_modal_state.is_open()
             && (!self.is_sidebar_inline_edit_mounted() || self.has_mounted_chat_overlay())
@@ -1132,6 +1132,7 @@ impl Render for MultibotView {
         {
             self.focus_active_surface_default(window, cx);
         }
+        self.enforce_chat_composer_focus(window, cx);
         #[cfg(windows)]
         let browser_pane = self.render_browser_pane(cx);
         let root = div()

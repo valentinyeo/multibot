@@ -199,6 +199,35 @@ fn terminal_keeps_focus_after_opening_and_takes_it_back_on_click(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn active_window_leaves_the_terminal_focused_and_returns_to_the_composer(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let _guard = crate::terminal_pane::test_pty_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cx.update_window(handle, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.is_window_active());
+        select_resumable_chat(&view, AgentKind::Claude, false, cx);
+        window.render_frame(cx);
+        let composer = view.read(cx).inputs.prompt_input.read(cx).focus_handle(cx);
+        assert!(composer.is_focused(window));
+
+        window.press("alt-c", cx);
+        window.render_frame(cx);
+        let terminal = view.read(cx).terminal.focus_handle.clone().unwrap();
+        assert!(terminal.is_focused(window), "the composer stole the focus");
+
+        window.press("alt-c", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).terminal.is_open());
+        assert!(composer.is_focused(window));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn terminal_docks_on_the_right_at_full_height(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     let _guard = crate::terminal_pane::test_pty_lock()

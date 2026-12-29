@@ -100,6 +100,101 @@ impl MultibotView {
             .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
     }
 
+    /// Whether nothing on the Chat surface has a claim on the keyboard ahead of the session's
+    /// own input: no modal, overlay, message navigation, inline edit, drag or Computer View.
+    fn chat_surface_owns_keyboard(&self) -> bool {
+        self.main_surface == MainSurface::Chat
+            && self.active_modal == ActiveModal::None
+            && !self.table_modal_state.is_open()
+            && !self.chat_state.find_open
+            && self.chat_state.focused_message_idx.is_none()
+            && !self.chat_state.message_action_menu_open
+            && self.chat_state.image_viewer.is_none()
+            && !self.chat_state.drag_armed
+            && !self.chat_state.drag_selecting
+            && self.sidebar_state.rename.is_none()
+            && self.sidebar_state.group_rename.is_none()
+            && self.sidebar_state.new_workspace_draft.is_none()
+            && !self.computer.is_open()
+    }
+
+    /// The chat composer focus invariant: while this returns `true`, `prompt_input` must be
+    /// focused. A Shell session has no composer, and the terminal grid and a permission deny
+    /// note keep the keyboard while the user types in them.
+    ///
+    /// Only GPUI focus is covered. Restoring it never moves Win32 focus, so a docked Chrome
+    /// pane that holds the keyboard keeps it.
+    pub(crate) fn should_enforce_chat_composer_focus(&self, window: &Window, cx: &App) -> bool {
+        let composer_mounted = self.rooms.open.is_some()
+            || self
+                .selection
+                .selected_session
+                .as_ref()
+                .map_or(self.chat_state.draft_session.is_some(), |session| {
+                    session.agent != AgentKind::Shell
+                });
+        // The room panel mounts neither the terminal pane nor the permission card.
+        let typing_elsewhere = self.rooms.open.is_none()
+            && ((self.terminal.is_open()
+                && self
+                    .terminal
+                    .focus_handle
+                    .as_ref()
+                    .is_some_and(|fh| fh.is_focused(window)))
+                || self.deny_note_focused(window, cx));
+        window.is_window_active()
+            && self.chat_surface_owns_keyboard()
+            && composer_mounted
+            && !typing_elsewhere
+    }
+
+    /// Focuses the composer and restarts its cursor blink.
+    pub(crate) fn focus_chat_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_focused = self.chat_composer_focused(window, cx);
+        // Ctrl+C prefers the composer's own selection. When the user has just selected chat text,
+        // an older draft selection must not win, nor be replaced by the next keystroke.
+        let drop_draft_selection =
+            !was_focused && gpui_kit::base::TextSelection::has_selection(window, cx);
+        self.inputs.prompt_input.update(cx, |input, cx| {
+            if drop_draft_selection && !input.selected_range().is_empty() {
+                let caret = input.cursor();
+                input.set_selected_range(caret..caret, cx);
+            }
+            input.focus(window, cx);
+        });
+    }
+
+    fn chat_composer_focused(&self, window: &Window, cx: &App) -> bool {
+        self.inputs
+            .prompt_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    /// Moves focus back to the composer when the invariant is broken; otherwise does nothing.
+    pub(crate) fn enforce_chat_composer_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.chat_composer_focused(window, cx)
+            && self.should_enforce_chat_composer_focus(window, cx)
+        {
+            self.focus_chat_composer(window, cx);
+        }
+    }
+
+    /// Applies an explicit focus request (session switch, room open, Computer View close). The
+    /// request waits while something else owns the keyboard. It also covers Shell sessions and
+    /// background windows, which the composer invariant does not.
+    pub(super) fn apply_pending_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.pending_focus_input && self.chat_surface_owns_keyboard() {
+            self.focus.pending_focus_input = false;
+            self.focus_active_surface_default(window, cx);
+        }
+    }
+
     /// Returns `true` when focus is currently on one of the known view-owned `FocusHandle`s
     /// whose subtree is mounted in the current render state.
     pub(crate) fn is_focused_on_mounted_known_handle(&self, window: &Window, cx: &App) -> bool {
@@ -161,6 +256,9 @@ impl MultibotView {
                         .read(cx)
                         .focus_handle(cx)
                         .is_focused(window)))
+            || (self.main_surface == MainSurface::Chat
+                && self.rooms.open.is_none()
+                && self.deny_note_focused(window, cx))
             // The room panel does not mount the terminal pane.
             || (self.main_surface == MainSurface::Chat
                 && self.rooms.open.is_none()

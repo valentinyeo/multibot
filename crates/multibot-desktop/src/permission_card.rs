@@ -10,6 +10,21 @@ impl MultibotView {
         self.chat_state.pending_permissions.get(&key)?.first()
     }
 
+    fn active_deny_note(&self) -> Option<&gpui_kit::Entity<InputState>> {
+        let prompt = self.active_permission_prompt()?;
+        let key =
+            canonical_session_key(self.active_session_host(), prompt.agent, &prompt.session_id);
+        self.chat_state
+            .deny_note_inputs
+            .get(&(key, prompt.request_id.clone()))
+    }
+
+    /// Whether the user is typing in the deny note of the permission card on screen.
+    pub(crate) fn deny_note_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.active_deny_note()
+            .is_some_and(|note| note.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     pub(super) fn respond_to_permission(
         &mut self,
         prompt: &PermissionPrompt,
@@ -52,12 +67,8 @@ impl MultibotView {
         let Some(prompt) = self.active_permission_prompt().cloned() else {
             return false;
         };
-        let key =
-            canonical_session_key(self.active_session_host(), prompt.agent, &prompt.session_id);
         let message = self
-            .chat_state
-            .deny_note_inputs
-            .get(&(key, prompt.request_id.clone()))
+            .active_deny_note()
             .map(|input| input.read(cx).value().trim().to_string())
             .filter(|note| !note.is_empty());
         self.respond_to_permission(&prompt, PermissionDecision::Deny { message }, cx);

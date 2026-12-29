@@ -421,6 +421,11 @@ impl MultibotView {
                         TextSelection::is_selectable_at(ev.position, window, cx);
                     this.chat_state.drag_pointer = Some(ev.position);
                     this.chat_state.selection_quote_popover = None;
+                    // Clicking the transcript ends message navigation. An open menu still needs
+                    // the message its rows act on.
+                    if !this.chat_state.message_action_menu_open {
+                        this.chat_state.focused_message_idx = None;
+                    }
                 }
             }));
 
@@ -1381,6 +1386,7 @@ impl MultibotView {
                             }
                             if event.pressed_button != Some(MouseButton::Left) {
                                 this.chat_state.stop_drag_selection();
+                                cx.notify();
                                 TextSelection::end(window, cx);
                                 return;
                             }
@@ -1405,7 +1411,11 @@ impl MultibotView {
                     }
                     let _ = view.update(cx, |this, cx| {
                         let was_selecting = this.chat_state.drag_selecting;
-                        this.chat_state.stop_drag_selection();
+                        // A plain click changes nothing else, so ask for the frame that puts
+                        // the focus back in the composer.
+                        if this.chat_state.stop_drag_selection() {
+                            cx.notify();
+                        }
                         if !was_selecting {
                             return;
                         }
@@ -1419,7 +1429,11 @@ impl MultibotView {
                         if !phase.capture() || event.pressed_button == Some(MouseButton::Left) {
                             return;
                         }
-                        let _ = view.update(cx, |this, _| this.chat_state.stop_drag_selection());
+                        let _ = view.update(cx, |this, cx| {
+                            if this.chat_state.stop_drag_selection() {
+                                cx.notify();
+                            }
+                        });
                         TextSelection::end(window, cx);
                     },
                 );
