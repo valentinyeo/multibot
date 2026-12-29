@@ -448,9 +448,16 @@ fn read_proc_vm_hwm_kib(pid: u32) -> Option<u64> {
     None
 }
 
+fn rss_budget_multibotd_bin() -> String {
+    std::env::var("MULTIBOTD_RSS_BIN")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_multibotd").to_string())
+}
+
 #[tokio::test]
 async fn multibotd_stdio_huge_base64_and_20mib_non_base64_stay_under_10mb_vmhwm() {
-    let bin = env!("CARGO_BIN_EXE_multibotd");
+    let bin = rss_budget_multibotd_bin();
     let home = temp_home("b64-and-20mib-hwm");
     let claude_dir = home.join(".claude/projects/-b64-hwm");
     fs::create_dir_all(&claude_dir).unwrap();
@@ -1218,7 +1225,8 @@ async fn pi_cursor_active_discovery_history_live_updates_stay_under_10mb() {
         )
         .unwrap();
     }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
+    let bin = rss_budget_multibotd_bin();
+    let mut child = Command::new(&bin)
         .arg("--stdio")
         .env("MULTIBOT_DISABLE_HUB", "1")
         .env("HOME", &home)
