@@ -408,7 +408,7 @@ fn is_placeholder(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     value.chars().count() < MIN_SECRET_CHARS
         || value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        || value.chars().all(|c| Some(c) == value.chars().next())
+        || value.chars().all(|c| value.starts_with(c))
         || [
             "your_",
             "your-",
