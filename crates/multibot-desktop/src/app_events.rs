@@ -10,9 +10,11 @@ fn feature_label_for_request_variant(variant: &str) -> &'static str {
     match variant {
         "set_session_proactive" => "Proactive mode",
         "voice_turn" => "Voice mode",
+        "stage_secrets" => "Safe secrets",
         "rewind_session" => "Rewind",
         "host_helper" => "Local Helper",
         "switch_harness" => "Switch harness",
+        "fork_session" => "Fork chat",
         "force_send_queued_prompt" | "cancel_queued_prompt" => "Prompt queue controls",
         _ => "This feature",
     }
@@ -54,6 +56,45 @@ impl MultibotView {
             })
     }
 
+    /// Routes the answer to a `StageSecrets` request to the window that asked. Returns true for
+    /// every such answer, so no other window reports it.
+    pub(crate) fn handle_secret_stage_event(
+        &mut self,
+        host_label: &str,
+        event: &ServerEvent,
+    ) -> bool {
+        match event {
+            ServerEvent::SecretsStaged {
+                request_id,
+                references,
+            } => self
+                .chat_state
+                .finish_secret_stage(request_id, Ok(references.clone())),
+            ServerEvent::Error { code, message } if code == "stage_secrets_failed" => {
+                if let Some((request_id, reason)) = message.split_once(": ") {
+                    self.chat_state
+                        .finish_secret_stage(request_id, Err(reason.to_string()));
+                }
+            }
+            // A hub from before `StageSecrets` answers without the request id.
+            ServerEvent::Error { code, message }
+                if code == "bad_request"
+                    && extract_unknown_variant(message) == Some("stage_secrets") =>
+            {
+                let reason = format_server_error_notice(
+                    host_label,
+                    self.daemon_version_for_host(host_label),
+                    code,
+                    message,
+                );
+                self.chat_state
+                    .fail_secret_stage_on_host(host_label, reason);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Handles daemon `ServerEvent`s fanned out from the App-scoped connection consumer (or from
     /// another `Ctrl+N` window in tests) uniformly across ALL open windows without spurious redraws.
     pub(crate) fn handle_daemon_server_event_with_hint(
@@ -63,6 +104,9 @@ impl MultibotView {
         is_older_page_hint: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.handle_secret_stage_event(host_label, &event) {
+            return;
+        }
         let background_noop = if let ServerEvent::SessionUpdated { session } = &event {
             self.main_surface == MainSurface::Chat
                 && !self
@@ -183,6 +227,7 @@ impl MultibotView {
             | ServerEvent::BridgeStreamData { .. }
             | ServerEvent::BridgeStreamClose { .. }
             | ServerEvent::RepoFavicon { .. }
+            | ServerEvent::SecretsStaged { .. }
             | ServerEvent::Unknown => {}
             ServerEvent::ProjectDirReady {
                 path,
@@ -324,6 +369,10 @@ impl MultibotView {
             }
             ServerEvent::HarnessSwitched { previous, session } => {
                 self.apply_harness_switch(host_label, previous, session, cx);
+                changed = true;
+            }
+            ServerEvent::SessionForked { source_id, session } => {
+                self.apply_session_forked(host_label, source_id, session, cx);
                 changed = true;
             }
             ServerEvent::SessionSpawned { session } => {
@@ -542,6 +591,10 @@ impl MultibotView {
                 }
                 if code == "switch_harness_failed" {
                     self.chat_state.pending_harness_switch = None;
+                }
+                // An older hub answers `/fork` with `bad_request`.
+                if code == "fork_session_failed" || code == "bad_request" {
+                    self.chat_state.pending_fork = None;
                 }
                 self.notice = Some(format_server_error_notice(
                     host_label,

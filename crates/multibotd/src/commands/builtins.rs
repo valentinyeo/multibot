@@ -1,5 +1,9 @@
 use super::*;
 
+/// The desktop runs `/fork` itself, for every agent, so no CLI ever receives it.
+const FORK_DESCRIPTION: &str =
+    "Fork a fresh chat from the last reply without touching this session";
+
 fn builtin_item(name: &str, description: &str, opens_in_terminal: bool) -> SlashCommandItem {
     SlashCommandItem {
         name: name.to_string(),
@@ -20,6 +24,7 @@ pub(super) fn builtin_commands(agent: AgentKind) -> Vec<SlashCommandItem> {
                 ("context", "Visualize current context usage"),
                 ("cost", "Show token usage and cost"),
                 ("doctor", "Check Claude Code health"),
+                ("fork", FORK_DESCRIPTION),
                 ("help", "Show available commands"),
                 ("init", "Initialize project CLAUDE.md"),
                 ("login", "Log in to Anthropic account"),
@@ -45,7 +50,6 @@ pub(super) fn builtin_commands(agent: AgentKind) -> Vec<SlashCommandItem> {
                 "exit",
                 "export",
                 "feedback",
-                "fork",
                 "hooks",
                 "ide",
                 "install-github-app",
@@ -93,6 +97,7 @@ pub(super) fn builtin_commands(agent: AgentKind) -> Vec<SlashCommandItem> {
                 ("export", "Export conversation transcript"),
                 ("fast", "Toggle fast execution mode"),
                 ("feedback", "Send feedback"),
+                ("fork", FORK_DESCRIPTION),
                 ("init", "Initialize project instructions"),
                 ("logout", "Log out of Codex"),
                 ("mention", "Mention a file in context"),
@@ -111,7 +116,6 @@ pub(super) fn builtin_commands(agent: AgentKind) -> Vec<SlashCommandItem> {
                 "archive",
                 "delete",
                 "experimental",
-                "fork",
                 "goal",
                 "hooks",
                 "ide",
@@ -145,11 +149,15 @@ pub(super) fn builtin_commands(agent: AgentKind) -> Vec<SlashCommandItem> {
             }
             out
         }
-        AgentKind::Pi => vec![builtin_item("rename", "Rename current session", false)],
-        AgentKind::Cursor => Vec::new(),
+        AgentKind::Pi => vec![
+            builtin_item("fork", FORK_DESCRIPTION, false),
+            builtin_item("rename", "Rename current session", false),
+        ],
+        AgentKind::Cursor => vec![builtin_item("fork", FORK_DESCRIPTION, false)],
         AgentKind::Antigravity => {
             let live = [
                 ("rename", "Rename current session"),
+                ("fork", FORK_DESCRIPTION),
                 ("compact", "Compact conversation context"),
                 ("plan", "Plan complex multi-step work"),
                 ("goal", "Run long-running autonomous goal"),

@@ -1026,6 +1026,25 @@ impl MultibotView {
             });
         }
 
+        // Forks the open chat, whose history this window holds, so a right-clicked row is no target.
+        if self
+            .selection
+            .selected_session
+            .as_ref()
+            .is_some_and(|session| session.agent != AgentKind::Shell)
+        {
+            cmds.push(PaletteCommandSpec {
+                id: "pal-cmd-fork-chat".into(),
+                label: "Fork chat".into(),
+                chord: String::new(),
+                category: PaletteCategory::Sessions,
+                destructive: false,
+                aliases: vec!["/fork".into()],
+                tab_context: false,
+                global: true,
+            });
+        }
+
         // Listed only for a chat that has a CLI to open, but also while its turn is still
         // running, so running it can say why it has to wait.
         if self.active_cli_resume().is_some() {

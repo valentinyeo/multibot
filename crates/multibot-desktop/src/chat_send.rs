@@ -963,6 +963,9 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         self.apply_pending_draft(window, cx);
+        if self.hold_send_for_secrets(force, window, cx) {
+            return;
+        }
         if self.send_room_message(window, cx) {
             return;
         }
@@ -1116,6 +1119,17 @@ impl MultibotView {
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.slash_picker_state.close();
             self.dissolve_session_key(&key, cx);
+            return;
+        }
+        // Before the reactivation below: forking a closed chat must not reopen it.
+        if let Some(title) = crate::chat_fork::fork_title_from_input(&trimmed) {
+            if self.fork_selected_session(title, cx) {
+                self.record_sent_slash_commands(session.agent, cx);
+                self.inputs
+                    .prompt_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.slash_picker_state.close();
+            }
             return;
         }
         if self

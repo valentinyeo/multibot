@@ -5721,3 +5721,19 @@ fn rooms_never_inherit_the_workspace_favicon_but_keep_their_own() {
     store.set_session_favicon(&room, None);
     assert_eq!(store.resolve_session_favicon(&room), None);
 }
+
+#[test]
+fn copying_a_workspace_files_the_new_chat_and_leaves_the_old_one_alone() {
+    let mut store = WorkspaceStore::new();
+    let workspace = store.create_workspace("Launch", None).unwrap().id;
+    store.copy_session_workspace("unknown", "fork");
+    assert!(!store.session_meta.contains_key("fork"));
+
+    store.assign_session_workspace("source", &workspace);
+    store.toggle_pin("source", false);
+    let source = store.session_meta["source"].clone();
+    store.copy_session_workspace("source", "fork");
+    assert_eq!(store.effective_workspace_id("fork"), workspace);
+    assert!(!store.is_pinned("fork", false));
+    assert_eq!(store.session_meta["source"], source);
+}

@@ -32,6 +32,8 @@ mod permission_card;
 mod reactions;
 #[path = "chat_screencast2.rs"]
 mod screencast2;
+#[path = "chat_secrets.rs"]
+mod secrets;
 #[path = "chat_send.rs"]
 mod send;
 #[path = "chat_text.rs"]
@@ -45,6 +47,7 @@ use incoming::classify_incoming;
 pub(crate) use markdown::*;
 pub(crate) use reactions::*;
 pub(crate) use screencast2::*;
+pub(crate) use secrets::*;
 pub(crate) use text::*;
 pub(crate) use view_state::*;
 

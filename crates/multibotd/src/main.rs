@@ -21,6 +21,7 @@ mod project_dirs;
 mod providers;
 mod rooms;
 mod search;
+mod secrets;
 mod server_workspaces;
 mod sessions;
 mod shell_watch;
@@ -948,6 +949,23 @@ impl Daemon {
                     proactive_mgr.adopt_session(&session_id);
                 }
             }
+            ClientRequest::ForkSession {
+                session,
+                context,
+                title,
+                options,
+            } => {
+                let source_id = session.id.clone();
+                let _ = out_tx.send(
+                    match process_mgr.fork_session(session, context, title, options) {
+                        Ok(session) => ServerEvent::SessionForked { source_id, session },
+                        Err(err) => ServerEvent::Error {
+                            code: "fork_session_failed".into(),
+                            message: err.to_string(),
+                        },
+                    },
+                );
+            }
             ClientRequest::SpawnSession {
                 agent,
                 cwd,
@@ -1176,6 +1194,10 @@ impl Daemon {
                 session_title,
                 turns,
             ),
+            ClientRequest::StageSecrets {
+                request_id,
+                secrets,
+            } => secrets::stage_in_background(home, out_tx, request_id, secrets),
         }
     }
 

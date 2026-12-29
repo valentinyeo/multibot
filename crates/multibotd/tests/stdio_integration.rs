@@ -1637,6 +1637,126 @@ done
 }
 
 #[tokio::test]
+async fn fork_session_lists_both_chats_and_reports_refusals() {
+    use multibot_proto::{HandoverContext, HandoverTurn, MessageRole};
+    let home = temp_home("fork");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_multibotd"))
+        .arg("--stdio")
+        .env("MULTIBOT_DISABLE_HUB", "1")
+        .env("HOME", &home)
+        .env("TMUX_TMPDIR", &home)
+        .env_remove("TMUX")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("MULTIPROMPT_STATE_DIR")
+        .env_remove("XDG_STATE_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    async fn ask(
+        input: &mut tokio::process::ChildStdin,
+        output: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        request: ClientRequest,
+    ) -> ServerEvent {
+        input
+            .write_all(encode_line(&request).unwrap().as_bytes())
+            .await
+            .unwrap();
+        input.flush().await.unwrap();
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(10), output.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match decode_line::<ServerEvent>(&line).unwrap() {
+                event @ (ServerEvent::SessionSpawned { .. }
+                | ServerEvent::SessionForked { .. }
+                | ServerEvent::Sessions { .. }
+                | ServerEvent::Error { .. }) => return event,
+                _ => continue,
+            }
+        }
+    }
+    let context = |chars: usize| HandoverContext {
+        turns: vec![HandoverTurn {
+            role: MessageRole::Assistant,
+            text: "x".repeat(chars),
+        }],
+    };
+    let ServerEvent::SessionSpawned { session: source } = ask(&mut input, &mut output, ClientRequest::SpawnSession {
+        agent: AgentKind::Claude,
+        cwd: home.to_string_lossy().into(),
+        title: Some("Main chat".into()),
+        initial_prompt: None,
+        options: None,
+    })
+    .await
+    else {
+        panic!("expected the source chat")
+    };
+    let ServerEvent::SessionForked { source_id, session } = ask(&mut input, &mut output, ClientRequest::ForkSession {
+        session: source.clone(),
+        context: context(10),
+        title: None,
+        options: None,
+    })
+    .await
+    else {
+        panic!("expected the forked chat")
+    };
+    assert_eq!(source_id, source.id);
+    assert_ne!(session.id, source.id);
+    assert_eq!(session.title, "Main chat (fork)");
+
+    let ServerEvent::Sessions { sessions } = ask(&mut input, &mut output, ClientRequest::ListSessions {
+        limit: Some(50),
+        include_archived: None,
+    })
+    .await
+    else {
+        panic!("expected the session list")
+    };
+    for (id, title) in [
+        (&source.id, "Main chat"),
+        (&session.id, "Main chat (fork)"),
+    ] {
+        let listed = sessions.iter().find(|s| s.id == *id).unwrap();
+        assert_eq!(listed.title, title);
+        assert!(!listed.archived);
+    }
+
+    let shell = multibot_proto::SessionSummary {
+        agent: AgentKind::Shell,
+        ..source.clone()
+    };
+    for (session, context, expected) in [
+        (shell, context(10), "Shell sessions cannot be forked"),
+        (source, context(16_001), "handover context exceeds limit"),
+    ] {
+        let reply = ask(&mut input, &mut output, ClientRequest::ForkSession {
+            session,
+            context,
+            title: None,
+            options: None,
+        })
+        .await;
+        assert!(
+            matches!(&reply, ServerEvent::Error { code, message }
+                if code == "fork_session_failed" && message == expected),
+            "{reply:?}"
+        );
+    }
+    drop(input);
+    child.wait().await.unwrap();
+    let _ = fs::remove_dir_all(home);
+}
+
+#[tokio::test]
 async fn browser_cli_roundtrip_through_connected_daemon() {
     use multibot_proto::{BrowserCommand, BrowserResponse};
     use serde_json::json;

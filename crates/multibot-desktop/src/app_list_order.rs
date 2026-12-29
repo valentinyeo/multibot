@@ -73,7 +73,7 @@ impl MultibotView {
             ServerEvent::SessionUpdated { .. } | ServerEvent::SessionArchived { .. } => {
                 self.defer_list_resort(cx);
             }
-            ServerEvent::SessionSpawned { .. } => {
+            ServerEvent::SessionSpawned { .. } | ServerEvent::SessionForked { .. } => {
                 self.reset_list_order(cx);
             }
             _ => {}

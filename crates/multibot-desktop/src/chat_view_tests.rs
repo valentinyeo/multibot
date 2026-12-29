@@ -90,6 +90,8 @@ mod delivery;
 mod drag_selection;
 #[path = "chat_view_tests/folded_updates.rs"]
 mod folded_updates;
+#[path = "chat_view_tests/fork.rs"]
+mod fork;
 #[path = "chat_view_tests/image_viewer.rs"]
 mod image_viewer;
 #[path = "chat_view_tests/incoming_messages.rs"]
@@ -112,6 +114,8 @@ mod reactions;
 mod rendering;
 #[path = "chat_view_tests/scrolling.rs"]
 mod scrolling;
+#[path = "chat_view_tests/secrets.rs"]
+mod secret_chips;
 
 #[path = "chat_view_tests/draft_session.rs"]
 mod draft_session;

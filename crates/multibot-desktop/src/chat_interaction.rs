@@ -813,6 +813,19 @@ impl MultibotView {
             return;
         }
 
+        // Ctrl+Shift+V -> paste as plain text, without holding secrets back. A focused shell
+        // takes this chord for itself before it gets here.
+        if ks.modifiers.control
+            && !ks.modifiers.alt
+            && ks.modifiers.shift
+            && ks.key.eq_ignore_ascii_case("v")
+            && self.paste_plain_text(window, cx)
+        {
+            self.chat_state.slash_sync_pending = false;
+            cx.stop_propagation();
+            return;
+        }
+
         // Font zoom: Ctrl++ / Ctrl+= / Ctrl+- / Ctrl+0
         if ks.modifiers.control && !ks.modifiers.alt {
             match ks.key.as_str() {

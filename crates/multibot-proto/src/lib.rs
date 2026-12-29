@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
 
 mod model_family;
+mod secrets;
 pub use model_family::{
     is_newer_model, model_family, strip_antigravity_effort_suffix, upgrade_model_choice,
     upgrade_model_id,
 };
+pub use secrets::{SecretInput, StagedSecretRef, is_valid_op_ref, is_valid_secret_name};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_BROWSER_RESULT_BYTES: usize = 2 * 1024 * 1024;
@@ -430,20 +432,7 @@ impl HandoverContext {
             .filter(|m| matches!(m.role, MessageRole::User | MessageRole::Assistant))
             .take(24)
         {
-            let text = if message.text.is_empty() {
-                message
-                    .blocks
-                    .iter()
-                    .filter_map(|b| match b {
-                        MessageBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                message.text.clone()
-            };
-            let text: String = text.chars().take(remaining.min(4000)).collect();
+            let text: String = Self::visible_text(message).chars().take(remaining.min(4000)).collect();
             remaining -= text.chars().count();
             if !text.is_empty() {
                 turns.push(HandoverTurn {
@@ -457,6 +446,34 @@ impl HandoverContext {
         }
         turns.reverse();
         Self { turns }
+    }
+
+    /// The conversation up to its last assistant reply, so a fork never carries a question
+    /// nobody has answered. Keeps every message while there is no reply yet.
+    pub fn from_messages_up_to_last_assistant(messages: &[ChatMessage]) -> Self {
+        let end = messages
+            .iter()
+            .rposition(|m| {
+                m.role == MessageRole::Assistant && !Self::visible_text(m).trim().is_empty()
+            })
+            .map_or(messages.len(), |last| last + 1);
+        Self::from_messages(&messages[..end])
+    }
+
+    fn visible_text(message: &ChatMessage) -> std::borrow::Cow<'_, str> {
+        if !message.text.is_empty() {
+            return message.text.as_str().into();
+        }
+        message
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                MessageBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into()
     }
 }
 
@@ -1121,6 +1138,15 @@ pub enum ClientRequest {
         target: HarnessChoice,
         context: HandoverContext,
     },
+    /// Starts a second chat that continues `context`. The source `session` is only read.
+    ForkSession {
+        session: SessionSummary,
+        context: HandoverContext,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<SessionOptions>,
+    },
     SpawnSession {
         agent: AgentKind,
         cwd: String,
@@ -1253,6 +1279,13 @@ pub enum ClientRequest {
         session_id: String,
         session_title: String,
         turns: Vec<VoiceTranscriptEntry>,
+    },
+    /// Stores each secret in its own private file on this host for 24 hours. The daemon answers
+    /// with `SecretsStaged`, or with a `stage_secrets_failed` error whose message starts with
+    /// `<request_id>: `.
+    StageSecrets {
+        request_id: String,
+        secrets: Vec<SecretInput>,
     },
 }
 
@@ -1410,6 +1443,10 @@ pub enum ServerEvent {
         previous: SessionSummary,
         session: SessionSummary,
     },
+    SessionForked {
+        source_id: String,
+        session: SessionSummary,
+    },
     SessionSpawned {
         session: SessionSummary,
     },
@@ -1512,6 +1549,12 @@ pub enum ServerEvent {
     /// The stream is over, so the laptop stops the daemon behind it.
     BridgeStreamClose {
         channel_id: String,
+    },
+    /// The private files that hold the secrets of the `StageSecrets` request with the same
+    /// `request_id`, in request order. Never carries a secret value.
+    SecretsStaged {
+        request_id: String,
+        references: Vec<StagedSecretRef>,
     },
     Error {
         code: String,
@@ -3662,6 +3705,78 @@ mod handover_tests {
             unreachable!()
         };
         assert_eq!(actual, session);
+    }
+
+    fn message(role: MessageRole, text: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fork_context_ends_at_the_last_assistant_reply() {
+        let user = |text| message(MessageRole::User, text);
+        let assistant = |text| message(MessageRole::Assistant, text);
+        let in_blocks = ChatMessage {
+            blocks: vec![MessageBlock::Text {
+                text: "Answer".into(),
+            }],
+            ..assistant("")
+        };
+        for (messages, expected) in [
+            (
+                vec![user("Ask"), assistant("Answer"), user("Pending")],
+                vec!["Ask", "Answer"],
+            ),
+            (
+                vec![user("Ask"), in_blocks, user("Pending"), assistant("")],
+                vec!["Ask", "Answer"],
+            ),
+            (vec![user("Ask"), assistant("Answer")], vec!["Ask", "Answer"]),
+            (vec![user("One"), user("Two")], vec!["One", "Two"]),
+            (vec![], vec![]),
+        ] {
+            let context = HandoverContext::from_messages_up_to_last_assistant(&messages);
+            let texts: Vec<_> = context.turns.iter().map(|t| t.text.as_str()).collect();
+            assert_eq!(texts, expected);
+        }
+    }
+
+    #[test]
+    fn fork_messages_round_trip() {
+        let session = SessionSummary {
+            id: "source".into(),
+            ..Default::default()
+        };
+        for (title, options) in [
+            (None, None),
+            (
+                Some("Try Sonnet".to_string()),
+                Some(SessionOptions {
+                    model: Some("sonnet".into()),
+                    ..Default::default()
+                }),
+            ),
+        ] {
+            let request = ClientRequest::ForkSession {
+                session: session.clone(),
+                context: HandoverContext { turns: Vec::new() },
+                title,
+                options,
+            };
+            let line = encode_line(&request).unwrap();
+            assert!(line.contains("\"op\":\"fork_session\""), "{line}");
+            assert_eq!(decode_line::<ClientRequest>(&line).unwrap(), request);
+        }
+        let event = ServerEvent::SessionForked {
+            source_id: "source".into(),
+            session,
+        };
+        let line = encode_line(&event).unwrap();
+        assert!(line.contains("\"event\":\"session_forked\""), "{line}");
+        assert_eq!(decode_line::<ServerEvent>(&line).unwrap(), event);
     }
 }
 

@@ -866,6 +866,7 @@ impl ProcessManager {
                 started: true,
                 previous_segments: vec![frozen],
                 handover_note: None,
+                is_fork: false,
             },
         };
         if let Err(err) = crate::continuity::save(&self.home, session_id, &handover) {
