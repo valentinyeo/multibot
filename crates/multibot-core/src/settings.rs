@@ -180,6 +180,9 @@ pub struct MultibotSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub theme: ThemePreference,
+    /// Closing the last window hides Multibot to the Windows tray instead of quitting.
+    #[serde(default)]
+    pub keep_running_in_tray: bool,
     /// Slash command and skill use counts, keyed by lowercase name without `/` or `$`.
     #[serde(default)]
     pub slash_command_usage: BTreeMap<String, SlashCommandUsage>,
@@ -205,6 +208,7 @@ impl Default for MultibotSettings {
             last_update_etag: None,
             auto_check_updates: true,
             theme: ThemePreference::Night,
+            keep_running_in_tray: false,
             slash_command_usage: BTreeMap::new(),
         }
     }
@@ -587,6 +591,26 @@ mod tests {
             settings.save_to(&path).unwrap();
             assert!(std::fs::read_to_string(&path).unwrap().contains(json));
             assert_eq!(MultibotSettings::load_from(&path).unwrap().theme, pref);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keep_running_in_tray_defaults_off_and_roundtrips_both_choices() {
+        let legacy: MultibotSettings = serde_json::from_str(r#"{"sidebar_mode":"open"}"#).unwrap();
+        assert!(!legacy.keep_running_in_tray);
+        let dir = std::env::temp_dir().join(format!("multibot-tray-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let mut settings = MultibotSettings::default();
+        for keep in [true, false] {
+            settings.keep_running_in_tray = keep;
+            settings.save_to(&path).unwrap();
+            assert_eq!(
+                MultibotSettings::load_from(&path)
+                    .unwrap()
+                    .keep_running_in_tray,
+                keep
+            );
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

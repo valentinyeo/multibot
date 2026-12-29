@@ -717,6 +717,19 @@ fn position(parent: usize, browser: usize, rect: BrowserPaneRect) {
     }
 }
 
+/// Hiding or showing the parent raises no event the hooks listen to, so the caller says so.
+pub(crate) fn follow_parent_visibility(parent: usize) {
+    let visible = VISIBLE
+        .lock()
+        .unwrap()
+        .get(&parent)
+        .map(|dock| (dock.browser_hwnd, dock.client_rect));
+    if let Some((browser, rect)) = visible {
+        position(parent, browser, rect);
+        update_hooks();
+    }
+}
+
 /// Hides a docked window that has no docked rect. Chromium shows the window again
 /// when a background session's CDP command activates a tab, so every such event has
 /// to put it back. The visible dock of the same parent, if any, is re-positioned last so

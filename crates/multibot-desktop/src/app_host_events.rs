@@ -555,6 +555,10 @@ impl MultibotView {
                         cx.global_mut::<SharedAppStore>()
                             .apply_harness_switch(host_label, previous, session);
                     }
+                    ServerEvent::SessionForked { source_id, session } => {
+                        cx.global_mut::<SharedAppStore>()
+                            .apply_session_forked(host_label, source_id, session);
+                    }
                     ServerEvent::SessionSpawned { session } => {
                         let store = cx.global_mut::<SharedAppStore>();
                         if let Some(existing) = store
@@ -691,6 +695,7 @@ impl MultibotView {
                             | ServerEvent::Rooms { .. }
                             | ServerEvent::SessionUpdated { .. }
                             | ServerEvent::SessionSpawned { .. }
+                            | ServerEvent::SessionForked { .. }
                             | ServerEvent::SessionArchived { .. }
                             | ServerEvent::HarnessSwitched { .. }
                             | ServerEvent::RoomCreated { .. }

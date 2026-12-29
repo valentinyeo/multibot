@@ -674,6 +674,29 @@ impl MultibotView {
                 global: true,
             },
             PaletteCommandSpec {
+                id: "pal-cmd-keep-in-tray".into(),
+                label: "Keep running in tray".into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: ["system tray", "minimize to tray", "background"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-quit".into(),
+                label: "Quit Multibot".into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: vec!["exit".into(), "close app".into()],
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
                 id: "pal-cmd-shortcuts".into(),
                 label: "Show Keyboard Shortcuts".into(),
                 chord: "F1".into(),
@@ -988,6 +1011,25 @@ impl MultibotView {
                 category: PaletteCategory::Sessions,
                 destructive: false,
                 aliases: vec![],
+                tab_context: false,
+                global: true,
+            });
+        }
+
+        // Forks the open chat, whose history this window holds, so a right-clicked row is no target.
+        if self
+            .selection
+            .selected_session
+            .as_ref()
+            .is_some_and(|session| session.agent != AgentKind::Shell)
+        {
+            cmds.push(PaletteCommandSpec {
+                id: "pal-cmd-fork-chat".into(),
+                label: "Fork chat".into(),
+                chord: String::new(),
+                category: PaletteCategory::Sessions,
+                destructive: false,
+                aliases: vec!["/fork".into()],
                 tab_context: false,
                 global: true,
             });

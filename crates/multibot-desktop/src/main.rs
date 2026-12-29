@@ -9,6 +9,7 @@ mod app;
 mod browser_cdp;
 mod browser_pane;
 mod chat_composer_attachments;
+mod chat_fork;
 mod chat_info;
 mod chat_view;
 mod computer_view;
@@ -31,6 +32,7 @@ mod state;
 mod table_modal;
 mod terminal_pane;
 mod theme;
+mod tray_policy;
 mod update_ui;
 mod voice;
 // Linux builds the stub speaker only; the duplex processor runs on Windows.
@@ -38,6 +40,8 @@ mod voice;
 mod voice_audio;
 mod voice_call;
 mod voice_call_view;
+#[cfg(windows)]
+mod windows_tray;
 mod workspace_persistence;
 
 use app::{
@@ -327,6 +331,8 @@ fn main() {
                 store.flush_startup_snapshot();
             }
             workspace_persistence::flush();
+            #[cfg(windows)]
+            windows_tray::remove_icon(cx);
             async {}
         })
         .detach();
@@ -377,6 +383,8 @@ fn main() {
             cx.new(|cx| MultibotView::new(rt, window, cx))
         })
         .expect("failed to open Multibot window");
+        #[cfg(windows)]
+        windows_tray::sync_icon(cx);
 
         if !smoke_test {
             view.update(cx, |v, cx| {

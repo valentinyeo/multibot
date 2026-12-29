@@ -294,6 +294,7 @@ async fn switched_chat_watcher_preserves_history_and_translates_live_offsets() {
             started: true,
             previous_segments: Vec::new(),
             handover_note: None,
+            is_fork: false,
         },
     )
     .unwrap();

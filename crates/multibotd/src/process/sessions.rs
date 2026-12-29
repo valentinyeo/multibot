@@ -1,6 +1,139 @@
 use super::*;
 
+fn validate_handover_context(context: &multibot_proto::HandoverContext) -> Result<()> {
+    if context.turns.len() > 24
+        || context
+            .turns
+            .iter()
+            .map(|t| t.text.chars().count())
+            .sum::<usize>()
+            > 16_000
+    {
+        return Err(anyhow!("handover context exceeds limit"));
+    }
+    Ok(())
+}
+
+const FORK_SUFFIX: &str = " (fork)";
+
+fn fork_title(source: &SessionSummary, requested: Option<&str>) -> String {
+    requested.and_then(sanitize_title).unwrap_or_else(|| {
+        let title =
+            sanitize_title(&source.title).unwrap_or_else(|| source.agent.label().to_string());
+        let base = title.strip_suffix(FORK_SUFFIX).unwrap_or(&title);
+        let room = MAX_SESSION_TITLE_CHARS - FORK_SUFFIX.len();
+        let base: String = base.chars().take(room).collect();
+        format!("{}{FORK_SUFFIX}", base.trim_end())
+    })
+}
+
 impl ProcessManager {
+    /// Starts a second chat that continues `context` on the same agent. The source is only read,
+    /// so it may even be in the middle of a turn.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fork_session(
+        &self,
+        source: SessionSummary,
+        context: multibot_proto::HandoverContext,
+        title: Option<String>,
+        options: Option<SessionOptions>,
+    ) -> Result<SessionSummary> {
+        let agent = source.agent;
+        if agent == AgentKind::Shell {
+            return Err(anyhow!("Shell sessions cannot be forked"));
+        }
+        let cwd = source
+            .cwd
+            .clone()
+            .ok_or_else(|| anyhow!("Chat has no working directory"))?;
+        validate_cwd(&cwd).map_err(|e| anyhow!(e))?;
+        validate_handover_context(&context)?;
+        // `source.model` can be a transcript's display label, so only real picks are carried.
+        let stored = MetadataStore::load(&self.home).get(&source.id).cloned();
+        let picked = options.unwrap_or_default();
+        let (mut options, _) = agent.carry_options_to(&SessionOptions {
+            model: picked
+                .model
+                .or_else(|| stored.as_ref().and_then(|meta| meta.model.clone())),
+            effort: picked
+                .effort
+                .or_else(|| stored.as_ref().and_then(|meta| meta.effort))
+                .or(source.effort),
+            permission: picked.permission,
+        });
+        if agent == AgentKind::Claude {
+            options.model = options.model.as_deref().and_then(normalize_claude_model_arg);
+        }
+        validate_options(agent, Some(&options))?;
+
+        let id = mint_uuid_v4(self.next_seq(), &cwd);
+        let source_path = if agent == AgentKind::Codex {
+            self.home
+                .join(".multibot/codex")
+                .join(format!("{id}.jsonl"))
+        } else {
+            self.resolve_session_source_path(&id, agent, Some(&cwd))
+        };
+        if let Some(parent) = source_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let ts = now_ms();
+        let mut session = SessionSummary {
+            id: id.clone(),
+            agent,
+            title: fork_title(&source, title.as_deref()),
+            cwd: Some(cwd),
+            source_path: source_path.to_string_lossy().into_owned(),
+            updated_at_ms: ts,
+            workspace: source.workspace.clone(),
+            model: options.model.clone(),
+            effort: options.effort,
+            ..Default::default()
+        };
+        let handover = crate::continuity::Handover {
+            previous: source,
+            // The fork's transcript starts empty, so none of the source's bytes precede it.
+            previous_end: 0,
+            target: multibot_proto::HarnessChoice {
+                agent,
+                model: options.model,
+                label: agent.label().into(),
+            },
+            context,
+            started: false,
+            previous_segments: Vec::new(),
+            handover_note: None,
+            is_fork: true,
+        };
+        crate::continuity::save(&self.home, &id, &handover)?;
+        if let Err(err) = MetadataStore::update(&self.home, |metadata| {
+            metadata.sessions.insert(
+                id.clone(),
+                SessionMetaEntry {
+                    title: Some(session.title.clone()),
+                    cwd: session.cwd.clone(),
+                    agent: Some(agent),
+                    source_path: Some(session.source_path.clone()),
+                    native_session_id: None,
+                    workspace: session.workspace.clone(),
+                    archived: None,
+                    last_human_input_ms: None,
+                    model: session.model.clone(),
+                    effort: session.effort,
+                    updated_at_ms: ts,
+                },
+            );
+        }) {
+            crate::continuity::remove(&self.home, &id)?;
+            return Err(err);
+        }
+        crate::providers::repo_favicon::populate(&self.home, std::slice::from_mut(&mut session));
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.apply_claude_permission_policy(&state, &mut session);
+        Ok(session)
+    }
+
     pub(crate) async fn switch_harness(
         self: &Arc<Self>,
         reply: &mpsc::UnboundedSender<ServerEvent>,
@@ -43,16 +176,7 @@ impl ProcessManager {
             .as_deref()
             .ok_or_else(|| anyhow!("Chat has no working directory"))?;
         validate_cwd(cwd).map_err(|e| anyhow!(e))?;
-        if context.turns.len() > 24
-            || context
-                .turns
-                .iter()
-                .map(|t| t.text.chars().count())
-                .sum::<usize>()
-                > 16_000
-        {
-            return Err(anyhow!("handover context exceeds limit"));
-        }
+        validate_handover_context(&context)?;
         if target.agent == AgentKind::Claude {
             target.model = target.model.as_deref().and_then(normalize_claude_model_arg);
         }
@@ -125,6 +249,7 @@ impl ProcessManager {
             started: false,
             previous_segments: Vec::new(),
             handover_note: None,
+            is_fork: false,
         };
         crate::continuity::save(&self.home, &id, &handover)?;
         let previous_meta = match MetadataStore::update(&self.home, |metadata| {
@@ -228,6 +353,10 @@ impl ProcessManager {
         let epoch = existing_handover
             .as_ref()
             .map_or(1, |handover| handover.previous_segments.len() + 1);
+        // A restarted fork still points at its source, which must stay visible.
+        let is_fork = existing_handover
+            .as_ref()
+            .is_some_and(|handover| handover.is_fork);
         let fresh_native = (target.agent == AgentKind::Claude)
             .then(|| mint_uuid_v4(self.next_seq(), cwd));
         let new_source_path = match target.agent {
@@ -336,6 +465,7 @@ impl ProcessManager {
             started: false,
             previous_segments,
             handover_note: note,
+            is_fork,
         };
         if let Err(err) = crate::continuity::save(&self.home, &id, &handover) {
             if created_history_file {

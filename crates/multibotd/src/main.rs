@@ -949,6 +949,23 @@ impl Daemon {
                     proactive_mgr.adopt_session(&session_id);
                 }
             }
+            ClientRequest::ForkSession {
+                session,
+                context,
+                title,
+                options,
+            } => {
+                let source_id = session.id.clone();
+                let _ = out_tx.send(
+                    match process_mgr.fork_session(session, context, title, options) {
+                        Ok(session) => ServerEvent::SessionForked { source_id, session },
+                        Err(err) => ServerEvent::Error {
+                            code: "fork_session_failed".into(),
+                            message: err.to_string(),
+                        },
+                    },
+                );
+            }
             ClientRequest::SpawnSession {
                 agent,
                 cwd,
