@@ -88,6 +88,8 @@ mod composer_options;
 mod delivery;
 #[path = "chat_view_tests/drag_selection.rs"]
 mod drag_selection;
+#[path = "chat_view_tests/fork.rs"]
+mod fork;
 #[path = "chat_view_tests/image_viewer.rs"]
 mod image_viewer;
 #[path = "chat_view_tests/incoming_messages.rs"]

@@ -2727,6 +2727,23 @@ impl WorkspaceStore {
         }
     }
 
+    /// Files `to` in the same workspace as `from`, for the same reason, and leaves `from` alone.
+    pub fn copy_session_workspace(&mut self, from: &str, to: &str) {
+        let Some((workspace_id, source)) = self
+            .session_meta
+            .get(from)
+            .map(|meta| (meta.workspace_id.clone(), meta.workspace_source))
+        else {
+            return;
+        };
+        let meta = self.session_meta.entry(to.to_string()).or_default();
+        if meta.workspace_id != workspace_id {
+            meta.group_id = None;
+        }
+        meta.workspace_id = workspace_id;
+        meta.workspace_source = source;
+    }
+
     pub fn is_favorite(&self, session_key: &str) -> bool {
         self.favorites.contains(session_key)
     }

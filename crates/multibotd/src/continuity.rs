@@ -28,6 +28,9 @@ pub(crate) struct Handover {
     pub previous_segments: Vec<FrozenSegment>,
     #[serde(default)]
     pub handover_note: Option<String>,
+    /// A fork copies its context from `previous`, which stays a live chat of its own.
+    #[serde(default)]
+    pub is_fork: bool,
 }
 
 fn path(home: &Path, id: &str) -> Result<PathBuf> {
@@ -69,6 +72,9 @@ pub(crate) fn superseded_sources(
             }
             let value: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            if value.get("is_fork").and_then(|v| v.as_bool()) == Some(true) {
+                return None;
+            }
             let source = value
                 .get("previous")
                 .or_else(|| value.get("source"))?
@@ -812,7 +818,7 @@ fn read_prior(
         page.has_more = page.oldest_offset > 0;
         return Ok(page);
     }
-    if handover.previous.id != id {
+    if handover.previous.id != id && !handover.is_fork {
         return read_segment(
             home,
             &handover.previous.id,
@@ -1380,6 +1386,7 @@ mod tests {
                 started: false,
                 previous_segments: Vec::new(),
                 handover_note: None,
+                is_fork: false,
             },
         )
         .unwrap();
@@ -1446,6 +1453,7 @@ mod tests {
                 started: false,
                 previous_segments: Vec::new(),
                 handover_note: None,
+                is_fork: false,
             },
         )
         .unwrap();
@@ -2184,6 +2192,7 @@ mod tests {
             started: false,
             previous_segments: Vec::new(),
             handover_note: None,
+            is_fork: false,
         };
         let card = build_operational_card(&home, "token-chat", &handover("Token Chat"));
         assert_eq!(
@@ -2266,6 +2275,7 @@ mod tests {
                 started: true,
                 previous_segments: Vec::new(),
                 handover_note: None,
+                is_fork: false,
             },
         )
         .unwrap();
@@ -2288,6 +2298,7 @@ mod tests {
                     file_end: len_b1,
                 }],
                 handover_note: None,
+                is_fork: false,
             },
         )
         .unwrap();
@@ -2317,6 +2328,7 @@ mod tests {
                     },
                 ],
                 handover_note: None,
+                is_fork: false,
             },
         )
         .unwrap();

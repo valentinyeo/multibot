@@ -689,7 +689,32 @@ fn pi_and_cursor_differ_only_on_rename() {
         .into_iter()
         .map(|c| c.name)
         .collect();
-    assert_eq!(pi, vec!["rename".to_string()]);
-    assert!(list_commands(&home, AgentKind::Cursor, None).is_empty());
+    assert_eq!(pi, vec!["fork".to_string(), "rename".to_string()]);
+    let cursor: Vec<String> = list_commands(&home, AgentKind::Cursor, None)
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(cursor, vec!["fork".to_string()]);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn fork_is_a_live_builtin_for_every_agent() {
+    let home = temp_home("fork-live");
+    for agent in [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Pi,
+        AgentKind::Cursor,
+        AgentKind::Antigravity,
+    ] {
+        let forks: Vec<_> = list_commands(&home, agent, None)
+            .into_iter()
+            .filter(|c| c.name == "fork")
+            .collect();
+        assert_eq!(forks.len(), 1, "{agent:?}");
+        assert!(!forks[0].opens_in_terminal, "{agent:?}");
+    }
+    assert!(list_commands(&home, AgentKind::Shell, None).is_empty());
     fs::remove_dir_all(home).unwrap();
 }

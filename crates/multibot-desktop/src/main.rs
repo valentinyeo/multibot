@@ -9,6 +9,7 @@ mod app;
 mod browser_cdp;
 mod browser_pane;
 mod chat_composer_attachments;
+mod chat_fork;
 mod chat_info;
 mod chat_view;
 mod computer_view;

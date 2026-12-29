@@ -13,6 +13,7 @@ fn feature_label_for_request_variant(variant: &str) -> &'static str {
         "rewind_session" => "Rewind",
         "host_helper" => "Local Helper",
         "switch_harness" => "Switch harness",
+        "fork_session" => "Fork chat",
         "force_send_queued_prompt" | "cancel_queued_prompt" => "Prompt queue controls",
         _ => "This feature",
     }
@@ -326,6 +327,10 @@ impl MultibotView {
                 self.apply_harness_switch(host_label, previous, session, cx);
                 changed = true;
             }
+            ServerEvent::SessionForked { source_id, session } => {
+                self.apply_session_forked(host_label, source_id, session, cx);
+                changed = true;
+            }
             ServerEvent::SessionSpawned { session } => {
                 if (self.selection.pending_spawn_open
                     && self
@@ -542,6 +547,10 @@ impl MultibotView {
                 }
                 if code == "switch_harness_failed" {
                     self.chat_state.pending_harness_switch = None;
+                }
+                // An older hub answers `/fork` with `bad_request`.
+                if code == "fork_session_failed" || code == "bad_request" {
+                    self.chat_state.pending_fork = None;
                 }
                 self.notice = Some(format_server_error_notice(
                     host_label,
