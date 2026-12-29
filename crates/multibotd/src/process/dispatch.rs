@@ -49,32 +49,8 @@ impl ProcessManager {
                 let stored = metadata.get(session_id);
                 let native_id = stored.and_then(|entry| entry.native_session_id.clone());
                 let claude_session_id = native_id.as_deref().unwrap_or(session_id);
-                // A model or effort picked earlier has to survive an app restart and a turn
-                // sent from another device, so fall back to what this chat last persisted.
-                let mut effective_options = options.cloned().unwrap_or_default();
-                if effective_options.model.is_none() {
-                    effective_options.model = stored.and_then(|m| m.model.clone());
-                }
-                if effective_options.effort.is_none() {
-                    effective_options.effort = stored.and_then(|m| m.effort);
-                }
-                let picked_model = options.and_then(|o| o.model.clone()).filter(|model| {
-                    stored.and_then(|m| m.model.as_deref()) != Some(model.as_str())
-                });
-                let picked_effort = options
-                    .and_then(|o| o.effort)
-                    .filter(|effort| stored.and_then(|m| m.effort) != Some(*effort));
-                if picked_model.is_some() || picked_effort.is_some() {
-                    let _ = MetadataStore::update(&self.home, |meta| {
-                        let entry = meta.sessions.entry(session_id.to_string()).or_default();
-                        if picked_model.is_some() {
-                            entry.model = picked_model;
-                        }
-                        if picked_effort.is_some() {
-                            entry.effort = picked_effort;
-                        }
-                    });
-                }
+                let effective_options =
+                    self.launch_options(session_id, agent, cwd, is_new_session, options);
                 let explicit =
                     (!effective_options.is_default()).then_some(&effective_options);
                 let args = build_claude_args(
@@ -491,22 +467,23 @@ impl ProcessManager {
                 Ok(format!("dispatched {} (pid {pid})", agent.label()))
             }
             AgentKind::Antigravity => {
+                let options = self.launch_options(session_id, agent, cwd, is_new_session, options);
                 let conversation = self.resolve_agy_conversation(session_id, is_new_session);
                 let history_path = self.agy_history_sink(session_id, conversation.as_deref());
-                if self.agy_acp_enabled(&bin_path, session_id, options) {
+                if self.agy_acp_enabled(&bin_path, session_id, Some(&options)) {
                     return self.launch_agy_acp(
                         session_id,
                         &bin_path,
                         cwd,
                         text,
-                        options,
+                        Some(&options),
                         conversation,
                         history_path,
                         token,
                     );
                 }
 
-                let args = build_antigravity_args(conversation.as_deref(), options);
+                let args = build_antigravity_args(conversation.as_deref(), Some(&options));
 
                 let wire = serde_json::to_string(&json!({
                     "event": "user",
@@ -573,7 +550,7 @@ impl ProcessManager {
                     session_id,
                     token,
                     ActiveProcess {
-                        options: options.cloned().unwrap_or_default(),
+                        options,
                         pid,
                         cwd: cwd.map(String::from),
                         source_path: history_path.clone(),

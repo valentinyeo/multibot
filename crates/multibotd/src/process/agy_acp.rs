@@ -819,6 +819,7 @@ impl ProcessManager {
                 Some(p) if p.pid == pid && p.busy && !p.interrupted => {
                     p.busy = false;
                     p.cancelling = None;
+                    state.background_turns.insert(pid);
                     true
                 }
                 _ => false,
@@ -838,6 +839,7 @@ impl ProcessManager {
         self.finish_room_turn(session_id, pid, failure.is_none());
         let matched = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.background_turns.remove(&pid);
             match state
                 .active
                 .get_mut(session_id)

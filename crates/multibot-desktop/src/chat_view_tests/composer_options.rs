@@ -1092,6 +1092,58 @@ fn composer_shows_all_server_discovered_codex_and_claude_models_and_matches_exac
 }
 
 #[gpui_kit::test]
+fn a_chat_on_an_older_opus_shows_the_newest_one_without_an_extra_chip(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.chat_state.harness_models.insert(
+                "local".into(),
+                [
+                    ("claude-opus-5-6", "Opus 5.6"),
+                    ("claude-sonnet-5-6", "Sonnet 5.6"),
+                ]
+                .into_iter()
+                .map(|(id, label)| multibot_proto::ModelChoice {
+                    agent: AgentKind::Claude,
+                    id: id.into(),
+                    label: label.into(),
+                    is_default: false,
+                })
+                .collect(),
+            );
+            v.selection.selected_session = Some(SessionSummary {
+                id: "older-opus".into(),
+                agent: AgentKind::Claude,
+                model: Some("Opus 5.5".into()),
+                ..Default::default()
+            });
+            v.chat_state.composer_menu_open = true;
+            cx.notify();
+        });
+        for picked in [None, Some("opus"), Some("claude-opus-5-5")] {
+            view.update(cx, |v, cx| {
+                v.update_composer_options(|o| o.model = picked.map(str::to_string), cx)
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("composer-model-0").label(), Some("Opus 5.6"));
+            assert_eq!(window.find("composer-model-0").checked(), Some(true));
+            assert!(
+                window.try_find("composer-model-2").is_none(),
+                "{picked:?} must not add a chip"
+            );
+            if picked.is_some() {
+                assert!(gpui_kit::base::test_support::texts(window).iter().any(|text| {
+                    text.path()
+                        .contains(&gpui_kit::ElementId::from("composer-options-summary"))
+                        && text.text() == "Opus 5.6"
+                }));
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn composer_clicking_opus_sends_session_options_immediately(cx: &mut TestAppContext) {
     let (handle, view) = open_test_chat_window(cx);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

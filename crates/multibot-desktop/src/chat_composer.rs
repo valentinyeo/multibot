@@ -1,7 +1,9 @@
 use super::*;
 use crate::provider_switch::ResolvedCliVersion;
 use gpui_kit::base::TestTextExt;
-use multibot_proto::{HarnessChoice, ModelChoice};
+use multibot_proto::{
+    HarnessChoice, ModelChoice, model_family, strip_antigravity_effort_suffix, upgrade_model_id,
+};
 
 fn composer_models(agent: AgentKind) -> &'static [(&'static str, &'static str)] {
     match agent {
@@ -77,6 +79,19 @@ fn resolved_composer_models(
     models
 }
 
+/// The newest offered release of `model`, or `model` itself when nothing offered is newer.
+fn newest_composer_model<'a>(
+    agent: AgentKind,
+    model: &'a str,
+    available: &'a [ResolvedComposerModel],
+) -> &'a str {
+    upgrade_model_id(
+        agent,
+        model,
+        available.iter().map(|entry| entry.id.as_str()),
+    )
+}
+
 fn effective_composer_model<'a>(
     agent: AgentKind,
     session: Option<&'a SessionSummary>,
@@ -84,15 +99,17 @@ fn effective_composer_model<'a>(
     available: &'a [ResolvedComposerModel],
 ) -> &'a str {
     if let Some(model) = options.model.as_deref() {
-        return model;
+        return newest_composer_model(agent, model, available);
     }
     if let Some(raw) = session.and_then(|s| s.model.as_deref()) {
-        // An exact id the host offers wins, so `gpt-6.2-sol` never resolves to `gpt-6.1-sol`.
-        if let Some(entry) = available
-            .iter()
-            .find(|entry| entry.id.eq_ignore_ascii_case(raw))
-        {
-            return entry.id.as_str();
+        // An exact id the host offers wins, so `gpt-6.2-sol` never resolves to `gpt-6.1-sol`. A
+        // release the host does not list yet keeps its own name instead of a bare alias.
+        let newest = newest_composer_model(agent, raw, available);
+        let family = model_family(agent, raw);
+        if available.iter().any(|entry| {
+            entry.id == newest || (family.is_some() && model_family(agent, &entry.id) == family)
+        }) {
+            return newest;
         }
         let lower = raw.to_ascii_lowercase();
         return composer_models(agent)
@@ -127,24 +144,22 @@ fn effective_composer_effort(
         return effort;
     }
     if agent == AgentKind::Antigravity {
-        if let Some(effort) = session
-            .and_then(|s| s.model.as_deref())
-            .and_then(|model| model.rsplit('-').next())
-            .and_then(|suffix| match suffix {
-                "low" => Some(EffortLevel::Low),
-                "medium" => Some(EffortLevel::Medium),
-                "high" => Some(EffortLevel::High),
-                "xhigh" => Some(EffortLevel::Max),
-                _ => None,
-            })
-        {
+        let own_effort = |model: &str| strip_antigravity_effort_suffix(model).1;
+        if let Some(effort) = options.model.as_deref().and_then(own_effort).or_else(|| {
+            session
+                .and_then(|s| s.model.as_deref())
+                .and_then(own_effort)
+        }) {
             return effort;
         }
         // Keep these defaults aligned with multibotd's resolve_antigravity_model.
-        if matches!(
-            effective_composer_model(agent, session, options, available),
-            "gemini-4-neon" | "gemini-helium" | "gemini-4-hydrogen" | "claude-opus-5-5"
-        ) {
+        let model = effective_composer_model(agent, session, options, available);
+        if model == "claude-opus-5-5"
+            || matches!(
+                model_family(agent, model),
+                Some("neon" | "helium" | "hydrogen")
+            )
+        {
             return EffortLevel::High;
         }
     }
@@ -158,6 +173,22 @@ fn composer_model_label(agent: AgentKind, model: &str) -> String {
         .map_or_else(
             || model.replace(['-', '_'], " "),
             |(label, _)| label.to_string(),
+        )
+}
+
+/// The name of the model a picked `model` runs as: the host's own label, else the built-in one.
+fn picked_model_label(
+    agent: AgentKind,
+    model: &str,
+    available: &[ResolvedComposerModel],
+) -> String {
+    let newest = newest_composer_model(agent, model, available);
+    available
+        .iter()
+        .find(|entry| entry.id == newest)
+        .map_or_else(
+            || composer_model_label(agent, newest),
+            |entry| entry.label.clone(),
         )
 }
 
@@ -796,18 +827,21 @@ impl MultibotView {
         let options = self.active_composer_options();
         let options_summary = [
             options.model.as_deref().map(|model| {
-                composer_model_label(
-                    self.selection.selected_session.as_ref().map_or_else(
-                        || {
-                            self.chat_state
-                                .draft_session
-                                .as_ref()
-                                .map_or(AgentKind::Claude, |draft| draft.agent)
-                        },
-                        |s| s.agent,
-                    ),
-                    model,
-                )
+                let agent = self.selection.selected_session.as_ref().map_or_else(
+                    || {
+                        self.chat_state
+                            .draft_session
+                            .as_ref()
+                            .map_or(AgentKind::Claude, |draft| draft.agent)
+                    },
+                    |s| s.agent,
+                );
+                let available = resolved_composer_models(
+                    agent,
+                    &self.provider_models(agent),
+                    &self.provider_choices(),
+                );
+                picked_model_label(agent, model, &available)
             }),
             options.effort.map(|effort| {
                 match effort {
@@ -1387,6 +1421,131 @@ mod active_options_tests {
                 &available
             ),
             "gpt-6.3-astra"
+        );
+    }
+
+    fn live_models(agent: AgentKind, models: &[(&str, &str)]) -> Vec<ResolvedComposerModel> {
+        let choices: Vec<_> = models
+            .iter()
+            .map(|(id, label)| ModelChoice {
+                agent,
+                id: (*id).into(),
+                label: (*label).into(),
+                is_default: false,
+            })
+            .collect();
+        resolved_composer_models(agent, &choices, &[])
+    }
+
+    #[test]
+    fn older_models_resolve_to_the_newest_listed_release_and_its_label() {
+        let claude = live_models(
+            AgentKind::Claude,
+            &[
+                ("claude-opus-5-6", "Opus 5.6"),
+                ("claude-sonnet-5-6", "Sonnet 5.6"),
+            ],
+        );
+        let antigravity = live_models(
+            AgentKind::Antigravity,
+            &[
+                ("gemini-5-neon", "Gemini 5 Neon"),
+                ("gemini-4-carbon", "Gemini 4 Carbon"),
+                ("gemini-pro-orchestrator-neon", "Orchestrator"),
+            ],
+        );
+        for (agent, available, old, id, label) in [
+            (
+                AgentKind::Claude,
+                &claude,
+                "claude-opus-5-5",
+                "claude-opus-5-6",
+                "Opus 5.6",
+            ),
+            (
+                AgentKind::Claude,
+                &claude,
+                "Opus 5.5",
+                "claude-opus-5-6",
+                "Opus 5.6",
+            ),
+            (
+                AgentKind::Claude,
+                &claude,
+                "opus",
+                "claude-opus-5-6",
+                "Opus 5.6",
+            ),
+            (
+                AgentKind::Antigravity,
+                &antigravity,
+                "gemini-4-neon-high",
+                "gemini-5-neon",
+                "Gemini 5 Neon",
+            ),
+            (
+                AgentKind::Antigravity,
+                &antigravity,
+                "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator-neon",
+                "Orchestrator",
+            ),
+        ] {
+            let session = SessionSummary {
+                agent,
+                model: Some(old.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                effective_composer_model(
+                    agent,
+                    Some(&session),
+                    &SessionOptions::default(),
+                    available
+                ),
+                id,
+                "reported {old}"
+            );
+            let options = SessionOptions {
+                model: Some(old.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                effective_composer_model(agent, None, &options, available),
+                id,
+                "picked {old}"
+            );
+            assert_eq!(picked_model_label(agent, old, available), label);
+        }
+        assert_eq!(
+            effective_composer_effort(
+                AgentKind::Antigravity,
+                None,
+                &SessionOptions {
+                    model: Some("gemini-4-neon".into()),
+                    ..Default::default()
+                },
+                &antigravity
+            ),
+            EffortLevel::High
+        );
+    }
+
+    #[test]
+    fn a_release_the_host_does_not_list_yet_keeps_its_own_name() {
+        let available = live_models(AgentKind::Claude, &[("claude-opus-5-6", "Opus 5.6")]);
+        let session = SessionSummary {
+            model: Some("Opus 5.7".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_composer_model(
+                AgentKind::Claude,
+                Some(&session),
+                &SessionOptions::default(),
+                &available
+            ),
+            "Opus 5.7"
         );
     }
 

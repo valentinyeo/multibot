@@ -14,6 +14,7 @@ use anyhow::Result;
 use multibot_proto::{
     AgentKind, ChatMessage, DiffBlock, EffortLevel, EscalationSignal, MessageBlock, MessageRole,
     PromptOption, PromptQuestion, SessionSummary, TodoItem, TodoStatus, TurnOrigin,
+    is_newer_model,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -287,7 +288,7 @@ pub use storage::*;
 mod discovery;
 pub use discovery::*;
 mod summary;
-pub(crate) use summary::classify_user_turn;
+pub(crate) use summary::{classify_user_turn, last_recorded_model};
 pub use summary::*;
 mod history;
 pub use history::*;
