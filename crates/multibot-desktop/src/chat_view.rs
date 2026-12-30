@@ -1162,7 +1162,8 @@ impl MultibotView {
             } else {
                 format!("{parent_label} · {workers}")
             };
-            let expanded = self.chat_state.live_activity_expanded;
+            let expandable = has_activity || !subworkers.is_empty();
+            let expanded = expandable && self.chat_state.live_activity_expanded;
             let mut activity = v_flex()
                 .id("chat-live-activity-container")
                 .test_support()
@@ -1173,25 +1174,12 @@ impl MultibotView {
                 .gap_1p5();
             let activity_row = h_flex()
                 .id("chat-live-activity")
-                .tooltip(|window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new("Expand / collapse live steps")
-                        .build(window, cx)
-                })
-                .role(Role::Button)
-                .aria_label("Show current activity")
-                .aria_expanded(expanded)
                 .test_support()
-                .cursor_pointer()
                 .self_start()
                 .max_w_full()
                 .py_1p5()
                 .gap_2()
                 .items_center()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.chat_state.live_activity_expanded =
-                        !this.chat_state.live_activity_expanded;
-                    cx.notify();
-                }))
                 .when_some(self.chat_state.busy_dots.clone(), |el, dots| el.child(dots))
                 .when(!is_working, |el| {
                     el.child(
@@ -1210,8 +1198,21 @@ impl MultibotView {
                         .text_color(theme::text_secondary())
                         .truncate(),
                 )
-                .when(has_activity || !subworkers.is_empty(), |el| {
-                    el.child(
+                .when(expandable, |el| {
+                    el.tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("Expand / collapse live steps")
+                            .build(window, cx)
+                    })
+                    .role(Role::Button)
+                    .aria_label("Show current activity")
+                    .aria_expanded(expanded)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chat_state.live_activity_expanded =
+                            !this.chat_state.live_activity_expanded;
+                        cx.notify();
+                    }))
+                    .child(
                         div()
                             .id("chat-live-activity-chevron")
                             .test_support()
@@ -1318,8 +1319,7 @@ impl MultibotView {
                     }
                     steps = steps.child(workers);
                 }
-                for (msg_idx, message) in self.history.messages.iter().enumerate().skip(turn_start)
-                {
+                for (msg_idx, message) in confirmed_messages.iter().enumerate().skip(turn_start) {
                     for (block_idx, block) in message.blocks.iter().enumerate() {
                         if let MessageBlock::ToolUse {
                             call_id,

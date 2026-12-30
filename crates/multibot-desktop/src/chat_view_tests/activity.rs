@@ -338,6 +338,85 @@ fn live_activity_expands_only_current_turn_steps_with_tools_hidden(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn plain_thinking_without_steps_is_not_clickable_and_renders_no_empty_panel(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.selection.selected_session = Some(SessionSummary {
+                id: "plain-thinking".into(),
+                working: true,
+                ..Default::default()
+            });
+            v.history.messages = vec![ChatMessage {
+                id: "prompt".into(),
+                role: MessageRole::User,
+                text: "Check the file".into(),
+                ..Default::default()
+            }];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let row = window.find("chat-live-activity");
+        assert!(row.visible());
+        assert!(row.role().is_none());
+        assert!(row.expanded().is_none());
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "Thinking")
+        );
+        assert!(window.try_find("chat-live-activity-chevron").is_none());
+        assert!(window.try_find("chat-live-activity-steps").is_none());
+        window.click("chat-live-activity", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).chat_state.live_activity_expanded);
+        assert!(window.try_find("chat-live-activity-steps").is_none());
+
+        view.update(cx, |v, cx| {
+            v.history.messages.push(ChatMessage {
+                id: "step".into(),
+                role: MessageRole::Assistant,
+                blocks: vec![activity_tool(
+                    "read_file",
+                    "",
+                    "current.rs",
+                    ToolStatus::Running,
+                )],
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("chat-live-activity-chevron").visible());
+        assert!(window.find("chat-live-activity").role().is_some());
+        window.click("chat-live-activity", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).chat_state.live_activity_expanded);
+        assert_eq!(window.find("chat-live-activity").expanded(), Some(true));
+        assert!(window.find("chat-live-activity-steps").visible());
+        assert!(window.find("tool-row-1-0").visible());
+
+        // An open panel must not stay behind, empty, when the next turn has no steps yet.
+        view.update(cx, |v, cx| {
+            v.history.messages.push(ChatMessage {
+                id: "next-prompt".into(),
+                role: MessageRole::User,
+                text: "And the next one".into(),
+                ..Default::default()
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find("chat-live-activity").role().is_none());
+        assert!(window.try_find("chat-live-activity-chevron").is_none());
+        assert!(window.try_find("chat-live-activity-steps").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn live_activity_and_busy_timer_follow_active_session_and_surface(cx: &mut TestAppContext) {
     use std::time::Duration;
     let (handle, view) = open_test_chat_window(cx);
