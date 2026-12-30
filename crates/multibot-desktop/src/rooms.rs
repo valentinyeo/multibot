@@ -426,6 +426,7 @@ impl MultibotView {
             ServerEvent::RoomDeleted { room_id } => {
                 if self.is_room_open(host, room_id) {
                     self.close_room();
+                    self.sync_terminal_active_scope();
                     self.notice = Some("Room deleted.".into());
                 }
                 true
@@ -472,6 +473,7 @@ impl MultibotView {
             host: host.clone(),
             room_id: room_id.clone(),
         });
+        self.sync_terminal_active_scope();
         self.rooms.loading = true;
         self.rooms.menu_open = false;
         self.rooms.confirm_delete = false;

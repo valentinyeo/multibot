@@ -35,11 +35,12 @@ impl MultibotView {
                 && !self.computer.is_open()
                 && !self.slash_picker_state.is_open()
                 && !(self.sidebar_rendered() && self.sidebar_state.dev_stats_expanded)
-                && !self
-                    .terminal
-                    .focus_handle
-                    .as_ref()
-                    .is_some_and(|h| h.is_focused(window))
+                && !(self.terminal.is_open()
+                    && self
+                        .terminal
+                        .focus_handle
+                        .as_ref()
+                        .is_some_and(|h| h.is_focused(window)))
             {
                 self.sync_embedded_shell(window, cx);
                 if let Some(host) = &self.shell_host.native {

@@ -242,6 +242,8 @@ impl MultibotView {
         }
         if let Some(id) = moved_id {
             session.id = id;
+            let moved_key = canonical_session_key(&host, agent, &session.id);
+            self.terminal.move_scope(&key, &moved_key);
             self.open_session_on_host(host, session, false, cx);
         } else {
             self.selection.selected_session = Some(session.clone());
@@ -300,6 +302,7 @@ impl MultibotView {
         self.chat_state.message_action_index = 0;
         self.history.remote_search_hits.clear();
         self.history.remote_search_truncated = false;
+        self.sync_terminal_active_scope();
         self.cleanup_unmounted_surface_state();
     }
 
@@ -412,6 +415,7 @@ impl MultibotView {
             .insert(session.id.clone(), token);
         self.selection.selected_session_host = Some(host.clone());
         self.selection.selected_session = Some(session.clone());
+        self.sync_terminal_active_scope();
         let known_sessions: HashSet<&str> = self
             .connection
             .sessions

@@ -22,23 +22,46 @@ const CLI_BUSY_NOTICE: &str =
 const CLI_BUSY_FALLBACK_NOTICE: &str =
     "Turn is still running; opened a plain shell. Click Open in CLI once it finishes.";
 
+/// Shown when `Alt+C` is pressed in a room, which has no terminal of its own.
+const ROOM_NOTICE: &str = "Open a chat to use its terminal.";
+
 impl crate::app::MultibotView {
+    /// Which chat's terminal belongs on screen right now.
+    pub(crate) fn active_terminal_scope_key(&self) -> String {
+        self.active_sidebar_item_key()
+            .unwrap_or_else(|| DRAFT_TERMINAL_SCOPE.to_string())
+    }
+
+    /// Shows the terminal of the chat now on screen, or none. Call it after every change of
+    /// the open chat or room. The pane may have been resized while this terminal was hidden.
+    pub(crate) fn sync_terminal_active_scope(&mut self) {
+        let scope = self.active_terminal_scope_key();
+        self.terminal.set_active_scope(scope);
+        let size = self.terminal.size;
+        self.terminal
+            .update_active_session(|session| session.resize(size));
+    }
+
     /// `Alt+C` / `Ctrl+K → Toggle Terminal`: opens the pane (spawning the PTY) or closes it
     /// (dropping the PTY, its child and its reader thread).
     ///
     /// An idle chat with a resumable CLI opens straight in that CLI. A busy one gets a plain
     /// shell and a notice, because Multibot and the CLI would both write to the same session.
     pub(crate) fn toggle_terminal_pane(&mut self, cx: &mut Context<Self>) {
+        self.sync_terminal_active_scope();
         if self.terminal.is_open() {
             self.close_terminal_pane(cx);
+        } else if self.rooms.open.is_some() {
+            // The room panel mounts no terminal, so a shell started here would stay invisible.
+            self.notice = Some(ROOM_NOTICE.into());
         } else {
             let resume = self.active_cli_resume();
             let busy = resume.is_some() && self.is_active_session_dispatching_or_busy();
-            self.terminal.mode = match resume {
+            let mode = match resume {
                 Some(resume) if !busy => TerminalMode::Cli(resume),
                 _ => TerminalMode::Shell,
             };
-            self.open_terminal_pane(cx);
+            self.open_terminal_pane(mode, cx);
             if busy {
                 self.notice = Some(CLI_BUSY_FALLBACK_NOTICE.into());
             }
@@ -46,8 +69,8 @@ impl crate::app::MultibotView {
         cx.notify();
     }
 
-    /// Opens the pane in whatever `terminal.mode` the caller chose.
-    pub(crate) fn open_terminal_pane(&mut self, cx: &mut Context<Self>) {
+    /// Opens the active chat's terminal in `mode`. An open one keeps what it runs.
+    fn open_terminal_pane(&mut self, mode: TerminalMode, cx: &mut Context<Self>) {
         if self.terminal.is_open() {
             self.terminal.ensure_focus_handle(cx);
             return;
@@ -57,14 +80,13 @@ impl crate::app::MultibotView {
         if self.main_surface == crate::state::MainSurface::Inbox {
             self.set_main_surface(crate::state::MainSurface::Chat);
         }
-        self.terminal.error = None;
+        self.terminal.active_or_insert().mode = mode;
         self.terminal.ensure_focus_handle(cx);
-        self.start_terminal_wake_pump(cx);
         self.spawn_terminal_for_active_session(cx);
     }
 
     pub(crate) fn close_terminal_pane(&mut self, cx: &mut Context<Self>) {
-        self.terminal.close();
+        self.terminal.close_active();
         cx.notify();
     }
 
@@ -99,19 +121,19 @@ impl crate::app::MultibotView {
             cx.notify();
             return false;
         }
-        self.terminal.mode = TerminalMode::Cli(resume);
+        self.sync_terminal_active_scope();
+        let mode = TerminalMode::Cli(resume);
         if self.terminal.is_open() {
-            self.respawn_terminal(cx);
+            self.respawn_terminal(mode, cx);
         } else {
-            self.open_terminal_pane(cx);
+            self.open_terminal_pane(mode, cx);
         }
         true
     }
 
     /// `Plain shell`: swaps the CLI for a login shell in the same pane.
     pub(crate) fn return_terminal_to_shell(&mut self, cx: &mut Context<Self>) {
-        self.terminal.mode = TerminalMode::Shell;
-        self.respawn_terminal(cx);
+        self.respawn_terminal(TerminalMode::Shell, cx);
     }
 
     fn is_active_session_dispatching_or_busy(&self) -> bool {
@@ -131,6 +153,7 @@ impl crate::app::MultibotView {
 
     /// Builds and spawns the transport for whatever the active session points at.
     pub(crate) fn spawn_terminal_for_active_session(&mut self, cx: &mut Context<Self>) {
+        self.start_terminal_wake_pump(cx);
         let host_label = self.active_session_host().to_string();
         let cwd = self
             .selection
@@ -149,11 +172,16 @@ impl crate::app::MultibotView {
         let stubbed: Option<TerminalCommand> = None;
 
         let command = match stubbed.map(Ok).unwrap_or_else(|| {
-            TerminalCommand::for_target(host_config.as_ref(), cwd.as_deref(), &self.terminal.mode)
+            TerminalCommand::for_target(
+                host_config.as_ref(),
+                cwd.as_deref(),
+                self.terminal.active_mode(),
+            )
         }) {
             Ok(command) => command,
             Err(error) => {
-                self.terminal.error = Some(format!("Could not start terminal: {error}"));
+                self.terminal.active_or_insert().error =
+                    Some(format!("Could not start terminal: {error}"));
                 cx.notify();
                 return;
             }
@@ -164,16 +192,17 @@ impl crate::app::MultibotView {
     }
 
     fn finish_terminal_spawn(&mut self, result: Result<TerminalSession>, cx: &mut Context<Self>) {
+        let pane = self.terminal.active_or_insert();
         match result {
             Ok(session) => {
-                self.terminal.screen = Some(session.snapshot());
-                self.terminal.session = Some(session);
-                self.terminal.error = None;
+                pane.screen = Some(session.snapshot());
+                pane.session = Some(session);
+                pane.error = None;
             }
             Err(error) => {
-                self.terminal.session = None;
-                self.terminal.screen = None;
-                self.terminal.error = Some(format!(
+                pane.session = None;
+                pane.screen = None;
+                pane.error = Some(format!(
                     "Could not start terminal: {error}. Press Reconnect to try again."
                 ));
             }
@@ -181,10 +210,11 @@ impl crate::app::MultibotView {
         cx.notify();
     }
 
-    /// Restarts what the pane was running, for the chat on screen now. The chat can have
-    /// changed since the CLI opened, so its resume is looked up again, never reused.
+    /// Restarts what the pane was running. The chat can have moved to another CLI or id since
+    /// then, so its resume is looked up again, never reused.
     pub(crate) fn reconnect_terminal_pane(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.terminal.mode, TerminalMode::Cli(_)) && self.active_cli_resume().is_some()
+        if matches!(self.terminal.active_mode(), TerminalMode::Cli(_))
+            && self.active_cli_resume().is_some()
         {
             self.open_active_session_in_cli(cx);
         } else {
@@ -193,25 +223,23 @@ impl crate::app::MultibotView {
     }
 
     /// Spawns again with a clean grid, keeping the pane open.
-    fn respawn_terminal(&mut self, cx: &mut Context<Self>) {
-        self.terminal.stop_session();
+    fn respawn_terminal(&mut self, mode: TerminalMode, cx: &mut Context<Self>) {
+        let pane = self.terminal.active_or_insert();
+        pane.stop_session();
+        pane.mode = mode;
         self.spawn_terminal_for_active_session(cx);
     }
 
     pub(crate) fn clear_terminal_pane(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = self.terminal.session.as_mut() {
-            session.clear();
-            self.terminal.screen = Some(session.snapshot());
+        if self.terminal.update_active_session(TerminalSession::clear) {
             cx.notify();
         }
     }
 
-    /// Refreshes the cached screen snapshot from the emulator (called on renders that
-    /// follow a PTY wake-up, and by tests).
-    pub(crate) fn refresh_terminal_screen(&mut self) {
-        if let Some(session) = self.terminal.session.as_ref() {
-            self.terminal.screen = Some(session.snapshot());
-        }
+    /// Refreshes the cached grids from the emulators. Returns `true` when the terminal on
+    /// screen changed and needs a redraw.
+    pub(crate) fn refresh_terminal_screen(&mut self) -> bool {
+        self.terminal.refresh_all()
     }
 
     /// Handles a keystroke while the grid has focus. Returns `true` when consumed.
@@ -222,7 +250,9 @@ impl crate::app::MultibotView {
         cx: &mut Context<Self>,
     ) -> bool {
         // Modals own the keyboard; the grid only takes keys on the bare chat surface.
-        if self.terminal.session.is_none() || self.active_modal != crate::state::ActiveModal::None {
+        if self.terminal.active_session().is_none()
+            || self.active_modal != crate::state::ActiveModal::None
+        {
             return false;
         }
         // Only intercept keys while the grid itself holds focus, so the composer keeps
@@ -246,10 +276,8 @@ impl crate::app::MultibotView {
         let Some(bytes) = encode_key(ev) else {
             return false;
         };
-        if let Some(session) = self.terminal.session.as_mut() {
-            session.write(&bytes);
-            self.terminal.screen = Some(session.snapshot());
-        }
+        self.terminal
+            .update_active_session(|session| session.write(&bytes));
         window.prevent_default();
         cx.stop_propagation();
         cx.notify();
@@ -263,10 +291,11 @@ impl crate::app::MultibotView {
         if text.is_empty() {
             return;
         }
-        if let Some(session) = self.terminal.session.as_mut() {
+        let pasted = self.terminal.update_active_session(|session| {
             let bytes = session.paste_bytes(&text);
             session.write(&bytes);
-            self.terminal.screen = Some(session.snapshot());
+        });
+        if pasted {
             cx.notify();
         }
     }
@@ -277,7 +306,7 @@ impl crate::app::MultibotView {
     /// Runs inside `render`, so it never calls `cx.notify()`: the frame being built already
     /// carries the new size and the next PTY wake-up supplies fresh content.
     pub(crate) fn sync_terminal_size_from_bounds(&mut self) {
-        if self.terminal.session.is_none() {
+        if self.terminal.active_session().is_none() {
             return;
         }
         let measured = self.terminal.bounds_slot.lock().ok().and_then(|slot| *slot);
@@ -289,15 +318,14 @@ impl crate::app::MultibotView {
             return;
         }
         self.terminal.size = next;
-        if let Some(session) = self.terminal.session.as_mut() {
-            session.resize(next);
-            self.terminal.screen = Some(session.snapshot());
-        }
+        self.terminal
+            .update_active_session(|session| session.resize(next));
     }
 
-    /// Tails the PTY wake-up channel: refreshes the cached grid once per read batch and
-    /// reports child exit. This task lives exactly as long as the pane is open, so a
-    /// closed pane runs no task and no timer.
+    /// Tails the PTY wake-up channel shared by every chat's terminal: refreshes the cached
+    /// grids once per read batch and reports child exits. It redraws only when the terminal on
+    /// screen changed. The task ends with the last open terminal, so closed panes run no task
+    /// and no timer.
     pub(crate) fn start_terminal_wake_pump(&mut self, cx: &mut Context<Self>) {
         if self.terminal.wake_task.is_some() {
             return;
@@ -317,20 +345,9 @@ impl crate::app::MultibotView {
                 while wake_rx.try_recv().is_ok() {}
                 let alive = this
                     .update(cx, |view, cx| {
-                        view.refresh_terminal_screen();
-                        if view
-                            .terminal
-                            .session
-                            .as_mut()
-                            .is_some_and(|session| session.poll_exited())
-                        {
-                            view.terminal.session = None;
-                            view.terminal.error = Some(
-                                "Terminal session ended. Press Reconnect to start a new one."
-                                    .to_string(),
-                            );
+                        if view.refresh_terminal_screen() {
+                            cx.notify();
                         }
-                        cx.notify();
                     })
                     .is_ok();
                 if !alive {
@@ -351,7 +368,7 @@ impl crate::app::MultibotView {
         // Re-fit the PTY to the pane that was measured last frame. No notify: this frame
         // already carries the new grid.
         self.sync_terminal_size_from_bounds();
-        let host_label = match self.terminal.session.as_ref() {
+        let host_label = match self.terminal.active_session() {
             Some(session) if session.target.is_ssh() => {
                 let host = match &session.target {
                     TerminalTarget::Ssh { host_label, .. } => host_label.as_str(),
@@ -363,10 +380,9 @@ impl crate::app::MultibotView {
             None => "Terminal".to_string(),
         };
         let mono = cx.theme().mono_font_family.clone();
-        // `Plain shell` only while the pane runs this very chat. After switching chats the
-        // button offers the new chat's CLI instead.
+        // `Plain shell` only while the pane runs this chat's current CLI session.
         let cli_button = self.active_cli_resume().map(|resume| {
-            if self.terminal.mode == TerminalMode::Cli(resume) {
+            if *self.terminal.active_mode() == TerminalMode::Cli(resume) {
                 Button::new("terminal-plain-shell")
                     .xsmall()
                     .label("Plain shell")
@@ -457,7 +473,7 @@ impl crate::app::MultibotView {
         // A status line (spawn failure, ended session) rides above the grid so the last
         // screenful stays readable instead of being replaced by an error message.
         // Mounted only when needed: an empty line would push the last row out of the pane.
-        let status_line = self.terminal.error.as_ref().map(|error| {
+        let status_line = self.terminal.active_error().map(|error| {
             div()
                 .id("terminal-error")
                 .test_support()
@@ -466,9 +482,9 @@ impl crate::app::MultibotView {
                 .py_1()
                 .text_size(px(11.5))
                 .text_color(crate::theme::accent_amber())
-                .child(error.clone())
+                .child(error.to_string())
         });
-        let grid_body: gpui_kit::AnyElement = match &self.terminal.screen {
+        let grid_body: gpui_kit::AnyElement = match self.terminal.active_screen() {
             Some(screen) => render_screen(screen, mono, cx.entity().downgrade()),
             None => div()
                 .id("terminal-starting")
@@ -504,10 +520,11 @@ impl crate::app::MultibotView {
                 if delta == 0 {
                     return;
                 }
-                if let Some(session) = this.terminal.session.as_mut() {
-                    // Positive wheel delta scrolls back into history.
-                    session.scroll(-delta);
-                    this.terminal.screen = Some(session.snapshot());
+                // Positive wheel delta scrolls back into history.
+                if this
+                    .terminal
+                    .update_active_session(|session| session.scroll(-delta))
+                {
                     cx.notify();
                 }
             }))
@@ -542,7 +559,7 @@ impl crate::app::MultibotView {
                     let _ = view.update(cx, |view, cx| {
                         let size =
                             TerminalSize::from_pixels(width, height, terminal_cell_width_px());
-                        if view.terminal.session.is_some() && view.terminal.size != size {
+                        if view.terminal.active_session().is_some() && view.terminal.size != size {
                             cx.notify();
                         }
                     });

@@ -26,7 +26,7 @@ fn terminal_pane_stays_closed_and_spawns_no_process_until_alt_c(cx: &mut TestApp
         window.render_frame(cx);
         // Hard Invariant #4: closed pane owns no PTY, no child and no layout node.
         assert_eq!(view.read(cx).terminal.live_process_count(), 0);
-        assert!(view.read(cx).terminal.session.is_none());
+        assert!(view.read(cx).terminal.active_session().is_none());
         assert!(!view.read(cx).terminal.is_open());
         assert!(window.try_find("terminal-pane").is_none());
         assert!(window.try_find("terminal-grid").is_none());
@@ -84,8 +84,8 @@ fn pressing_alt_c_again_closes_and_cleans_up_the_terminal_pane(cx: &mut TestAppC
         window.press("alt-c", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).terminal.live_process_count(), 0);
-        assert!(view.read(cx).terminal.session.is_none());
-        assert!(view.read(cx).terminal.screen.is_none());
+        assert!(view.read(cx).terminal.active_session().is_none());
+        assert!(view.read(cx).terminal.active_screen().is_none());
         assert!(view.read(cx).terminal.wake_task.is_none());
         assert!(window.try_find("terminal-pane").is_none());
         assert!(window.try_find("terminal-grid").is_none());
@@ -262,12 +262,15 @@ fn terminal_docks_on_the_right_at_full_height(cx: &mut TestAppContext) {
         assert!(pane.right() <= window.find("computer-pane").bounds().left() + px(1.0));
         view.update(cx, |v, cx| v.toggle_computer_view(window, cx));
 
-        // A Shell chat keeps its own column beside the pane, and typing still reaches it.
+        // A Shell chat docks its own terminal beside its column, and typing still reaches it.
         view.update(cx, |v, cx| {
             let shell = make_session("term-side", AgentKind::Shell, "Shell", false);
             v.connection.sessions.push(shell.clone());
             v.select_session(shell, cx);
         });
+        window.render_frame(cx);
+        assert!(window.try_find("terminal-pane").is_none());
+        view.update(cx, |v, cx| v.toggle_terminal_pane(cx));
         window.render_frame(cx);
         let shell = window.find("server-shell-panel").bounds();
         assert!(shell.right() <= window.find("terminal-pane").bounds().left() + px(1.0));
@@ -296,7 +299,7 @@ fn open_in_cli_resumes_the_chat_and_plain_shell_switches_back(cx: &mut TestAppCo
             window.press("alt-c", cx);
             window.render_frame(cx);
             let terminal = &view.read(cx).terminal;
-            assert_eq!(terminal.mode, cli);
+            assert_eq!(terminal.active_mode(), &cli);
             assert_eq!(terminal.live_process_count(), 1);
             assert!(terminal.focus_handle.as_ref().unwrap().is_focused(window));
             assert!(window.try_find("terminal-plain-shell").is_some());
@@ -304,26 +307,26 @@ fn open_in_cli_resumes_the_chat_and_plain_shell_switches_back(cx: &mut TestAppCo
 
             window.click("terminal-plain-shell", cx);
             window.render_frame(cx);
-            assert_eq!(view.read(cx).terminal.mode, TerminalMode::Shell);
+            assert_eq!(view.read(cx).terminal.active_mode(), &TerminalMode::Shell);
             assert!(window.try_find("terminal-open-in-cli").is_some());
             assert!(window.try_find("terminal-plain-shell").is_none());
 
             window.click("terminal-open-in-cli", cx);
             window.render_frame(cx);
             let terminal = &view.read(cx).terminal;
-            assert_eq!(terminal.mode, cli);
+            assert_eq!(terminal.active_mode(), &cli);
             assert_eq!(terminal.live_process_count(), 1);
             assert!(terminal.focus_handle.as_ref().unwrap().is_focused(window));
 
             window.press("alt-c", cx);
             window.render_frame(cx);
             assert_eq!(view.read(cx).terminal.live_process_count(), 0);
-            assert_eq!(view.read(cx).terminal.mode, TerminalMode::Shell);
+            assert_eq!(view.read(cx).terminal.active_mode(), &TerminalMode::Shell);
 
             // Reopening goes back to the CLI. The last press closes it for the next agent.
             window.press("alt-c", cx);
             window.render_frame(cx);
-            assert_eq!(view.read(cx).terminal.mode, cli);
+            assert_eq!(view.read(cx).terminal.active_mode(), &cli);
             assert_eq!(view.read(cx).terminal.live_process_count(), 1);
             window.press("alt-c", cx);
             window.render_frame(cx);
@@ -348,7 +351,7 @@ fn open_in_cli_waits_for_the_running_turn(cx: &mut TestAppContext) {
         window.press("alt-c", cx);
         window.render_frame(cx);
         // Alt+C still gives a working pane, and says why it is not the CLI.
-        assert_eq!(view.read(cx).terminal.mode, TerminalMode::Shell);
+        assert_eq!(view.read(cx).terminal.active_mode(), &TerminalMode::Shell);
         assert_eq!(view.read(cx).terminal.live_process_count(), 1);
         assert_eq!(
             view.read(cx).notice.as_deref(),
@@ -363,7 +366,7 @@ fn open_in_cli_waits_for_the_running_turn(cx: &mut TestAppContext) {
             Some("Wait for the active turn to finish before opening this session in the CLI.")
         );
         // The shell that was already open keeps running.
-        assert_eq!(view.read(cx).terminal.mode, TerminalMode::Shell);
+        assert_eq!(view.read(cx).terminal.active_mode(), &TerminalMode::Shell);
         assert_eq!(view.read(cx).terminal.live_process_count(), 1);
     })
     .unwrap();
@@ -389,26 +392,231 @@ fn switching_chats_never_carries_the_old_cli_along(cx: &mut TestAppContext) {
             v.select_session(session, cx);
         });
         window.render_frame(cx);
-        assert!(window.try_find("terminal-open-in-cli").is_some());
+        assert!(window.try_find("terminal-pane").is_none());
+
+        // The other chat opens, and reconnects, its own CLI.
+        let other_cli = TerminalMode::Cli(SessionCliResume::new(AgentKind::Codex, other).unwrap());
+        view.update(cx, |v, cx| v.toggle_terminal_pane(cx));
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).terminal.active_mode(), &other_cli);
         window.click("terminal-reconnect", cx);
         window.render_frame(cx);
-        assert_eq!(
-            view.read(cx).terminal.mode,
-            TerminalMode::Cli(SessionCliResume::new(AgentKind::Codex, other).unwrap())
-        );
+        assert_eq!(view.read(cx).terminal.active_mode(), &other_cli);
 
         // A Shell chat has no CLI: no button, and Reconnect gives a plain shell.
         view.update(cx, |v, cx| {
             let shell = make_session("term-no-cli", AgentKind::Shell, "Shell", false);
             v.connection.sessions.push(shell.clone());
             v.select_session(shell, cx);
+            assert!(!v.terminal.is_open());
+            v.toggle_terminal_pane(cx);
         });
         window.render_frame(cx);
         assert!(window.try_find("terminal-open-in-cli").is_none());
         assert!(window.try_find("terminal-plain-shell").is_none());
         window.click("terminal-reconnect", cx);
         window.render_frame(cx);
-        assert_eq!(view.read(cx).terminal.mode, TerminalMode::Shell);
+        assert_eq!(view.read(cx).terminal.active_mode(), &TerminalMode::Shell);
+    })
+    .unwrap();
+}
+
+/// Loads two chats on a connected host and selects the first. Only the first has a CLI to
+/// resume. Keep the receiver: dissolving needs a live connection.
+fn select_first_of_two_chats(
+    view: &Entity<MultibotView>,
+    cx: &mut App,
+) -> (
+    SessionSummary,
+    SessionSummary,
+    mpsc::UnboundedReceiver<ClientRequest>,
+) {
+    let mut first = make_session("chat-a", AgentKind::Claude, "Chat A", false);
+    first.native_session_id = Some(NATIVE_ID.into());
+    let second = make_session("chat-b", AgentKind::Claude, "Chat B", false);
+    let (tx, rx) = mpsc::unbounded_channel();
+    view.update(cx, |v, cx| {
+        v.connection.connected_host = Some("VPS".into());
+        v.connection.daemon_tx = Some(tx);
+        v.connection.sessions = vec![first.clone(), second.clone()];
+        v.sync_sessions_to_shared(cx);
+        v.terminal.command_override = Some(stub_terminal_command());
+        v.select_session(first.clone(), cx);
+    });
+    (first, second, rx)
+}
+
+/// The stub shell, printing `marker` instead of its usual text.
+fn stub_command_printing(marker: &str) -> crate::terminal_pane::TerminalCommand {
+    let mut command = stub_terminal_command();
+    for arg in &mut command.args {
+        *arg = arg.replace("mbru-6-terminal-ready", marker);
+    }
+    command
+}
+
+#[gpui_kit::test]
+fn each_chat_keeps_its_own_terminal(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let _guard = crate::terminal_pane::test_pty_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cx.update_window(handle, |_, window, cx| {
+        let (first, second, _rx) = select_first_of_two_chats(&view, cx);
+        view.update(cx, |v, _| {
+            v.terminal.command_override = Some(stub_command_printing("terminal-of-chat-a"));
+        });
+        window.render_frame(cx);
+        window.press("alt-c", cx);
+        window.render_frame(cx);
+        let output = wait_for_terminal_output(window, cx, &view, "terminal-of-chat-a");
+        assert!(output.contains("terminal-of-chat-a"), "{output:?}");
+        let grid = view.read(cx).terminal.focus_handle.clone().unwrap();
+        assert!(grid.is_focused(window));
+        let first_mode = view.read(cx).terminal.active_mode().clone();
+        assert!(matches!(first_mode, TerminalMode::Cli(_)));
+
+        // Leaving the chat hides its terminal, keeps it running and frees the keyboard.
+        view.update(cx, |v, cx| v.select_session(second.clone(), cx));
+        window.render_frame(cx);
+        assert!(!view.read(cx).terminal.is_open());
+        assert!(window.try_find("terminal-pane").is_none());
+        assert_eq!(view.read(cx).terminal.live_process_count(), 1);
+        let composer = view.read(cx).inputs.prompt_input.read(cx).focus_handle(cx);
+        assert!(composer.is_focused(window));
+
+        // The second chat gets a terminal of its own.
+        view.update(cx, |v, _| {
+            v.terminal.command_override = Some(stub_command_printing("terminal-of-chat-b"));
+        });
+        window.press("alt-c", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).terminal.live_process_count(), 2);
+        let output = wait_for_terminal_output(window, cx, &view, "terminal-of-chat-b");
+        assert!(output.contains("terminal-of-chat-b"), "{output:?}");
+        assert!(!output.contains("terminal-of-chat-a"), "{output:?}");
+        assert_eq!(view.read(cx).terminal.active_mode(), &TerminalMode::Shell);
+
+        // Going back shows the first one as it was, on the very next frame.
+        view.update(cx, |v, cx| v.select_session(first.clone(), cx));
+        window.render_frame(cx);
+        let output = window
+            .find("terminal-grid")
+            .value()
+            .map(str::to_string)
+            .unwrap_or_default();
+        assert!(output.contains("terminal-of-chat-a"), "{output:?}");
+        assert!(!output.contains("terminal-of-chat-b"), "{output:?}");
+        assert_eq!(view.read(cx).terminal.active_mode(), &first_mode);
+        assert_eq!(view.read(cx).terminal.live_process_count(), 2);
+
+        // Closing ends only the terminal on screen. The last one takes the wake task along.
+        window.press("alt-c", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("terminal-pane").is_none());
+        assert_eq!(view.read(cx).terminal.live_process_count(), 1);
+        assert!(view.read(cx).terminal.wake_task.is_some());
+        view.update(cx, |v, cx| v.select_session(second.clone(), cx));
+        window.render_frame(cx);
+        assert!(window.try_find("terminal-pane").is_some());
+        window.press("alt-c", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).terminal.live_process_count(), 0);
+        assert!(view.read(cx).terminal.wake_task.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn dissolving_a_chat_ends_its_hidden_or_visible_terminal(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let _guard = crate::terminal_pane::test_pty_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cx.update_window(handle, |_, _, cx| {
+        let (first, second, _rx) = select_first_of_two_chats(&view, cx);
+        view.update(cx, |v, cx| {
+            v.toggle_terminal_pane(cx);
+            v.select_session(second.clone(), cx);
+            v.toggle_terminal_pane(cx);
+            assert_eq!(v.terminal.live_process_count(), 2);
+
+            // Hidden: the chat on screen keeps its own terminal.
+            let hidden = canonical_session_key("VPS", first.agent, &first.id);
+            v.dissolve_session_key(&hidden, cx);
+            assert_eq!(v.terminal.live_process_count(), 1);
+            assert!(v.terminal.is_open());
+
+            let visible = canonical_session_key("VPS", second.agent, &second.id);
+            v.dissolve_session_key(&visible, cx);
+            assert_eq!(v.terminal.live_process_count(), 0);
+            assert!(!v.terminal.is_open());
+            assert!(v.terminal.wake_task.is_none());
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_draft_terminal_never_reaches_a_chat_or_the_next_draft(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let _guard = crate::terminal_pane::test_pty_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cx.update_window(handle, |_, window, cx| {
+        let (first, _second, _rx) = select_first_of_two_chats(&view, cx);
+        view.update(cx, |v, cx| {
+            v.open_blank_draft_chat(window, cx);
+            v.toggle_terminal_pane(cx);
+            assert_eq!(v.terminal.live_process_count(), 1);
+
+            v.select_session(first.clone(), cx);
+            assert!(!v.terminal.is_open());
+            assert_eq!(v.terminal.live_process_count(), 0);
+
+            v.open_blank_draft_chat(window, cx);
+            assert!(!v.terminal.is_open());
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_chat_that_continues_under_a_new_id_keeps_its_terminal(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let _guard = crate::terminal_pane::test_pty_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cx.update_window(handle, |_, _, cx| {
+        let (first, _second, _rx) = select_first_of_two_chats(&view, cx);
+        view.update(cx, |v, cx| {
+            v.toggle_terminal_pane(cx);
+            let next = make_session("chat-a-codex", AgentKind::Codex, "Chat A", false);
+            v.apply_harness_switch("VPS", first.clone(), next, cx);
+            assert!(v.terminal.is_open());
+            assert_eq!(v.terminal.live_process_count(), 1);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn opening_the_inbox_ends_every_terminal(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let _guard = crate::terminal_pane::test_pty_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cx.update_window(handle, |_, _, cx| {
+        let (_first, second, _rx) = select_first_of_two_chats(&view, cx);
+        view.update(cx, |v, cx| {
+            v.toggle_terminal_pane(cx);
+            v.select_session(second.clone(), cx);
+            v.toggle_terminal_pane(cx);
+            assert_eq!(v.terminal.live_process_count(), 2);
+            v.set_main_surface(MainSurface::Inbox);
+            assert_eq!(v.terminal.live_process_count(), 0);
+            assert!(v.terminal.wake_task.is_none());
+        });
     })
     .unwrap();
 }
@@ -438,8 +646,8 @@ fn ctrl_k_opens_the_active_chat_in_its_cli(cx: &mut TestAppContext) {
         window.render_frame(cx);
         let terminal = &view.read(cx).terminal;
         assert_eq!(
-            terminal.mode,
-            TerminalMode::Cli(SessionCliResume::new(AgentKind::Claude, NATIVE_ID).unwrap())
+            terminal.active_mode(),
+            &TerminalMode::Cli(SessionCliResume::new(AgentKind::Claude, NATIVE_ID).unwrap())
         );
         assert_eq!(terminal.live_process_count(), 1);
         assert!(terminal.focus_handle.as_ref().unwrap().is_focused(window));
@@ -492,7 +700,7 @@ fn open_in_cli_appears_once_the_daemon_reports_the_native_id(cx: &mut TestAppCon
         window.press("alt-c", cx);
         window.render_frame(cx);
         assert!(window.try_find("terminal-pane").is_some());
-        assert_eq!(view.read(cx).terminal.mode, TerminalMode::Shell);
+        assert_eq!(view.read(cx).terminal.active_mode(), &TerminalMode::Shell);
         assert!(window.try_find("terminal-open-in-cli").is_none());
     })
     .unwrap();

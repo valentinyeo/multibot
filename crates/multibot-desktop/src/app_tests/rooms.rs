@@ -583,6 +583,26 @@ fn opening_a_room_loads_history_with_a_badge_per_bot(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn alt_c_in_a_room_starts_no_invisible_terminal(cx: &mut TestAppContext) {
+    let (handle, view, rt, mut rx, _shutdown) = setup(cx);
+    open_sample_room(cx, handle, &rt, &mut rx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.terminal.command_override = Some(stub_terminal_command());
+        });
+        window.press("alt-c", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).terminal.live_process_count(), 0);
+        assert!(view.read(cx).terminal.wake_task.is_none());
+        assert_eq!(
+            view.read(cx).notice.as_deref(),
+            Some("Open a chat to use its terminal.")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn clicking_room_sender_badge_opens_that_session(cx: &mut TestAppContext) {
     let (handle, view, rt, mut rx, _shutdown) = setup(cx);
     push(

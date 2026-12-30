@@ -383,8 +383,8 @@ fn closed_pane_owns_no_process_and_no_reader_thread() {
     let state = TerminalPaneState::default();
     assert!(!state.is_open());
     assert_eq!(state.live_process_count(), 0);
-    assert!(state.session.is_none());
-    assert!(state.screen.is_none());
+    assert!(state.active_session().is_none());
+    assert!(state.active_screen().is_none());
 }
 
 #[gpui_kit::test]

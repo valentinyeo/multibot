@@ -295,6 +295,7 @@ impl MultibotView {
         self.sidebar_state
             .workspace_store
             .replace_session_key(&old, &new);
+        self.terminal.move_scope(&old, &new);
         if cx.has_global::<SharedAppStore>() {
             cx.global_mut::<SharedAppStore>()
                 .apply_harness_switch(host, &previous, &session);
