@@ -37,7 +37,8 @@ pub(super) enum LiveOptions {
     Same,
     /// The user asked for something else.
     Changed,
-    /// Only the catalog moved on: a newer release of the running model is out.
+    /// Only an idle host is replaced: a newer release of the running model is out, or the
+    /// Antigravity login changed.
     UpgradeDue,
 }
 

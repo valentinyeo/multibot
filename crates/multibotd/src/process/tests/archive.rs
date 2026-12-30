@@ -10,6 +10,7 @@ async fn archive_clears_waiting_and_dispatching_prompts_from_memory_and_disk() {
         let mgr = ProcessManager::new(home.clone(), tx);
         let prompt = QueuedPrompt {
             forcing: false,
+            acp_retried: false,
             message_id: "waiting".into(),
             agent: AgentKind::Claude,
             cwd: None,
@@ -26,6 +27,7 @@ async fn archive_clears_waiting_and_dispatching_prompts_from_memory_and_disk() {
                 "old".into(),
                 QueuedPrompt {
                     forcing: false,
+                    acp_retried: false,
                     message_id: "dispatching".into(),
                     ..prompt.clone()
                 },
@@ -94,6 +96,7 @@ async fn handover_archives_source_and_clears_stale_queue_only_after_target_is_cr
             "old",
             &VecDeque::from([QueuedPrompt {
                 forcing: false,
+                acp_retried: false,
                 message_id: "stale".into(),
                 agent: AgentKind::Claude,
                 cwd: None,

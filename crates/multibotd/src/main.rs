@@ -912,9 +912,11 @@ impl Daemon {
                 }
             }
             ClientRequest::ListHarnesses => {
+                process_mgr.recycle_stale_agy_acp_hosts();
                 cli_versions::reply_harnesses(home, &out_tx, events.clone())
             }
             ClientRequest::GetUsageLimits { refresh } => {
+                process_mgr.recycle_stale_agy_acp_hosts();
                 usage_limits::reply_in_background(home, hostname, out_tx, refresh)
             }
             ClientRequest::SetAgentUsageLimitsVisible { enabled } => {

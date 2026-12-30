@@ -213,6 +213,7 @@ fn live_work_excludes_idle_hosts_but_includes_turns_dispatches_and_queues() {
 
     let prompt = QueuedPrompt {
         forcing: false,
+        acp_retried: false,
         message_id: "pending".into(),
         agent: AgentKind::Claude,
         cwd: None,

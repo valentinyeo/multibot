@@ -551,6 +551,7 @@ fn clean_messages(home: &Path, agent: AgentKind, source: &Path, page: &mut Histo
             page.oldest_offset,
             &mut page.messages,
         );
+        crate::providers::antigravity::merge_turn_notices(home, source, page);
     }
 }
 

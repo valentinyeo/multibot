@@ -26,6 +26,7 @@ async fn replayed_queued_prompts_carry_clean_single_line_previews() {
         ] {
             q.push_back(QueuedPrompt {
                 forcing: false,
+                acp_retried: false,
                 room: None,
                 message_id: id.into(),
                 agent: AgentKind::Claude,
@@ -100,6 +101,7 @@ async fn assert_force_interrupts_and_dispatches_first(existing_id: Option<&str>)
                 .or_default()
                 .push_back(QueuedPrompt {
                     forcing: false,
+                    acp_retried: false,
                     room: None,
                     message_id: id.into(),
                     agent: AgentKind::Claude,
@@ -219,6 +221,7 @@ async fn drain_next_queued_continues_past_failed_prompt() {
         let q = guard.queues.entry("sess-drain".to_string()).or_default();
         q.push_back(QueuedPrompt {
             forcing: false,
+            acp_retried: false,
             room: None,
             message_id: "q-bad".into(),
             agent: AgentKind::Claude,
@@ -228,6 +231,7 @@ async fn drain_next_queued_continues_past_failed_prompt() {
         });
         q.push_back(QueuedPrompt {
             forcing: false,
+            acp_retried: false,
             room: None,
             message_id: "q-good".into(),
             agent: AgentKind::Claude,
@@ -761,6 +765,7 @@ async fn agy_broken_stdin_reports_delivery_failure_and_evicts_stale_process() {
         .or_default()
         .push_back(QueuedPrompt {
             forcing: false,
+            acp_retried: false,
             room: None,
             message_id: "after-stdin-failure".into(),
             agent: AgentKind::Claude,
@@ -881,6 +886,7 @@ fn connected_sessions_include_nonempty_queues_without_active_child() {
             .or_default()
             .push_back(QueuedPrompt {
                 forcing: false,
+                acp_retried: false,
                 room: None,
                 message_id: "q1".into(),
                 agent: AgentKind::Claude,
@@ -908,6 +914,7 @@ async fn new_prompt_waits_behind_persisted_queue_on_idle_session() {
         .enumerate()
         .map(|(i, text)| QueuedPrompt {
             forcing: false,
+            acp_retried: false,
             room: None,
             message_id: format!("q-older-{i}"),
             agent: AgentKind::Antigravity,
@@ -984,6 +991,7 @@ fn in_flight_prompt_is_not_persisted_as_waiting_work() {
     let mgr = ProcessManager::new(home.clone(), tx);
     let prompt = |id: &str| QueuedPrompt {
         forcing: false,
+        acp_retried: false,
         room: None,
         message_id: id.into(),
         agent: AgentKind::Claude,
@@ -1061,6 +1069,7 @@ async fn opted_in_clients_get_authoritative_queue_snapshots() {
                 .or_default()
                 .push_back(QueuedPrompt {
                     forcing: false,
+                    acp_retried: false,
                     room: None,
                     message_id: id.into(),
                     agent: AgentKind::Claude,
@@ -1112,6 +1121,7 @@ async fn force_send_dispatches_idle_queue_and_waits_for_starting_launch() {
                     .or_default()
                     .push_back(QueuedPrompt {
                         forcing: false,
+                        acp_retried: false,
                         message_id: id.into(),
                         agent: AgentKind::Claude,
                         cwd: None,
@@ -1226,6 +1236,7 @@ async fn busy_force_send_is_not_queued_or_stopped_and_drains_after_pending_inter
                     .or_default()
                     .push_back(QueuedPrompt {
                         forcing: false,
+                        acp_retried: false,
                         message_id: id.into(),
                         agent: AgentKind::Claude,
                         cwd: None,
@@ -1368,6 +1379,7 @@ async fn draining_publishes_waiting_snapshot_before_dispatch_status_or_turn_end(
                 .or_default()
                 .push_back(QueuedPrompt {
                     forcing: false,
+                    acp_retried: false,
                     room: None,
                     message_id: id.into(),
                     agent: AgentKind::Antigravity,
@@ -1424,6 +1436,7 @@ fn replay_prunes_delivered_cross_session_rows_but_keeps_new_repeated_prompts() {
                 .or_default()
                 .push_back(QueuedPrompt {
                     forcing: false,
+                    acp_retried: false,
                     room: None,
                     message_id: format!("q-{queued_ms}-1"),
                     agent: AgentKind::Claude,

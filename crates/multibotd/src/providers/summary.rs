@@ -114,7 +114,10 @@ pub fn summarize_session(
     } else {
         file_mtime_ms
     };
-    let tail = read_tail_slice_for_summary(provider, path);
+    let mut tail = read_tail_slice_for_summary(provider, path);
+    if provider.kind() == AgentKind::Antigravity {
+        antigravity::overlay_latest_notice(path, &mut tail);
+    }
 
     let stem = path
         .file_stem()

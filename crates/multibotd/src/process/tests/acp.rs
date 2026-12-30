@@ -618,6 +618,7 @@ async fn acp_steer_after_turn_ended_sends_no_cancel() {
         );
         state.queues.entry(sid.into()).or_default().push_back(QueuedPrompt {
             forcing: true,
+            acp_retried: false,
             message_id: "forced".into(),
             agent: AgentKind::Antigravity,
             cwd: None,
