@@ -355,6 +355,10 @@ impl MultibotView {
         {
             return;
         }
+        // `key` may be a bare session id, while terminals are kept under the full key.
+        let terminal_scope =
+            multibot_core::workspaces::canonical_session_key(&host, session.agent, &session.id);
+        self.terminal.close_scope(&terminal_scope);
         let outbox_key =
             multibot_core::outbox::ChatOutbox::session_key(&host, session.agent, &session.id);
         if let Ok(mut shared) = self.outbox.shared_chat_outbox.lock() {

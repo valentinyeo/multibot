@@ -1,5 +1,8 @@
 //! Built-in native GPU terminal pane (`Alt+C`).
 //!
+//! Every chat owns its own terminal. Switching chats hides one and shows the other's, and a
+//! hidden terminal keeps running until its chat closes it or is dissolved.
+//!
 //! Hard Invariant #4 (lazy lifecycle): nothing in this module allocates a PTY, spawns a
 //! child process, or starts a polling loop until the user opens the pane. Closing the
 //! pane drops the [`TerminalSession`], which closes the PTY master and kills the child,
@@ -33,6 +36,7 @@ use gpui_kit::{
 };
 use multibot_core::SshHostConfig;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 #[cfg(test)]
 use std::sync::OnceLock;
@@ -144,20 +148,77 @@ pub(crate) enum TerminalMode {
     Cli(SessionCliResume),
 }
 
-/// Everything the `Alt+C` pane holds. A closed pane owns no PTY, no child process and no
-/// reader thread.
-pub(crate) struct TerminalPaneState {
+/// Scope of a terminal opened while no chat is on screen: a new draft or an empty window.
+pub(crate) const DRAFT_TERMINAL_SCOPE: &str = "__draft__";
+
+/// One chat's own terminal. It keeps running while another chat is on screen.
+pub(crate) struct SessionTerminal {
     pub session: Option<TerminalSession>,
     pub mode: TerminalMode,
     pub screen: Option<TerminalScreen>,
     pub error: Option<String>,
+}
+
+impl Default for SessionTerminal {
+    fn default() -> Self {
+        Self {
+            session: None,
+            mode: TerminalMode::Shell,
+            screen: None,
+            error: None,
+        }
+    }
+}
+
+impl SessionTerminal {
+    pub(crate) fn is_open(&self) -> bool {
+        self.session.is_some() || self.error.is_some()
+    }
+
+    /// Ends the running program but keeps the mode for the next one.
+    pub(crate) fn stop_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.request_reader_stop();
+        }
+        self.screen = None;
+        self.error = None;
+    }
+
+    /// Caches the newest grid and notices an ended program. Returns `true` when what the
+    /// pane shows changed.
+    fn refresh(&mut self) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        let exited = session.poll_exited();
+        let screen = Some(session.snapshot());
+        let changed = self.screen != screen;
+        self.screen = screen;
+        if exited {
+            self.session = None;
+            self.error =
+                Some("Terminal session ended. Press Reconnect to start a new one.".to_string());
+        }
+        changed || exited
+    }
+}
+
+/// The `Alt+C` terminals of one window, one per chat, plus the geometry, focus and wake task
+/// they share. With every pane closed it owns no PTY, no child process, no reader thread and
+/// no task.
+pub(crate) struct TerminalPaneState {
+    /// Terminals by sidebar key, or [`DRAFT_TERMINAL_SCOPE`].
+    panes: HashMap<String, SessionTerminal>,
+    /// The scope on screen. Only its terminal is ever rendered or takes keys.
+    active_scope: String,
     pub focus_handle: Option<FocusHandle>,
     pub size: TerminalSize,
     /// Test-only hook: replaces the real SSH/shell command with a stub transport.
     /// Production always resolves the command from the active session.
     #[cfg(test)]
     pub command_override: Option<TerminalCommand>,
-    /// Wake-up channel feeding the pane's PTY read batches. Only alive while the pane is open.
+    /// Wake-up channel fed by every terminal's PTY read batches. Only alive while at least
+    /// one terminal is open.
     pub wake_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     pub wake_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
     pub wake_task: Option<gpui_kit::Task<()>>,
@@ -168,10 +229,8 @@ pub(crate) struct TerminalPaneState {
 impl Default for TerminalPaneState {
     fn default() -> Self {
         Self {
-            session: None,
-            mode: TerminalMode::Shell,
-            screen: None,
-            error: None,
+            panes: HashMap::new(),
+            active_scope: DRAFT_TERMINAL_SCOPE.to_string(),
             focus_handle: None,
             size: TerminalSize::default(),
             #[cfg(test)]
@@ -185,33 +244,117 @@ impl Default for TerminalPaneState {
 }
 
 impl TerminalPaneState {
-    pub(crate) fn is_open(&self) -> bool {
-        self.session.is_some() || self.error.is_some()
-    }
-
-    /// Drops the PTY, its child, its reader thread and the wake task with its channel, and
-    /// forgets the CLI. The next open picks its own mode on a fresh channel pair.
-    pub(crate) fn close(&mut self) {
-        self.stop_session();
-        self.mode = TerminalMode::Shell;
-        self.wake_task = None;
-        self.wake_tx = None;
-        self.wake_rx = None;
-    }
-
-    /// Ends the running program but keeps the pane's wake task for the next one.
-    pub(crate) fn stop_session(&mut self) {
-        if let Some(session) = self.session.take() {
-            session.request_reader_stop();
+    /// Puts another scope on screen. Every draft shares one scope, so a draft's terminal ends
+    /// when the draft is left; otherwise it would show up again in the next, unrelated draft.
+    pub(crate) fn set_active_scope(&mut self, scope: String) {
+        if self.active_scope == scope {
+            return;
         }
-        self.screen = None;
-        self.error = None;
+        if self.active_scope == DRAFT_TERMINAL_SCOPE {
+            self.close_active();
+        }
+        self.active_scope = scope;
     }
 
-    /// Number of live child processes owned by the pane. Tests assert this is 0 when closed.
+    pub(crate) fn active(&self) -> Option<&SessionTerminal> {
+        self.panes.get(&self.active_scope)
+    }
+
+    pub(crate) fn active_mut(&mut self) -> Option<&mut SessionTerminal> {
+        self.panes.get_mut(&self.active_scope)
+    }
+
+    pub(crate) fn active_or_insert(&mut self) -> &mut SessionTerminal {
+        self.panes.entry(self.active_scope.clone()).or_default()
+    }
+
+    pub(crate) fn active_session(&self) -> Option<&TerminalSession> {
+        self.active()?.session.as_ref()
+    }
+
+    /// What the terminal on screen runs. A closed one reports a plain shell.
+    pub(crate) fn active_mode(&self) -> &TerminalMode {
+        self.active().map_or(&TerminalMode::Shell, |pane| &pane.mode)
+    }
+
+    pub(crate) fn active_screen(&self) -> Option<&TerminalScreen> {
+        self.active()?.screen.as_ref()
+    }
+
+    pub(crate) fn active_error(&self) -> Option<&str> {
+        self.active()?.error.as_deref()
+    }
+
+    /// Whether the chat on screen has its terminal open. Hidden terminals do not count.
+    pub(crate) fn is_open(&self) -> bool {
+        self.active().is_some_and(SessionTerminal::is_open)
+    }
+
+    /// Runs `action` on the live terminal on screen and caches the grid it leaves behind.
+    /// Returns `false` when there is none.
+    fn update_active_session(&mut self, action: impl FnOnce(&mut TerminalSession)) -> bool {
+        let Some(pane) = self.active_mut() else {
+            return false;
+        };
+        let Some(session) = pane.session.as_mut() else {
+            return false;
+        };
+        action(session);
+        pane.screen = Some(session.snapshot());
+        true
+    }
+
+    /// Refreshes every terminal after a wake. Returns `true` only when the one on screen
+    /// changed, so output in a hidden terminal never causes a redraw.
+    fn refresh_all(&mut self) -> bool {
+        let mut visible_changed = false;
+        for (scope, pane) in &mut self.panes {
+            let changed = pane.refresh();
+            visible_changed |= changed && *scope == self.active_scope;
+        }
+        visible_changed
+    }
+
+    /// Closes the terminal on screen and leaves the other chats' terminals running.
+    pub(crate) fn close_active(&mut self) {
+        let scope = self.active_scope.clone();
+        self.close_scope(&scope);
+    }
+
+    /// Drops one chat's PTY, its child and its reader thread, and forgets its mode. The last
+    /// one to close takes the wake task and its channel with it.
+    pub(crate) fn close_scope(&mut self, scope: &str) {
+        if let Some(mut pane) = self.panes.remove(scope) {
+            pane.stop_session();
+        }
+        if self.panes.is_empty() {
+            self.wake_task = None;
+            self.wake_tx = None;
+            self.wake_rx = None;
+        }
+    }
+
+    pub(crate) fn close_all(&mut self) {
+        let scopes: Vec<String> = self.panes.keys().cloned().collect();
+        for scope in scopes {
+            self.close_scope(&scope);
+        }
+    }
+
+    /// Hands a terminal over when its chat continues under a new key.
+    pub(crate) fn move_scope(&mut self, from: &str, to: &str) {
+        if let Some(pane) = self.panes.remove(from) {
+            self.panes.insert(to.to_string(), pane);
+        }
+    }
+
+    /// Live child processes across every chat's terminal, hidden ones included.
     #[cfg(test)]
     pub(crate) fn live_process_count(&self) -> usize {
-        usize::from(self.session.is_some())
+        self.panes
+            .values()
+            .filter(|pane| pane.session.is_some())
+            .count()
     }
 }
 

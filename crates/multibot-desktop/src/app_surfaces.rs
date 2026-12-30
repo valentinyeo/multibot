@@ -196,9 +196,9 @@ impl MultibotView {
                 self.teardown_computer_view();
             }
             // Hard Invariant #4: the Inbox surface does not render the terminal pane, so
-            // its PTY, child process and reader thread must go with the unmount.
+            // every chat's PTY, child process and reader thread must go with the unmount.
             if next == MainSurface::Inbox {
-                self.terminal.close();
+                self.terminal.close_all();
             }
         }
         if next == MainSurface::Inbox && self.main_surface != MainSurface::Inbox {

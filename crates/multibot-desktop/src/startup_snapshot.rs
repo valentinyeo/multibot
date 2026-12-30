@@ -212,6 +212,7 @@ impl MultibotView {
                 .is_some_and(|rooms| rooms.iter().any(|room| room.id == open.room_id))
         }) {
             self.rooms.open = Some(room);
+            self.sync_terminal_active_scope();
         } else if let Some(key) = target.session_key
             && let Some((host, session)) = self
                 .connection
