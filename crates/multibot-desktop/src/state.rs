@@ -312,6 +312,7 @@ pub(crate) struct SharedAppStore {
     pub startup_snapshot_writer: Option<crate::startup_snapshot_writer::StartupSnapshotWriter>,
     pub window_count: usize,
     pub tray: crate::tray_policy::TrayState,
+    pub(crate) system_notifications: crate::system_notifications::SystemNotificationState,
     pub revision: u64,
 }
 
@@ -416,6 +417,7 @@ impl SharedAppStore {
             startup_snapshot_writer: None,
             window_count: 0,
             tray: Default::default(),
+            system_notifications: Default::default(),
             revision: 0,
         }
     }
@@ -479,6 +481,7 @@ impl SharedAppStore {
             startup_snapshot_writer: None,
             window_count: 0,
             tray: Default::default(),
+            system_notifications: Default::default(),
             revision: 0,
         };
         if let Some(snapshot) = multibot_core::startup_snapshot::load_from_path(

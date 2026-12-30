@@ -222,6 +222,11 @@ impl MultibotView {
         self.cleanup_unmounted_surface_state();
         self.persist_workspace_store_if_enabled();
         self.sync_workspace_to_shared(cx);
+        if !mark_unread {
+            for (key, _) in &sessions {
+                crate::system_notifications::dismiss_for_session(key, cx);
+            }
+        }
         cx.notify();
     }
 

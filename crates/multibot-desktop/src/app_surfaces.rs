@@ -39,6 +39,20 @@ impl MultibotView {
         layout.recents.iter().any(|r| r.session_key == session_key)
     }
 
+    /// The chat on screen, if the main column shows one.
+    pub(crate) fn viewed_session_key(&self) -> Option<String> {
+        if self.main_surface != MainSurface::Chat
+            || self.rooms.open.is_some()
+            || self.chat_state.draft_session.is_some()
+        {
+            return None;
+        }
+        self.selection
+            .selected_session
+            .as_ref()
+            .map(|session| self.session_key_for(session))
+    }
+
     /// Returns `true` when the sidebar is actually drawn for the current surface.
     /// The Inbox is keyboard-first and minimal: it never renders the sidebar, while the
     /// user's `sidebar_mode` preference stays untouched and reappears when leaving Inbox.
