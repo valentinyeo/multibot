@@ -1,5 +1,6 @@
 use super::*;
 use crate::voice_audio::CallAudioEvent;
+use crate::voice_call::SpeechStream;
 use multibot_core::voice::VoiceTurnPace;
 use multibot_core::voice_call::{VoiceCallPhase, VoiceTurnRole};
 
@@ -711,6 +712,66 @@ fn user_turns(view: &Entity<MultibotView>, cx: &App) -> Vec<String> {
         .filter(|turn| turn.role == VoiceTurnRole::User)
         .map(|turn| turn.text.clone())
         .collect()
+}
+
+#[gpui_kit::test]
+fn barge_in_bumps_request_seq_and_blocks_stale_tts_chunks(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _window, cx| {
+        let _fixture = start_call_with_sessions(&view, cx);
+        say(&view, "Tell Beta to run the tests", cx);
+        view.update(cx, |v, cx| {
+            let stale_seq = v.voice_call.request_seq;
+            assert!(v.play_voice_call_speech(stale_seq, SpeechStream::Chunk(vec![0; 2]), cx));
+            assert_eq!(v.voice_call.phase, VoiceCallPhase::Speaking);
+
+            v.handle_voice_call_audio_event(CallAudioEvent::BargeIn, cx);
+            assert_eq!(v.voice_call.phase, VoiceCallPhase::Listening);
+            assert!(v.voice_call.pending_request_id.is_none());
+            assert_ne!(v.voice_call.request_seq, stale_seq);
+
+            // Even once the call thinks again, the old reply cannot resume.
+            v.voice_call.phase.start_thinking();
+            assert!(!v.play_voice_call_speech(stale_seq, SpeechStream::Chunk(vec![0; 2]), cx));
+            assert_eq!(v.voice_call.phase, VoiceCallPhase::Thinking);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn reply_arriving_while_user_is_speaking_stays_silent(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _window, cx| {
+        let mut fixture = start_call_with_sessions(&view, cx);
+        drain_requests(&mut fixture.rx);
+        say(&view, "What should Beta do next", cx);
+        let (request_id, _, _) =
+            voice_turn_request(&drain_requests(&mut fixture.rx)).expect("voice turn sent");
+        view.update(cx, |v, cx| {
+            v.handle_voice_call_audio_event(CallAudioEvent::SpeechActive(true), cx);
+            v.handle_bridge_event(reply(&request_id, "Beta should run the full test suite."), cx);
+        });
+        {
+            let call = &view.read(cx).voice_call;
+            assert_eq!(call.phase, VoiceCallPhase::Listening);
+            assert_eq!(
+                call.turns.last().unwrap().text,
+                "Beta should run the full test suite."
+            );
+        }
+
+        // Nothing was played, so the same words from the user are speech, not echo.
+        say(&view, "Beta should run the full test suite", cx);
+        assert_eq!(
+            user_turns(&view, cx),
+            [
+                "What should Beta do next",
+                "Beta should run the full test suite"
+            ]
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

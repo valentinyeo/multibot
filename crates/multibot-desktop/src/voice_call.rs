@@ -148,7 +148,7 @@ fn fit_voice_images(mut loaded: Vec<(usize, VoiceTurnImage)>) -> Vec<VoiceTurnIm
 }
 
 /// What the speech download hands the call, one message per chunk.
-enum SpeechStream {
+pub(crate) enum SpeechStream {
     Chunk(Vec<u8>),
     Done(anyhow::Result<()>),
 }
@@ -226,6 +226,8 @@ impl VoiceCallState {
     /// Drops any reply still on its way and silences playback.
     fn cancel_reply(&mut self) {
         self.pending_request_id = None;
+        // Screenshots or speech still loading for the cancelled turn no longer match.
+        self.request_seq = self.request_seq.wrapping_add(1);
         self.cancel_speech_download();
         if self.tts_task.take().is_some() || self.phase == VoiceCallPhase::Speaking {
             self.send_audio(CallAudioCommand::StopSpeaking);
@@ -520,7 +522,8 @@ impl MultibotView {
             }
             CallAudioEvent::BargeIn => self.handle_voice_call_barge_in(cx),
             CallAudioEvent::SpeechActive(active) => {
-                self.voice_call.speech_active = active;
+                // Muting drops the open utterance, so its end is never reported.
+                self.voice_call.speech_active = active && !self.voice_call.muted;
                 // The words just spoken still need transcribing, so the wait starts over.
                 if !active {
                     self.restart_voice_hold_timer(cx);
@@ -877,6 +880,12 @@ impl MultibotView {
     /// Speaks the reply through Deepgram. Without a Deepgram key or a live speaker the
     /// reply stays readable in the drawer and the call goes straight back to listening.
     fn speak_voice_call_reply(&mut self, spoken: String, cx: &mut Context<Self>) {
+        // The user is talking over this reply: it stays readable in the drawer, unspoken. It
+        // is not `last_spoken`, so words they share with it are not dropped as echo.
+        if self.voice_call.speech_active {
+            self.voice_call.phase = VoiceCallPhase::Listening;
+            return;
+        }
         self.voice_call.last_spoken = spoken.clone();
         let account = &cx.global::<crate::state::SharedAppStore>().account;
         let (config, _) = self
@@ -915,7 +924,7 @@ impl MultibotView {
 
     /// Routes one piece of the reply's speech to the speaker. Returns `false` once the reply
     /// is over or no longer current.
-    fn play_voice_call_speech(
+    pub(crate) fn play_voice_call_speech(
         &mut self,
         seq: u64,
         message: SpeechStream,
