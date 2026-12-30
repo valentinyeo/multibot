@@ -1130,7 +1130,7 @@ impl MultibotView {
 
         // 3. Recents Section
         let recents_start = child_idx;
-        let has_recents_header = self.sidebar_state.active_workspace_id != ALL_WORKSPACES_ID;
+        let has_recents_header = layout.has_recents_header;
         if has_recents_header {
             sessions_content = sessions_content.child(
                 div()

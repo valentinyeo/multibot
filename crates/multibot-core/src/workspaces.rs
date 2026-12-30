@@ -781,6 +781,8 @@ pub struct SidebarLayout {
     pub flat_display_order: Vec<String>,
     /// `Ctrl+1..9` jump order: pinned tiles FIRST, then non-collapsed group members, then recents.
     pub ctrl_digit_order: Vec<String>,
+    /// `false` when the scope renders as one flat list; recents then never collapse.
+    pub has_recents_header: bool,
 }
 
 impl SidebarLayout {
@@ -3152,6 +3154,7 @@ impl WorkspaceStore {
             unread_only,
             active_session_key,
             None,
+            true,
             now_ms,
         )
     }
@@ -3160,6 +3163,8 @@ impl WorkspaceStore {
     /// the ranked order of `Frequent` rows so a click near the bottom of the list
     /// cannot re-sort the row out from under the cursor. Keys that no longer
     /// qualify drop out, and newly qualifying keys append at the end.
+    /// `show_groups == false` lists grouped sessions in `recents` without touching the
+    /// stored groups.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_sidebar_layout_in_scope(
         &self,
@@ -3169,6 +3174,7 @@ impl WorkspaceStore {
         unread_only: bool,
         active_session_key: Option<&str>,
         frozen_order: Option<&[String]>,
+        show_groups: bool,
         now_ms: i64,
     ) -> SidebarLayout {
         let in_starred = workspace_id == STARRED_WORKSPACE_ID;
@@ -3183,7 +3189,7 @@ impl WorkspaceStore {
         let valid_group_ids: HashSet<&str> = self
             .groups
             .iter()
-            .filter(|g| g.workspace_id == workspace_id)
+            .filter(|g| show_groups && g.workspace_id == workspace_id)
             .map(|g| g.id.as_str())
             .collect();
 
@@ -3433,6 +3439,9 @@ impl WorkspaceStore {
             flat_display_order.push(item.session_key.clone());
         }
 
+        let has_recents_header =
+            workspace_id != ALL_WORKSPACES_ID && (show_groups || !pinned_tiles.is_empty());
+
         // Ctrl+digits follow visible rows.
         let mut ctrl_digit_order = Vec::new();
         if !self.pinned_section_collapsed {
@@ -3447,7 +3456,7 @@ impl WorkspaceStore {
                 }
             }
         }
-        if !(self.recents_section_collapsed && workspace_id != ALL_WORKSPACES_ID) {
+        if !(self.recents_section_collapsed && has_recents_header) {
             for item in &recents {
                 ctrl_digit_order.push(item.session_key.clone());
             }
@@ -3459,6 +3468,7 @@ impl WorkspaceStore {
             recents,
             flat_display_order,
             ctrl_digit_order,
+            has_recents_header,
         }
     }
 
@@ -3468,6 +3478,7 @@ impl WorkspaceStore {
         &mut self,
         workspace_id: &str,
         sessions: &[SessionInput<'_>],
+        show_groups: bool,
         now_ms: i64,
     ) {
         let mut workspace_ids: Vec<String> = self.workspaces.iter().map(|w| w.id.clone()).collect();
@@ -3480,12 +3491,12 @@ impl WorkspaceStore {
         let normal_orders: Vec<Vec<String>> = workspace_ids
             .iter()
             .map(|wid| {
-                self.compute_sidebar_layout(wid, sessions, false, now_ms)
+                self.reorder_layout(wid, sessions, show_groups, now_ms)
                     .flat_display_order
             })
             .collect();
         let starred_order = self
-            .compute_sidebar_layout(STARRED_WORKSPACE_ID, sessions, false, now_ms)
+            .reorder_layout(STARRED_WORKSPACE_ID, sessions, show_groups, now_ms)
             .flat_display_order;
 
         for order in normal_orders {
@@ -3501,6 +3512,26 @@ impl WorkspaceStore {
         self.auto_sort = false;
     }
 
+    /// The full, unfiltered layout that manual reordering works on.
+    fn reorder_layout(
+        &self,
+        workspace_id: &str,
+        sessions: &[SessionInput<'_>],
+        show_groups: bool,
+        now_ms: i64,
+    ) -> SidebarLayout {
+        self.compute_sidebar_layout_in_scope(
+            workspace_id,
+            WorkspaceView::All,
+            sessions,
+            false,
+            None,
+            None,
+            show_groups,
+            now_ms,
+        )
+    }
+
     /// `Ctrl+Shift+Up/Down`: reorders `session_key` within its strict partition
     /// (same group, Pinned, or Recents). Never crosses boundaries
     /// and never mutates `auto_sort` or `manual_order` on invalid/no-op moves.
@@ -3510,10 +3541,11 @@ impl WorkspaceStore {
         session_key: &str,
         direction: ReorderDirection,
         sessions: &[SessionInput<'_>],
+        show_groups: bool,
         now_ms: i64,
     ) -> bool {
         let in_starred = workspace_id == STARRED_WORKSPACE_ID;
-        let layout = self.compute_sidebar_layout(workspace_id, sessions, false, now_ms);
+        let layout = self.reorder_layout(workspace_id, sessions, show_groups, now_ms);
 
         let mut partition: Option<Vec<String>> = None;
         for gv in &layout.groups {
@@ -3569,7 +3601,7 @@ impl WorkspaceStore {
         };
 
         if self.auto_sort {
-            self.materialize_display_order(workspace_id, sessions, now_ms);
+            self.materialize_display_order(workspace_id, sessions, show_groups, now_ms);
         }
 
         keys.swap(idx, swap_idx);

@@ -427,12 +427,14 @@ impl MultibotView {
         let inputs = self.navigable_session_inputs();
         self.sidebar_state
             .workspace_store
-            .compute_sidebar_layout_with_options(
+            .compute_sidebar_layout_in_scope(
                 &self.sidebar_state.active_workspace_id,
                 WorkspaceView::Frequent,
                 &inputs,
                 self.sidebar_state.unread_only,
                 None,
+                None,
+                self.settings.show_sidebar_groups,
                 now_unix_ms(),
             )
             .ctrl_digit_order
@@ -559,10 +561,14 @@ impl MultibotView {
                 summary,
             })
             .collect();
-        let moved = self
-            .sidebar_state
-            .workspace_store
-            .reorder_session(&ws_id, &key, direction, &inputs, now);
+        let moved = self.sidebar_state.workspace_store.reorder_session(
+            &ws_id,
+            &key,
+            direction,
+            &inputs,
+            self.settings.show_sidebar_groups,
+            now,
+        );
         if moved {
             self.persist_workspace_store_if_enabled();
             self.sync_workspace_to_shared(cx);
@@ -605,10 +611,17 @@ impl MultibotView {
             }
         });
         let in_starred = ws_id == STARRED_WORKSPACE_ID;
-        if current_group == group_id && !store.is_pinned(session_key, in_starred) {
+        let pinned = store.is_pinned(session_key, in_starred);
+        if current_group == group_id && !pinned {
             return;
         }
-        if in_starred {
+        if !self.settings.show_sidebar_groups {
+            // Dropping on Recents only unpins: the hidden group must survive.
+            if !pinned {
+                return;
+            }
+            store.toggle_pin(session_key, in_starred);
+        } else if in_starred {
             // Starred membership has a separate toggle command and must not alter normal groups.
             if current_group != group_id {
                 if current_group.is_some() {
@@ -651,8 +664,21 @@ impl MultibotView {
         cx.notify();
     }
 
+    /// Tells the user why a group command does nothing while groups are hidden.
+    pub(crate) fn notice_if_groups_hidden(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.settings.show_sidebar_groups {
+            return false;
+        }
+        self.notice = Some("Sidebar groups are turned off in Settings.".into());
+        cx.notify();
+        true
+    }
+
     /// `Ctrl+G`: collapses or expands the active session's group (no-op if ungrouped).
     pub(crate) fn toggle_active_group(&mut self, cx: &mut Context<Self>) {
+        if self.notice_if_groups_hidden(cx) {
+            return;
+        }
         let Some(key) = self.active_sidebar_item_key() else {
             return;
         };

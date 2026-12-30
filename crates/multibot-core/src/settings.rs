@@ -200,6 +200,9 @@ pub struct MultibotSettings {
     /// Old short replies to automated pings shrink to one line once a newer reply arrives.
     #[serde(default = "default_true")]
     pub fold_old_background_updates: bool,
+    /// Off shows every workspace as one flat list. Stored groups stay on disk.
+    #[serde(default = "default_true")]
+    pub show_sidebar_groups: bool,
     /// Slash command and skill use counts, keyed by lowercase name without `/` or `$`.
     #[serde(default)]
     pub slash_command_usage: BTreeMap<String, SlashCommandUsage>,
@@ -228,6 +231,7 @@ impl Default for MultibotSettings {
             keep_running_in_tray: false,
             allow_agent_usage_limits: false,
             fold_old_background_updates: true,
+            show_sidebar_groups: true,
             slash_command_usage: BTreeMap::new(),
         }
     }
@@ -667,6 +671,22 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn show_sidebar_groups_defaults_on_and_roundtrips_both_choices() {
+        let legacy: MultibotSettings = serde_json::from_str(r#"{"sidebar_mode":"open"}"#).unwrap();
+        assert!(legacy.show_sidebar_groups);
+        assert!(MultibotSettings::default().show_sidebar_groups);
+        for show in [false, true] {
+            let settings = MultibotSettings {
+                show_sidebar_groups: show,
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&settings).unwrap();
+            let loaded: MultibotSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded.show_sidebar_groups, show);
+        }
     }
 
     #[test]

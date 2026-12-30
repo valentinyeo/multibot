@@ -2176,6 +2176,7 @@ fn sidebar_manual_reorder_materializes_and_respects_boundaries() {
         &k(1),
         ReorderDirection::Up,
         &inputs,
+        true,
         1000
     ));
     assert!(!store.auto_sort);
@@ -2186,6 +2187,7 @@ fn sidebar_manual_reorder_materializes_and_respects_boundaries() {
         &k(1),
         ReorderDirection::Up,
         &inputs,
+        true,
         1000
     ));
     // Moving g1 down clamps at bottom of group (cannot enter pinned/recents)
@@ -2194,6 +2196,7 @@ fn sidebar_manual_reorder_materializes_and_respects_boundaries() {
         &k(0),
         ReorderDirection::Down,
         &inputs,
+        true,
         1000
     ));
     // Moving solo pinned item neither up nor down crosses into groups or recents
@@ -2202,6 +2205,7 @@ fn sidebar_manual_reorder_materializes_and_respects_boundaries() {
         &k(2),
         ReorderDirection::Up,
         &inputs,
+        true,
         1000
     ));
     assert!(!store.reorder_session(
@@ -2209,6 +2213,7 @@ fn sidebar_manual_reorder_materializes_and_respects_boundaries() {
         &k(2),
         ReorderDirection::Down,
         &inputs,
+        true,
         1000
     ));
     // Moving r2 up swaps with r1 inside recents only
@@ -2217,6 +2222,7 @@ fn sidebar_manual_reorder_materializes_and_respects_boundaries() {
         &k(4),
         ReorderDirection::Up,
         &inputs,
+        true,
         1000
     ));
     assert!(!store.reorder_session(
@@ -2224,6 +2230,7 @@ fn sidebar_manual_reorder_materializes_and_respects_boundaries() {
         &k(4),
         ReorderDirection::Up,
         &inputs,
+        true,
         1000
     ));
 
@@ -3795,6 +3802,7 @@ fn reorder_session_preserves_auto_sort_on_noop_and_materializes_all_workspaces()
         &ka2,
         ReorderDirection::Up,
         &inputs,
+        true,
         1000
     ));
     assert!(store.auto_sort);
@@ -3805,6 +3813,7 @@ fn reorder_session_preserves_auto_sort_on_noop_and_materializes_all_workspaces()
         "h:claude:missing",
         ReorderDirection::Down,
         &inputs,
+        true,
         1000
     ));
     assert!(store.auto_sort);
@@ -3815,6 +3824,7 @@ fn reorder_session_preserves_auto_sort_on_noop_and_materializes_all_workspaces()
         &ka1,
         ReorderDirection::Up,
         &inputs,
+        true,
         1000
     ));
     assert!(!store.auto_sort);
@@ -5736,4 +5746,107 @@ fn copying_a_workspace_files_the_new_chat_and_leaves_the_old_one_alone() {
     assert_eq!(store.effective_workspace_id("fork"), workspace);
     assert!(!store.is_pinned("fork", false));
     assert_eq!(store.session_meta["source"], source);
+}
+
+#[test]
+fn hidden_groups_flatten_into_recents_and_come_back_untouched() {
+    for scope in [DEFAULT_WORKSPACE_ID, STARRED_WORKSPACE_ID] {
+        let mut store = WorkspaceStore::new();
+        let sessions = [
+            make_session("a", AgentKind::Claude, "A", 100, false, false),
+            make_session("b", AgentKind::Claude, "B", 300, false, false),
+            make_session("c", AgentKind::Claude, "C", 200, false, false),
+        ];
+        let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
+        let key = |i: usize| inputs[i].key.clone();
+        for input in &inputs {
+            store.toggle_favorite(&input.key);
+        }
+        let group = store.create_group(scope, "Team", None);
+        store.toggle_group_for_session(&key(0), scope, Some(&group.id), "");
+        store.toggle_group_for_session(&key(1), scope, Some(&group.id), "");
+        store.toggle_group_collapsed(&group.id);
+        store.recents_section_collapsed = true;
+        let before = store.clone();
+        let layout = |store: &WorkspaceStore, show_groups| {
+            store.compute_sidebar_layout_in_scope(
+                scope,
+                WorkspaceView::All,
+                &inputs,
+                false,
+                None,
+                None,
+                show_groups,
+                1_000,
+            )
+        };
+
+        let flat = layout(&store, false);
+        assert!(flat.groups.is_empty());
+        assert!(!flat.has_recents_header);
+        let expected = vec![key(1), key(2), key(0)];
+        assert_eq!(flat.flat_display_order, expected);
+        assert_eq!(
+            flat.ctrl_digit_order, expected,
+            "no header means nothing can be collapsed"
+        );
+        assert_eq!(store, before, "hiding groups must not change stored data");
+
+        let grouped = layout(&store, true);
+        assert!(grouped.has_recents_header);
+        assert_eq!(grouped.groups.len(), 1);
+        assert_eq!(grouped.groups[0].items.len(), 2);
+        assert_eq!(grouped.recents.len(), 1);
+        assert!(grouped.ctrl_digit_order.is_empty());
+
+        // A pin brings the Recents header back, so its collapse applies again.
+        store.toggle_pin(&key(2), scope == STARRED_WORKSPACE_ID);
+        let pinned = layout(&store, false);
+        assert!(pinned.has_recents_header);
+        assert_eq!(pinned.recents.len(), 2);
+        assert_eq!(pinned.ctrl_digit_order, vec![key(2)]);
+    }
+}
+
+#[test]
+fn reorder_with_hidden_groups_moves_through_the_flat_list_and_keeps_groups() {
+    let mut store = WorkspaceStore::new();
+    let sessions = [
+        make_session("a", AgentKind::Claude, "A", 100, false, false),
+        make_session("b", AgentKind::Claude, "B", 300, false, false),
+        make_session("c", AgentKind::Claude, "C", 200, false, false),
+    ];
+    let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
+    let key = |i: usize| inputs[i].key.clone();
+    let group = store.create_group(DEFAULT_WORKSPACE_ID, "Team", None);
+    for i in [0, 1] {
+        store.toggle_group_for_session(&key(i), DEFAULT_WORKSPACE_ID, Some(&group.id), "");
+    }
+
+    // Flat order is b, c, a. Moving `a` up passes the ungrouped `c`.
+    assert!(store.reorder_session(
+        DEFAULT_WORKSPACE_ID,
+        &key(0),
+        ReorderDirection::Up,
+        &inputs,
+        false,
+        1000
+    ));
+    let flat = store.compute_sidebar_layout_in_scope(
+        DEFAULT_WORKSPACE_ID,
+        WorkspaceView::All,
+        &inputs,
+        false,
+        None,
+        None,
+        false,
+        1000,
+    );
+    assert_eq!(flat.flat_display_order, vec![key(1), key(0), key(2)]);
+    for i in [0, 1] {
+        assert_eq!(
+            store.session_meta[&key(i)].group_id.as_deref(),
+            Some(group.id.as_str())
+        );
+    }
 }

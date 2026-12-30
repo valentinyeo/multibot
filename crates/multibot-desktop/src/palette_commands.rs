@@ -1172,6 +1172,14 @@ impl MultibotView {
                     return;
                 }
 
+                if matches!(
+                    id.as_str(),
+                    "pal-cmd-group-toggle" | "pal-cmd-group-assign" | "pal-cmd-group-rename"
+                ) && self.notice_if_groups_hidden(cx)
+                {
+                    return;
+                }
+
                 if id == "pal-cmd-group-rename" {
                     if let Some(window) = window {
                         let workspace_id = self.sidebar_state.active_workspace_id.clone();
@@ -1391,6 +1399,14 @@ impl MultibotView {
                         ));
                         self.set_fold_old_background_updates(fold, cx);
                     }
+                    "pal-cmd-sidebar-groups" => {
+                        let show = !self.settings.show_sidebar_groups;
+                        self.notice = Some(format!(
+                            "Show sidebar groups is {}.",
+                            if show { "on" } else { "off" }
+                        ));
+                        self.set_show_sidebar_groups(show, cx);
+                    }
                     "pal-cmd-quit" => {
                         crate::tray_policy::quit_app(cx);
                         return;
@@ -1569,6 +1585,14 @@ impl MultibotView {
                     }
                     "pal-cmd-ws-starred" => {
                         self.switch_workspace_digit(1, cx);
+                        return;
+                    }
+                    "pal-cmd-ws-all" => {
+                        self.switch_to_workspace_and_select(
+                            multibot_core::workspaces::ALL_WORKSPACES_ID.to_string(),
+                            WorkspaceView::All,
+                            cx,
+                        );
                         return;
                     }
                     "pal-cmd-ws-new" => {

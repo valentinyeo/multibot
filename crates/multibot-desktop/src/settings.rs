@@ -183,6 +183,12 @@ impl MultibotView {
         self.share_and_save_settings(cx);
     }
 
+    pub(crate) fn set_show_sidebar_groups(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.settings.show_sidebar_groups = show;
+        self.reset_list_order(cx);
+        self.share_and_save_settings(cx);
+    }
+
     pub(crate) fn add_ssh_host_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.inputs.host_input.read(cx).value().to_string();
         let trimmed = raw.trim();
@@ -583,7 +589,17 @@ impl MultibotView {
                         .child(Switch::new("fold-old-background-updates")
                             .accessibility_label("Fold old background updates")
                             .checked(self.settings.fold_old_background_updates)
-                            .on_click(cx.listener(|this, fold: &bool, _, cx| this.set_fold_old_background_updates(*fold, cx)))));
+                            .on_click(cx.listener(|this, fold: &bool, _, cx| this.set_fold_old_background_updates(*fold, cx)))))
+                    .child(h_flex().justify_between().items_center().gap_4().p_4().rounded(RADIUS_BUBBLE)
+                        .bg(theme::bg_surface()).border_1().border_color(theme::border_subtle())
+                        .child(v_flex().flex_1().min_w_0().gap_1()
+                            .child(div().text_sm().child("Show sidebar groups"))
+                            .child(div().text_xs().text_color(theme::text_secondary())
+                                .child("Turn off to show every workspace as a single flat list without group headers. Saved groups return if you turn this back on.")))
+                        .child(Switch::new("show-sidebar-groups")
+                            .accessibility_label("Show sidebar groups")
+                            .checked(self.settings.show_sidebar_groups)
+                            .on_click(cx.listener(|this, show: &bool, _, cx| this.set_show_sidebar_groups(*show, cx)))));
             }
             SettingsTab::Hosts => {
                 let local_active = self
