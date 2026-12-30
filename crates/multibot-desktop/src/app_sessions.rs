@@ -214,6 +214,13 @@ impl MultibotView {
         else {
             return false;
         };
+        // The chat may be off screen by now, but its hidden terminal still follows the new id.
+        if let Some(new_id) = &new_session_id {
+            self.terminal.move_scope(
+                &canonical_session_key(host_label, agent, &session_id),
+                &canonical_session_key(host_label, agent, new_id),
+            );
+        }
         let Some(selected) = self
             .selection
             .selected_session
@@ -242,8 +249,6 @@ impl MultibotView {
         }
         if let Some(id) = moved_id {
             session.id = id;
-            let moved_key = canonical_session_key(&host, agent, &session.id);
-            self.terminal.move_scope(&key, &moved_key);
             self.open_session_on_host(host, session, false, cx);
         } else {
             self.selection.selected_session = Some(session.clone());

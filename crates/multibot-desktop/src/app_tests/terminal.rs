@@ -601,6 +601,37 @@ fn a_chat_that_continues_under_a_new_id_keeps_its_terminal(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn a_chat_rewound_while_hidden_keeps_its_terminal(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let _guard = crate::terminal_pane::test_pty_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cx.update_window(handle, |_, _, cx| {
+        let (first, second, _rx) = select_first_of_two_chats(&view, cx);
+        view.update(cx, |v, cx| {
+            v.toggle_terminal_pane(cx);
+            v.select_session(second, cx);
+            let rewound = ServerEvent::SessionRewound {
+                session_id: first.id.clone(),
+                agent: first.agent,
+                source_path: first.source_path.clone(),
+                restored_text: "Try again".into(),
+                new_session_id: Some("chat-a-rewound".into()),
+                new_source_path: None,
+            };
+            v.on_session_rewound("VPS", rewound, cx);
+            assert!(!v.terminal.is_open());
+
+            let moved = make_session("chat-a-rewound", first.agent, "Chat A", false);
+            v.select_session(moved, cx);
+            assert!(v.terminal.is_open());
+            assert_eq!(v.terminal.live_process_count(), 1);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn opening_the_inbox_ends_every_terminal(cx: &mut TestAppContext) {
     let (handle, view) = open_test_view_with_entity(cx);
     let _guard = crate::terminal_pane::test_pty_lock()
