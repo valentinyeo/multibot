@@ -252,7 +252,12 @@ impl MultibotView {
                 next_settings.shell_fullscreen = self.settings.shell_fullscreen;
             }
             let visible_changed = !settings_visible_eq(&self.settings, &next_settings);
+            let groups_changed =
+                self.settings.show_sidebar_groups != next_settings.show_sidebar_groups;
             self.settings = next_settings;
+            if groups_changed {
+                self.reset_list_order(cx);
+            }
             self.slash_picker_state.usage = self.settings.slash_command_usage.clone();
             #[cfg(any(windows, test))]
             if !self.browser.browser_split_dragging {
