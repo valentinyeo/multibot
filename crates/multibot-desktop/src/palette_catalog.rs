@@ -351,7 +351,7 @@ impl MultibotView {
             PaletteCommandSpec {
                 id: "pal-cmd-ws-starred".into(),
                 label: "Switch to Starred workspace".into(),
-                chord: "Alt+1".into(),
+                chord: String::new(),
                 category: PaletteCategory::WorkspacesAndWindows,
                 destructive: false,
                 aliases: vec!["starred".into(), "favorites".into()],
@@ -361,7 +361,7 @@ impl MultibotView {
             PaletteCommandSpec {
                 id: "pal-cmd-ws-all".into(),
                 label: "Switch to All workspace".into(),
-                chord: String::new(),
+                chord: "Alt+1".into(),
                 category: PaletteCategory::WorkspacesAndWindows,
                 destructive: false,
                 aliases: vec![

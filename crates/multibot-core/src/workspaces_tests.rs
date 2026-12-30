@@ -1489,7 +1489,7 @@ fn inbox_groups_sessions_under_the_workspace_the_server_recorded() {
 }
 
 #[test]
-fn alt_digit_mapping_starred_and_visible_slots() {
+fn alt_digit_mapping_all_and_visible_slots() {
     let mut store = WorkspaceStore::new();
     let w2 = store.create_workspace("Alpha", None).unwrap();
     let w3 = store.create_workspace("Archived", None).unwrap();
@@ -1501,7 +1501,7 @@ fn alt_digit_mapping_starred_and_visible_slots() {
 
     assert_eq!(
         store.resolve_alt_digit(1, now).as_deref(),
-        Some(STARRED_WORKSPACE_ID)
+        Some(ALL_WORKSPACES_ID)
     );
     assert_eq!(
         store.resolve_alt_digit(2, now).as_deref(),

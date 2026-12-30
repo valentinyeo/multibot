@@ -398,7 +398,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         display: "Alt+1",
         gpui_key: "alt-1",
         category: ShortcutCategory::Workspaces,
-        description: "Switch to Starred workspace (★)",
+        description: "Switch to All workspace",
         wired: true,
     },
     ShortcutSpec {
