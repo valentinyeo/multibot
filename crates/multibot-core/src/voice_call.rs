@@ -203,6 +203,7 @@ pub fn build_voice_agent_prompt(
     prompt.push_str("Reply in 1-3 short plain spoken sentences.\n");
     prompt.push_str("Do not use markdown, bullet lists, file paths, or code blocks.\n");
     prompt.push_str("You have strictly read-only file and search tools (Read, Grep, Glob) in the target session's project folder.\n");
+    prompt.push_str("You can also search and read web pages (WebSearch, WebFetch) for current facts or documentation, speaking only the answer without URLs or a Sources list.\n");
     prompt.push_str("Use them to inspect files, code, docs, or configs and answer questions yourself instead of handing them off.\n");
     prompt.push_str("When screenshots from the main chat are attached, look at them directly and answer questions about what they show.\n\n");
     prompt.push_str(&format!(
@@ -435,6 +436,13 @@ pub fn prepare_for_speech(raw: &str) -> String {
             continue;
         }
         let head = trim_markdown_prefix(trimmed);
+        let plain_heading = head.replace("**", "").replace("__", "");
+        if !lines.is_empty()
+            && (plain_heading.trim().eq_ignore_ascii_case("sources:")
+                || plain_heading.trim().eq_ignore_ascii_case("sources"))
+        {
+            break;
+        }
         let mut cleaned = strip_markdown_links(head);
         cleaned = strip_raw_urls(&cleaned);
         cleaned = cleaned
@@ -1451,6 +1459,16 @@ mod tests {
         );
         assert_eq!(prepare_for_speech("1. First item\n2) Second item"), "First item Second item");
         assert_eq!(prepare_for_speech("![Diagram](https://x.test/a.png)"), "Diagram");
+        assert_eq!(
+            prepare_for_speech(
+                "The latest release is 1.101.0.\n\nSources:\n- [Rust Blog](https://blog.rust-lang.org/)"
+            ),
+            "The latest release is 1.101.0."
+        );
+        assert_eq!(
+            prepare_for_speech("Sources: check the docs."),
+            "Sources: check the docs."
+        );
     }
 
     #[test]
@@ -1505,6 +1523,7 @@ mod tests {
         assert!(prompt.contains("ACTION: HANDOFF_TO_MAIN | <summary>"));
         assert!(prompt.contains("reply with only [[WAIT]]"));
         assert!(prompt.contains("strictly read-only file and search tools (Read, Grep, Glob)"));
+        assert!(prompt.contains("search and read web pages (WebSearch, WebFetch)"));
         assert!(prompt.contains("only when the user wants to edit code, run commands or builds"));
         assert!(prompt.contains("User: Send an update"));
 
