@@ -603,13 +603,19 @@ pub(super) fn render_screen(
             let cell = screen.cell(row, start);
             let fg = cell.map_or(TERMINAL_FG, |cell| cell.fg);
             let bg = cell.map_or(TERMINAL_BG, |cell| cell.bg);
+            let underline = cell.is_some_and(|cell| cell.underline);
             let is_cursor = cursor_col == Some(start);
             let mut end = start + 1;
             while end < chars.len() && !is_cursor && cursor_col != Some(end) {
                 let next = screen.cell(row, end);
                 let next_fg = next.map_or(TERMINAL_FG, |cell| cell.fg);
                 let next_bg = next.map_or(TERMINAL_BG, |cell| cell.bg);
-                if next_fg != fg || next_bg != bg || link_at(end) != link_at(start) {
+                let next_underline = next.is_some_and(|cell| cell.underline);
+                if next_fg != fg
+                    || next_bg != bg
+                    || next_underline != underline
+                    || link_at(end) != link_at(start)
+                {
                     break;
                 }
                 end += 1;
@@ -627,6 +633,9 @@ pub(super) fn render_screen(
             } else if bg != TERMINAL_BG {
                 run = run.bg(rgb_to_hsla(bg));
             }
+            if underline {
+                run = run.underline();
+            }
             if let Some(url) = link_at(start) {
                 let url = url.clone();
                 let view = view.clone();
@@ -638,6 +647,10 @@ pub(super) fn render_screen(
                     .test_support()
                     .cursor_pointer()
                     .hover(|style| style.underline())
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("Ctrl+Click to open")
+                            .build(window, cx)
+                    })
                     .on_click(move |event, _, cx| {
                         if event.modifiers().control
                             && !event.is_right_click()

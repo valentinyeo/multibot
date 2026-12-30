@@ -1,4 +1,6 @@
 use super::*;
+use alacritty_terminal::term::cell::Hyperlink;
+use std::ops::Range;
 
 /// Grid size passed to `alacritty_terminal`, which requires `alacritty_terminal::grid::Dimensions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +75,8 @@ pub(crate) struct TerminalCell {
     pub underline: bool,
     pub inverse: bool,
     pub wrapped: bool,
+    /// Index into [`TerminalScreen::hyperlinks`] for OSC 8 links.
+    pub hyperlink: Option<u16>,
 }
 
 /// Immutable snapshot of the visible grid, produced under the terminal lock.
@@ -85,6 +89,41 @@ pub(crate) struct TerminalScreen {
     pub title: Option<String>,
     pub bracketed_paste: bool,
     pub display_offset: usize,
+    /// Distinct HTTP(S) targets of the OSC 8 links on screen.
+    pub(super) hyperlinks: Vec<String>,
+}
+
+/// Rows joined back into the one line the program meant to print.
+#[derive(Default)]
+struct JoinedLine {
+    text: String,
+    rows: Vec<JoinedRow>,
+}
+
+/// The part of [`JoinedLine::text`] that came from one grid row.
+struct JoinedRow {
+    row: usize,
+    start_col: usize,
+    bytes: Range<usize>,
+}
+
+impl JoinedLine {
+    /// Grid column of a byte inside `row`. Every cell contributes exactly one char.
+    fn col(&self, row: &JoinedRow, byte: usize) -> usize {
+        row.start_col + self.text[row.bytes.start..byte].chars().count()
+    }
+}
+
+fn starts_with_scheme(text: &str, schemes: &[&str]) -> bool {
+    schemes.iter().any(|scheme| {
+        text.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    })
+}
+
+/// Characters that never belong to a URL a TUI wrapped by hand, box borders included.
+fn ends_wrapped_url(c: char) -> bool {
+    matches!(c, '<' | '>' | '"' | '\'' | '`' | '\u{2500}'..='\u{257F}')
 }
 
 impl TerminalScreen {
@@ -104,42 +143,156 @@ impl TerminalScreen {
         text.trim_end().to_string()
     }
 
-    pub(super) fn row_links(&self, row: usize) -> Vec<(std::ops::Range<usize>, String)> {
-        let wraps = |r| self.cell(r, self.cols - 1).is_some_and(|cell| cell.wrapped);
+    /// Clickable column ranges on `row`, each with its full target URL.
+    pub(super) fn row_links(&self, row: usize) -> Vec<(Range<usize>, String)> {
+        let mut links = self.osc8_links(row);
+        let osc8_count = links.len();
+        let line = self.joined_line(row);
+        let Some(part) = line.rows.iter().find(|part| part.row == row) else {
+            return links;
+        };
+        for url in crate::external_url::url_ranges(&line.text) {
+            let start = url.start.max(part.bytes.start);
+            let end = url.end.min(part.bytes.end);
+            if start >= end {
+                continue;
+            }
+            let cols = line.col(part, start)..line.col(part, end);
+            let overlaps_osc8 = links[..osc8_count]
+                .iter()
+                .any(|(osc8, _)| osc8.start < cols.end && cols.start < osc8.end);
+            if !overlaps_osc8 {
+                links.push((cols, line.text[url].to_string()));
+            }
+        }
+        links.sort_by_key(|(cols, _)| cols.start);
+        links
+    }
+
+    fn osc8_links(&self, row: usize) -> Vec<(Range<usize>, String)> {
+        let id_at = |col| self.cell(row, col).and_then(|cell| cell.hyperlink);
+        let mut links = Vec::new();
+        let mut col = 0;
+        while col < self.cols {
+            let start = col;
+            let id = id_at(start);
+            col += 1;
+            while col < self.cols && id_at(col) == id {
+                col += 1;
+            }
+            if let Some(uri) = id.and_then(|id| self.hyperlinks.get(usize::from(id))) {
+                links.push((start..col, uri.clone()));
+            }
+        }
+        links
+    }
+
+    fn soft_wraps(&self, row: usize) -> bool {
+        self.cell(row, self.cols - 1)
+            .is_some_and(|cell| cell.wrapped)
+    }
+
+    /// The soft- or hard-wrapped line that contains `row`.
+    fn joined_line(&self, row: usize) -> JoinedLine {
+        // Whether a hard wrap joins depends on the URL's first row, so start above every
+        // row that could be a continuation and decide the joins on the way down.
         let mut first = row;
-        while first > 0 && wraps(first - 1) {
+        while first > 0 && (self.soft_wraps(first - 1) || self.continuation_cols(first).is_some()) {
             first -= 1;
         }
-        let mut last = row;
-        while last + 1 < self.rows && wraps(last) {
-            last += 1;
+        let mut line = JoinedLine::default();
+        let mut start_col = 0;
+        for r in first..self.rows {
+            let soft_wrapped = self.soft_wraps(r);
+            let end_col = if soft_wrapped {
+                self.cols
+            } else {
+                self.content_cols(r).end.max(start_col)
+            };
+            let start_byte = line.text.len();
+            line.text.extend(
+                (start_col..end_col).map(|col| self.cell(r, col).map_or(' ', |cell| cell.c)),
+            );
+            line.rows.push(JoinedRow {
+                row: r,
+                start_col,
+                bytes: start_byte..line.text.len(),
+            });
+            if soft_wrapped {
+                start_col = 0;
+            } else if let Some(indent) = self.hard_wrap_indent(&line, r) {
+                start_col = indent;
+            } else if r < row {
+                line = JoinedLine::default();
+                start_col = 0;
+            } else {
+                break;
+            }
         }
-        let mut text = String::new();
-        let mut row_start = 0;
-        let mut row_end = 0;
-        for r in first..=last {
-            if r == row {
-                row_start = text.len();
-            }
-            for col in 0..self.cols {
-                text.push(self.cell(r, col).map_or(' ', |cell| cell.c));
-            }
-            if r == row {
-                row_end = text.len();
-            }
+        line
+    }
+
+    /// Columns between the first and last non-blank cell of `row`; `0..0` when blank.
+    fn content_cols(&self, row: usize) -> Range<usize> {
+        let inked = |col: &usize| {
+            self.cell(row, *col)
+                .is_some_and(|cell| !cell.c.is_whitespace())
+        };
+        match ((0..self.cols).find(inked), (0..self.cols).rfind(inked)) {
+            (Some(start), Some(last)) => start..last + 1,
+            _ => 0..0,
         }
-        crate::external_url::url_ranges(&text)
-            .into_iter()
-            .filter_map(|range| {
-                let start = range.start.max(row_start);
-                let end = range.end.min(row_end);
-                (start < end).then(|| {
-                    let start_col = text[row_start..start].chars().count();
-                    let end_col = start_col + text[start..end].chars().count();
-                    (start_col..end_col, text[range].to_string())
-                })
-            })
-            .collect()
+    }
+
+    /// Columns of `row` when it looks like the rest of a URL: one barely indented word.
+    fn continuation_cols(&self, row: usize) -> Option<Range<usize>> {
+        const SCHEMES: [&str; 8] = [
+            "http://", "https://", "file://", "ftp://", "mailto:", "ssh://", "ws://", "wss://",
+        ];
+        let cols = self.content_cols(row);
+        if cols.is_empty() || cols.start > 4 {
+            return None;
+        }
+        let text: String = cols
+            .clone()
+            .filter_map(|col| self.cell(row, col).map(|cell| cell.c))
+            .collect();
+        // Prompt glyphs and rulers (`❯`, `---`) are single words too, but not URL text.
+        let is_url_text = text.chars().any(char::is_alphanumeric)
+            && !text.chars().any(|c| {
+                c.is_whitespace() || ends_wrapped_url(c) || !(c.is_ascii() || c.is_alphanumeric())
+            });
+        (is_url_text && !starts_with_scheme(&text, &SCHEMES)).then_some(cols)
+    }
+
+    /// Start column of the next row when `line`, which ends at `row`, is a URL that a TUI
+    /// broke with a newline instead of letting the terminal wrap it.
+    fn hard_wrap_indent(&self, line: &JoinedLine, row: usize) -> Option<usize> {
+        let next = self.continuation_cols(row + 1)?;
+        let end_col = self.content_cols(row).end;
+        let wide_enough = end_col >= 40 || (self.cols >= 20 && end_col * 3 >= self.cols * 2);
+        if !wide_enough {
+            return None;
+        }
+        let url = line.text.rsplit(char::is_whitespace).next()?;
+        if !starts_with_scheme(url, &["http://", "https://"]) || url.contains(ends_wrapped_url) {
+            return None;
+        }
+        let url_byte = line.text.len() - url.len();
+        let url_row = line
+            .rows
+            .iter()
+            .find(|part| part.bytes.contains(&url_byte))?;
+        if next.start > line.col(url_row, url_byte) {
+            return None;
+        }
+        // A short row must be the URL's tail. `remote:` and `user@host:~$` often follow a
+        // complete URL, and no real tail ends like they do.
+        let label_or_prompt = next.end != end_col
+            && self
+                .cell(row + 1, next.end - 1)
+                .is_some_and(|cell| matches!(cell.c, ':' | '$' | '#' | '%'));
+        (!label_or_prompt).then_some(next.start)
     }
 
     /// Entire visible screen as plain text, one line per row, trailing blanks trimmed.
@@ -420,9 +573,12 @@ impl TerminalEmulator {
                 underline: false,
                 inverse: false,
                 wrapped: false,
+                hyperlink: None,
             };
             cols * rows
         ];
+        let mut hyperlinks = Vec::new();
+        let mut last_link: Option<(Hyperlink, Option<u16>)> = None;
         for indexed in content.display_iter {
             let line = indexed.point.line.0;
             if line < 0 {
@@ -433,7 +589,18 @@ impl TerminalEmulator {
             if row >= rows || col >= cols {
                 continue;
             }
-            cells[row * cols + col] = render_cell(indexed.cell, &colors);
+            let mut cell = render_cell(indexed.cell, &colors);
+            if let Some(link) = indexed.cell.hyperlink() {
+                cell.hyperlink = match &last_link {
+                    Some((last, id)) if *last == link => *id,
+                    _ => {
+                        let id = intern_hyperlink(&mut hyperlinks, link.uri());
+                        last_link = Some((link, id));
+                        id
+                    }
+                };
+            }
+            cells[row * cols + col] = cell;
         }
         TerminalScreen {
             cols,
@@ -443,8 +610,22 @@ impl TerminalEmulator {
             title: self.title.clone(),
             bracketed_paste: self.bracketed_paste(),
             display_offset: content.display_offset,
+            hyperlinks,
         }
     }
+}
+
+/// Index of `uri` in `hyperlinks`, adding it when new. Only HTTP(S) targets are kept.
+fn intern_hyperlink(hyperlinks: &mut Vec<String>, uri: &str) -> Option<u16> {
+    if let Some(known) = hyperlinks.iter().position(|known| known == uri) {
+        return u16::try_from(known).ok();
+    }
+    if !crate::external_url::is_http_url(uri) {
+        return None;
+    }
+    let id = u16::try_from(hyperlinks.len()).ok()?;
+    hyperlinks.push(uri.to_string());
+    Some(id)
 }
 
 fn render_cell(cell: &Cell, colors: &Colors) -> TerminalCell {
@@ -480,5 +661,6 @@ fn render_cell(cell: &Cell, colors: &Colors) -> TerminalCell {
         underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
         inverse,
         wrapped: cell.flags.contains(Flags::WRAPLINE),
+        hyperlink: None,
     }
 }
