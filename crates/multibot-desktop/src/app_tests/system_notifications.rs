@@ -159,6 +159,7 @@ fn first_list_after_a_connect_is_quiet_and_each_new_turn_notifies_once(cx: &mut 
     desk.update(
         SessionSummary {
             updated_at_ms: 1_700_000_999_000,
+            last_assistant_ms: Some(1_700_000_999_000),
             ..notifying("one", "new")
         },
         cx,
@@ -263,6 +264,21 @@ fn opening_a_chat_dismisses_its_notification(cx: &mut TestAppContext) {
     desk.update(notifying("two", "turn"), cx);
     assert_eq!(cx.delivered_system_notifications().len(), 1);
     desk.open("two", cx);
+    assert!(cx.delivered_system_notifications().is_empty());
+}
+
+#[gpui_kit::test]
+fn archiving_a_chat_dismisses_its_notification(cx: &mut TestAppContext) {
+    let desk = Desk::with_chats(cx);
+    desk.update(notifying("two", "turn"), cx);
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
+    desk.send(
+        ServerEvent::SessionArchived {
+            session_id: "two".into(),
+            archived: true,
+        },
+        cx,
+    );
     assert!(cx.delivered_system_notifications().is_empty());
 }
 

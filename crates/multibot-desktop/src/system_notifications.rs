@@ -19,8 +19,14 @@ const MAX_BODY_CHARS: usize = 160;
 /// arrive next to it describe the same wait, so they stay quiet.
 const WAITING: &str = "__waiting__";
 
-/// The assistant turn a `[notify]` belongs to: `(last_assistant_id, last_assistant_ms)`.
-type NotifyMarker = (Option<String>, Option<i64>);
+/// The assistant turn a `[notify]` belongs to.
+#[derive(Debug, PartialEq, Eq)]
+enum NotifyMarker {
+    Reply(String),
+    /// Only for replies without an id. For transcripts without timestamps the daemon reports the
+    /// file's modification time, which moves on every write.
+    Time(Option<i64>),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AlertKind {
@@ -62,7 +68,10 @@ impl SystemNotificationState {
 
     /// Returns true for a turn not recorded before.
     fn record_notify(&mut self, key: &str, session: &SessionSummary) -> bool {
-        let marker = (session.last_assistant_id.clone(), session.last_assistant_ms);
+        let marker = match &session.last_assistant_id {
+            Some(id) => NotifyMarker::Reply(id.clone()),
+            None => NotifyMarker::Time(session.last_assistant_ms),
+        };
         if self.seen_notify_turns.get(key) == Some(&marker) {
             return false;
         }
@@ -194,6 +203,21 @@ pub(crate) fn observe_server_event(host: &str, event: &ServerEvent, cx: &mut App
             session_id,
             request_id,
         } => observe_permission_resolved(host, session_id, request_id, cx),
+        ServerEvent::SessionArchived {
+            session_id,
+            archived: true,
+        } => {
+            let state = &cx.global::<SharedAppStore>().system_notifications;
+            let posted: Vec<String> = state
+                .posted
+                .keys()
+                .filter(|key| is_session_on_host(key, host, session_id))
+                .cloned()
+                .collect();
+            for key in posted {
+                dismiss_for_session(&key, cx);
+            }
+        }
         _ => {}
     }
 }
@@ -290,7 +314,7 @@ fn observe_permission_resolved(host: &str, session_id: &str, request_id: &str, c
     }
 }
 
-/// An approval answer names no agent, so compare the key without its agent part.
+/// Approval answers and archive events name no agent, so compare the key without its agent part.
 fn is_session_on_host(key: &str, host: &str, session_id: &str) -> bool {
     key.split(':')
         .nth(1)
