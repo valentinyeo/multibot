@@ -9,7 +9,7 @@ impl MultibotView {
                 || self.mention_picker_state.is_open()
                 || self.chat_state.find_open
                 || self.chat_state.message_action_menu_open
-                || self.chat_state.focused_message_idx.is_some()
+                || self.chat_state.has_nav_focus()
                 || self.chat_state.reply_quote.is_some())
     }
 

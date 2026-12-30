@@ -406,6 +406,18 @@ impl MultibotView {
         if session.agent == AgentKind::Shell {
             return;
         }
+        // A selected queued row wins over the draft and over the head of the queue.
+        let row_kept = self.reconcile_queued_focus(window, cx);
+        if self.chat_state.focused_queued_idx.is_some() {
+            if row_kept {
+                self.force_send_focused_queued(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let Some(session) = self.selection.selected_session.as_ref() else {
+            return;
+        };
         if self.voice.phase != multibot_core::voice::DictationPhase::Off {
             self.send_current_prompt(window, cx);
             return;

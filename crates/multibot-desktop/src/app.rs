@@ -1105,6 +1105,7 @@ impl Render for MultibotView {
         #[cfg(windows)]
         self.sync_browser_pane(window, cx);
         self.sync_embedded_shell(window, cx);
+        self.reconcile_queued_focus(window, cx);
         let current_sig = self.focus_layout_signature();
         let prev_sig = self
             .focus

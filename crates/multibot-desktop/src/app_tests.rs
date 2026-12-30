@@ -187,6 +187,8 @@ mod hosts;
 mod inbox;
 #[path = "app_tests/outbox.rs"]
 mod outbox;
+#[path = "app_tests/queued_nav.rs"]
+mod queued_nav;
 #[path = "app_tests/renaming_1.rs"]
 mod renaming_1;
 #[path = "app_tests/renaming_2.rs"]

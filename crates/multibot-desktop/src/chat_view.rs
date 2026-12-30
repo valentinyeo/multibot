@@ -158,7 +158,7 @@ impl MultibotView {
     pub(crate) fn jump_to_newest(&mut self, cx: &mut Context<Self>) {
         self.chat_state.scroll.jump_to_bottom();
         self.chat_state.reload_scroll_anchor = None;
-        self.chat_state.focused_message_idx = None;
+        self.chat_state.clear_nav_focus();
         self.chat_state.close_message_menu();
         cx.notify();
     }
@@ -214,7 +214,7 @@ impl MultibotView {
         } else {
             self.chat_state.show_all_tools.remove(&chat);
         }
-        self.chat_state.focused_message_idx = None;
+        self.chat_state.clear_nav_focus();
         self.chat_state.close_message_menu();
         let query = self.chat_state.find_query.clone();
         self.chat_state
@@ -450,7 +450,7 @@ impl MultibotView {
                         if let Some(id) = &focus_opened_update {
                             this.chat_state.expanded_folded_updates.insert(id.clone());
                         }
-                        this.chat_state.focused_message_idx = None;
+                        this.chat_state.clear_nav_focus();
                     }
                 }
             }));
@@ -952,6 +952,7 @@ impl MultibotView {
                                 (!selected.trim().is_empty()).then_some(selected);
                             this.chat_state.context_menu_download = None;
                             this.chat_state.selection_quote_popover = None;
+                            this.chat_state.clear_queued_focus();
                             this.chat_state.focused_message_idx = Some(vis_idx);
                             this.chat_state.message_action_menu_open = true;
                             this.chat_state.reaction_picker_open = false;

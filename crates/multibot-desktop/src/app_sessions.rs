@@ -240,7 +240,7 @@ impl MultibotView {
             self.chat_state.failed_sends.remove(&message.id);
         }
         self.chat_state.close_message_menu();
-        self.chat_state.focused_message_idx = None;
+        self.chat_state.clear_nav_focus();
         let mut session = selected;
         let moved_id = new_session_id.filter(|id| *id != session.id);
         let moved_path = new_source_path.filter(|path| *path != session.source_path);
@@ -302,7 +302,7 @@ impl MultibotView {
         self.chat_state.close_find();
         self.slash_picker_state.close();
         self.mention_picker_state.close();
-        self.chat_state.focused_message_idx = None;
+        self.chat_state.clear_nav_focus();
         self.chat_state.message_action_menu_open = false;
         self.chat_state.message_action_index = 0;
         self.history.remote_search_hits.clear();
@@ -374,7 +374,7 @@ impl MultibotView {
         self.chat_state.close_find();
         self.slash_picker_state.close();
         self.mention_picker_state.close();
-        self.chat_state.focused_message_idx = None;
+        self.chat_state.clear_nav_focus();
         self.chat_state.message_action_menu_open = false;
         self.chat_state.message_action_index = 0;
 
