@@ -95,7 +95,7 @@ A check nobody has seen fail proves nothing. Each promise below was broken on pu
 | `SendWhileIdle` ignores `retiring` | a new prompt launched on the old hub | `NoNewTurnWhileRetiring` | 8 |
 | `HubReplaced` clears the queue | an upgrade that loses waiting prompts | `NoMessageVanished` | 26 |
 | `HubReplaced` does not start the queue | an upgrade that leaves prompts waiting for good | `NoStrandedQueue` | 26 |
-| `RelaunchStaleHost` on a retiring hub drops the prompt instead of putting it first in the queue | MBRU-605, a resend lost in a daemon upgrade | `NoMessageVanished` | not recorded |
+| `RelaunchStaleHost` on a retiring hub drops the prompt instead of putting it first in the queue | MBRU-605, a resend lost in a daemon upgrade | `NoMessageVanished` | 85 |
 
 The first row is the one to reproduce when you doubt the model is live. Run TLC on the mutant and it reports `Error: Invariant NoDroppedBeforeDelivery is violated.` with the three-state behavior above.
 
