@@ -19,9 +19,12 @@ use super::rpc::{
 };
 use super::*;
 use crate::providers::antigravity::{
-    AgyAcpAccumulator, append_delivered_prompt, native_brain_transcript,
+    AgyAcpAccumulator, append_delivered_prompt, append_turn_notice, native_brain_transcript,
+    resolve_transcript,
 };
+use multibot_proto::{ChatMessage, MessageBlock, MessageRole};
 use serde_json::Value;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::time::{Instant, timeout};
@@ -84,6 +87,139 @@ fn prompt_params(session: &str, text: &str) -> Value {
     json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]})
 }
 
+/// Which Antigravity account is signed in, as a hash so no credential stays in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LoginStamp(u64);
+
+/// The login on disk, or `None` when there is none this daemon can read.
+///
+/// `agy` rewrites the file with a new access token about every hour, so its size and time say
+/// nothing about the account. Only the account and its refresh token do.
+#[cold]
+#[inline(never)]
+fn login_stamp(home: &Path) -> Option<LoginStamp> {
+    let raw =
+        std::fs::read(home.join(".gemini/antigravity-cli/antigravity-oauth-token-unified")).ok()?;
+    let login: Value = serde_json::from_slice(&raw).ok()?;
+    let refresh_token = login.pointer("/token/refresh_token").and_then(Value::as_str);
+    let email = login.get("id_token_email").and_then(Value::as_str);
+    if refresh_token.is_none() && email.is_none() {
+        return None;
+    }
+    let mut hasher = DefaultHasher::new();
+    (refresh_token, email).hash(&mut hasher);
+    Some(LoginStamp(hasher.finish()))
+}
+
+/// Whether a host that `launched` with one login would answer with an outdated one. A missing
+/// or half-written login file never counts as a change.
+#[cold]
+#[inline(never)]
+pub(super) fn login_changed(home: &Path, launched: Option<&Option<LoginStamp>>) -> bool {
+    launched.is_some_and(|launched| {
+        login_stamp(home).is_some_and(|current| *launched != Some(current))
+    })
+}
+
+/// Whether a fresh `agy acp` is likely to get past this error: it reads the login and the model
+/// list once, at launch.
+#[cold]
+#[inline(never)]
+fn is_recoverable_agy_acp_error(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    [
+        "model not found",
+        "unknown model",
+        "invalid model",
+        "unauthenticated",
+        "unauthorized",
+        "token expired",
+        "invalid_grant",
+        "not logged in",
+        "login required",
+        "authentication",
+    ]
+    .iter()
+    .any(|needle| detail.contains(needle))
+}
+
+/// Longest error text shown in the chat.
+const MAX_ERROR_CHARS: usize = 2048;
+
+/// The `message` of a JSON-RPC error plus the reason in its `data`, because `agy` can say
+/// `Internal error` and put what really happened there.
+#[cold]
+#[inline(never)]
+fn rpc_error_detail(error: &Value) -> String {
+    let message = error.get("message").and_then(Value::as_str);
+    let data = error.get("data").filter(|data| !data.is_null());
+    let reason = data.map(|data| {
+        [Some(data), data.get("details"), data.get("message")]
+            .into_iter()
+            .flatten()
+            .find_map(Value::as_str)
+            .map_or_else(|| data.to_string(), String::from)
+    });
+    let detail = match (message, reason) {
+        (Some(message), Some(reason)) if !message.contains(&reason) => {
+            format!("{message}: {reason}")
+        }
+        (Some(message), _) => message.to_string(),
+        (None, Some(reason)) => reason,
+        (None, None) => error.to_string(),
+    };
+    detail.chars().take(MAX_ERROR_CHARS).collect()
+}
+
+/// Why an answered `session/prompt` left the user without a reply.
+#[derive(Debug, PartialEq)]
+struct TurnFailure {
+    detail: String,
+    /// A fresh host may answer the same prompt, and this one did nothing yet that a resend
+    /// would repeat.
+    relaunch: bool,
+}
+
+/// Judges one `session/prompt` answer. `replied` means assistant text arrived; `worked` means
+/// the agent produced any output at all, so a resend could run its tools twice.
+#[cold]
+#[inline(never)]
+fn turn_failure(
+    result: &std::result::Result<Value, String>,
+    replied: bool,
+    worked: bool,
+) -> Option<TurnFailure> {
+    let done = match result {
+        Err(detail) => {
+            return Some(TurnFailure {
+                detail: detail.clone(),
+                relaunch: !worked && is_recoverable_agy_acp_error(detail),
+            });
+        }
+        Ok(done) => done,
+    };
+    let reason = stop_reason(done);
+    if replied || reason == "cancelled" {
+        return None;
+    }
+    Some(TurnFailure {
+        detail: if reason == "end_turn" {
+            "the turn ended without a reply".into()
+        } else {
+            format!("the turn ended without a reply ({reason})")
+        },
+        // With a stale model list `agy` logs `model not found` but answers a plain `end_turn`.
+        relaunch: !worked
+            && !matches!(reason, "refusal" | "max_tokens" | "max_turn_requests"),
+    })
+}
+
+fn stop_reason(done: &Value) -> &str {
+    done.get("stopReason")
+        .and_then(Value::as_str)
+        .unwrap_or("end_turn")
+}
+
 /// One message `agy acp` wrote to stdout.
 #[derive(Debug, PartialEq)]
 enum Incoming {
@@ -122,10 +258,7 @@ fn parse_incoming(value: &Value) -> Incoming {
                 return Incoming::Ignored;
             };
             let result = match value.get("error") {
-                Some(error) => Err(error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| error.to_string(), String::from)),
+                Some(error) => Err(rpc_error_detail(error)),
                 None => Ok(value.get("result").cloned().unwrap_or_default()),
             };
             Incoming::Response { id, result }
@@ -400,9 +533,26 @@ pub(super) async fn fork_conversation(
 struct InFlightPrompt {
     rpc_id: u64,
     sent_at_ms: i64,
-    /// The prompt until it is recorded as delivered.
-    unrecorded: Option<String>,
+    text: String,
+    /// The prompt is noted as delivered.
+    recorded: bool,
+    /// The agent produced any output for this prompt.
     answering: bool,
+    /// Assistant text arrived for this prompt.
+    replied: bool,
+}
+
+impl InFlightPrompt {
+    fn new(rpc_id: u64, sent_at_ms: i64, text: String) -> Self {
+        Self {
+            rpc_id,
+            sent_at_ms,
+            text,
+            recorded: false,
+            answering: false,
+            replied: false,
+        }
+    }
 }
 
 /// Whether an update shows the agent working on a turn, not just reporting session state.
@@ -427,6 +577,8 @@ struct AcpLaunch {
     options: SessionOptions,
     history_path: PathBuf,
     text: String,
+    /// `text` already failed on an earlier host, which recorded the user's row.
+    retried: bool,
 }
 
 impl ProcessManager {
@@ -480,6 +632,8 @@ impl ProcessManager {
         if let Some(dir) = dir {
             cmd.current_dir(dir);
         }
+        // Read before the spawn: a login that lands in between must look changed, not current.
+        let login = login_stamp(&self.home);
         let mut child = spawn_with_retry(&mut cmd)
             .with_context(|| format!("spawning {} acp", bin.display()))?;
         let pid = child.id().unwrap_or(0);
@@ -518,6 +672,12 @@ impl ProcessManager {
             },
             child,
         )?;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .agy_logins
+            .insert(pid, login);
+        let retried = self.is_acp_resend(session_id);
         let acp_cwd = dir
             .map(PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
@@ -531,8 +691,9 @@ impl ProcessManager {
             conversation,
             model: resolve_antigravity_model(options.model.as_deref(), options.effort),
             options,
-            history_path,
+            history_path: history_path.clone(),
             text: text.to_string(),
+            retried,
         };
         let driver = tokio::spawn(Arc::clone(self).drive_agy_acp(launch, stdin, stdout, stdin_rx));
         let mgr = Arc::clone(self);
@@ -541,7 +702,13 @@ impl ProcessManager {
             let mut child = child;
             let (status, stderr, driver) =
                 tokio::join!(child.wait(), stream::read_codex_stderr(stderr), driver);
-            mgr.report_child_failure(&sid, pid, status, driver.ok().flatten().or(stderr));
+            let detail = driver.ok().flatten().or(stderr);
+            let unanswered = mgr.is_open_turn(&sid, pid);
+            mgr.report_child_failure(&sid, pid, status, detail.clone());
+            if unanswered {
+                let detail = detail.unwrap_or_else(|| "agy stopped before it answered".into());
+                mgr.show_turn_error(&sid, &history_path, &detail);
+            }
             mgr.on_process_exit(&sid, pid);
         });
         Ok(format!("dispatched agy acp (pid {pid})"))
@@ -585,7 +752,8 @@ impl ProcessManager {
         };
         let sid = launch.session_id.as_str();
         let pid = launch.pid;
-        if launch.history_path.starts_with(self.home.join(".multibot"))
+        if !launch.retried
+            && launch.history_path.starts_with(self.home.join(".multibot"))
             && let Err(err) = append_agy_user_row(
                 &launch.history_path,
                 sid,
@@ -607,6 +775,8 @@ impl ProcessManager {
         let mut last_error = None;
         let mut cancel_by: Option<Instant> = None;
         let mut cancel_ignored = false;
+        // One relaunch per prompt: a host that was started for a resend never starts another.
+        let mut may_relaunch = !launch.retried;
         let sent_at_ms = now_ms();
         // The handshake is done once `session/prompt` goes out, so the prompt is delivered.
         let mut in_flight = match link
@@ -615,12 +785,7 @@ impl ProcessManager {
         {
             Ok(rpc_id) => {
                 self.prompt_delivered(sid, pid);
-                Some(InFlightPrompt {
-                    rpc_id,
-                    sent_at_ms,
-                    unrecorded: Some(launch.text.clone()),
-                    answering: false,
-                })
+                Some(InFlightPrompt::new(rpc_id, sent_at_ms, launch.text.clone()))
             }
             Err(err) => {
                 last_error = Some(format!("{err:#}"));
@@ -645,39 +810,52 @@ impl ProcessManager {
                                 replied |= matches!(out, AgyStreamOutput::AssistantMessage(_));
                                 self.apply_acp_output(&launch, out);
                             }
-                            if replied && in_flight.is_some() && acc.has_open_tools() {
-                                self.acp_reply_landed(sid, pid);
+                            if let Some(prompt) = in_flight.as_mut().filter(|_| replied) {
+                                prompt.replied = true;
+                                if acc.has_open_tools() {
+                                    self.acp_reply_landed(sid, pid);
+                                }
                             }
                         }
                         Incoming::Response { id, result }
                             if in_flight.as_ref().is_some_and(|p| p.rpc_id == id) =>
                         {
+                            let Some(mut prompt) = in_flight.take() else {
+                                continue;
+                            };
+                            cancel_by = None;
+                            let stop = result.as_ref().ok().map(|done| stop_reason(done).to_string());
+                            let ended = acc.finish_turn(stop.as_deref(), Some(now_ms()));
+                            let replied = prompt.replied
+                                || ended
+                                    .iter()
+                                    .any(|out| matches!(out, AgyStreamOutput::AssistantMessage(_)));
+                            let failure = turn_failure(&result, replied, prompt.answering);
+                            if may_relaunch
+                                && failure.as_ref().is_some_and(|failure| failure.relaunch)
+                                && self.requeue_for_fresh_host(&launch, &prompt.text)
+                            {
+                                drop(link);
+                                terminate(pid);
+                                self.drain_next_queued(sid);
+                                if self.is_retiring() {
+                                    // The hub that takes over sends it.
+                                    self.notify_session_working(sid, false);
+                                }
+                                return None;
+                            }
+                            may_relaunch = true;
                             // A cancelled turn is recorded too: `agy` had already committed its
                             // prompt. This runs before the drain below sends the next one.
-                            if let Some(mut prompt) = in_flight.take()
-                                && result.is_ok()
-                            {
+                            if result.is_ok() {
                                 self.record_accepted_prompt(&session, &mut prompt);
                             }
-                            cancel_by = None;
-                            let (stop_reason, failure) = match result {
-                                Ok(done) => (
-                                    Some(
-                                        done.get("stopReason")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("end_turn")
-                                            .to_string(),
-                                    ),
-                                    None,
-                                ),
-                                Err(err) => (None, Some(err)),
-                            };
-                            for out in acc.finish_turn(stop_reason.as_deref(), Some(now_ms())) {
+                            for out in ended {
                                 self.apply_acp_output(&launch, out);
                             }
                             self.finish_room_turn(sid, pid, failure.is_none()
-                                && !matches!(stop_reason.as_deref(), Some("cancelled" | "refusal")));
-                            self.finish_acp_turn(sid, pid, failure);
+                                && !matches!(stop.as_deref(), Some("cancelled" | "refusal")));
+                            self.finish_acp_turn(sid, pid, failure.map(|failure| failure.detail));
                         }
                         Incoming::Request { id, method, params } => {
                             if link.answer(&id, &method, &params).await.is_err() {
@@ -703,12 +881,8 @@ impl ProcessManager {
                                 .await
                             {
                                 Ok(rpc_id) => {
-                                    in_flight = Some(InFlightPrompt {
-                                        rpc_id,
-                                        sent_at_ms,
-                                        unrecorded: Some(text),
-                                        answering: false,
-                                    });
+                                    in_flight =
+                                        Some(InFlightPrompt::new(rpc_id, sent_at_ms, text));
                                     self.prompt_delivered(sid, pid);
                                 }
                                 Err(err) => {
@@ -774,15 +948,13 @@ impl ProcessManager {
     #[cold]
     #[inline(never)]
     fn record_accepted_prompt(&self, conversation: &str, prompt: &mut InFlightPrompt) {
-        if native_brain_transcript(&self.home, conversation).is_none() {
+        if prompt.recorded || native_brain_transcript(&self.home, conversation).is_none() {
             return;
         }
-        let Some(text) = prompt.unrecorded.take() else {
-            return;
-        };
+        prompt.recorded = true;
         let id = format!("agy-delivered-{}-{}", prompt.sent_at_ms, self.next_seq());
         if let Err(err) =
-            append_delivered_prompt(&self.home, conversation, &id, prompt.sent_at_ms, &text)
+            append_delivered_prompt(&self.home, conversation, &id, prompt.sent_at_ms, &prompt.text)
         {
             eprintln!("failed to record the delivered Antigravity prompt {id}: {err:#}");
         }
@@ -838,7 +1010,7 @@ impl ProcessManager {
     #[inline(never)]
     fn finish_acp_turn(self: &Arc<Self>, session_id: &str, pid: u32, failure: Option<String>) {
         self.finish_room_turn(session_id, pid, failure.is_none());
-        let matched = {
+        let ended = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.background_turns.remove(&pid);
             match state
@@ -849,14 +1021,14 @@ impl ProcessManager {
                 Some(p) if p.pid == pid && !p.interrupted => {
                     p.busy = false;
                     p.cancelling = None;
-                    true
+                    Some(p.source_path.clone())
                 }
-                _ => false,
+                _ => None,
             }
         };
-        if !matched {
+        let Some(history_path) = ended else {
             return;
-        }
+        };
         self.record_turn_outcome(
             session_id,
             pid,
@@ -871,9 +1043,182 @@ impl ProcessManager {
                 detail: format!("Antigravity turn failed: {detail}"),
                 preview: None,
             });
+            self.show_turn_error(session_id, &history_path, &detail);
         }
         self.notify_session_working(session_id, false);
         self.drain_next_queued(session_id);
+        // A login that changed during this turn: the drain replaced the host if a prompt waited.
+        self.recycle_stale_agy_acp_hosts();
+    }
+
+    /// Writes a failed turn's error into the chat, so it is still there after a chat switch or
+    /// a restart, and marks the chat unread like any reply.
+    #[cold]
+    #[inline(never)]
+    fn show_turn_error(&self, session_id: &str, history_path: &Path, detail: &str) {
+        let now = now_ms();
+        let text = format!("Antigravity error: {detail}");
+        let message = ChatMessage {
+            id: format!("agy-error-{now}-{}", self.next_seq()),
+            role: MessageRole::Assistant,
+            blocks: vec![MessageBlock::Text { text: text.clone() }],
+            text,
+            timestamp_ms: Some(now),
+            ..Default::default()
+        };
+        let transcript = resolve_transcript(&self.home, session_id, history_path);
+        let hosted = transcript.starts_with(self.home.join(".multibot"));
+        let saved = if hosted {
+            append_history_record(
+                &transcript,
+                &json!({
+                    "type": "multibot_history",
+                    "session_id": session_id,
+                    "row": {
+                        "id": message.id,
+                        "role": "assistant",
+                        "text": message.text,
+                        "timestamp_ms": now,
+                    }
+                }),
+            )
+        } else {
+            append_turn_notice(&self.home, &transcript, &message)
+        };
+        if let Err(err) = saved {
+            eprintln!("failed to save the Antigravity error for {session_id}: {err:#}");
+        }
+        let _ = self.out_tx.send(ServerEvent::HistoryAppend {
+            session_id: session_id.into(),
+            messages: vec![message],
+            latest_offset: None,
+            working: Some(false),
+            todos: Vec::new(),
+            probe_sha256: None,
+        });
+        if !hosted {
+            // No watched transcript changed, so nothing else refreshes the session list.
+            self.publish_session_summary(session_id);
+        }
+    }
+
+    /// Whether the prompt being dispatched already ran on an earlier host. That host recorded the
+    /// user's row, so this launch must not add it again.
+    pub(super) fn is_acp_resend(&self, session_id: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .dispatching
+            .get(session_id)
+            .is_some_and(|prompt| prompt.acp_retried)
+    }
+
+    /// Whether `pid` still owes the chat an answer. Stop and Force Send end a turn on purpose.
+    fn is_open_turn(&self, session_id: &str, pid: u32) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .active
+            .get(session_id)
+            .and_then(ActiveSlot::running)
+            .is_some_and(|p| p.pid == pid && p.busy && !p.interrupted)
+    }
+
+    /// Whether `pid` is an `agy acp` host between turns. Its exit fails no prompt.
+    pub(super) fn is_idle_agy_acp_host(&self, session_id: &str, pid: u32) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.agy_logins.contains_key(&pid)
+            && state
+                .active
+                .get(session_id)
+                .and_then(ActiveSlot::running)
+                .is_some_and(|p| p.pid == pid && !p.busy)
+    }
+
+    /// Stops idle `agy acp` hosts that started with another login. `agy` reads the login once,
+    /// so they would answer on the old account; the next prompt starts a fresh host. A host with
+    /// an open turn or background work is left alone until that ends.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn recycle_stale_agy_acp_hosts(&self) {
+        let stale: Vec<u32> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = &mut *guard;
+            if state.agy_logins.is_empty() {
+                return;
+            }
+            let Some(current) = login_stamp(&self.home) else {
+                return;
+            };
+            let mut stale = Vec::new();
+            state.active.retain(|_, slot| {
+                let retire = slot.running().is_some_and(|p| {
+                    p.acp
+                        && !slot.busy()
+                        && !state.background_turns.contains(&p.pid)
+                        && state
+                            .agy_logins
+                            .get(&p.pid)
+                            .is_some_and(|launched| *launched != Some(current))
+                });
+                if retire {
+                    stale.extend(slot.running().map(|p| p.pid));
+                }
+                !retire
+            });
+            stale
+        };
+        for pid in stale {
+            terminate(pid);
+        }
+    }
+
+    /// Takes a failed prompt off this host and puts it first in the queue, so the next drain
+    /// starts a fresh `agy acp` for it. False when the user stopped or force-sent over the turn.
+    #[cold]
+    #[inline(never)]
+    fn requeue_for_fresh_host(&self, launch: &AcpLaunch, text: &str) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let open = state
+            .active
+            .get(&launch.session_id)
+            .and_then(ActiveSlot::running)
+            .is_some_and(|p| {
+                p.pid == launch.pid && !p.interrupted && p.cancelling.is_none()
+            });
+        if !open {
+            return false;
+        }
+        eprintln!("restarting a stale agy acp for {}", launch.session_id);
+        state.active.remove(&launch.session_id);
+        state.background_turns.remove(&launch.pid);
+        self.requeue_first(&mut state, launch, text, true);
+        true
+    }
+
+    fn requeue_first(
+        &self,
+        state: &mut ProcessState,
+        launch: &AcpLaunch,
+        text: &str,
+        acp_retried: bool,
+    ) {
+        let sid = &launch.session_id;
+        let prompt = QueuedPrompt {
+            // This prompt already left the tray before the ACP launch.
+            forcing: true,
+            acp_retried,
+            room: state.room_turns.remove(sid).map(|capture| capture.turn),
+            message_id: format!("q-{}-{}", now_ms(), self.next_seq()),
+            agent: AgentKind::Antigravity,
+            cwd: launch.cwd.clone(),
+            text: text.to_string(),
+            options: Some(launch.options.clone()),
+        };
+        state
+            .queues
+            .entry(sid.clone())
+            .or_default()
+            .push_front(prompt);
+        self.persist_queue(state, sid);
     }
 
     /// The handshake failed, so this prompt goes back to the front of the queue and the drain
@@ -891,22 +1236,7 @@ impl ProcessManager {
             };
             state.active.remove(sid);
             if !interrupted {
-                let prompt = QueuedPrompt {
-                    // This prompt already left the tray before the ACP launch.
-                    forcing: true,
-                    room: state.room_turns.remove(sid).map(|capture| capture.turn),
-                    message_id: format!("q-{}-{}", now_ms(), self.next_seq()),
-                    agent: AgentKind::Antigravity,
-                    cwd: launch.cwd.clone(),
-                    text: launch.text.clone(),
-                    options: Some(launch.options.clone()),
-                };
-                state
-                    .queues
-                    .entry(sid.clone())
-                    .or_default()
-                    .push_front(prompt);
-                self.persist_queue(&state, sid);
+                self.requeue_first(&mut state, launch, &launch.text, launch.retried);
             }
             interrupted
         };

@@ -527,7 +527,9 @@ impl ProcessManager {
                         .ok_or_else(|| anyhow!("failed to capture agy stdout"))?;
                     // Only a daemon-owned chat gets a daemon-written row; a native brain
                     // transcript is appended by `agy` itself.
-                    if history_path.starts_with(self.home.join(".multibot")) {
+                    if history_path.starts_with(self.home.join(".multibot"))
+                        && !self.is_acp_resend(session_id)
+                    {
                         append_agy_user_row(&history_path, session_id, cwd, text, self.next_seq())?;
                     }
                     Ok((stdin, stdout))

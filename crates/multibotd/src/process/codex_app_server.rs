@@ -1194,6 +1194,7 @@ impl ProcessManager {
                 let prompt = QueuedPrompt {
                     // This prompt already left the tray before the app-server launch.
                     forcing: true,
+                    acp_retried: false,
                     room: state.room_turns.remove(sid).map(|capture| capture.turn),
                     message_id: format!("q-{}-{}", now_ms(), self.next_seq()),
                     agent: AgentKind::Codex,

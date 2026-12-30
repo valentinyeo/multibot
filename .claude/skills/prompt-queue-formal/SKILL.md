@@ -23,11 +23,12 @@ If the checker reports a violation, the sequence it prints is a path through the
 
 ## Coverage record
 
-Sync commit: `a6115c5` plus the MBRU-554 change that added `retiring` to the model. Rechecked for MBRU-557, which needed no model change: the process ownership check runs inside `starting`, and its refusal ends the launch like any other failed one
+Sync commit: `a6115c5` plus the MBRU-554 change that added `retiring` to the model. Rechecked for MBRU-557, which needed no model change: the process ownership check runs inside `starting`, and its refusal ends the launch like any other failed one. MBRU-605 added `retried` and `RelaunchStaleHost`
 
 This model describes these functions at that point:
 
 - `crates/multibotd/src/process.rs`: `submit_prompt_scoped`, `force_prompt`, `prepare_dispatch`, `promote_child`, `on_process_exit`, `drain_next_queued`, `begin_retiring`, `has_active_turns`, `resume_persisted_queues`
+- `crates/multibotd/src/process/agy_acp.rs`: `requeue_for_fresh_host`, `requeue_first`
 - `crates/multibotd/src/process/interrupt.rs`: `DeferredSteer`, `defer_steer`, `prompt_delivered`, `take_deferred_steer`, `steer_turn`
 - `crates/multibotd/src/process/queue_store.rs`: `save`, `load_all`
 - `crates/multibotd/src/hub.rs`: the `pending_replace` exit in `serve`, `start_successor`
@@ -43,6 +44,7 @@ The mapping between the model and the code:
 | `queue` | `ProcessState::queues[session]`, a FIFO of waiting prompts |
 | `completed` | turns that finished or were stopped after taking their prompt |
 | `dropped` | turns stopped before taking their prompt. The model forbids this set from ever filling |
+| `retried` | messages whose `QueuedPrompt::acp_retried` was set. Each one gets a single relaunch, so the model stays finite |
 | `retiring` | `ProcessManager::is_retiring()` of the hub that owns the session. `HubReplaced` clears it because the next hub starts with `false` |
 
 Move the sync commit forward only after you confirm the model still matches the code at the new commit. If the covered code changed and you cannot re-confirm it, run pstack `/maintain-formal-verification-skill` instead of editing the commit hash.
@@ -54,7 +56,7 @@ TLC, from `tla2tools.jar`, on Java 11 or newer. Java 21 is what this box runs.
 - `PromptQueue.tla` is the model and `PromptQueue.cfg` is the bound and invariant list, both beside this file.
 - `MaxMsgs = 3` bounds the messages one session can accept, which is the smallest bound that still exercises a queue behind a Force Send.
 - The config checks four invariants, the action property `NoNewTurnWhileRetiring`, and deadlock freedom, because TLC reports a state with no enabled action as an error unless a stuttering step covers it. `Done` covers the terminal state.
-- The full graph is 155 states generated, 68 distinct, depth 14, in about one second with one worker.
+- The full graph is 503 states generated, 232 distinct, depth 23, in about one second with one worker.
 
 Out of scope, and not something a pass here covers:
 
@@ -80,7 +82,7 @@ Read every result, pass or counterexample, with the pstack `/statechart` skill. 
 
 ## Mutation proof: the check can fail
 
-A check nobody has seen fail proves nothing. Each promise below was broken on purpose by editing a copy of the model, and each break was caught. The shipped model is unchanged.
+A check nobody has seen fail proves nothing. Each promise below was broken on purpose by editing a copy of the model, and each break was caught. The shipped model is unchanged. The state counts above the `RelaunchStaleHost` row date from before that action existed.
 
 | Mutation | What it stands for | Caught by | States |
 | --- | --- | --- | --- |
@@ -93,6 +95,7 @@ A check nobody has seen fail proves nothing. Each promise below was broken on pu
 | `SendWhileIdle` ignores `retiring` | a new prompt launched on the old hub | `NoNewTurnWhileRetiring` | 8 |
 | `HubReplaced` clears the queue | an upgrade that loses waiting prompts | `NoMessageVanished` | 26 |
 | `HubReplaced` does not start the queue | an upgrade that leaves prompts waiting for good | `NoStrandedQueue` | 26 |
+| `RelaunchStaleHost` on a retiring hub drops the prompt instead of putting it first in the queue | MBRU-605, a resend lost in a daemon upgrade | `NoMessageVanished` | 85 |
 
 The first row is the one to reproduce when you doubt the model is live. Run TLC on the mutant and it reports `Error: Invariant NoDroppedBeforeDelivery is violated.` with the three-state behavior above.
 

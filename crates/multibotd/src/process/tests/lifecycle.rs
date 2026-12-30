@@ -441,6 +441,7 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
             .or_default()
             .push_back(QueuedPrompt {
                 forcing: false,
+                acp_retried: false,
                 room: None,
                 message_id: "older".into(),
                 agent,

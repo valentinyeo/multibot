@@ -166,6 +166,9 @@ enum PreparedDispatch {
 struct QueuedPrompt {
     #[serde(default)]
     forcing: bool,
+    /// This prompt already cost one `agy acp` relaunch, so its next failure is final.
+    #[serde(default)]
+    acp_retried: bool,
     message_id: String,
     agent: AgentKind,
     cwd: Option<String>,
@@ -189,6 +192,8 @@ struct ProcessState {
     room_turns: HashMap<String, rooms::RoomCapture>,
     /// ACP hosts by pid whose reply landed while background work keeps their turn open.
     background_turns: HashSet<u32>,
+    /// The Antigravity login each running `agy acp` host started with, by pid.
+    agy_logins: HashMap<u32, Option<agy_acp::LoginStamp>>,
     watchdogs: HashMap<String, watchdog::AuthQuotaWatchdog>,
     pub(crate) cached_telemetry: HashMap<
         String,
@@ -243,6 +248,7 @@ impl ProcessManager {
                 deferred_steers: HashMap::new(),
                 room_turns: HashMap::new(),
                 background_turns: HashSet::new(),
+                agy_logins: HashMap::new(),
                 watchdogs: HashMap::new(),
                 cached_telemetry: HashMap::new(),
             })),
@@ -429,6 +435,10 @@ impl ProcessManager {
         let Some(prompt) = state.queues.get(session_id).and_then(|queue| queue.front()) else {
             return;
         };
+        // Its first attempt is the row in the history, and that one was never answered.
+        if prompt.acp_retried {
+            return;
+        }
         let path = state
             .active
             .get(session_id)
@@ -455,6 +465,7 @@ impl ProcessManager {
             queue.retain(|prompt| {
                 // Full prompts, unlike tray previews, distinguish separate routed turns.
                 if delivered.is_none()
+                    && !prompt.acp_retried
                     && prompt
                         .text
                         .split_whitespace()
@@ -727,7 +738,11 @@ impl ProcessManager {
                     let idle = !p.busy
                         && !p.awaiting_result
                         && !state.background_turns.contains(&p.pid);
-                    self.live_antigravity_options(session_id, &p.options, options, idle)
+                    if idle && agy_acp::login_changed(&self.home, state.agy_logins.get(&p.pid)) {
+                        LiveOptions::UpgradeDue
+                    } else {
+                        self.live_antigravity_options(session_id, &p.options, options, idle)
+                    }
                 } else if options.is_none_or(|o| o == &p.options) {
                     LiveOptions::Same
                 } else {
@@ -851,6 +866,7 @@ impl ProcessManager {
                     let message_id = format!("q-{}-{}", now_ms(), self.next_seq());
                     let prompt = QueuedPrompt {
                         forcing: false,
+                        acp_retried: false,
                         message_id: message_id.clone(),
                         agent,
                         cwd: cwd.map(String::from),
@@ -1228,7 +1244,7 @@ impl ProcessManager {
             .get(session_id)
             .and_then(ActiveSlot::running)
             .is_some_and(|p| p.pid == pid && !p.interrupted);
-        if failed_active {
+        if failed_active && !self.is_idle_agy_acp_host(session_id, pid) {
             let status = match status {
                 Ok(status) => status.to_string(),
                 Err(err) => err.to_string(),
@@ -1251,6 +1267,7 @@ impl ProcessManager {
         let removed_matching = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.background_turns.remove(&exited_pid);
+            guard.agy_logins.remove(&exited_pid);
             if guard
                 .active
                 .get(session_id)
@@ -1389,6 +1406,7 @@ impl ProcessManager {
             message_id.clone(),
             Some(QueuedPrompt {
                 forcing: false,
+                acp_retried: false,
                 message_id,
                 agent,
                 cwd,
