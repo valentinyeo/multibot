@@ -1,13 +1,18 @@
 use multibot_core::voice::{VoiceTurnPace, audio_level};
 use multibot_core::voice_call::{
-    AecState, CallUtteranceTracker, NoiseFloor, OnsetDetector, PreRoll, TtsEchoPeak,
-    barge_in_threshold,
+    CallUtteranceTracker, EchoCoupling, NoiseFloor, ONSET_BARGE_IN_MS, ONSET_SPEECH_MS,
+    OnsetDetector, PreRoll, SPEAKER_REF_ACTIVE_RMS, barge_in_threshold,
 };
 
 const FRAME_BYTES: usize = 640; // 20 ms of 16 kHz mono PCM16.
 const FRAME_MS: u32 = 20;
 const PRE_ROLL_MS: u32 = 400;
-const ONSET_SPEECH_MS: u32 = 200;
+/// 200 ms: longer than the delay from the speaker through the room to the microphone.
+const ECHO_WINDOW_FRAMES: usize = 10;
+/// Playback needed before echo is measured, so its delayed start is not mistaken for silence.
+const ECHO_SETTLE_FRAMES: u32 = 16;
+/// Quiet speaker frames inside a word that do not restart that wait.
+const ECHO_SETTLE_GAP_FRAMES: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub(crate) enum CallAudioEvent {
@@ -44,9 +49,51 @@ pub(crate) enum DuplexSignal {
     UtteranceReady(Vec<u8>),
 }
 
+/// The last 200 ms of a reply as played and as heard. Peaks over the window line up a
+/// syllable with its delayed echo, which single frames cannot.
+#[derive(Default)]
+struct EchoWindow {
+    speaker: [f32; ECHO_WINDOW_FRAMES],
+    mic: [f32; ECHO_WINDOW_FRAMES],
+    pos: usize,
+    playing_frames: u32,
+    quiet_frames: u32,
+}
+
+impl EchoWindow {
+    fn push(&mut self, mic_rms: f32, speaker_rms: f32) {
+        self.speaker[self.pos] = speaker_rms.max(0.0);
+        self.mic[self.pos] = mic_rms;
+        self.pos = (self.pos + 1) % ECHO_WINDOW_FRAMES;
+        if speaker_rms >= SPEAKER_REF_ACTIVE_RMS {
+            self.quiet_frames = 0;
+        } else {
+            self.quiet_frames = self.quiet_frames.saturating_add(1);
+        }
+        self.playing_frames = if self.quiet_frames > ECHO_SETTLE_GAP_FRAMES {
+            0
+        } else {
+            self.playing_frames.saturating_add(1)
+        };
+    }
+
+    fn speaker_peak(&self) -> f32 {
+        self.speaker.iter().copied().fold(0.0, f32::max)
+    }
+
+    fn mic_peak(&self) -> f32 {
+        self.mic.iter().copied().fold(0.0, f32::max)
+    }
+
+    fn is_settled(&self) -> bool {
+        self.playing_frames >= ECHO_SETTLE_FRAMES
+    }
+}
+
 pub(crate) struct DuplexProcessor {
     noise_floor: NoiseFloor,
-    tts_echo: TtsEchoPeak,
+    echo: EchoCoupling,
+    echo_window: EchoWindow,
     onset: OnsetDetector,
     preroll: PreRoll,
     tracker: CallUtteranceTracker,
@@ -55,7 +102,6 @@ pub(crate) struct DuplexProcessor {
     speaking: bool,
     ms_into_reply: u32,
     ms_since_key: u32,
-    aec: AecState,
     active_pcm: Vec<u8>,
     last_level: f32,
     pending: Vec<u8>,
@@ -70,7 +116,8 @@ impl DuplexProcessor {
     pub(crate) fn with_pace(turn_pace: VoiceTurnPace) -> Self {
         Self {
             noise_floor: NoiseFloor::new(),
-            tts_echo: TtsEchoPeak::new(),
+            echo: EchoCoupling::default(),
+            echo_window: EchoWindow::default(),
             onset: OnsetDetector::default(),
             preroll: PreRoll::default(),
             tracker: CallUtteranceTracker::default(),
@@ -79,16 +126,35 @@ impl DuplexProcessor {
             speaking: false,
             ms_into_reply: 0,
             ms_since_key: u32::MAX,
-            aec: AecState::default(),
             active_pcm: Vec::new(),
             last_level: 0.0,
             pending: Vec::new(),
         }
     }
 
+    /// A reply that starts while the user is mid-utterance is interrupted on the next frame.
     pub(crate) fn set_speaking(&mut self, speaking: bool) {
         self.speaking = speaking;
         self.ms_into_reply = 0;
+        self.echo_window = EchoWindow::default();
+        if speaking {
+            self.onset = OnsetDetector::default();
+        }
+    }
+
+    fn barge_in(&mut self, signals: &mut Vec<DuplexSignal>) {
+        self.set_speaking(false);
+        signals.push(DuplexSignal::BargeIn);
+    }
+
+    fn speech_threshold(&self) -> f32 {
+        barge_in_threshold(
+            self.noise_floor.value,
+            self.echo.expected_echo(self.echo_window.speaker_peak()),
+            self.speaking,
+            self.echo.is_calibrated(),
+            self.ms_into_reply,
+        )
     }
 
     pub(crate) fn set_turn_pace(&mut self, pace: VoiceTurnPace) {
@@ -110,17 +176,30 @@ impl DuplexProcessor {
     fn reset_capture(&mut self) {
         self.onset = OnsetDetector::default();
         self.tracker = CallUtteranceTracker::default();
+        self.echo_window = EchoWindow::default();
         self.active_pcm.clear();
     }
 
+    /// Steps with a loud speaker while a reply plays and a silent one otherwise.
+    #[cfg(test)]
     pub(crate) fn step_frame(&mut self, frame_pcm: &[u8]) -> Vec<DuplexSignal> {
+        let speaker_rms = if self.speaking { 4000.0 } else { 0.0 };
+        self.step_frame_with_speaker(frame_pcm, speaker_rms)
+    }
+
+    /// `speaker_rms` is the loudness of the reply audio playing right now.
+    pub(crate) fn step_frame_with_speaker(
+        &mut self,
+        frame_pcm: &[u8],
+        speaker_rms: f32,
+    ) -> Vec<DuplexSignal> {
         self.pending.extend_from_slice(frame_pcm);
         let mut signals = Vec::new();
         let mut offset = 0;
         while self.pending.len() - offset >= FRAME_BYTES {
             let frame = self.pending[offset..offset + FRAME_BYTES].to_vec();
             offset += FRAME_BYTES;
-            self.step_one(&frame, &mut signals);
+            self.step_one(&frame, speaker_rms, &mut signals);
         }
         if offset > 0 {
             let _ = self.pending.drain(..offset);
@@ -128,7 +207,7 @@ impl DuplexProcessor {
         signals
     }
 
-    fn step_one(&mut self, frame: &[u8], signals: &mut Vec<DuplexSignal>) {
+    fn step_one(&mut self, frame: &[u8], speaker_rms: f32, signals: &mut Vec<DuplexSignal>) {
         if self.muted {
             self.reset_capture();
             self.ms_since_key = self.ms_since_key.saturating_add(FRAME_MS);
@@ -140,6 +219,10 @@ impl DuplexProcessor {
                 signals.push(DuplexSignal::Level(0.0));
             }
             return;
+        }
+        // The speaker never talks over an open utterance.
+        if self.speaking && self.tracker.is_open() {
+            self.barge_in(signals);
         }
 
         let samples: Vec<i16> = frame
@@ -160,25 +243,22 @@ impl DuplexProcessor {
             self.ms_into_reply = self.ms_into_reply.saturating_add(FRAME_MS);
         }
 
-        let threshold_before = barge_in_threshold(
-            self.noise_floor.value,
-            self.tts_echo.value,
-            self.speaking,
-            self.aec,
-            self.ms_into_reply,
-        );
         if self.speaking {
-            self.tts_echo.step(rms, threshold_before);
+            self.echo_window.push(rms, speaker_rms);
+            if self.echo_window.is_settled() {
+                let threshold = self.speech_threshold();
+                self.echo.step(
+                    self.echo_window.mic_peak(),
+                    self.noise_floor.value,
+                    self.echo_window.speaker_peak(),
+                    threshold,
+                    self.onset.is_active(),
+                );
+            }
         } else {
             self.noise_floor.step(rms);
         }
-        let threshold = barge_in_threshold(
-            self.noise_floor.value,
-            self.tts_echo.value,
-            self.speaking,
-            self.aec,
-            self.ms_into_reply,
-        );
+        let threshold = self.speech_threshold();
 
         if !self.tracker.is_open()
             && self
@@ -189,17 +269,22 @@ impl DuplexProcessor {
             self.active_pcm.clear();
             self.active_pcm
                 .extend_from_slice(&self.preroll.copy_last_pcm_bytes(PRE_ROLL_MS));
-            // OnsetDetector only fires after confirming 200 ms of speech; seed the
-            // utterance tracker with that confirmed speech so short utterances are
-            // not rejected after opening the utterance.
-            let _ =
-                self.tracker
-                    .step_with_pace(rms, threshold, ONSET_SPEECH_MS, self.turn_pace);
+            // Seed the utterance with the speech the onset already confirmed, so short
+            // utterances are not rejected after opening.
+            let confirmed_ms = if self.speaking {
+                ONSET_BARGE_IN_MS
+            } else {
+                ONSET_SPEECH_MS
+            };
+            let _ = self
+                .tracker
+                .step_with_pace(rms, threshold, confirmed_ms, self.turn_pace);
             signals.push(DuplexSignal::SpeechActive(true));
             if self.speaking {
-                self.speaking = false;
-                self.ms_into_reply = 0;
-                signals.push(DuplexSignal::BargeIn);
+                self.barge_in(signals);
+                // If echo caused this, for example after headphones were unplugged, what was
+                // learned is wrong and would cut every later reply too.
+                self.echo = EchoCoupling::default();
             }
         } else if self.tracker.is_open() {
             self.active_pcm.extend_from_slice(frame);
@@ -222,9 +307,10 @@ impl DuplexProcessor {
     }
 }
 
-/// Bytes handed to the speaker per buffer: 4096 bytes is 85 ms at 24 kHz.
+/// Bytes handed to the speaker per buffer: 40 ms at 24 kHz, so the loudness shared with the
+/// microphone follows single syllables.
 #[cfg(any(target_os = "windows", test))]
-const PLAY_SLICE_BYTES: usize = 4096;
+const PLAY_SLICE_BYTES: usize = 1920;
 
 /// Speech audio of the open reply that the speaker has not taken yet. Full slices leave as soon
 /// as they exist; a shorter tail leaves only when the speaker is about to run dry or the reply
@@ -325,7 +411,7 @@ mod windows_audio {
     use std::ptr::null_mut;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
     };
     use std::thread::JoinHandle;
@@ -432,6 +518,14 @@ mod windows_audio {
         Stop,
     }
 
+    /// The microphone thread's side of the speaker thread.
+    struct SpeakerLink {
+        wake: Handle,
+        commands: Sender<TtsCommand>,
+        /// Loudness of the audio playing now, as `f32` bits.
+        rms: Arc<AtomicU32>,
+    }
+
     pub(crate) struct VoiceCallAudio {
         mic_tx: Sender<MicCommand>,
         tts_tx: Sender<TtsCommand>,
@@ -484,6 +578,8 @@ mod windows_audio {
             let tts_events = events.clone();
             let tts_mic = mic_tx.clone();
             let tts_stopped = stopped.clone();
+            let speaker_rms = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+            let tts_rms = speaker_rms.clone();
             let tts_spawn = std::thread::Builder::new()
                 .name("voice-call-tts".into())
                 .spawn(move || {
@@ -494,6 +590,7 @@ mod windows_audio {
                         &tts_events,
                         &tts_mic,
                         &tts_stopped,
+                        &tts_rms,
                     );
                 });
             let tts_thread = match tts_spawn {
@@ -517,10 +614,13 @@ mod windows_audio {
                 .spawn(move || {
                     mic_loop(
                         mic_stop as Handle,
-                        mic_wake as Handle,
+                        &SpeakerLink {
+                            wake: mic_wake as Handle,
+                            commands: mic_tts,
+                            rms: speaker_rms,
+                        },
                         mic_rx,
                         stt_tx,
-                        mic_tts,
                         &mic_events,
                         turn_pace,
                     );
@@ -635,16 +735,13 @@ mod windows_audio {
 
     fn mic_loop(
         stop: Handle,
-        tts_wake: Handle,
+        speaker: &SpeakerLink,
         mic_rx: Receiver<MicCommand>,
         stt_tx: SyncSender<Vec<u8>>,
-        tts_tx: Sender<TtsCommand>,
         events: &UnboundedSender<CallAudioEvent>,
         turn_pace: VoiceTurnPace,
     ) {
-        if let Err(err) = record(
-            stop, tts_wake, &mic_rx, &stt_tx, &tts_tx, events, turn_pace,
-        ) {
+        if let Err(err) = record(stop, speaker, &mic_rx, &stt_tx, events, turn_pace) {
             let _ = events.send(CallAudioEvent::Error(err.to_string()));
         }
         let _ = events.send(CallAudioEvent::Closed);
@@ -676,10 +773,9 @@ mod windows_audio {
 
     fn record(
         stop: Handle,
-        tts_wake: Handle,
+        speaker: &SpeakerLink,
         mic_rx: &Receiver<MicCommand>,
         stt_tx: &SyncSender<Vec<u8>>,
-        tts_tx: &Sender<TtsCommand>,
         events: &UnboundedSender<CallAudioEvent>,
         turn_pace: VoiceTurnPace,
     ) -> Result<()> {
@@ -761,15 +857,16 @@ mod windows_audio {
                     let count = header.bytes_recorded as usize;
                     let chunk = &device.buffers[next][..count.min(INPUT_FRAME_BYTES)];
                     if count > 0 {
-                        for signal in processor.step_frame(chunk) {
+                        let speaker_rms = f32::from_bits(speaker.rms.load(Ordering::Relaxed));
+                        for signal in processor.step_frame_with_speaker(chunk, speaker_rms) {
                             match signal {
                                 DuplexSignal::Level(level) => {
                                     let _ = events.send(CallAudioEvent::Level(level));
                                 }
                                 DuplexSignal::BargeIn => {
                                     let _ = events.send(CallAudioEvent::BargeIn);
-                                    let _ = tts_tx.send(TtsCommand::StopSpeaking);
-                                    SetEvent(tts_wake);
+                                    let _ = speaker.commands.send(TtsCommand::StopSpeaking);
+                                    SetEvent(speaker.wake);
                                 }
                                 DuplexSignal::SpeechActive(active) => {
                                     let _ = events.send(CallAudioEvent::SpeechActive(active));
@@ -792,6 +889,7 @@ mod windows_audio {
     struct PlayBuffer {
         header: Box<WaveHeader>,
         _pcm: Vec<u8>,
+        rms: f32,
     }
 
     struct WaveOut {
@@ -851,8 +949,14 @@ mod windows_audio {
             self.pending.push_back(PlayBuffer {
                 header,
                 _pcm: data,
+                rms: super::pcm_rms(pcm),
             });
             Ok(())
+        }
+
+        /// Loudness of the buffer playing now, or 0 when the speaker is idle.
+        fn current_rms(&self) -> f32 {
+            self.pending.front().map_or(0.0, |buffer| buffer.rms)
         }
 
         fn reap(&mut self) {
@@ -897,7 +1001,9 @@ mod windows_audio {
         events: &UnboundedSender<CallAudioEvent>,
         mic_tx: &Sender<MicCommand>,
         stopped: &AtomicBool,
+        speaker_rms: &AtomicU32,
     ) {
+        let silence = || speaker_rms.store(0.0_f32.to_bits(), Ordering::Relaxed);
         let play_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if play_event.is_null() {
             let _ = events.send(CallAudioEvent::Error(
@@ -938,6 +1044,7 @@ mod windows_audio {
                     match command {
                         TtsCommand::Start => {
                             out.stop();
+                            silence();
                             queue = StreamQueue::default();
                         }
                         TtsCommand::Chunk(pcm) => queue.push(&pcm),
@@ -959,6 +1066,7 @@ mod windows_audio {
                         break 'play;
                     }
                 }
+                speaker_rms.store(out.current_rms().to_bits(), Ordering::Relaxed);
                 // A download stall can empty the speaker mid-reply; only the end of the
                 // download plus an empty speaker ends playback.
                 if queue.drained() && out.pending.is_empty() {
@@ -981,6 +1089,7 @@ mod windows_audio {
                 }
             }
             out.stop();
+            silence();
             let _ = events.send(CallAudioEvent::SpeakingFinished);
             let _ = mic_tx.send(MicCommand::SetSpeaking(false));
             if exit {
@@ -1060,6 +1169,128 @@ mod tests {
             .0
             .iter()
             .any(|pair| i16::from_le_bytes(*pair) == 6000));
+    }
+
+    fn barged(signals: &[DuplexSignal]) -> bool {
+        signals.iter().any(|s| matches!(s, DuplexSignal::BargeIn))
+    }
+
+    /// Feeds one microphone and speaker loudness per 20 ms frame and returns how many frames
+    /// it took to interrupt the reply.
+    fn frames_to_barge_in(
+        processor: &mut DuplexProcessor,
+        frames: impl IntoIterator<Item = (i16, f32)>,
+    ) -> Option<usize> {
+        frames
+            .into_iter()
+            .position(|(mic, speaker)| {
+                barged(&processor.step_frame_with_speaker(&frame(mic), speaker))
+            })
+            .map(|index| index + 1)
+    }
+
+    const LOUD_REPLY: f32 = 4000.0;
+
+    /// A word with a 20 ms consonant dip down to the echo level, spoken over a loud reply.
+    fn word(voice: i16, echo: i16) -> impl Iterator<Item = (i16, f32)> {
+        [voice, voice, voice, echo, voice, voice, voice, voice]
+            .into_iter()
+            .map(|mic| (mic, LOUD_REPLY))
+    }
+
+    #[test]
+    fn a_word_interrupts_on_headphones_within_160ms() {
+        let mut processor = DuplexProcessor::new();
+        processor.set_speaking(true);
+        let echo = [(120, LOUD_REPLY); 30];
+        assert_eq!(frames_to_barge_in(&mut processor, echo), None);
+        let frames = frames_to_barge_in(&mut processor, word(1200, 120));
+        assert!(frames.is_some_and(|n| n <= 8), "{frames:?}");
+    }
+
+    #[test]
+    fn a_word_interrupts_over_laptop_speakers_and_is_captured() {
+        let mut processor = DuplexProcessor::new();
+        processor.set_speaking(true);
+        let echo = [(900, LOUD_REPLY); 100];
+        assert_eq!(frames_to_barge_in(&mut processor, echo), None);
+        let frames = frames_to_barge_in(&mut processor, word(2200, 900));
+        assert!(frames.is_some_and(|n| n <= 8), "{frames:?}");
+
+        let _ = feed(&mut processor, 2200, 10);
+        assert!(uttered(&feed(&mut processor, 0, END_FRAMES)));
+    }
+
+    #[test]
+    fn delayed_syllables_of_the_reply_never_interrupt_it() {
+        // Syllables of 160 ms with 60 ms gaps, heard back 160 ms after they are played.
+        let playing = |index: usize| index % 11 < 8;
+        let echo = (0..250usize).map(|index| {
+            let heard = index.checked_sub(8).is_some_and(playing);
+            (
+                if heard { 900 } else { 100 },
+                if playing(index) { LOUD_REPLY } else { 0.0 },
+            )
+        });
+        let mut processor = DuplexProcessor::new();
+        processor.set_speaking(true);
+        assert_eq!(frames_to_barge_in(&mut processor, echo), None);
+    }
+
+    #[test]
+    fn a_soft_voice_interrupts_while_the_reply_pauses() {
+        let mut processor = DuplexProcessor::new();
+        processor.set_speaking(true);
+        let reply_then_pause = [(900, LOUD_REPLY); 40]
+            .into_iter()
+            .chain([(100, 0.0); 10]);
+        assert_eq!(frames_to_barge_in(&mut processor, reply_then_pause), None);
+        assert_eq!(
+            frames_to_barge_in(&mut processor, [(800, 0.0); 10]),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn a_reply_that_starts_over_the_user_stops_on_the_next_frame() {
+        let mut processor = DuplexProcessor::new();
+        let _ = feed(&mut processor, 4000, 15);
+        processor.set_speaking(true);
+        assert!(barged(&processor.step_frame(&frame(4000))));
+        assert!(!barged(&feed(&mut processor, 4000, 10)), "one signal is enough");
+        assert!(uttered(&feed(&mut processor, 0, END_FRAMES)));
+    }
+
+    #[test]
+    fn soft_attempts_never_push_the_gate_out_of_reach() {
+        let mut processor = DuplexProcessor::new();
+        processor.set_speaking(true);
+        assert_eq!(
+            frames_to_barge_in(&mut processor, [(900, LOUD_REPLY); 40]),
+            None
+        );
+        for _ in 0..20 {
+            let attempt = [(1200, LOUD_REPLY); 4]
+                .into_iter()
+                .chain([(900, LOUD_REPLY); 6]);
+            assert_eq!(frames_to_barge_in(&mut processor, attempt), None);
+        }
+        let frames = frames_to_barge_in(&mut processor, word(2200, 900));
+        assert!(frames.is_some_and(|n| n <= 8), "{frames:?}");
+    }
+
+    #[test]
+    fn switching_from_headphones_to_speakers_cuts_at_most_one_reply() {
+        let mut processor = DuplexProcessor::new();
+        processor.set_speaking(true);
+        let headphones = [(120, LOUD_REPLY); 40];
+        assert_eq!(frames_to_barge_in(&mut processor, headphones), None);
+        let speakers = [(900, LOUD_REPLY); 100];
+        assert!(frames_to_barge_in(&mut processor, speakers).is_some());
+
+        let _ = feed(&mut processor, 0, END_FRAMES);
+        processor.set_speaking(true);
+        assert_eq!(frames_to_barge_in(&mut processor, speakers), None);
     }
 
     #[test]

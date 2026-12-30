@@ -8,7 +8,14 @@ use std::io::Read;
 
 pub const DEEPGRAM_TTS_MODEL: &str = "aura-2-thalia-en";
 pub const DEEPGRAM_TTS_SAMPLE_RATE: u32 = 24_000;
-pub const TTS_ECHO_LEARN_FRAMES: u32 = 20;
+/// Speech that opens a turn while the call is listening.
+pub const ONSET_SPEECH_MS: u32 = 200;
+/// Speech that interrupts a reply: longer than a speaker pop, shorter than "wait".
+pub const ONSET_BARGE_IN_MS: u32 = 120;
+/// Speaker loudness below which playback leaves no echo worth gating.
+pub const SPEAKER_REF_ACTIVE_RMS: f32 = 150.0;
+/// Speaker loudness from which the echo it leaves in the microphone can be measured.
+pub const SPEAKER_REF_CALIBRATE_RMS: f32 = 400.0;
 pub const PRE_ROLL_SAMPLES: usize = 9600;
 /// Silence that ends a spoken turn at the default `Balanced` pace: above the 700-1100 ms
 /// pauses people make while thinking mid-sentence.
@@ -678,84 +685,96 @@ impl NoiseFloor {
     }
 }
 
+const ECHO_CALIBRATION_FRAMES: u32 = 10;
+const MAX_ECHO_GAIN: f32 = 0.85;
+
+/// How much of the speaker's loudness comes back through the microphone: about 0 on
+/// headphones, 0.2 or more with laptop speakers and a desk microphone.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TtsEchoPeak {
-    pub value: f32,
-    pub frames: u32,
+pub struct EchoCoupling {
+    pub gain: f32,
+    calibrated_frames: u32,
 }
 
-impl Default for TtsEchoPeak {
+impl Default for EchoCoupling {
     fn default() -> Self {
         Self {
-            value: 100.0,
-            frames: 0,
+            gain: 0.35,
+            calibrated_frames: 0,
         }
     }
 }
 
-impl TtsEchoPeak {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn step(&mut self, rms: f32, threshold: f32) {
-        self.frames = self.frames.saturating_add(1);
-        let learning = self.frames <= TTS_ECHO_LEARN_FRAMES;
-        if !learning && rms >= threshold {
+impl EchoCoupling {
+    /// Learns from one frame of playback. `mic_rms` and `speaker_rms` must be peaks over the
+    /// same stretch of time, long enough to hold the delay between them: single frames would
+    /// compare a pause in one with a syllable in the other.
+    pub fn step(
+        &mut self,
+        mic_rms: f32,
+        idle: f32,
+        speaker_rms: f32,
+        threshold: f32,
+        onset_active: bool,
+    ) {
+        if speaker_rms < SPEAKER_REF_CALIBRATE_RMS {
             return;
         }
-        let rise = if learning { 0.6 } else { 0.05 };
-        let rate = if rms > self.value { rise } else { 0.002 };
-        self.value += (rms - self.value) * rate;
+        let observed = ((mic_rms - idle).max(0.0) / speaker_rms).clamp(0.0, 1.5);
+        if self.calibrated_frames == 0 {
+            self.gain = observed.min(0.6);
+            self.calibrated_frames = 1;
+            return;
+        }
+        let calibrating = self.calibrated_frames < ECHO_CALIBRATION_FRAMES;
+        if calibrating {
+            self.calibrated_frames += 1;
+        }
+        // Louder than any echo so far is a person talking, not more echo.
+        let may_rise = !onset_active && (calibrating || mic_rms < threshold);
+        let rate = match (observed < self.gain, calibrating) {
+            (true, true) => 0.35,
+            (true, false) => 0.15,
+            (false, true) if may_rise => 0.20,
+            (false, false) if may_rise => 0.02,
+            (false, _) => 0.0,
+        };
+        self.gain = (self.gain + (observed - self.gain) * rate).min(MAX_ECHO_GAIN);
+    }
+
+    pub fn expected_echo(&self, speaker_rms: f32) -> f32 {
+        if speaker_rms < SPEAKER_REF_ACTIVE_RMS {
+            0.0
+        } else {
+            self.gain * speaker_rms
+        }
+    }
+
+    pub fn is_calibrated(&self) -> bool {
+        self.calibrated_frames >= 5
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum AecState {
-    #[default]
-    Unknown,
-    On,
-    Off,
-    Absent,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum EchoPath {
-    #[default]
-    Unknown,
-    Clean,
-    Echoey,
-}
-
-pub fn classify_echo_path(idle: f32, tts: f32, tts_ms: u32) -> EchoPath {
-    if tts_ms < 3000 {
-        return EchoPath::Unknown;
-    }
-    if tts <= 2.0 * idle.max(1.0) {
-        EchoPath::Clean
-    } else {
-        EchoPath::Echoey
-    }
-}
-
+/// Microphone loudness that counts as the user talking. Echo raises it only while the speaker
+/// is audible in the microphone, so pauses in the reply and headphones keep the idle gate.
 pub fn barge_in_threshold(
     idle: f32,
-    tts: f32,
-    audible: bool,
-    aec: AecState,
+    expected_echo: f32,
+    speaking: bool,
+    calibrated: bool,
     ms_into_reply: u32,
 ) -> f32 {
-    let base = 500.0f32.max(3.0 * idle);
-    if !audible {
+    let base = 500.0_f32.max(3.0 * idle);
+    if !speaking || expected_echo <= 0.6 * base {
         return base;
     }
-    let echo_gate = if aec == AecState::On && tts <= 2.0 * idle.max(1.0) {
-        base
+    let echo_gate = base.max(idle + 1.55 * expected_echo + 150.0);
+    let startup = if !calibrated && ms_into_reply < 120 {
+        1.25
     } else {
-        base.max(2.5 * tts)
+        1.0
     };
-    let early = if ms_into_reply < 400 { 1.6 } else { 1.0 };
-    echo_gate * early
+    echo_gate * startup
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -765,28 +784,38 @@ pub struct OnsetDetector {
 }
 
 impl OnsetDetector {
+    pub fn is_active(&self) -> bool {
+        self.high_ms > 0
+    }
+
     pub fn step(
         &mut self,
         rms: f32,
         frame_ms: u32,
         threshold: f32,
         ms_since_key: u32,
-        continuous: bool,
+        speaking: bool,
     ) -> bool {
         if ms_since_key < 400 {
             *self = Self::default();
             return false;
         }
+        // Words dip on unvoiced consonants, so an interruption may hold short gaps.
+        let (required_ms, max_gap_ms) = if speaking {
+            (ONSET_BARGE_IN_MS, 40)
+        } else {
+            (ONSET_SPEECH_MS, 20)
+        };
         if rms >= threshold {
             self.high_ms = self.high_ms.saturating_add(frame_ms);
             self.gap_ms = 0;
         } else {
             self.gap_ms = self.gap_ms.saturating_add(frame_ms);
-            if continuous || self.gap_ms > 20 {
+            if self.gap_ms > max_gap_ms {
                 *self = Self::default();
             }
         }
-        if self.high_ms < 200 {
+        if self.high_ms < required_ms {
             return false;
         }
         *self = Self::default();
@@ -1163,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn noise_floor_and_tts_echo_peak_learn_and_hold() {
+    fn noise_floor_rises_slowly_and_falls_fast() {
         let mut floor = NoiseFloor::new();
         for _ in 0..500 {
             floor.step(200.0);
@@ -1175,43 +1204,79 @@ mod tests {
             floor.step(50.0);
         }
         assert!(floor.value < 100.0);
+    }
 
-        let mut tts = TtsEchoPeak::new();
-        tts.step(1200.0, 500.0);
-        assert!(tts.value > 700.0);
-        for _ in 1..TTS_ECHO_LEARN_FRAMES {
-            tts.step(1200.0, 2.5 * tts.value);
+    /// Steps `echo` the way a call does and returns the threshold it leaves behind.
+    fn step_echo(echo: &mut EchoCoupling, mic: f32, speaker: f32, frames: u32) -> f32 {
+        let threshold = |echo: &EchoCoupling| {
+            barge_in_threshold(
+                100.0,
+                echo.expected_echo(speaker),
+                true,
+                echo.is_calibrated(),
+                500,
+            )
+        };
+        for _ in 0..frames {
+            let before = threshold(echo);
+            echo.step(mic, 100.0, speaker, before, false);
         }
-        let learned = tts.value;
-        assert!(learned > 1150.0 && learned < 1250.0);
-        tts.step(20_000.0, 2.5 * tts.value);
-        assert_eq!(tts.value, learned);
+        threshold(echo)
     }
 
     #[test]
-    fn echo_path_classification_and_barge_in_thresholds() {
-        assert_eq!(classify_echo_path(100.0, 900.0, 2999), EchoPath::Unknown);
-        assert_eq!(classify_echo_path(100.0, 200.0, 3000), EchoPath::Clean);
-        assert_eq!(classify_echo_path(100.0, 201.0, 3000), EchoPath::Echoey);
-        assert_eq!(classify_echo_path(0.0, 2.0, 3000), EchoPath::Clean);
-        assert_eq!(classify_echo_path(0.0, 2.1, 3000), EchoPath::Echoey);
+    fn echo_coupling_learns_headphones_and_speakers() {
+        let mut headphones = EchoCoupling::default();
+        assert!(!headphones.is_calibrated());
+        assert_eq!(step_echo(&mut headphones, 120.0, 4000.0, 10), 500.0);
+        assert!(headphones.gain < 0.01);
+        assert!(headphones.is_calibrated());
 
-        assert_eq!(
-            barge_in_threshold(100.0, 200.0, true, AecState::On, 0),
-            800.0
-        );
-        assert_eq!(
-            barge_in_threshold(100.0, 500.0, true, AecState::Absent, 500),
-            1250.0
-        );
-        assert_eq!(
-            barge_in_threshold(100.0, 200.0, false, AecState::On, 0),
-            500.0
-        );
-        assert_eq!(
-            barge_in_threshold(100.0, 500.0, true, AecState::On, 400),
-            1250.0
-        );
+        let mut speakers = EchoCoupling::default();
+        step_echo(&mut speakers, 1100.0, 4000.0, 10);
+        assert!((speakers.gain - 0.25).abs() < 0.01);
+        // Plugging headphones in lowers the gate again within half a second.
+        assert_eq!(step_echo(&mut speakers, 120.0, 4000.0, 25), 500.0);
+
+        let mut silent = EchoCoupling::default();
+        step_echo(&mut silent, 3000.0, SPEAKER_REF_CALIBRATE_RMS - 1.0, 50);
+        assert_eq!(silent, EchoCoupling::default());
+        assert_eq!(silent.expected_echo(SPEAKER_REF_ACTIVE_RMS - 1.0), 0.0);
+    }
+
+    #[test]
+    fn echo_coupling_never_chases_a_person_talking() {
+        let mut echo = EchoCoupling::default();
+        let learned = step_echo(&mut echo, 1100.0, 4000.0, 20);
+        assert_eq!(step_echo(&mut echo, learned + 1.0, 4000.0, 500), learned);
+
+        let before = echo;
+        for _ in 0..500 {
+            echo.step(1500.0, 100.0, 4000.0, learned, true);
+        }
+        assert_eq!(echo, before, "a started onset freezes upward learning");
+
+        // Speech too soft to interrupt may raise the gate, but normal speech still passes.
+        assert!(step_echo(&mut echo, 1200.0, 4000.0, 500) < 2200.0);
+        // One loud echo frame during calibration cannot lock the user out for good.
+        let mut spiked = EchoCoupling::default();
+        step_echo(&mut spiked, 30_000.0, 4000.0, 10);
+        assert!(spiked.gain <= MAX_ECHO_GAIN);
+        assert!(step_echo(&mut spiked, 1100.0, 4000.0, 50) < 2200.0);
+    }
+
+    #[test]
+    fn barge_in_threshold_adds_echo_only_while_it_is_audible() {
+        assert_eq!(barge_in_threshold(100.0, 1000.0, false, true, 500), 500.0);
+        assert_eq!(barge_in_threshold(300.0, 0.0, true, true, 500), 900.0);
+        assert_eq!(barge_in_threshold(100.0, 0.0, true, false, 0), 500.0);
+        assert_eq!(barge_in_threshold(100.0, 299.0, true, true, 500), 500.0);
+
+        let speakers = barge_in_threshold(100.0, 1000.0, true, true, 0);
+        assert!((speakers - 1800.0).abs() < 1.0);
+        let startup = barge_in_threshold(100.0, 1000.0, true, false, 100);
+        assert!((startup - 2250.0).abs() < 1.0);
+        assert_eq!(barge_in_threshold(100.0, 1000.0, true, false, 120), speakers);
     }
 
     #[test]
@@ -1232,13 +1297,30 @@ mod tests {
         assert!(!gap.step(0.0, 20, 500.0, 500, false));
         assert!(!gap.step(0.0, 20, 500.0, 500, false));
         assert!(!gap.step(3000.0, 20, 500.0, 500, false));
+    }
 
-        let mut continuous = OnsetDetector::default();
-        for _ in 0..9 {
-            assert!(!continuous.step(3000.0, 20, 500.0, 500, true));
-        }
-        assert!(!continuous.step(0.0, 20, 500.0, 500, true));
-        assert!(!continuous.step(3000.0, 20, 500.0, 500, true));
+    #[test]
+    fn onset_detector_interrupts_in_120ms_across_consonant_dips() {
+        // Returns the frame the onset fired on, feeding `true` as loud and `false` as quiet.
+        let fires_at = |frames: &[bool], ms_since_key: u32| {
+            let mut onset = OnsetDetector::default();
+            frames.iter().position(|&loud| {
+                let rms = if loud { 3000.0 } else { 0.0 };
+                onset.step(rms, 20, 500.0, ms_since_key, true)
+            })
+        };
+        assert_eq!(fires_at(&[true; 6], 500), Some(5));
+        assert_eq!(fires_at(&[true; 30], 399), None, "key clicks stay suppressed");
+        let (t, f) = (true, false);
+        assert_eq!(fires_at(&[t, t, t, f, t, t, t], 500), Some(6));
+        assert_eq!(fires_at(&[t, t, t, f, f, t, t, t], 500), Some(7));
+        assert_eq!(fires_at(&[t, t, t, f, f, f, t, t, t], 500), None);
+        assert_eq!(fires_at(&[t, t, t, f, f, f, f], 500), None, "a 60 ms pop");
+
+        let mut onset = OnsetDetector::default();
+        assert!(!onset.is_active());
+        onset.step(3000.0, 20, 500.0, 500, true);
+        assert!(onset.is_active());
     }
 
     #[test]
