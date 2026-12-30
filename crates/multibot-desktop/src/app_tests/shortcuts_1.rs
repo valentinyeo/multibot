@@ -321,7 +321,7 @@ fn m6_keyboard_actions_and_palette_m5_commands_work_end_to_end(cx: &mut TestAppC
         assert_eq!(view.read(cx).sidebar_state.mode, SidebarMode::Open);
         assert_eq!(view.read(cx).settings.sidebar_mode, SidebarMode::Open);
 
-        // 2. ToggleFavorite (Alt+S), JumpWorkspace1 (Starred), PrevWorkspace/NextWorkspace, WorkspaceView*
+        // 2. ToggleFavorite (Alt+S), JumpWorkspace1 (All), PrevWorkspace/NextWorkspace, WorkspaceView*
         window.press("alt-s", cx);
         window.render_frame(cx);
         let s1_key = view.read(cx).session_key_for(&s1);
@@ -332,6 +332,12 @@ fn m6_keyboard_actions_and_palette_m5_commands_work_end_to_end(cx: &mut TestAppC
                 .is_favorite(&s1_key)
         );
         window.press("alt-1", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).sidebar_state.active_workspace_id,
+            multibot_core::workspaces::ALL_WORKSPACES_ID
+        );
+        window.press("alt-right", cx);
         window.render_frame(cx);
         assert_eq!(
             view.read(cx).sidebar_state.active_workspace_id,

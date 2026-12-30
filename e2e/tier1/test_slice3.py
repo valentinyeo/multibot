@@ -28,7 +28,7 @@ def _read_required_module(rel_path: str) -> str:
     tier=1,
     area="slice3",
     features=("F20", "F21"),
-    title="Workspaces (Alt+1..9 Starred mirror, snooze, CRUD) & Favorites (Alt+S) persisted in workspaces.json",
+    title="Workspaces (Alt+1..9, Starred mirror, snooze, CRUD) & Favorites (Alt+S) persisted in workspaces.json",
     baseline=False,
 )
 def test_slice3_workspaces_and_favorites() -> None:

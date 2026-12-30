@@ -1,5 +1,7 @@
 use super::*;
-use multibot_core::workspaces::{ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, ReorderDirection};
+use multibot_core::workspaces::{
+    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, ReorderDirection, STARRED_WORKSPACE_ID,
+};
 
 /// General workspace with `grouped` in a "Team" section and `loose` outside it.
 fn seed(view: &Entity<MultibotView>, cx: &mut App) -> (String, String, String) {
@@ -179,6 +181,42 @@ fn switch_to_all_command_opens_the_all_list(cx: &mut TestAppContext) {
         assert!(window.find("session-1").visible());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn alt_1_opens_all_and_the_starred_command_still_opens_starred(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        seed(&view, cx);
+        window.render_frame(cx);
+        window.press("alt-shift-2", cx);
+        window.render_frame(cx);
+        let state = &view.read(cx).sidebar_state;
+        assert_eq!(state.active_workspace_id, DEFAULT_WORKSPACE_ID);
+        assert_eq!(state.active_workspace_view, WorkspaceView::Frequent);
+
+        window.press("alt-1", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.sidebar_state.active_workspace_id, ALL_WORKSPACES_ID);
+        assert_eq!(v.sidebar_state.active_workspace_view, WorkspaceView::All);
+
+        let catalog = v.build_palette_command_catalog(now_unix_ms());
+        let chord = |id: &str| {
+            let command = catalog.iter().find(|c| c.id == id).unwrap();
+            command.chord.as_str()
+        };
+        assert_eq!(chord("pal-cmd-ws-all"), "Alt+1");
+        assert_eq!(chord("pal-cmd-ws-starred"), "");
+    })
+    .unwrap();
+
+    super::tray::run_command("pal-cmd-ws-starred", handle, &view, cx);
+    cx.update(|cx| {
+        let state = &view.read(cx).sidebar_state;
+        assert_eq!(state.active_workspace_id, STARRED_WORKSPACE_ID);
+        assert_eq!(state.active_workspace_view, WorkspaceView::All);
+    });
 }
 
 #[gpui_kit::test]

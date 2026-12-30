@@ -1836,10 +1836,10 @@ impl WorkspaceStore {
         indexed.into_iter().map(|(_, w)| w).collect()
     }
 
-    /// Maps `Alt+1` -> `STARRED_WORKSPACE_ID`, `Alt+2..9` -> first 8 visible workspaces (`0..7`).
+    /// Maps `Alt+1` -> `ALL_WORKSPACES_ID`, `Alt+2..9` -> first 8 visible workspaces (`0..7`).
     pub fn resolve_alt_digit(&self, digit: u8, now_ms: i64) -> Option<String> {
         match digit {
-            1 => Some(STARRED_WORKSPACE_ID.to_string()),
+            1 => Some(ALL_WORKSPACES_ID.to_string()),
             2..=9 => self
                 .visible_workspaces(now_ms)
                 .get((digit - 2) as usize)

@@ -1584,7 +1584,11 @@ impl MultibotView {
                         self.active_modal = ActiveModal::Shortcuts;
                     }
                     "pal-cmd-ws-starred" => {
-                        self.switch_workspace_digit(1, cx);
+                        self.switch_to_workspace_and_select(
+                            multibot_core::workspaces::STARRED_WORKSPACE_ID.to_string(),
+                            WorkspaceView::All,
+                            cx,
+                        );
                         return;
                     }
                     "pal-cmd-ws-all" => {

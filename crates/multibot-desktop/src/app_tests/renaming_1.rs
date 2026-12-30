@@ -839,7 +839,9 @@ fn test_round6_sidebar_rename_cleared_on_session_switch_delete_and_visibility_ch
         window.press("ctrl-shift-u", cx);
         window.render_frame(cx);
 
-        // B2. Alt+1 (Starred workspace switch) clears Open-sidebar rename & keeps Alt+J alive
+        // B2. Alt+1 (All workspace switch) clears Open-sidebar rename
+        window.press("alt-2", cx);
+        window.render_frame(cx);
         window.press("f2", cx);
         window.render_frame(cx);
         assert!(view1.read(cx).sidebar_state.rename.is_some());
@@ -847,13 +849,21 @@ fn test_round6_sidebar_rename_cleared_on_session_switch_delete_and_visibility_ch
         window.render_frame(cx);
         assert_eq!(
             view1.read(cx).sidebar_state.active_workspace_id,
-            multibot_core::workspaces::STARRED_WORKSPACE_ID
+            multibot_core::workspaces::ALL_WORKSPACES_ID
         );
         assert!(
             view1.read(cx).sidebar_state.rename.is_none(),
             "Alt+1 workspace switch must clear Open-sidebar rename"
         );
         // Pressing F2 while s1 is hidden in Starred workspace must NOT start an unmounted rename
+        view1.update(cx, |v, cx| {
+            v.switch_to_workspace_and_select(
+                multibot_core::workspaces::STARRED_WORKSPACE_ID.to_string(),
+                WorkspaceView::All,
+                cx,
+            );
+        });
+        window.render_frame(cx);
         window.press("f2", cx);
         window.render_frame(cx);
         assert!(

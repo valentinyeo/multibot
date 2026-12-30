@@ -209,7 +209,7 @@ def test_pairwise_rename_daemon_and_palette_sync() -> None:
     tier=3,
     area="pairwise",
     features=("F20", "F21", "F24"),
-    title="Alt+S favorite mirrors to Alt+1 Starred & Inbox Favorites while composing with Ctrl+Shift+U",
+    title="Alt+S favorite mirrors to Starred & Inbox Favorites while composing with Ctrl+Shift+U",
     baseline=False,
 )
 def test_pairwise_favorite_starred_inbox_and_unread_filter() -> None:

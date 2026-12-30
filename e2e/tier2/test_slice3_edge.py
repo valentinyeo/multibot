@@ -34,13 +34,13 @@ def _read_mod(rel_path: str) -> str:
     tier=2,
     area="slice3",
     features=("F20",),
-    title="Deleting non-empty workspace requires redirect target & Alt+1 Starred mirror is protected",
+    title="Deleting non-empty workspace requires redirect target & Starred mirror is protected",
     baseline=False,
 )
 def test_slice3_edge_workspace_delete_and_starred_protection() -> None:
     ws_src = _read_mod("crates/multibot-core/src/workspaces.rs")
     assert "starred" in ws_src.lower() or "favorite" in ws_src.lower(), (
-        "workspaces.rs must protect Alt+1 Starred mirror from deletion"
+        "workspaces.rs must protect Starred mirror from deletion"
     )
     assert "delete" in ws_src.lower() or "remove" in ws_src.lower(), (
         "workspaces.rs must implement workspace deletion with non-empty redirect handling"
