@@ -57,6 +57,11 @@ jobs:
         if: env.RELEASE_TAG == ''
         run: cargo build --release -p multibot-desktop
 
+      # The only place the desktop crate's Windows tests run. The other jobs skip them.
+      - name: Test the single instance guard against real Win32
+        if: env.RELEASE_TAG == ''
+        run: cargo test -p multibot-desktop single_instance
+
       - name: Download and verify published release
         if: env.RELEASE_TAG != ''
         env:

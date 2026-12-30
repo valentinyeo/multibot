@@ -12,6 +12,7 @@ Multibot Desktop updates itself from the published GitHub Release and keeps its 
 - `settings-persist` the theme and other saved settings live in `%APPDATA%\Multibot\settings.json`, not in the legacy folder.
 - `sidebar-groups` with `show_sidebar_groups` off, every workspace shows one flat list, `workspaces.json` keeps its groups, and turning it back on restores the group headers.
 - `keep-in-tray` with `keep_running_in_tray` on, closing the last window hides it to the Windows tray and `multibot.exe` stays running; tray Quit, `Ctrl+K` Quit Multibot, and an update restart end the process and remove the icon.
+- `single-instance` launching `multibot.exe` again exits with code 0 and brings the open window to the front, whether it was behind other apps, minimized or in the tray; an update and a Settings restart still hand over to the new process. The `second-launch` step in `scripts/verify-windows-ui.ps1` drives it.
 
 ## How to get to it (user POV)
 

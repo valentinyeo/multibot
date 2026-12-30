@@ -98,7 +98,8 @@ use multibot_proto::{
 use multibot_updater::{
     AtomicSwapper, CheckOutcome, DEFAULT_POLL_INTERVAL, DefaultFileSwapper, DefaultProcessLauncher,
     FileSwapper, ProcessLauncher, UpdateClient, UpdateClientConfig, UpdateState, UpdaterPlatform,
-    contains_forbidden_duration_wording, filter_preserved_cli_args, has_forbidden_control_or_bidi,
+    build_restart_args, contains_forbidden_duration_wording, filter_preserved_cli_args,
+    has_forbidden_control_or_bidi,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

@@ -431,7 +431,7 @@ impl MultibotView {
                         let plat = worker_platform.clone();
                         let res = tokio::task::spawn_blocking(move || {
                             let exe = plat.current_exe()?;
-                            let args = plat.preserved_cli_args();
+                            let args = build_restart_args(&plat.preserved_cli_args());
                             plat.process_launcher().spawn_relaunch(&exe, &args)
                         })
                         .await;

@@ -38,9 +38,9 @@ pub use security::{
 };
 pub use swapper::{
     ApplyResult, AtomicSwapper, DEFAULT_READINESS_TIMEOUT_MS, DefaultFileSwapper,
-    DefaultProcessLauncher, DefaultUpdaterPlatform, UPDATE_READY_ARG, build_relaunch_args,
-    cleanup_old_update_artifacts, filter_preserved_cli_args, readiness_marker_path,
-    signal_update_ready,
+    DefaultProcessLauncher, DefaultUpdaterPlatform, RELAUNCH_ARG, UPDATE_READY_ARG,
+    build_relaunch_args, build_restart_args, cleanup_old_update_artifacts,
+    filter_preserved_cli_args, is_cli_flag, readiness_marker_path, signal_update_ready,
 };
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;

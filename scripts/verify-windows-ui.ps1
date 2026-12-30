@@ -176,6 +176,8 @@ public sealed class MultibotUiSession : IDisposable {
         SetForegroundWindow(hwnd);
         if (GetForegroundWindow() != hwnd) throw new Exception("Cannot focus the owned window; refusing to send keys elsewhere.");
     }
+    public void Minimize(IntPtr hwnd) { Bounds(hwnd); ShowWindow(hwnd, 6); }
+    public bool InFront(IntPtr hwnd) { return !IsIconic(hwnd) && IsWindowVisible(hwnd) && GetForegroundWindow() == hwnd; }
     public void Keys(IntPtr hwnd, ushort[] keys) {
         Focus(hwnd);
         var inputs = new List<INPUT>();
@@ -360,6 +362,40 @@ public sealed class MultibotUiSession : IDisposable {
         } finally {
             $step.elapsedMs = $timer.ElapsedMilliseconds
         }
+    }
+    # Launching Multibot again must exit and bring the first window back (MBRU-613).
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $step = [ordered]@{ name = 'second-launch'; pass = $false; elapsedMs = 0; screenshot = '10-second-launch.png'; capture = $null; escape = $null; error = $null }
+    $steps.Add($step)
+    $second = $null
+    try {
+        $session.Minimize($hwnd)
+        Start-Sleep -Milliseconds 500
+        if ($session.InFront($hwnd)) { throw 'The window did not minimize.' }
+        $start = [Diagnostics.ProcessStartInfo]::new($Exe)
+        $start.UseShellExecute = $false
+        $start.WorkingDirectory = $profile
+        $start.Environment.Clear()
+        foreach ($entry in $childEnv.GetEnumerator()) { $start.Environment[$entry.Key] = $entry.Value }
+        $second = [Diagnostics.Process]::Start($start)
+        if (-not $second.WaitForExit(10000)) { throw 'The second launch kept running.' }
+        if ($second.ExitCode -ne 0) { throw "The second launch exited with code $($second.ExitCode)." }
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $session.InFront($hwnd)) {
+            if ($wait.Elapsed.TotalSeconds -ge 5) { throw 'The first window did not come back to the front.' }
+            Start-Sleep -Milliseconds 100
+        }
+        if (-not $session.Alive) { throw 'The first instance exited after the second launch.' }
+        Start-Sleep -Milliseconds 600
+        $step.capture = $session.Capture($hwnd, (Join-Path $EvidenceDir $step.screenshot), $null)
+        if (-not $step.capture.nonBlank) { throw "Blank or empty screenshot: $($step.screenshot)" }
+        $step.pass = $true
+    } catch {
+        $step.error = $_.Exception.Message
+        throw
+    } finally {
+        if ($second -and -not $second.HasExited) { $second.Kill($true) }
+        $step.elapsedMs = $timer.ElapsedMilliseconds
     }
     $result.finalWorkingSetMB = [math]::Round((Get-Process -Id $session.Pid).WorkingSet64 / 1MB, 2)
     $result.pass = $true
