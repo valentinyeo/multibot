@@ -136,6 +136,7 @@ impl MultibotView {
                     .repo_favicon_requests
                     .retain(|_, request| request.host != host_label);
                 store.usage_limits.forget_host(host_label);
+                store.system_notifications.forget_hydration(host_label);
                 let entry = store.host_connections.get_mut(host_label).unwrap();
                 entry.daemon_tx = Some(req_tx);
                 entry.connected = true;
@@ -147,6 +148,7 @@ impl MultibotView {
             UiBridgeEvent::Disconnected(reason) => {
                 crate::crash_capture::disconnected(host_label);
                 let store = cx.global_mut::<SharedAppStore>();
+                store.system_notifications.forget_hydration(host_label);
                 if let Ok(mut shared) = store.shared_chat_outbox.lock() {
                     shared.outbox.clear_dispatch_for_host(host_label);
                 }
@@ -719,6 +721,8 @@ impl MultibotView {
                         store.save_startup_snapshot();
                     }
                 }
+
+                crate::system_notifications::observe_server_event(host_label, &server_ev, cx);
 
                 // Match & consume App-scoped `pending_older_page_before` for `ServerEvent::History`
                 // (pruning stale entries where the file truncated past `req_before`) so ALL sibling

@@ -417,8 +417,13 @@ impl MultibotView {
         // Observe SharedAppStore across OS windows (Ctrl+N) without triggering idle redraws.
         let mut reminder_wake_seq = cx.global::<SharedAppStore>().reminder_wake_seq;
         let mut account_status = cx.global::<SharedAppStore>().account.status.clone();
+        let window_id = window.window_handle().window_id();
         let _shared_store_sub = cx.observe_global::<SharedAppStore>(move |this, cx| {
             this.sync_from_shared_store(cx);
+            if let Some(key) = crate::system_notifications::take_pending_open(window_id, cx) {
+                this.open_session_key_with_tracking(&key, false, cx);
+                cx.notify();
+            }
             let next_close_seq = cx.global::<SharedAppStore>().browser_close_all_seq;
             if next_close_seq > this.last_browser_close_all_seq {
                 this.last_browser_close_all_seq = next_close_seq;
@@ -552,7 +557,7 @@ impl MultibotView {
         // Only when the LAST window closes (`window_count == 0`) do we tear down the shared
         // App-scoped updater worker AND App-scoped daemon connection (`connection_shutdown_tx`
         // + `daemon_tx`) so closing Window 1 while Window 2 stays open keeps the connection live.
-        cx.on_release(|view, cx| {
+        cx.on_release(move |view, cx| {
             crate::workspace_persistence::flush();
             view.release_watched_session_on_close(cx);
             view.save_voice_call_transcript();
@@ -566,6 +571,7 @@ impl MultibotView {
                 }
                 store.save_startup_snapshot();
                 store.flush_startup_snapshot();
+                store.system_notifications.forget_window(window_id);
                 store.window_count = store.window_count.saturating_sub(1);
                 if store.window_count == 0 {
                     store.update_action_tx = None;
@@ -1081,6 +1087,11 @@ impl Render for MultibotView {
         if window.is_window_active() {
             self.capture_startup_view(cx);
         }
+        crate::system_notifications::set_viewed_session(
+            window.window_handle().window_id(),
+            self.viewed_session_key(),
+            cx,
+        );
         if self.active_modal == ActiveModal::None
             && (self.sidebar_state.rename.is_some()
                 || self.sidebar_state.new_workspace_draft.is_some())

@@ -29,6 +29,7 @@ mod slash_picker;
 mod startup_snapshot;
 mod startup_snapshot_writer;
 mod state;
+mod system_notifications;
 mod table_modal;
 mod terminal_pane;
 mod theme;
@@ -326,6 +327,13 @@ fn main() {
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
+        if !smoke_test {
+            cx.set_app_identity(
+                system_notifications::APP_IDENTITY_ID,
+                system_notifications::APP_IDENTITY_NAME,
+            );
+            system_notifications::install_response_handler(cx);
+        }
         cx.on_app_quit(|cx| {
             if let Some(store) = cx.try_global::<state::SharedAppStore>() {
                 store.flush_startup_snapshot();

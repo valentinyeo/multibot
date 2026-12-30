@@ -213,6 +213,8 @@ mod shortcuts_2;
 mod sidebar_groups;
 #[path = "app_tests/startup_snapshot.rs"]
 mod startup_snapshot;
+#[path = "app_tests/system_notifications.rs"]
+mod system_notifications;
 #[path = "app_tests/terminal.rs"]
 mod terminal;
 #[path = "app_tests/tray.rs"]

@@ -4,7 +4,7 @@
 use crate::browser_pane::{native::follow_parent_visibility, windows::parent_handle};
 use crate::state::SharedAppStore;
 use crate::tray_policy::quit_app;
-use gpui_kit::{App, Window};
+use gpui_kit::{AnyWindowHandle, App, Window};
 use std::{
     cell::OnceCell,
     ptr::{null, null_mut},
@@ -82,30 +82,35 @@ pub(crate) fn sync_icon(cx: &mut App) {
         while let Some(action) = actions_rx.recv().await {
             match action {
                 TrayAction::Quit => cx.update(quit_app),
-                TrayAction::Restore => {
-                    let target = cx.update(|cx| {
-                        let handle = cx
-                            .active_window()
-                            .or_else(|| cx.windows().into_iter().next())?;
-                        let hwnd = handle
-                            .update(cx, |_, window, _| parent_handle(window))
-                            .ok()??;
-                        Some((handle, hwnd))
-                    });
-                    let Some((handle, hwnd)) = target else {
-                        continue;
-                    };
-                    set_window_shown(hwnd, true);
-                    // Also restores a minimized window. Activation puts the cursor back in the
-                    // composer.
-                    cx.update(|cx| {
-                        let _ = handle.update(cx, |_, window, _| window.activate_window());
-                    });
-                }
+                TrayAction::Restore => cx.update(|cx| {
+                    restore_window(cx);
+                }),
             }
         }
     })
     .detach();
+}
+
+/// Brings a window back from the tray, the taskbar or behind other apps, and returns it. The window
+/// appears after the current app update.
+pub(crate) fn restore_window(cx: &mut App) -> Option<AnyWindowHandle> {
+    let handle = cx
+        .active_window()
+        .or_else(|| cx.windows().into_iter().next())?;
+    let hwnd = handle
+        .update(cx, |_, window, _| parent_handle(window))
+        .ok()?;
+    cx.spawn(async move |cx| {
+        if let Some(hwnd) = hwnd {
+            set_window_shown(hwnd, true);
+        }
+        // Activation puts the cursor back in the composer.
+        cx.update(|cx| {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        });
+    })
+    .detach();
+    Some(handle)
 }
 
 pub(crate) fn remove_icon(cx: &mut App) {
@@ -126,7 +131,16 @@ pub(crate) fn hide_window(window: &Window, cx: &mut App) -> bool {
 
 /// `ShowWindow` calls back into GPUI before it returns, so never call this inside an app update.
 fn set_window_shown(hwnd: usize, shown: bool) {
-    unsafe { ShowWindow(hwnd as HWND, if shown { SW_SHOW } else { SW_HIDE }) };
+    unsafe {
+        let command = if !shown {
+            SW_HIDE
+        } else if IsIconic(hwnd as HWND) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        ShowWindow(hwnd as HWND, command);
+    }
     follow_parent_visibility(hwnd);
 }
 
