@@ -12,12 +12,14 @@ Every running chat, terminal, and background runner reports itself to the daemon
 - `sessions-envelope` the target receives the message wrapped with the sender name and a bounded chain depth.
 - `sessions-mention-mark` the desktop sidebar shows unread and mention state for a session that received a message.
 - `fold-old-updates` with `fold_old_background_updates` on (the default), an old short reply to an automated message shows as one `Background update` line once a newer reply arrives. The newest reply, answers to a person, problems and questions stay open.
+- `queued-keyboard` with messages waiting in the queue, `Up` in an empty composer selects the bottom queued message, then the ones above it, then the chat. `Enter` edits the selected one, `Ctrl+Enter` sends it now, `Delete` removes it, `Esc` returns to the composer.
 
 ## How to get to it (user POV)
 
 - Read the list in the desktop sidebar, or run `~/.multibot/multibotd sessions list` in a terminal.
 - Type a message in one Multibot chat and address another session by name.
 - Watch the sidebar blue dot appear on the chat that received the message.
+- While a chat is working, send it two messages so they queue, then press `Up` and act on them with the keyboard. Desktop only.
 - Send a chat two messages with `sessions send` and wait for both replies. The first reply folds; click its line to open it and Collapse update to close it. Turn folding off in Settings, General, or from `Ctrl+K`.
 - On Windows, the sidebar and inbox are reachable with `Alt+I` and with `Ctrl+K` in Multibot Desktop.
 

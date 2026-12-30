@@ -421,10 +421,10 @@ impl MultibotView {
                 this.chat_state.message_action_menu_open = false;
                 this.chat_state.message_action_index = 0;
             } else if this.main_surface == MainSurface::Chat
-                && this.chat_state.focused_message_idx.is_some()
+                && this.chat_state.has_nav_focus()
             {
-                // 6. Focused message highlight (Chat surface only)
-                this.chat_state.focused_message_idx = None;
+                // 6. Focused message or queued row highlight (Chat surface only)
+                this.chat_state.clear_nav_focus();
             } else if this.main_surface == MainSurface::Chat
                 && this.chat_state.reply_quote.is_some()
             {

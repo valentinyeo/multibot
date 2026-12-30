@@ -653,7 +653,7 @@ impl MultibotView {
         self.slash_picker_state.close();
         self.chat_state.close_find();
         self.chat_state.reply_quote = None;
-        self.chat_state.focused_message_idx = None;
+        self.chat_state.clear_nav_focus();
         self.chat_state.message_action_menu_open = false;
     }
 

@@ -21,6 +21,7 @@ pub(crate) struct FocusLayoutSignature {
     pub(super) pending_secret_count: usize,
     pub(super) message_action_menu_open: bool,
     pub(super) focused_message_idx: Option<usize>,
+    pub(super) focused_queued_idx: Option<usize>,
     pub(super) message_count: usize,
     pub(super) answered_question_count: usize,
     pub(super) gpu_adapter_count: usize,
@@ -88,6 +89,11 @@ impl MultibotView {
             } else {
                 None
             },
+            focused_queued_idx: if self.main_surface == MainSurface::Chat {
+                self.chat_state.focused_queued_idx
+            } else {
+                None
+            },
             message_count: self.history.messages.len(),
             answered_question_count,
             gpu_adapter_count: self.gpu_report.discovered.len(),
@@ -109,7 +115,7 @@ impl MultibotView {
             && self.active_modal == ActiveModal::None
             && !self.table_modal_state.is_open()
             && !self.chat_state.find_open
-            && self.chat_state.focused_message_idx.is_none()
+            && !self.chat_state.has_nav_focus()
             && !self.chat_state.message_action_menu_open
             && self.chat_state.image_viewer.is_none()
             && !self.chat_state.drag_armed
@@ -350,7 +356,7 @@ impl MultibotView {
             && self.main_surface == MainSurface::Chat
             && (self.chat_state.find_open
                 || self.chat_state.message_action_menu_open
-                || self.chat_state.focused_message_idx.is_some())
+                || self.chat_state.has_nav_focus())
         {
             self.focus_chat_panel(window, cx);
         } else if self.active_modal == ActiveModal::None

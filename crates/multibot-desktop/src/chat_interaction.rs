@@ -179,7 +179,7 @@ impl MultibotView {
         let token = InlineToken::new(snippet.token_id(), snippet.inline_label());
         self.chat_state.quoted_snippets.push(snippet);
         self.chat_state.selection_quote_popover = None;
-        self.chat_state.focused_message_idx = None;
+        self.chat_state.clear_nav_focus();
         self.chat_state.close_message_menu();
         TextSelection::clear(window, cx);
         self.inputs.prompt_input.update(cx, |input, cx| {
@@ -413,10 +413,10 @@ impl MultibotView {
             cx.notify();
             return true;
         }
-        if self.chat_state.focused_message_idx.is_some() {
+        if self.chat_state.has_nav_focus() {
             self.chat_state.newest_chord.reset();
             self.chat_state.slash_sync_pending = false;
-            self.chat_state.focused_message_idx = None;
+            self.chat_state.clear_nav_focus();
             self.inputs
                 .prompt_input
                 .update(cx, |input, cx| input.focus(window, cx));
@@ -602,7 +602,7 @@ impl MultibotView {
             && !ks.modifiers.control
             && !ks.modifiers.alt
             && !ks.modifiers.platform
-            && self.chat_state.focused_message_idx.is_some()
+            && self.chat_state.has_nav_focus()
             && !self.chat_state.find_open
         {
             let text = ks.key_char.clone().unwrap_or_else(|| ks.key.to_uppercase());
@@ -615,10 +615,20 @@ impl MultibotView {
                 return;
             }
         }
+        // Holding Delete must not empty the queue: one press removes one queued message.
+        if plain_key
+            && ev.is_held
+            && self.chat_state.focused_queued_idx.is_some()
+            && ks.key.eq_ignore_ascii_case("delete")
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
         if plain_key
             && !self.chat_state.find_open
             && !self.slash_picker_state.is_open()
-            && (self.chat_state.focused_message_idx.is_some() || ks.key.eq_ignore_ascii_case("up"))
+            && (self.chat_state.has_nav_focus() || ks.key.eq_ignore_ascii_case("up"))
             && self.handle_empty_composer_nav_key_action(&ks.key, window, cx)
         {
             cx.stop_propagation();
@@ -917,15 +927,202 @@ impl MultibotView {
         }
     }
 
+    /// Whether `Up` in the composer leaves it: nothing typed, or the caret at the very start.
+    fn composer_empty_for_nav(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        let input = self.inputs.prompt_input.read(cx);
+        input.value().is_empty()
+            || (input.focus_handle(cx).is_focused(window) && input.selected_range() == (0..0))
+    }
+
+    fn visible_message_count(&self) -> usize {
+        project_visible_messages_with_overrides(
+            &self.history.messages,
+            &self.chat_state.local_reactions,
+            &self.chat_state.local_reaction_removals,
+            self.show_tool_calls(),
+        )
+        .len()
+    }
+
+    /// Keeps the queued row selection on its message while the queue changes under it, and drops
+    /// it once the tray no longer owns the keyboard. Returns `true` when the selected message is
+    /// still queued; `false` with a selection left means it moved to a neighbouring row.
+    pub(crate) fn reconcile_queued_focus(&mut self, window: &Window, cx: &gpui_kit::App) -> bool {
+        let Some(idx) = self.chat_state.focused_queued_idx else {
+            return false;
+        };
+        let composer_focused = self
+            .inputs
+            .prompt_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let items = self.active_queued_tray_items();
+        if items.is_empty()
+            || composer_focused
+            || self.main_surface != MainSurface::Chat
+            || self.active_modal != ActiveModal::None
+            || self.table_modal_state.is_open()
+            || self.chat_state.find_open
+        {
+            self.chat_state.clear_queued_focus();
+            return false;
+        }
+        let kept = items
+            .iter()
+            .position(|item| self.chat_state.focused_queued_id.as_deref() == Some(item.id()));
+        let next = kept.unwrap_or_else(|| idx.min(items.len() - 1));
+        self.chat_state.focused_queued_idx = Some(next);
+        self.chat_state.focused_queued_id = Some(items[next].id().to_string());
+        kept.is_some()
+    }
+
+    fn focused_queued_item(&self) -> Option<QueuedTrayItem> {
+        self.active_queued_tray_items()
+            .into_iter()
+            .nth(self.chat_state.focused_queued_idx?)
+    }
+
+    /// Selects row `idx` of the tray, or the last row when the tray is shorter. Returns `false`
+    /// when nothing is queued.
+    fn focus_queued_row(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let items = self.active_queued_tray_items();
+        let Some(last) = items.len().checked_sub(1) else {
+            return false;
+        };
+        let idx = idx.min(last);
+        self.chat_state.focused_message_idx = None;
+        self.chat_state.focused_queued_idx = Some(idx);
+        self.chat_state.focused_queued_id = Some(items[idx].id().to_string());
+        // The tray's header is its first child.
+        self.chat_state.queue_scroll_handle.scroll_to_item(idx + 1);
+        self.focus_chat_panel(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn leave_queued_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_state.clear_queued_focus();
+        self.inputs
+            .prompt_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn force_send_focused_queued(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.focused_queued_item() {
+            Some(QueuedTrayItem::Server(row)) => {
+                self.force_send_server_queued_prompt(&row.message_id);
+            }
+            Some(QueuedTrayItem::Local(entry)) => self.force_send_queued_entry(&entry.id, cx),
+            None => {}
+        }
+        self.leave_queued_tray(window, cx);
+    }
+
+    /// Keyboard navigation of the queued messages tray, which sits between the composer and the
+    /// last chat message. Returns `false` for keys it leaves to message navigation.
+    fn handle_queued_nav_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let row_kept = self.reconcile_queued_focus(window, cx);
+        let key_l = key.to_ascii_lowercase();
+        let Some(idx) = self.chat_state.focused_queued_idx else {
+            if self.chat_state.message_action_menu_open {
+                return false;
+            }
+            return match (key_l.as_str(), self.chat_state.focused_message_idx) {
+                ("up", None) if self.composer_empty_for_nav(window, cx) => {
+                    self.focus_queued_row(usize::MAX, window, cx)
+                }
+                ("down", Some(message)) if message + 1 >= self.visible_message_count() => {
+                    self.focus_queued_row(0, window, cx)
+                }
+                _ => false,
+            };
+        };
+        match key_l.as_str() {
+            "up" if idx > 0 => {
+                self.focus_queued_row(idx - 1, window, cx);
+            }
+            "up" => match self.visible_message_count().checked_sub(1) {
+                Some(last) => {
+                    self.chat_state.clear_queued_focus();
+                    self.chat_state.focused_message_idx = Some(last);
+                    self.chat_state.scroll_handle.scroll_to_item(last);
+                    self.focus_chat_panel(window, cx);
+                    cx.notify();
+                }
+                None => self.leave_queued_tray(window, cx),
+            },
+            "down" if idx + 1 < self.active_queued_tray_items().len() => {
+                self.focus_queued_row(idx + 1, window, cx);
+            }
+            "down" | "escape" => self.leave_queued_tray(window, cx),
+            // The selected message was just delivered. Show the new selection before acting on it.
+            "enter" | "delete" if !row_kept => cx.notify(),
+            "enter" => {
+                match self.focused_queued_item() {
+                    Some(QueuedTrayItem::Server(row)) => {
+                        self.edit_server_queued_prompt(&row.message_id, window, cx);
+                    }
+                    Some(QueuedTrayItem::Local(entry)) => {
+                        self.edit_queued_entry(&entry.id, window, cx);
+                    }
+                    None => {}
+                }
+                self.leave_queued_tray(window, cx);
+            }
+            "delete" => {
+                match self.focused_queued_item() {
+                    // This row stays until the daemon confirms; reconciling then moves the
+                    // selection on.
+                    Some(QueuedTrayItem::Server(row)) => {
+                        self.cancel_server_queued_prompt(&row.message_id);
+                    }
+                    Some(QueuedTrayItem::Local(entry)) => {
+                        self.remove_queued_entry(&entry.id);
+                    }
+                    None => {}
+                }
+                if !self.focus_queued_row(idx, window, cx) {
+                    self.leave_queued_tray(window, cx);
+                }
+            }
+            _ if key.chars().count() == 1 || key_l == "space" => {
+                self.leave_queued_tray(window, cx);
+                let text = if key_l == "space" { " " } else { key };
+                self.inputs
+                    .prompt_input
+                    .update(cx, |input, cx| input.replace(text, window, cx));
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub(super) fn handle_empty_composer_nav_key_action(
         &mut self,
         key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let input = self.inputs.prompt_input.read(cx);
-        let composer_empty = input.value().is_empty()
-            || (input.focus_handle(cx).is_focused(window) && input.selected_range() == (0..0));
+        if self.handle_queued_nav_key(key, window, cx) {
+            return true;
+        }
+        let composer_empty = self.composer_empty_for_nav(window, cx);
         let visible = project_visible_messages_with_overrides(
             &self.history.messages,
             &self.chat_state.local_reactions,
@@ -1035,7 +1232,7 @@ impl MultibotView {
         match action {
             MessageMenuAction::Reply => {
                 self.set_reply_quote(msg_id, selected.unwrap_or(msg_text).trim().to_string(), cx);
-                self.chat_state.focused_message_idx = None;
+                self.chat_state.clear_nav_focus();
                 self.inputs
                     .prompt_input
                     .update(cx, |input, cx| input.focus(window, cx));
@@ -1125,7 +1322,7 @@ impl MultibotView {
                     return;
                 };
                 let _ = tx.send(request);
-                self.chat_state.focused_message_idx = None;
+                self.chat_state.clear_nav_focus();
                 self.notice = Some("Rewinding chat…".into());
                 cx.notify();
             }

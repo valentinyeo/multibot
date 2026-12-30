@@ -55,6 +55,24 @@ pub(crate) struct QueuedTrayRow {
     pub full_text: String,
 }
 
+/// One row of the queued messages tray.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QueuedTrayItem {
+    /// Waiting in the daemon's queue.
+    Server(QueuedTrayRow),
+    /// Waiting in this app's outbox.
+    Local(multibot_core::outbox::OutboxEntry),
+}
+
+impl QueuedTrayItem {
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            Self::Server(row) => &row.message_id,
+            Self::Local(entry) => &entry.id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GalleryItem {
     Image {
@@ -664,6 +682,11 @@ pub(crate) struct ChatViewState {
     pub message_context_position: Option<Point<Pixels>>,
     pub reaction_picker_open: bool,
     pub focused_message_idx: Option<usize>,
+    /// Selected row of the queued messages tray. Never set together with `focused_message_idx`.
+    pub focused_queued_idx: Option<usize>,
+    /// Id of the selected row, so the selection follows its message when the queue shifts.
+    pub focused_queued_id: Option<String>,
+    pub queue_scroll_handle: ScrollHandle,
     pub message_action_menu_open: bool,
     pub message_action_index: usize,
     pub local_reactions: HashMap<String, Vec<ReactionEmoji>>,
@@ -774,6 +797,9 @@ impl Default for ChatViewState {
             message_context_position: None,
             reaction_picker_open: false,
             focused_message_idx: None,
+            focused_queued_idx: None,
+            focused_queued_id: None,
+            queue_scroll_handle: ScrollHandle::default(),
             message_action_menu_open: false,
             message_action_index: 0,
             local_reactions: HashMap::new(),
@@ -865,7 +891,23 @@ impl ChatViewState {
         self.font_size_pt
     }
 
+    pub(crate) fn clear_queued_focus(&mut self) {
+        self.focused_queued_idx = None;
+        self.focused_queued_id = None;
+    }
+
+    /// Whether arrow-key navigation has a message or a queued row selected.
+    pub(crate) fn has_nav_focus(&self) -> bool {
+        self.focused_message_idx.is_some() || self.focused_queued_idx.is_some()
+    }
+
+    pub(crate) fn clear_nav_focus(&mut self) {
+        self.focused_message_idx = None;
+        self.clear_queued_focus();
+    }
+
     pub(crate) fn open_find(&mut self, messages: &[ChatMessage], show_tools: bool) {
+        self.clear_queued_focus();
         self.find_open = true;
         self.recompute_find_matches(messages, show_tools);
     }
@@ -879,6 +921,7 @@ impl ChatViewState {
         self.selection_quote_popover = None;
         self.stop_drag_selection();
         self.close_message_menu();
+        self.clear_queued_focus();
     }
 
     pub(crate) fn close_message_menu(&mut self) {

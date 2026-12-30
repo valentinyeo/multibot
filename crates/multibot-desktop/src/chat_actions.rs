@@ -43,7 +43,7 @@ impl MultibotView {
             }
             if !action.secondary
                 && !action.shift
-                && this.chat_state.focused_message_idx.is_some()
+                && this.chat_state.has_nav_focus()
                 && this.handle_empty_composer_nav_key_action("enter", window, cx)
             {
                 this.chat_state.slash_sync_pending = false;
