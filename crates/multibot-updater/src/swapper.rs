@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 /// Internal CLI flag passed to the newly launched binary so it signals startup readiness.
 pub const UPDATE_READY_ARG: &str = "--update-ready";
+/// Internal CLI flag for a restart without an update, so the new process waits for the old one to
+/// quit instead of treating it as the instance already running.
+pub const RELAUNCH_ARG: &str = "--relaunch";
 /// Default maximum wait time for the relaunched binary to signal readiness before rollback.
 pub const DEFAULT_READINESS_TIMEOUT_MS: u64 = 15_000;
 
@@ -49,8 +52,15 @@ pub struct ApplyResult {
     pub outcome: SwapOutcome,
 }
 
+/// Matches `flag` and `flag=...`.
+pub fn is_cli_flag(arg: &str, flag: &str) -> bool {
+    arg.strip_prefix(flag)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+}
+
 /// Filters CLI arguments for preservation across update relaunch:
-/// preserves `--gpu=...` / `--gpu <val>` and user flags, strips internal `--update-ready*` and `--version`/`-V`.
+/// preserves `--gpu=...` / `--gpu <val>` and user flags, strips internal `--update-ready*` /
+/// `--relaunch*` and `--version`/`-V`.
 pub fn filter_preserved_cli_args<I, S>(args: I) -> Vec<String>
 where
     I: IntoIterator<Item = S>,
@@ -59,8 +69,8 @@ where
     let mut out = Vec::new();
     for raw in args {
         let arg = raw.as_ref();
-        if arg == UPDATE_READY_ARG
-            || arg.starts_with("--update-ready=")
+        if is_cli_flag(arg, UPDATE_READY_ARG)
+            || is_cli_flag(arg, RELAUNCH_ARG)
             || arg == "--version"
             || arg == "-V"
         {
@@ -75,6 +85,13 @@ where
 pub fn build_relaunch_args(preserved_args: &[String]) -> Vec<String> {
     let mut args = filter_preserved_cli_args(preserved_args);
     args.push(UPDATE_READY_ARG.to_string());
+    args
+}
+
+/// Builds the argument vector for a restart without an update.
+pub fn build_restart_args(preserved_args: &[String]) -> Vec<String> {
+    let mut args = filter_preserved_cli_args(preserved_args);
+    args.push(RELAUNCH_ARG.to_string());
     args
 }
 

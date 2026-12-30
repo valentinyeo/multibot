@@ -1855,6 +1855,24 @@ fn build_relaunch_args_preserves_gpu_and_strips_update_ready_and_version() {
 }
 
 #[test]
+fn restart_args_keep_user_flags_and_never_stack_relaunch() {
+    let raw = [
+        "--relaunch",
+        "--gpu=software",
+        "--relaunch=1",
+        "--update-ready",
+        "--relaunched",
+    ]
+    .map(String::from);
+    let preserved = filter_preserved_cli_args(&raw);
+    assert_eq!(preserved, vec!["--gpu=software", "--relaunched"]);
+    assert_eq!(
+        build_restart_args(&raw),
+        vec!["--gpu=software", "--relaunched", RELAUNCH_ARG]
+    );
+}
+
+#[test]
 fn default_file_swapper_swaps_both_binaries_and_creates_backups() {
     let dir = TempTestDir::new("swapper-ok");
     let install_dir = dir.path().join("install");

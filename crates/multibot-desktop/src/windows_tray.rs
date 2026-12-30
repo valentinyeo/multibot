@@ -140,6 +140,10 @@ fn set_window_shown(hwnd: usize, shown: bool) {
             SW_SHOW
         };
         ShowWindow(hwnd as HWND, command);
+        // Showing a window that is already visible leaves it behind other apps.
+        if shown {
+            SetForegroundWindow(hwnd as HWND);
+        }
     }
     follow_parent_visibility(hwnd);
 }

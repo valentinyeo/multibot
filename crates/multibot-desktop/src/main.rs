@@ -25,6 +25,9 @@ mod rooms;
 mod settings;
 mod shell_host;
 mod sidebar;
+// Linux only runs the launch policy tests.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod single_instance;
 mod slash_picker;
 mod startup_snapshot;
 mod startup_snapshot_writer;
@@ -67,7 +70,8 @@ use gpui_kit::{
 use multibot_core::MultibotSettings;
 use multibot_gpu::{ENV_GPU_LUID, ENV_GPU_MODE, ENV_GPU_REPORT_PATH, GpuPreference};
 use multibot_updater::{
-    UPDATE_READY_ARG, cleanup_old_update_artifacts, filter_preserved_cli_args, signal_update_ready,
+    UPDATE_READY_ARG, cleanup_old_update_artifacts, filter_preserved_cli_args, is_cli_flag,
+    signal_update_ready,
 };
 
 fn is_smoke_test_launch(args: &[String]) -> bool {
@@ -97,7 +101,8 @@ fn configure_gpu_env_before_gpui(pref: &GpuPreference) {
     let report_path = MultibotSettings::gpu_report_path();
     let _ = std::fs::remove_file(&report_path);
 
-    // SAFETY: called once at the start of `main()` before GPUI or Tokio spawns any threads.
+    // SAFETY: called once at the start of `main()` before GPUI or Tokio spawns any threads. The
+    // single-instance thread exists only on Windows, where changing the environment is thread-safe.
     unsafe {
         std::env::set_var(ENV_GPU_MODE, pref.env_mode_value());
         if let Some(luid) = pref.env_luid_value() {
@@ -287,10 +292,18 @@ fn main() {
     }
 
     let smoke_test = is_smoke_test_launch(&raw_args);
-    let is_update_ready_launch = !smoke_test
-        && raw_args
-            .iter()
-            .any(|a| a == UPDATE_READY_ARG || a.starts_with("--update-ready="));
+    let is_update_ready_launch =
+        !smoke_test && raw_args.iter().any(|a| is_cli_flag(a, UPDATE_READY_ARG));
+
+    // Before the cleanup below, so a second launch never deletes files of an update the running
+    // instance is applying.
+    #[cfg(windows)]
+    let Some(instance) =
+        single_instance::begin(single_instance::SingleInstanceMode::from_args(&raw_args))
+    else {
+        return;
+    };
+
     let preserved_cli_args = filter_preserved_cli_args(&raw_args);
 
     // Normal startup: silently remove stale `.old`/`.previous`/`.failed`/`.tmp` binaries
@@ -340,7 +353,10 @@ fn main() {
             }
             workspace_persistence::flush();
             #[cfg(windows)]
-            windows_tray::remove_icon(cx);
+            {
+                windows_tray::remove_icon(cx);
+                single_instance::release(cx);
+            }
             async {}
         })
         .detach();
@@ -418,6 +434,8 @@ fn main() {
                 });
             }
         }
+        #[cfg(windows)]
+        instance.attach(cx);
     });
 
     // GPUI has already run `on_app_quit` and flushed persistence. Exit hard so a lingering
