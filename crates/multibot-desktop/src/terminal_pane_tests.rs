@@ -267,6 +267,156 @@ fn terminal_urls_span_color_changes_and_soft_wrapped_rows() {
     assert!(screen.row_links(2).is_empty());
 }
 
+/// The `agy login` shape: a 100-column terminal whose TUI breaks the URL at column 96.
+fn hard_wrapped_oauth() -> (Vec<String>, String, TerminalScreen) {
+    let mut url = String::from(
+        "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=1071006060591-",
+    );
+    while url.len() < 96 * 4 {
+        url.push_str("guiac32ov6%2Fauth.scope-");
+    }
+    url.truncate(96 * 4);
+    url.push_str("-api&state=abc123");
+    let rows: Vec<String> = (0..5)
+        .map(|row| url[row * 96..url.len().min((row + 1) * 96)].to_string())
+        .collect();
+    let mut emulator = TerminalEmulator::new(TerminalSize::new(100, 10));
+    emulator.advance(rows.join("\r\n").as_bytes());
+    emulator.advance(b"\r\n\r\nCopy and paste the URL into your browser");
+    (rows, url, emulator.snapshot())
+}
+
+#[test]
+fn hard_wrapped_url_links_every_row_to_the_full_url() {
+    let (rows, url, screen) = hard_wrapped_oauth();
+    for (row, text) in rows.iter().enumerate() {
+        assert_eq!(
+            screen.row_links(row),
+            vec![(0..text.len(), url.clone())],
+            "row {row}"
+        );
+    }
+    for row in 5..10 {
+        assert!(screen.row_links(row).is_empty(), "row {row}");
+    }
+}
+
+#[test]
+fn hard_wrapped_url_skips_the_indent_of_each_row() {
+    let head = format!("https://example.com/{}", "a".repeat(40));
+    let mut emulator = TerminalEmulator::new(TerminalSize::new(80, 6));
+    emulator.advance(format!("  {head}\r\n  tail?x=1").as_bytes());
+    let screen = emulator.snapshot();
+    let url = format!("{head}tail?x=1");
+    assert_eq!(screen.row_links(0), vec![(2..62, url.clone())]);
+    assert_eq!(screen.row_links(1), vec![(2..10, url)]);
+}
+
+#[test]
+fn complete_url_does_not_swallow_the_next_line() {
+    // Wide enough to count as wrapped, so only the next line can prevent the join.
+    let url = format!("https://example.com/{}", "a".repeat(40));
+    let other = format!("https://example.org/{}", "b".repeat(40));
+    for next in [
+        other.as_str(),
+        "file:///etc/passwd",
+        "Copy and paste the URL into your browser",
+        "remote:",
+        "user@host:~$",
+        "\u{276f}",
+        "--------",
+        "\u{2502}boxed\u{2502}",
+        "      deeply-indented",
+        "",
+    ] {
+        let mut emulator = TerminalEmulator::new(TerminalSize::new(80, 6));
+        emulator.advance(format!("{url}\r\n{next}").as_bytes());
+        let screen = emulator.snapshot();
+        assert_eq!(
+            screen.row_links(0),
+            vec![(0..url.len(), url.clone())],
+            "{next:?}"
+        );
+        let expected = if next == other {
+            vec![(0..other.len(), other.clone())]
+        } else {
+            vec![]
+        };
+        assert_eq!(screen.row_links(1), expected, "{next:?}");
+    }
+}
+
+const OSC8_TARGET: &str = "https://accounts.google.com/o/oauth2/auth?a=1&b=2";
+const OSC8_LABEL: &str = "\u{2192} Click here to authenticate";
+
+fn osc8_screen(target: &str, label: &str) -> TerminalScreen {
+    let mut emulator = TerminalEmulator::new(TerminalSize::new(60, 4));
+    emulator.advance(format!("\x1b]8;;{target}\x07{label}\x1b]8;;\x07 done").as_bytes());
+    emulator.snapshot()
+}
+
+#[test]
+fn osc8_label_links_to_its_target() {
+    assert_eq!(
+        osc8_screen(OSC8_TARGET, OSC8_LABEL).row_links(0),
+        vec![(0..OSC8_LABEL.chars().count(), OSC8_TARGET.into())]
+    );
+    // A label that is itself a URL yields one link, to the OSC 8 target.
+    let label = "https://example.com/";
+    assert_eq!(
+        osc8_screen(OSC8_TARGET, label).row_links(0),
+        vec![(0..label.len(), OSC8_TARGET.into())]
+    );
+}
+
+#[test]
+fn osc8_rejects_targets_that_are_not_http() {
+    for target in ["file:///etc/passwd", "javascript:alert(1)"] {
+        let screen = osc8_screen(target, OSC8_LABEL);
+        assert!(screen.row_links(0).is_empty(), "{target}");
+        assert!(screen.hyperlinks.is_empty(), "{target}");
+    }
+}
+
+#[gpui_kit::test]
+fn ctrl_click_opens_hard_wrapped_and_osc8_links(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt;
+    let (_, view) = crate::app::tests::open_test_view_with_entity(cx);
+    let (_, url, wrapped) = hard_wrapped_oauth();
+    let osc8 = osc8_screen(OSC8_TARGET, OSC8_LABEL);
+    for (screen, link, target) in [
+        (wrapped.clone(), "terminal-link-2-0", url.as_str()),
+        (wrapped, "terminal-link-4-0", url.as_str()),
+        (osc8, "terminal-link-0-0", OSC8_TARGET),
+    ] {
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| ScreenGrid {
+                    screen,
+                    view: view.clone(),
+                })
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |_, window, cx| {
+            crate::external_url::take_opened_urls();
+            window.render_frame(cx);
+            window.click(link, cx);
+            assert!(crate::external_url::take_opened_urls().is_empty());
+            window.click_with_modifiers(
+                link,
+                gpui_kit::Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(crate::external_url::take_opened_urls(), [target]);
+        })
+        .unwrap();
+    }
+}
+
 struct ScreenGrid {
     screen: TerminalScreen,
     view: gpui_kit::Entity<crate::app::MultibotView>,
