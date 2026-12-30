@@ -63,7 +63,7 @@ const VOICE_MAX_IMAGES: usize = 3;
 const VOICE_MAX_IMAGE_BASE64_BYTES: usize = 4 * 1024 * 1024;
 
 /// Built-in Claude tools a voice turn may use. Never add a tool that writes or runs commands.
-const VOICE_READ_ONLY_TOOLS: &str = "Read,Grep,Glob";
+const VOICE_READ_ONLY_TOOLS: &str = "Read,Grep,Glob,WebSearch,WebFetch";
 const DEFAULT_VOICE_MODEL: &str = "opus";
 const DEFAULT_VOICE_EFFORT: &str = "medium";
 
@@ -168,6 +168,8 @@ pub(crate) fn build_claude_voice_args(prompt: &str, model: &str, effort: &str) -
         "--no-session-persistence".into(),
         "--tools".into(),
         VOICE_READ_ONLY_TOOLS.into(),
+        "--allowedTools".into(),
+        VOICE_READ_ONLY_TOOLS.into(),
         "--setting-sources".into(),
         String::new(),
         "--strict-mcp-config".into(),
@@ -194,6 +196,8 @@ pub(crate) fn build_claude_warm_voice_args(model: &str, effort: &str) -> Vec<Str
         effort.into(),
         "--no-session-persistence".into(),
         "--tools".into(),
+        VOICE_READ_ONLY_TOOLS.into(),
+        "--allowedTools".into(),
         VOICE_READ_ONLY_TOOLS.into(),
         "--setting-sources".into(),
         String::new(),
@@ -1126,9 +1130,13 @@ mod tests {
         assert!(has_pair("--model", "opus"));
         assert!(has_pair("--effort", "medium"));
         assert!(args.contains(&"--no-session-persistence".to_string()));
-        assert!(has_pair("--tools", "Read,Grep,Glob"));
+        assert!(has_pair("--tools", "Read,Grep,Glob,WebSearch,WebFetch"));
+        assert!(has_pair("--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"));
         assert!(has_pair("--setting-sources", ""));
         assert!(args.contains(&"--strict-mcp-config".to_string()));
+        for forbidden in ["Bash", "Write", "Edit", "NotebookEdit"] {
+            assert!(!VOICE_READ_ONLY_TOOLS.contains(forbidden));
+        }
         assert_eq!(args.last().map(String::as_str), Some("hello there"));
         let separator = args
             .iter()
@@ -1154,9 +1162,13 @@ mod tests {
         assert!(has_pair("--model", "opus"));
         assert!(has_pair("--effort", "medium"));
         assert!(args.contains(&"--no-session-persistence".to_string()));
-        assert!(has_pair("--tools", "Read,Grep,Glob"));
+        assert!(has_pair("--tools", "Read,Grep,Glob,WebSearch,WebFetch"));
+        assert!(has_pair("--allowedTools", "Read,Grep,Glob,WebSearch,WebFetch"));
         assert!(has_pair("--setting-sources", ""));
         assert!(args.contains(&"--strict-mcp-config".to_string()));
+        for forbidden in ["Bash", "Write", "Edit", "NotebookEdit"] {
+            assert!(!VOICE_READ_ONLY_TOOLS.contains(forbidden));
+        }
         assert!(!args.contains(&"--".to_string()));
     }
 
