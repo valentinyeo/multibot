@@ -442,7 +442,7 @@ fn settings_turns_on_only_the_clicked_smart_section(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.scroll(
             "all-sidebar-smart-sections",
-            ScrollDelta::Pixels(point(px(0.0), px(-2000.0))),
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-2000.0))),
             cx,
         );
         window.click("all-sidebar-section-idle", cx);
