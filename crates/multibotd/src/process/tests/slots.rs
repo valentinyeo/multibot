@@ -107,6 +107,7 @@ async fn failed_interrupt_drains_queued_prompts_for_zero_and_dead_pids() {
                 interrupted: false,
                 acp: false,
                 cancelling: None,
+                idle_since: None,
                 prompt_delivered: true,
             }),
         );
@@ -229,6 +230,7 @@ async fn cancelled_promotion_reaps_child_without_removing_replacement_slot() {
             interrupted: false,
             acp: false,
             cancelling: None,
+            idle_since: None,
             prompt_delivered: true,
         },
         child,

@@ -23,7 +23,7 @@ If the checker reports a violation, the sequence it prints is a path through the
 
 ## Coverage record
 
-Sync commit: `a6115c5` plus the MBRU-554 change that added `retiring` to the model. Rechecked for MBRU-557, which needed no model change: the process ownership check runs inside `starting`, and its refusal ends the launch like any other failed one. MBRU-605 added `retried` and `RelaunchStaleHost`
+Sync commit: `a6115c5` plus the MBRU-554 change that added `retiring` to the model. Rechecked for MBRU-557, which needed no model change: the process ownership check runs inside `starting`, and its refusal ends the launch like any other failed one. MBRU-605 added `retried` and `RelaunchStaleHost`. Rechecked for MBRU-616, which needed no model change: `unload_idle_agy_acp_hosts` only removes a slot that reads idle with an empty queue, and `idle` in the model says nothing about whether a warm host exists.
 
 This model describes these functions at that point:
 

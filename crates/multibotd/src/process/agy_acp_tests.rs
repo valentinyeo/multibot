@@ -160,6 +160,7 @@ fn fallback_stays_forcing_in_persisted_queue_and_reconnect_snapshots() {
                 interrupted: false,
                 acp: true,
                 cancelling: None,
+                idle_since: None,
                 prompt_delivered: true,
             }),
         );
@@ -279,6 +280,16 @@ fn only_an_unanswered_turn_without_work_is_worth_a_fresh_host() {
     assert_eq!(relaunch(ended("refusal"), false, false), Some(false));
     assert_eq!(relaunch(ended("end_turn"), true, true), None);
     assert_eq!(relaunch(ended("cancelled"), false, false), None);
+}
+
+#[test]
+fn idle_ttl_defaults_to_half_an_hour_and_zero_turns_it_off() {
+    let default = Some(Duration::from_secs(1800));
+    for unset in [None, Some(""), Some("soon"), Some("-5")] {
+        assert_eq!(parse_idle_ttl(unset), default, "{unset:?}");
+    }
+    assert_eq!(parse_idle_ttl(Some("0")), None);
+    assert_eq!(parse_idle_ttl(Some(" 1 ")), Some(Duration::from_secs(1)));
 }
 
 #[cfg(unix)]
@@ -596,5 +607,164 @@ done
         fx.until("the swept host is gone", |_| gone(second)).await;
         assert_eq!(fx.launches().len(), 2);
         fx.finish(sid).await;
+    }
+
+    /// The daemon handled the exit: it clears this record after it reported any failure.
+    fn exit_handled(fx: &Fixture, sid: &str, pid: u32) -> bool {
+        gone(pid)
+            && !fx
+                .home
+                .join(format!(".multibot/active-turns/{sid}.json"))
+                .exists()
+    }
+
+    fn assert_quiet(fx: &mut Fixture) {
+        let events = fx.events();
+        assert!(Fixture::failed_statuses(&events).is_empty(), "{events:?}");
+        assert!(Fixture::live_errors(&events).is_empty(), "{events:?}");
+    }
+
+    /// The timer a finished turn arms unloads the host without an error, and the next prompt
+    /// resumes the conversation on a fresh one with the same options.
+    #[tokio::test]
+    async fn an_idle_host_unloads_after_its_ttl_and_the_next_prompt_resumes() {
+        let mut fx = fixture("idle-ttl", 0, "");
+        let sid = "acp-idle-ttl";
+        *fx.mgr.test_agy_acp_idle_ttl.lock().unwrap() = Some(Duration::from_millis(300));
+        let picked = SessionOptions {
+            permission: Some(PermissionLevel::FullAccess),
+            ..Default::default()
+        };
+        fx.mgr
+            .send_prompt(
+                sid,
+                AgentKind::Antigravity,
+                fx.home.to_str(),
+                "turn one",
+                Some(picked.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        fx.until("turn one", |fx| fx.shows(sid, "recovered!") == 1).await;
+        fx.until("the host unloads", |fx| {
+            !fx.mgr.state.lock().unwrap().active.contains_key(sid)
+        })
+        .await;
+        let first = fx.launches()[0];
+        fx.until("the exit", |fx| exit_handled(fx, sid, first)).await;
+        assert!(!fx.mgr.is_session_busy(sid));
+        assert!(MetadataStore::load(&fx.home).get(sid).is_some(), "the chat stays listed");
+        assert_quiet(&mut fx);
+
+        *fx.mgr.test_agy_acp_idle_ttl.lock().unwrap() = Some(Duration::from_secs(600));
+        fx.send(sid, "turn two").await;
+        fx.until("turn two", |fx| fx.shows(sid, "recovered!") == 2).await;
+        fx.until("idle", |fx| fx.idle_acp_pid(sid).is_some()).await;
+        assert_eq!(fx.launches().len(), 2);
+        assert!(fx.log_text().contains("session/resume"));
+        {
+            let state = fx.mgr.state.lock().unwrap();
+            assert_eq!(state.active[sid].running().unwrap().options, picked);
+        }
+        assert!(!fx.page(sid).iter().any(|m| m.text.starts_with("Antigravity error")));
+        assert_quiet(&mut fx);
+        fx.finish(sid).await;
+    }
+
+    /// An open turn, background work and a waiting prompt each keep the host loaded.
+    #[tokio::test]
+    async fn a_host_with_work_left_is_never_reaped() {
+        let fx = fixture("idle-busy", 0, "");
+        let sid = "acp-idle-busy";
+        fx.send(sid, "turn one").await;
+        fx.until("idle", |fx| fx.idle_acp_pid(sid).is_some()).await;
+        let pid = fx.idle_acp_pid(sid).unwrap();
+        let set_busy = |busy: bool| {
+            let mut state = fx.mgr.state.lock().unwrap();
+            state.active.get_mut(sid).unwrap().running_mut().unwrap().busy = busy;
+        };
+        let reap = || {
+            fx.mgr.reap_idle_agy_acp_hosts(Duration::ZERO);
+            fx.mgr.active_session_pids().get(sid).copied()
+        };
+
+        set_busy(true);
+        assert_eq!(reap(), Some(pid), "open turn");
+        set_busy(false);
+
+        fx.mgr.state.lock().unwrap().background_turns.insert(pid);
+        assert_eq!(reap(), Some(pid), "background work");
+        fx.mgr.state.lock().unwrap().background_turns.remove(&pid);
+
+        let waiting = QueuedPrompt {
+            forcing: false,
+            acp_retried: false,
+            message_id: "waiting".into(),
+            agent: AgentKind::Antigravity,
+            cwd: None,
+            text: "still queued".into(),
+            options: None,
+            room: None,
+        };
+        fx.mgr
+            .state
+            .lock()
+            .unwrap()
+            .queues
+            .insert(sid.into(), VecDeque::from([waiting]));
+        assert_eq!(reap(), Some(pid), "waiting prompt");
+        fx.mgr.state.lock().unwrap().queues.remove(sid);
+
+        fx.mgr.reap_idle_agy_acp_hosts(Duration::from_secs(600));
+        assert_eq!(fx.idle_acp_pid(sid), Some(pid), "not due yet");
+        assert_eq!(reap(), None);
+        fx.until("the host is gone", |_| gone(pid)).await;
+        fx.finish(sid).await;
+    }
+
+    /// Done unloads an idle `agy` host at once, but never an open turn or a Codex host.
+    #[tokio::test]
+    async fn done_unloads_only_an_idle_agy_host() {
+        let mut fx = fixture("idle-done", 0, "");
+        let done = |sid: &'static str| {
+            let mgr = Arc::clone(&fx.mgr);
+            async move {
+                mgr.archive_session(
+                    &mgr.out_tx,
+                    sid.into(),
+                    AgentKind::Antigravity,
+                    String::new(),
+                    false,
+                )
+                .await;
+            }
+        };
+        for sid in ["done-idle", "done-busy", "done-codex"] {
+            fx.send(sid, "turn one").await;
+            fx.until("idle", |fx| fx.idle_acp_pid(sid).is_some()).await;
+        }
+        let pids = fx.mgr.active_session_pids();
+        {
+            let mut state = fx.mgr.state.lock().unwrap();
+            let busy = state.active.get_mut("done-busy").unwrap();
+            busy.running_mut().unwrap().busy = true;
+            // A `codex app-server` slot looks the same but has no Antigravity login.
+            state.agy_logins.remove(&pids["done-codex"]);
+        }
+        for sid in ["done-idle", "done-busy", "done-codex"] {
+            done(sid).await;
+        }
+        let left = fx.mgr.active_session_pids();
+        assert!(!left.contains_key("done-idle"));
+        assert_eq!(left.get("done-busy"), pids.get("done-busy"));
+        assert_eq!(left.get("done-codex"), pids.get("done-codex"));
+        fx.until("the exit", |fx| exit_handled(fx, "done-idle", pids["done-idle"]))
+            .await;
+        assert!(!gone(pids["done-busy"]) && !gone(pids["done-codex"]));
+        assert!(!ArchiveStore::load(&fx.home).archived["done-idle"].kill_process);
+        assert_quiet(&mut fx);
+        fx.mgr.stop_session("done-busy").await;
+        fx.finish("done-codex").await;
     }
 }

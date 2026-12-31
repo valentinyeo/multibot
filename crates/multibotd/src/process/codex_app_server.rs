@@ -884,6 +884,7 @@ impl ProcessManager {
                 interrupted: false,
                 acp: true,
                 cancelling: None,
+                idle_since: None,
                 prompt_delivered: false,
             },
             child,
