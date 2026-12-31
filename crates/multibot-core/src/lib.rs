@@ -9,6 +9,7 @@ pub mod footprint;
 pub mod outbox;
 pub mod secrets;
 pub mod settings;
+pub mod smart_sections;
 pub mod startup_snapshot;
 pub mod sync_store;
 pub mod usage_limits;

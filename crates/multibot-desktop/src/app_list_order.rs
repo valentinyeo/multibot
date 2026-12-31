@@ -151,6 +151,7 @@ impl MultibotView {
                 active_key.as_deref(),
                 self.sidebar_state.frozen_frequent_order.as_deref(),
                 self.settings.show_sidebar_groups,
+                self.settings.all_sidebar_smart_sections_config(),
                 now,
             )
     }

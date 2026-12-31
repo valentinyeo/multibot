@@ -1,4 +1,9 @@
 use crate::settings::MultibotSettings;
+pub use crate::smart_sections::{
+    AllSidebarSmartSectionsConfig, IDLE_SESSION_CUTOFF_MS, SMART_SECTION_ACTIVE_ID,
+    SMART_SECTION_IDLE_ID, SMART_SECTION_PROACTIVE_ID, SMART_SECTION_UNREAD_ID, SmartSection,
+    is_smart_section_id,
+};
 use anyhow::{Context, Result};
 use multibot_proto::{AgentKind, EscalationSignal, ProactiveConfig, SessionSummary, TurnOrigin};
 use serde::{Deserialize, Serialize};
@@ -677,6 +682,9 @@ pub struct WorkspaceStore {
     pub recents_section_collapsed: bool,
     #[serde(default)]
     pub rooms_section_collapsed: bool,
+    /// Smart sections the user collapsed or expanded, by section ID. This device only.
+    #[serde(default)]
+    pub smart_section_collapsed: HashMap<String, bool>,
     #[serde(default)]
     pub session_titles: HashMap<String, SessionTitleOverride>,
     #[serde(default)]
@@ -710,6 +718,7 @@ impl Default for WorkspaceStore {
             pinned_section_collapsed: false,
             recents_section_collapsed: false,
             rooms_section_collapsed: false,
+            smart_section_collapsed: HashMap::new(),
             session_titles: HashMap::new(),
             unread_boundaries: HashMap::new(),
             unread_seeded_hosts: HashSet::new(),
@@ -788,6 +797,8 @@ pub struct SidebarRow {
     pub unread: bool,
     pub working: bool,
     pub muted: bool,
+    /// Read, quiet and untouched for [`IDLE_SESSION_CUTOFF_MS`].
+    pub idle_sleeping: bool,
     pub used_ms: i64,
     pub group_id: Option<String>,
 }
@@ -2923,6 +2934,22 @@ impl WorkspaceStore {
         Some(g.collapsed)
     }
 
+    pub fn is_smart_section_collapsed(&self, section: SmartSection) -> bool {
+        self.smart_section_collapsed
+            .get(section.id())
+            .copied()
+            .unwrap_or_else(|| section.collapsed_by_default())
+    }
+
+    /// Returns the new collapse state, or `None` when `section_id` is not a smart section.
+    pub fn toggle_smart_section_collapsed(&mut self, section_id: &str) -> Option<bool> {
+        let section = SmartSection::from_id(section_id)?;
+        let collapsed = !self.is_smart_section_collapsed(section);
+        self.smart_section_collapsed
+            .insert(section.id().to_string(), collapsed);
+        Some(collapsed)
+    }
+
     /// Moves a named section (`group_id`) to the slot of `target_group_id` within the same
     /// workspace scope, normalizing `position` for all groups in that workspace.
     /// Returns whether the order changed.
@@ -3199,6 +3226,7 @@ impl WorkspaceStore {
             active_session_key,
             None,
             true,
+            AllSidebarSmartSectionsConfig::default(),
             now_ms,
         )
     }
@@ -3208,7 +3236,7 @@ impl WorkspaceStore {
     /// cannot re-sort the row out from under the cursor. Keys that no longer
     /// qualify drop out, and newly qualifying keys append at the end.
     /// `show_groups == false` lists grouped sessions in `recents` without touching the
-    /// stored groups.
+    /// stored groups. `smart_sections` splits the plain `All` list into synthetic `groups`.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_sidebar_layout_in_scope(
         &self,
@@ -3219,6 +3247,7 @@ impl WorkspaceStore {
         active_session_key: Option<&str>,
         frozen_order: Option<&[String]>,
         show_groups: bool,
+        smart_sections: AllSidebarSmartSectionsConfig,
         now_ms: i64,
     ) -> SidebarLayout {
         let in_starred = workspace_id == STARRED_WORKSPACE_ID;
@@ -3241,6 +3270,7 @@ impl WorkspaceStore {
             orig_pos: usize,
             manual_order: Option<usize>,
             frequent_score: u64,
+            smart_section: SmartSection,
             row: SidebarRow,
         }
 
@@ -3361,6 +3391,13 @@ impl WorkspaceStore {
                 .unwrap_or(DEFAULT_WORKSPACE_NAME)
                 .to_string();
 
+            let idle_sleeping = self.is_session_idle_sleeping(&input.key, input.summary, now_ms);
+            // `unread` already covers chats that are blocked or waiting for permission.
+            let smart_section = smart_sections.section_for(
+                unread,
+                input.summary.active_proactive().is_some(),
+                idle_sleeping,
+            );
             let row = SidebarRow {
                 session_key: input.key.clone(),
                 session_id: input.summary.id.clone(),
@@ -3377,6 +3414,7 @@ impl WorkspaceStore {
                 unread,
                 working: input.summary.working || !input.summary.subworkers.is_empty(),
                 muted,
+                idle_sleeping,
                 used_ms,
                 group_id: eff_group.clone(),
             };
@@ -3385,6 +3423,7 @@ impl WorkspaceStore {
                 orig_pos,
                 manual_order: eff_manual_order,
                 frequent_score: score,
+                smart_section,
                 row,
             };
 
@@ -3462,7 +3501,32 @@ impl WorkspaceStore {
         } else {
             ungrouped_recents.sort_by_key(|c| (c.manual_order.unwrap_or(usize::MAX), c.orig_pos));
         }
-        let mut recents: Vec<SidebarRow> = ungrouped_recents.into_iter().map(|c| c.row).collect();
+        let mut recents: Vec<SidebarRow> = Vec::new();
+        if smart_sections.applies_to(workspace_id, workspace_view, unread_only) {
+            for section in SmartSection::DISPLAY_ORDER {
+                let items: Vec<SidebarRow> = ungrouped_recents
+                    .iter()
+                    .filter(|c| c.smart_section == section)
+                    .map(|c| c.row.clone())
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                groups.push(SidebarGroupView {
+                    group: SessionGroup {
+                        id: section.id().to_string(),
+                        name: section.label().to_string(),
+                        color: None,
+                        collapsed: self.is_smart_section_collapsed(section),
+                        workspace_id: ALL_WORKSPACES_ID.to_string(),
+                        position: groups.len(),
+                    },
+                    items,
+                });
+            }
+        } else {
+            recents.extend(ungrouped_recents.into_iter().map(|c| c.row));
+        }
         if workspace_view == WorkspaceView::Frequent
             && let Some(frozen) = frozen_order
         {
@@ -3577,6 +3641,7 @@ impl WorkspaceStore {
             None,
             None,
             show_groups,
+            AllSidebarSmartSectionsConfig::default(),
             now_ms,
         )
     }
@@ -3830,6 +3895,38 @@ impl WorkspaceStore {
         } else {
             attention
         }
+    }
+
+    /// Whether a chat is read, quiet and untouched for [`IDLE_SESSION_CUTOFF_MS`]. Opening it,
+    /// messaging it or a new reply wakes it.
+    pub fn is_session_idle_sleeping(
+        &self,
+        session_key: &str,
+        summary: &SessionSummary,
+        now_ms: i64,
+    ) -> bool {
+        if summary.working
+            || !summary.subworkers.is_empty()
+            || summary.waiting_for_permission
+            || summary.blocked_reason.is_some()
+            || self.is_session_unread(session_key, summary)
+        {
+            return false;
+        }
+        let last_used_ms = self
+            .session_meta
+            .get(session_key)
+            .map(|meta| meta.last_used_ms)
+            .filter(|&at| at > 0);
+        let latest_ms = [
+            summary.last_assistant_ms,
+            summary.last_human_input_ms,
+            last_used_ms,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(summary.updated_at_ms, i64::max);
+        now_ms.saturating_sub(latest_ms) >= IDLE_SESSION_CUTOFF_MS
     }
 
     pub fn mark_session_read(&mut self, session_key: &str, summary: &SessionSummary) {

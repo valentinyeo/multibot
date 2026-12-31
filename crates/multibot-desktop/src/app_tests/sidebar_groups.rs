@@ -1,6 +1,7 @@
 use super::*;
 use multibot_core::workspaces::{
-    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, ReorderDirection, STARRED_WORKSPACE_ID,
+    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, IDLE_SESSION_CUTOFF_MS, ReorderDirection,
+    STARRED_WORKSPACE_ID,
 };
 
 /// General workspace with `grouped` in a "Team" section and `loose` outside it.
@@ -237,4 +238,167 @@ fn hiding_groups_in_one_window_reorders_the_other_window(cx: &mut TestAppContext
             assert_eq!(v.active_ctrl_digit_order(), vec![loose, grouped]);
         });
     });
+}
+
+/// `All` with one recent chat and one chat untouched for more than a day. Returns their keys.
+fn seed_all(view: &Entity<MultibotView>, cx: &mut App) -> (String, String) {
+    view.update(cx, |v, cx| {
+        v.sync_from_shared_store(cx);
+        let now = now_unix_ms();
+        let mut recent = make_session("recent", AgentKind::Claude, "Recent", false);
+        recent.updated_at_ms = now;
+        let mut old = make_session("old", AgentKind::Claude, "Old", false);
+        old.updated_at_ms = now - IDLE_SESSION_CUTOFF_MS - 60_000;
+        v.connection.sessions = vec![recent, old];
+        let recent = v.session_key_for(&v.connection.sessions[0]);
+        let old = v.session_key_for(&v.connection.sessions[1]);
+        v.sidebar_state.active_workspace_id = ALL_WORKSPACES_ID.into();
+        v.sidebar_state.active_workspace_view = WorkspaceView::All;
+        v.sync_sessions_to_shared(cx);
+        v.sync_workspace_to_shared(cx);
+        cx.notify();
+        (recent, old)
+    })
+}
+
+#[gpui_kit::test]
+fn smart_sections_switch_on_from_settings_and_sync_to_other_windows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (_other_handle, other) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        seed_all(&view, cx);
+        view.update(cx, |v, cx| {
+            v.update_ui.settings_path_override = Some(path.clone());
+            v.settings_tab = crate::settings::SettingsTab::General;
+            v.set_main_surface(MainSurface::Settings);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-group-0").is_none());
+        assert!(window.try_find("all-sidebar-section-idle").is_none());
+        window.click("all-sidebar-smart-sections", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("all-sidebar-section-unread").is_some());
+        assert!(window.try_find("all-sidebar-section-proactive").is_some());
+        assert!(window.try_find("all-sidebar-section-idle").is_some());
+        assert!(window.find("sidebar-group-0").visible());
+        assert!(window.find("sidebar-group-1").visible());
+        assert!(window.find("sidebar-group-0-item-0").visible());
+        assert!(window.try_find("sidebar-group-1-item-0").is_none());
+        assert!(window.try_find("session-0").is_none());
+    })
+    .unwrap();
+    let saved = MultibotSettings::load_from(&path).unwrap();
+    assert!(saved.all_sidebar_smart_sections);
+    cx.update(|cx| {
+        other.update(cx, |v, cx| {
+            v.sync_from_shared_store(cx);
+            assert_eq!(
+                v.settings.all_sidebar_smart_sections_config(),
+                saved.all_sidebar_smart_sections_config()
+            );
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn ctrl_k_turns_smart_sections_on_and_off(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        seed_all(&view, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    // (command, then master, unread, proactive, idle, notice)
+    for (id, expected, notice) in [
+        (
+            "pal-cmd-all-smart-sections",
+            [true, true, true, true],
+            "Smart sections in All is on.",
+        ),
+        (
+            "pal-cmd-smart-section-unread",
+            [true, false, true, true],
+            "Smart section Unread is off.",
+        ),
+        (
+            "pal-cmd-smart-section-proactive",
+            [true, false, false, true],
+            "Smart section Proactive is off.",
+        ),
+        (
+            "pal-cmd-all-smart-sections",
+            [false, false, false, true],
+            "Smart sections in All is off.",
+        ),
+        // Asking for one section while everything is off turns Smart sections on.
+        (
+            "pal-cmd-smart-section-idle",
+            [true, false, false, true],
+            "Smart section Idle is on.",
+        ),
+    ] {
+        super::tray::run_command(id, handle, &view, cx);
+        cx.update(|cx| {
+            let v = view.read(cx);
+            let config = v.settings.all_sidebar_smart_sections_config();
+            assert_eq!(
+                [config.enabled, config.unread, config.proactive, config.idle],
+                expected,
+                "{id}"
+            );
+            assert_eq!(v.notice.as_deref(), Some(notice), "{id}");
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn smart_headers_toggle_but_never_rename_or_take_drops(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (recent, old) = seed_all(&view, cx);
+        let group = view.update(cx, |v, cx| {
+            let store = &mut v.sidebar_state.workspace_store;
+            let group = store.create_group(DEFAULT_WORKSPACE_ID, "Team", None).id;
+            store.toggle_group_for_session(&recent, DEFAULT_WORKSPACE_ID, Some(&group), "");
+            v.sync_workspace_to_shared(cx);
+            v.set_all_sidebar_smart_sections(true, cx);
+            group
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).active_ctrl_digit_order(),
+            vec![recent.clone()]
+        );
+
+        // Neither a header nor a row in another section changes the saved group.
+        window.drag_to("sidebar-group-0-item-0", "sidebar-group-1", cx);
+        window.render_frame(cx);
+        assert_eq!(stored_group(&view, &recent, cx), Some(group.clone()));
+
+        window.click("sidebar-group-1", cx);
+        window.render_frame(cx);
+        assert!(window.find("sidebar-group-1-item-0").visible());
+        assert!(view.read(cx).sidebar_state.group_rename.is_none());
+        assert_eq!(
+            view.read(cx).active_ctrl_digit_order(),
+            vec![recent.clone(), old.clone()]
+        );
+        window.drag_to("sidebar-group-0-item-0", "sidebar-group-1-item-0", cx);
+        window.render_frame(cx);
+        assert_eq!(stored_group(&view, &recent, cx), Some(group));
+
+        // Opening the sleeping chat wakes it, which empties Idle.
+        window.click("sidebar-group-1-item-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-group-1").is_none());
+        let mut order = view.read(cx).active_ctrl_digit_order();
+        order.sort();
+        let mut both = vec![recent, old];
+        both.sort();
+        assert_eq!(order, both);
+    })
+    .unwrap();
 }

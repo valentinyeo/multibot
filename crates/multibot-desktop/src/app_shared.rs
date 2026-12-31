@@ -252,10 +252,12 @@ impl MultibotView {
                 next_settings.shell_fullscreen = self.settings.shell_fullscreen;
             }
             let visible_changed = !settings_visible_eq(&self.settings, &next_settings);
-            let groups_changed =
-                self.settings.show_sidebar_groups != next_settings.show_sidebar_groups;
+            let sections_changed = self.settings.show_sidebar_groups
+                != next_settings.show_sidebar_groups
+                || self.settings.all_sidebar_smart_sections_config()
+                    != next_settings.all_sidebar_smart_sections_config();
             self.settings = next_settings;
-            if groups_changed {
+            if sections_changed {
                 self.reset_list_order(cx);
             }
             self.slash_picker_state.usage = self.settings.slash_command_usage.clone();

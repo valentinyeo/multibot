@@ -3425,3 +3425,28 @@ fn read_and_working_rows_recede_unless_open_unread_or_blocked() {
         );
     }
 }
+
+#[gpui_kit::test]
+fn sleeping_rows_are_dimmer_than_read_rows_in_both_themes(cx: &mut TestAppContext) {
+    use multibot_core::ThemePreference;
+    let (handle, view) = open_view(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let appearance = window.appearance();
+        for preference in [ThemePreference::Night, ThemePreference::Day] {
+            view.update(cx, |v, cx| {
+                v.set_theme_preference(preference, appearance, cx)
+            });
+            let read = sidebar_row_tone(false, false, false, true);
+            assert_eq!(read, (theme::text_secondary(), 1.0));
+            let sleeping = sidebar_row_tone(false, true, false, true);
+            assert_eq!(sleeping, (theme::text_muted(), SLEEPING_ROW_OPACITY));
+            assert_ne!(sleeping.0, read.0);
+            // The open chat never fades.
+            assert_eq!(
+                sidebar_row_tone(true, true, false, false),
+                (theme::text_primary(), 1.0)
+            );
+        }
+    })
+    .unwrap();
+}

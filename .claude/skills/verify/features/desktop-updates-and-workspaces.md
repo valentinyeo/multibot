@@ -11,6 +11,7 @@ Multibot Desktop updates itself from the published GitHub Release and keeps its 
 - `profile-isolation` `%APPDATA%\ZigShell` is unchanged after an update and after a restart.
 - `settings-persist` the theme and other saved settings live in `%APPDATA%\Multibot\settings.json`, not in the legacy folder.
 - `sidebar-groups` with `show_sidebar_groups` off, every workspace shows one flat list, `workspaces.json` keeps its groups, and turning it back on restores the group headers.
+- `smart-sections` with `all_sidebar_smart_sections` on, the All sidebar splits into Unread, Active, Proactive and Idle, each chat sits in one of them, Idle starts collapsed, and every other workspace and view looks the same. Read chats untouched for 24 hours fade whether this is on or off.
 - `keep-in-tray` with `keep_running_in_tray` on, closing the last window hides it to the Windows tray and `multibot.exe` stays running; tray Quit, `Ctrl+K` Quit Multibot, and an update restart end the process and remove the icon.
 - `single-instance` launching `multibot.exe` again exits with code 0 and brings the open window to the front, whether it was behind other apps, minimized or in the tray; an update and a Settings restart still hand over to the new process. The `second-launch` step in `scripts/verify-windows-ui.ps1` drives it.
 
@@ -20,6 +21,7 @@ Multibot Desktop updates itself from the published GitHub Release and keeps its 
 - Add a workspace with `Ctrl+N`, close the app, reopen it, and the workspace is still listed.
 - Turn on Keep running in tray in Settings, General, or from `Ctrl+K`. Close the window, then click the tray icon to bring it back, or right-click it to quit.
 - Turn off Show sidebar groups in Settings, General, or from `Ctrl+K`. `Ctrl+K` Switch to All workspace opens the list of every session.
+- Turn on Smart sections in All in Settings, General, or from `Ctrl+K`, then press `Alt+1`. Click a section header to collapse or expand it.
 - Open the changelog from the app menu to read the notes embedded at build time.
 - The legacy `multiprompt` app keeps its own `%APPDATA%\ZigShell` profile and must look exactly as it did before.
 
