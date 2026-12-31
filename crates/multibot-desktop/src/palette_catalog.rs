@@ -1,4 +1,5 @@
 use super::*;
+use multibot_core::workspaces::SmartSection;
 
 impl MultibotView {
     pub(crate) fn build_palette_command_catalog(&self, now_ms: i64) -> Vec<PaletteCommandSpec> {
@@ -29,6 +30,7 @@ impl MultibotView {
             .workspace_store
             .renamable_workspaces()
             .is_empty();
+        let smart_sections = self.settings.all_sidebar_smart_sections_config();
         let mut cmds = vec![
             // Sessions — `"pal-cmd-inbox"` MUST remain first safe item so empty-query open
             // keeps it at the top of the 520px palette viewport (`app.rs` headless test contract).
@@ -770,7 +772,12 @@ impl MultibotView {
             },
             PaletteCommandSpec {
                 id: "pal-cmd-smart-section-unread".into(),
-                label: "Smart section: Unread".into(),
+                label: if smart_sections.shows(SmartSection::Unread) {
+                    "Smart section: Unread: On"
+                } else {
+                    "Smart section: Unread: Off"
+                }
+                .into(),
                 chord: String::new(),
                 category: PaletteCategory::LookAndSettings,
                 destructive: false,
@@ -780,7 +787,12 @@ impl MultibotView {
             },
             PaletteCommandSpec {
                 id: "pal-cmd-smart-section-proactive".into(),
-                label: "Smart section: Proactive".into(),
+                label: if smart_sections.shows(SmartSection::Proactive) {
+                    "Smart section: Proactive: On"
+                } else {
+                    "Smart section: Proactive: Off"
+                }
+                .into(),
                 chord: String::new(),
                 category: PaletteCategory::LookAndSettings,
                 destructive: false,
@@ -790,7 +802,12 @@ impl MultibotView {
             },
             PaletteCommandSpec {
                 id: "pal-cmd-smart-section-idle".into(),
-                label: "Smart section: Idle (24h+)".into(),
+                label: if smart_sections.shows(SmartSection::Idle) {
+                    "Smart section: Idle (24h+): On"
+                } else {
+                    "Smart section: Idle (24h+): Off"
+                }
+                .into(),
                 chord: String::new(),
                 category: PaletteCategory::LookAndSettings,
                 destructive: false,

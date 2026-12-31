@@ -1,7 +1,7 @@
 use super::*;
 use multibot_core::workspaces::{
     ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, IDLE_SESSION_CUTOFF_MS, ReorderDirection,
-    STARRED_WORKSPACE_ID,
+    STARRED_WORKSPACE_ID, SmartSection,
 };
 
 /// General workspace with `grouped` in a "Team" section and `loose` outside it.
@@ -277,7 +277,9 @@ fn smart_sections_switch_on_from_settings_and_sync_to_other_windows(cx: &mut Tes
         });
         window.render_frame(cx);
         assert!(window.try_find("sidebar-group-0").is_none());
-        assert!(window.try_find("all-sidebar-section-idle").is_none());
+        assert!(window.try_find("all-sidebar-section-unread").is_some());
+        assert!(window.try_find("all-sidebar-section-proactive").is_some());
+        assert!(window.try_find("all-sidebar-section-idle").is_some());
         window.click("all-sidebar-smart-sections", cx);
         window.render_frame(cx);
         assert!(window.try_find("all-sidebar-section-unread").is_some());
@@ -333,7 +335,7 @@ fn ctrl_k_turns_smart_sections_on_and_off(cx: &mut TestAppContext) {
             [false, false, false, true],
             "Smart sections in All is off.",
         ),
-        // Asking for one section while everything is off turns Smart sections on.
+        // Asking for one section while Smart sections is off turns on that section alone.
         (
             "pal-cmd-smart-section-idle",
             [true, false, false, true],
@@ -352,6 +354,110 @@ fn ctrl_k_turns_smart_sections_on_and_off(cx: &mut TestAppContext) {
             assert_eq!(v.notice.as_deref(), Some(notice), "{id}");
         });
     }
+}
+
+/// Which of Unread, Proactive and Idle are on screen, after checking the Ctrl+K labels agree.
+fn shown_sections(view: &Entity<MultibotView>, cx: &App) -> [bool; 3] {
+    let v = view.read(cx);
+    let config = v.settings.all_sidebar_smart_sections_config();
+    let catalog = v.build_palette_command_catalog(now_unix_ms());
+    [
+        (
+            "pal-cmd-smart-section-unread",
+            "Unread",
+            SmartSection::Unread,
+        ),
+        (
+            "pal-cmd-smart-section-proactive",
+            "Proactive",
+            SmartSection::Proactive,
+        ),
+        (
+            "pal-cmd-smart-section-idle",
+            "Idle (24h+)",
+            SmartSection::Idle,
+        ),
+    ]
+    .map(|(id, name, section)| {
+        let shown = config.shows(section);
+        let state = if shown { "On" } else { "Off" };
+        let command = catalog.iter().find(|command| command.id == id).unwrap();
+        assert_eq!(command.label, format!("Smart section: {name}: {state}"));
+        shown
+    })
+}
+
+#[gpui_kit::test]
+fn ctrl_k_toggles_each_smart_section_on_its_own(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        seed_all(&view, cx);
+        window.render_frame(cx);
+        assert_eq!(shown_sections(&view, cx), [false; 3]);
+    })
+    .unwrap();
+    // (command, then Unread, Proactive, Idle, section headers on screen)
+    for (id, expected, headers) in [
+        ("pal-cmd-smart-section-idle", [false, false, true], 2),
+        ("pal-cmd-smart-section-proactive", [false, true, true], 2),
+        ("pal-cmd-smart-section-idle", [false, true, false], 1),
+        ("pal-cmd-smart-section-proactive", [false; 3], 0),
+        ("pal-cmd-all-smart-sections", [true; 3], 2),
+    ] {
+        super::tray::run_command(id, handle, &view, cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(shown_sections(&view, cx), expected, "{id}");
+            assert_eq!(
+                view.read(cx).settings.all_sidebar_smart_sections,
+                headers > 0,
+                "{id}"
+            );
+            for index in 0..3 {
+                assert_eq!(
+                    window.try_find(format!("sidebar-group-{index}")).is_some(),
+                    index < headers,
+                    "{id} header {index}"
+                );
+            }
+            assert_eq!(window.try_find("session-0").is_some(), headers == 0, "{id}");
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn settings_turns_on_only_the_clicked_smart_section(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        seed_all(&view, cx);
+        view.update(cx, |v, cx| {
+            v.update_ui.settings_path_override = Some(path.clone());
+            v.settings_tab = crate::settings::SettingsTab::General;
+            v.set_main_surface(MainSurface::Settings);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.scroll(
+            "all-sidebar-smart-sections",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-2000.0))),
+            cx,
+        );
+        window.click("all-sidebar-section-idle", cx);
+        window.render_frame(cx);
+        assert_eq!(shown_sections(&view, cx), [false, false, true]);
+        assert!(window.find("sidebar-group-1").visible());
+
+        window.click("all-sidebar-section-idle", cx);
+        window.render_frame(cx);
+        assert_eq!(shown_sections(&view, cx), [false; 3]);
+        assert!(window.try_find("sidebar-group-0").is_none());
+    })
+    .unwrap();
+    let saved = MultibotSettings::load_from(&path).unwrap();
+    assert!(!saved.all_sidebar_smart_sections);
 }
 
 #[gpui_kit::test]
