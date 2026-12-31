@@ -372,7 +372,12 @@ fn export_session_meta_entities(
         .session_meta
         .iter()
         .map(|(id, meta)| {
-            let mut meta = meta.clone();
+            // `All` pins stay on this device: the sync Worker rejects fields it does not know.
+            let mut meta = SessionMeta {
+                all_pinned: false,
+                all_manual_order: None,
+                ..meta.clone()
+            };
             let old = previous
                 .get(id)
                 .and_then(|entity| live_value(entity).map(|value| (entity, value)));
@@ -630,12 +635,14 @@ pub fn apply_sidebar_state(
         .groups
         .sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
     for (id, entity) in &state.session_meta {
-        store.session_meta.remove(id);
+        let local = store.session_meta.remove(id).unwrap_or_default();
         if let Some(value) = live_value(entity) {
             // The workspace clock belongs to the sync journal; a copy here would go stale on
-            // the next local move.
+            // the next local move. `All` pins are never synced, so the local ones are kept.
             let meta = SessionMeta {
                 workspace_updated_at_ms: None,
+                all_pinned: local.all_pinned,
+                all_manual_order: local.all_manual_order,
                 ..value.clone()
             };
             store.session_meta.insert(id.clone(), meta);

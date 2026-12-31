@@ -459,6 +459,11 @@ pub struct SessionMeta {
     pub manual_order: Option<usize>,
     #[serde(default)]
     pub starred_manual_order: Option<usize>,
+    /// Pinned on top of `All`. Device-local: the account sync schema does not accept it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub all_pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_manual_order: Option<usize>,
     #[serde(default)]
     pub muted: bool,
     #[serde(default)]
@@ -494,10 +499,56 @@ impl Default for SessionMeta {
             starred_group_id: None,
             manual_order: None,
             starred_manual_order: None,
+            all_pinned: false,
+            all_manual_order: None,
             muted: false,
             last_used_ms: 0,
             last_input_ms: None,
             frequent_visits_ms: Vec::new(),
+        }
+    }
+}
+
+/// The list a pin belongs to. A chat is pinned separately in each one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinScope {
+    Workspace,
+    Starred,
+    All,
+}
+
+impl PinScope {
+    pub fn for_workspace_id(workspace_id: &str) -> Self {
+        match workspace_id {
+            STARRED_WORKSPACE_ID => Self::Starred,
+            ALL_WORKSPACES_ID => Self::All,
+            _ => Self::Workspace,
+        }
+    }
+}
+
+impl SessionMeta {
+    fn is_pinned_in(&self, scope: PinScope) -> bool {
+        match scope {
+            PinScope::Workspace => self.pinned,
+            PinScope::Starred => self.starred_pinned,
+            PinScope::All => self.all_pinned,
+        }
+    }
+
+    fn manual_order_in(&self, scope: PinScope) -> Option<usize> {
+        match scope {
+            PinScope::Workspace => self.manual_order,
+            PinScope::Starred => self.starred_manual_order,
+            PinScope::All => self.all_manual_order,
+        }
+    }
+
+    fn set_manual_order_in(&mut self, scope: PinScope, order: usize) {
+        match scope {
+            PinScope::Workspace => self.manual_order = Some(order),
+            PinScope::Starred => self.starred_manual_order = Some(order),
+            PinScope::All => self.all_manual_order = Some(order),
         }
     }
 }
@@ -2818,30 +2869,40 @@ impl WorkspaceStore {
         }
     }
 
-    pub fn is_pinned(&self, session_key: &str, in_starred: bool) -> bool {
-        self.session_meta.get(session_key).is_some_and(|m| {
-            if in_starred {
-                m.starred_pinned
-            } else {
-                m.pinned
-            }
-        })
+    pub fn is_pinned(&self, session_key: &str, scope: PinScope) -> bool {
+        self.session_meta
+            .get(session_key)
+            .is_some_and(|m| m.is_pinned_in(scope))
     }
 
-    pub fn toggle_pin(&mut self, session_key: &str, in_starred: bool) -> bool {
+    /// Returns whether the chat is now pinned in `scope`.
+    pub fn toggle_pin(&mut self, session_key: &str, scope: PinScope) -> bool {
+        // A new `All` pin goes below the existing ones, so live activity never reorders them.
+        let next_all_order = self
+            .session_meta
+            .values()
+            .filter_map(|m| m.all_manual_order)
+            .max()
+            .map_or(0, |order| order.saturating_add(1));
         let meta = self
             .session_meta
             .entry(session_key.to_string())
             .or_default();
-        if in_starred {
-            meta.starred_pinned = !meta.starred_pinned;
-            meta.starred_pin_overridden = true;
-            meta.starred_pinned
-        } else {
-            meta.pinned = !meta.pinned;
-            meta.pin_overridden = true;
-            meta.pinned
+        match scope {
+            PinScope::Workspace => {
+                meta.pinned = !meta.pinned;
+                meta.pin_overridden = true;
+            }
+            PinScope::Starred => {
+                meta.starred_pinned = !meta.starred_pinned;
+                meta.starred_pin_overridden = true;
+            }
+            PinScope::All => {
+                meta.all_pinned = !meta.all_pinned;
+                meta.all_manual_order = meta.all_pinned.then_some(next_all_order);
+            }
         }
+        meta.is_pinned_in(scope)
     }
 
     pub fn toggle_session_muted(&mut self, session_key: &str) -> bool {
@@ -3252,6 +3313,9 @@ impl WorkspaceStore {
     ) -> SidebarLayout {
         let in_starred = workspace_id == STARRED_WORKSPACE_ID;
         let in_all = workspace_id == ALL_WORKSPACES_ID;
+        let pin_scope = PinScope::for_workspace_id(workspace_id);
+        let smart_sections_active =
+            smart_sections.applies_to(workspace_id, workspace_view, unread_only);
 
         let ws_name_map: HashMap<&str, &str> = self
             .workspaces
@@ -3344,15 +3408,7 @@ impl WorkspaceStore {
                 continue;
             }
 
-            let eff_pinned = meta
-                .map(|m| {
-                    if in_starred {
-                        m.starred_pinned
-                    } else {
-                        m.pinned
-                    }
-                })
-                .unwrap_or(false);
+            let eff_pinned = meta.is_some_and(|m| m.is_pinned_in(pin_scope));
             let raw_group = meta.and_then(|m| {
                 if in_starred {
                     m.starred_group_id.as_deref()
@@ -3363,13 +3419,7 @@ impl WorkspaceStore {
             let eff_group = raw_group
                 .filter(|gid| valid_group_ids.contains(gid))
                 .map(str::to_string);
-            let eff_manual_order = meta.and_then(|m| {
-                if in_starred {
-                    m.starred_manual_order
-                } else {
-                    m.manual_order
-                }
-            });
+            let eff_manual_order = meta.and_then(|m| m.manual_order_in(pin_scope));
             let muted = meta.map(|m| m.muted).unwrap_or(false);
             // Passive visits feed Recents/Frequent, not sidebar activity order, but a message
             // the user typed on another device is real activity everywhere.
@@ -3391,7 +3441,9 @@ impl WorkspaceStore {
                 .unwrap_or(DEFAULT_WORKSPACE_NAME)
                 .to_string();
 
-            let idle_sleeping = self.is_session_idle_sleeping(&input.key, input.summary, now_ms);
+            // A pinned chat never fades, however long it is left alone.
+            let idle_sleeping =
+                !eff_pinned && self.is_session_idle_sleeping(&input.key, input.summary, now_ms);
             // `unread` already covers chats that are blocked or waiting for permission.
             let smart_section = smart_sections.section_for(
                 unread,
@@ -3427,10 +3479,12 @@ impl WorkspaceStore {
                 row,
             };
 
-            if in_all || workspace_view == WorkspaceView::Frequent {
+            if workspace_view == WorkspaceView::Frequent {
                 ungrouped_recents.push(cand);
             } else if eff_pinned {
                 pinned_candidates.push(cand);
+            } else if in_all {
+                ungrouped_recents.push(cand);
             } else if let Some(gid) = eff_group {
                 grouped_buckets.entry(gid).or_default().push(cand);
             } else {
@@ -3502,7 +3556,7 @@ impl WorkspaceStore {
             ungrouped_recents.sort_by_key(|c| (c.manual_order.unwrap_or(usize::MAX), c.orig_pos));
         }
         let mut recents: Vec<SidebarRow> = Vec::new();
-        if smart_sections.applies_to(workspace_id, workspace_view, unread_only) {
+        if smart_sections_active {
             for section in SmartSection::DISPLAY_ORDER {
                 let items: Vec<SidebarRow> = ungrouped_recents
                     .iter()
@@ -3552,8 +3606,9 @@ impl WorkspaceStore {
             flat_display_order.push(item.session_key.clone());
         }
 
+        // Smart section headers already divide `All` below its pins.
         let has_recents_header =
-            workspace_id != ALL_WORKSPACES_ID && (show_groups || !pinned_tiles.is_empty());
+            !smart_sections_active && (!pinned_tiles.is_empty() || (show_groups && !in_all));
 
         // Ctrl+digits follow visible rows.
         let mut ctrl_digit_order = Vec::new();
@@ -3649,6 +3704,7 @@ impl WorkspaceStore {
     /// `Ctrl+Shift+Up/Down`: reorders `session_key` within its strict partition
     /// (same group, Pinned, or Recents). Never crosses boundaries
     /// and never mutates `auto_sort` or `manual_order` on invalid/no-op moves.
+    /// In `All` only pins can move, because every other row follows live activity.
     pub fn reorder_session(
         &mut self,
         workspace_id: &str,
@@ -3658,7 +3714,10 @@ impl WorkspaceStore {
         show_groups: bool,
         now_ms: i64,
     ) -> bool {
-        let in_starred = workspace_id == STARRED_WORKSPACE_ID;
+        let scope = PinScope::for_workspace_id(workspace_id);
+        if scope == PinScope::All && !self.is_pinned(session_key, scope) {
+            return false;
+        }
         let layout = self.reorder_layout(workspace_id, sessions, show_groups, now_ms);
 
         let mut partition: Option<Vec<String>> = None;
@@ -3714,18 +3773,15 @@ impl WorkspaceStore {
             }
         };
 
-        if self.auto_sort {
+        // `All` pins keep their own order, so named workspaces stay auto-sorted.
+        if self.auto_sort && scope != PinScope::All {
             self.materialize_display_order(workspace_id, sessions, show_groups, now_ms);
         }
 
         keys.swap(idx, swap_idx);
         for (order_idx, key) in keys.into_iter().enumerate() {
             let meta = self.session_meta.entry(key).or_default();
-            if in_starred {
-                meta.starred_manual_order = Some(order_idx);
-            } else {
-                meta.manual_order = Some(order_idx);
-            }
+            meta.set_manual_order_in(scope, order_idx);
         }
         true
     }

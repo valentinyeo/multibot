@@ -1,5 +1,6 @@
 use super::*;
 use gpui_kit::{AppContext, Entity, Focusable, TestAppContext, WindowOptions, test::TestWindowExt};
+use multibot_core::workspaces::PinScope;
 use multibot_proto::{AgentKind, SessionSummary};
 use std::sync::Arc;
 
@@ -2859,7 +2860,7 @@ fn ctrl_k_group_picker_moves_between_groups_and_preserves_sync_clocks(cx: &mut T
             let second = store.create_group(DEFAULT_WORKSPACE_ID, "Second", None);
             store.assign_session_group(&key, Some(&first.id));
             store.assign_session_group("other-member", Some(&first.id));
-            store.toggle_pin(&key, false);
+            store.toggle_pin(&key, PinScope::Workspace);
             let favicon_dir = std::env::temp_dir();
             let baseline = export_sidebar_state(store, &[], &favicon_dir, &Default::default(), 100);
 
@@ -2982,7 +2983,7 @@ fn ctrl_k_group_picker_removes_session_to_recents_and_syncs_other_windows(cx: &m
             let store = &mut v.sidebar_state.workspace_store;
             let group = store.create_group(DEFAULT_WORKSPACE_ID, "Team", None);
             store.assign_session_group(&key, Some(&group.id));
-            store.toggle_pin(&key, false);
+            store.toggle_pin(&key, PinScope::Workspace);
             v.open_palette(window, cx);
             let action = v.build_palette_rows("group", 100).into_iter().find(|row| {
                 matches!(row, PaletteRow::Command { id, .. } if id == "pal-cmd-group-assign")

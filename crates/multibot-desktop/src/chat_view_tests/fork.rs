@@ -1,5 +1,5 @@
 use super::*;
-use multibot_core::workspaces::canonical_session_key;
+use multibot_core::workspaces::{PinScope, canonical_session_key};
 use multibot_proto::{HandoverContext, ServerEvent};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -178,7 +178,7 @@ fn a_new_fork_opens_only_where_it_was_asked_for(cx: &mut TestAppContext) {
             let store = &mut v.sidebar_state.workspace_store;
             let workspace_id = store.create_workspace("Launch", None).unwrap().id;
             store.assign_session_workspace(&key, &workspace_id);
-            store.toggle_pin(&key, false);
+            store.toggle_pin(&key, PinScope::Workspace);
             v.sync_workspace_to_shared(cx);
             (host, key, workspace_id)
         });
@@ -224,7 +224,7 @@ fn a_new_fork_opens_only_where_it_was_asked_for(cx: &mut TestAppContext) {
                 let key = canonical_session_key(&host, source.agent, id);
                 let store = &v.sidebar_state.workspace_store;
                 assert_eq!(store.effective_workspace_id(&key), workspace_id, "{id}");
-                assert!(!store.is_pinned(&key, false), "{id}");
+                assert!(!store.is_pinned(&key, PinScope::Workspace), "{id}");
                 assert_eq!(
                     v.chat_state.composer_options[&key].model.as_deref(),
                     Some("sonnet"),

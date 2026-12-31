@@ -1,6 +1,6 @@
 use super::*;
 use multibot_core::workspaces::{
-    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, IDLE_SESSION_CUTOFF_MS, ReorderDirection,
+    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, IDLE_SESSION_CUTOFF_MS, PinScope, ReorderDirection,
     STARRED_WORKSPACE_ID,
 };
 
@@ -125,7 +125,9 @@ fn hidden_groups_are_never_changed_by_group_commands_drops_or_reorder(cx: &mut T
     cx.update_window(handle, |_, window, cx| {
         let pin = |key: &str, cx: &mut App| {
             view.update(cx, |v, cx| {
-                v.sidebar_state.workspace_store.toggle_pin(key, false);
+                v.sidebar_state
+                    .workspace_store
+                    .toggle_pin(key, PinScope::Workspace);
                 v.sync_workspace_to_shared(cx);
                 cx.notify();
             });
@@ -136,7 +138,7 @@ fn hidden_groups_are_never_changed_by_group_commands_drops_or_reorder(cx: &mut T
         window.drag_to("sidebar-pin-0", "sidebar-recents-header", cx);
         window.render_frame(cx);
         let store = &view.read(cx).sidebar_state.workspace_store;
-        assert!(!store.is_pinned(&grouped, false));
+        assert!(!store.is_pinned(&grouped, PinScope::Workspace));
         assert_eq!(stored_group(&view, &grouped, cx), Some(group.clone()));
 
         // Dropping a chat that is already in Recents changes nothing.
@@ -399,6 +401,106 @@ fn smart_headers_toggle_but_never_rename_or_take_drops(cx: &mut TestAppContext) 
         let mut both = vec![recent, old];
         both.sort();
         assert_eq!(order, both);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_pin_in_all_stays_above_smart_sections_from_ctrl_k_and_right_click(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let (recent, old) = cx
+        .update_window(handle, |_, window, cx| {
+            let keys = seed_all(&view, cx);
+            view.update(cx, |v, cx| {
+                v.set_all_sidebar_smart_sections(true, cx);
+                v.selection.selected_session = Some(v.connection.sessions[1].clone());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("sidebar-pinned-header").is_none());
+            keys
+        })
+        .unwrap();
+
+    super::tray::run_command("pal-cmd-pin", handle, &view, cx);
+    cx.update_window(handle, |_, window, cx| {
+        let assert_on_top = |window: &gpui_kit::Window, cx: &App| {
+            let pin = window.find("sidebar-pin-0");
+            assert!(pin.visible());
+            assert!(pin.bounds().bottom() <= window.find("sidebar-group-0").bounds().top());
+            assert!(window.try_find("sidebar-group-1").is_none());
+            assert!(window.try_find("sidebar-recents-header").is_none());
+            let v = view.read(cx);
+            let layout = v.sidebar_layout(now_unix_ms());
+            assert_eq!(layout.pinned_tiles.len(), 1);
+            assert!(!layout.pinned_tiles[0].idle_sleeping);
+            assert_eq!(layout.flat_display_order, vec![old.clone(), recent.clone()]);
+            assert_eq!(layout.ctrl_digit_order, vec![old.clone(), recent.clone()]);
+            let store = &v.sidebar_state.workspace_store;
+            assert!(store.is_pinned(&old, PinScope::All));
+            assert!(!store.is_pinned(&old, PinScope::Workspace));
+        };
+        assert_on_top(window, cx);
+
+        // The same chat turning proactive does not move it.
+        view.update(cx, |v, cx| {
+            v.connection.sessions[1].proactive = Some(multibot_proto::ProactiveConfig {
+                enabled: true,
+                interval_mins: 60,
+                goal: String::new(),
+                last_run_ms: None,
+                next_run_ms: None,
+            });
+            v.sync_sessions_to_shared(cx);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_on_top(window, cx);
+
+        let toggle = |row: &'static str, window: &mut gpui_kit::Window, cx: &mut App| {
+            window.right_click(row, cx);
+            window.render_frame(cx);
+            window.input("pin", cx);
+            window.render_frame(cx);
+            window.click("pal-cmd-pin", cx);
+            window.render_frame(cx);
+        };
+        toggle("sidebar-pin-0", window, cx);
+        assert!(window.try_find("sidebar-pinned-header").is_none());
+        assert!(window.find("sidebar-group-1").visible());
+
+        toggle("sidebar-group-0-item-0", window, cx);
+        assert!(window.find("sidebar-pin-0").visible());
+        let store = &view.read(cx).sidebar_state.workspace_store;
+        assert!(store.is_pinned(&recent, PinScope::All));
+        assert!(!store.is_pinned(&old, PinScope::All));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn dragging_a_pin_out_of_all_keeps_its_workspace_group_and_pin(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (recent, _) = seed_all(&view, cx);
+        let group = view.update(cx, |v, cx| {
+            let store = &mut v.sidebar_state.workspace_store;
+            let group = store.create_group(DEFAULT_WORKSPACE_ID, "Team", None).id;
+            store.toggle_group_for_session(&recent, DEFAULT_WORKSPACE_ID, Some(&group), "");
+            store.toggle_pin(&recent, PinScope::Workspace);
+            store.toggle_pin(&recent, PinScope::All);
+            v.sync_workspace_to_shared(cx);
+            cx.notify();
+            group
+        });
+        window.render_frame(cx);
+        window.drag_to("sidebar-pin-0", "sidebar-recents-header", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-pinned-header").is_none());
+        let store = &view.read(cx).sidebar_state.workspace_store;
+        assert!(!store.is_pinned(&recent, PinScope::All));
+        assert!(store.is_pinned(&recent, PinScope::Workspace));
+        assert_eq!(stored_group(&view, &recent, cx), Some(group));
     })
     .unwrap();
 }
