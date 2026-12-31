@@ -190,32 +190,61 @@ impl MultibotView {
         self.share_and_save_settings(cx);
     }
 
+    /// Turning this on keeps the user's chosen sections, or shows all three when none is chosen.
     pub(crate) fn set_all_sidebar_smart_sections(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.all_sidebar_smart_sections = on;
+        let settings = &mut self.settings;
+        settings.all_sidebar_smart_sections = on;
+        if on
+            && !settings.all_sidebar_section_unread
+            && !settings.all_sidebar_section_proactive
+            && !settings.all_sidebar_section_idle
+        {
+            settings.all_sidebar_section_unread = true;
+            settings.all_sidebar_section_proactive = true;
+            settings.all_sidebar_section_idle = true;
+        }
         self.sidebar_state.pinned_smart_section = None;
         self.reset_list_order(cx);
         self.share_and_save_settings(cx);
     }
 
-    /// Showing a section also turns Smart sections on, or the choice would have no effect.
+    /// Showing a section while Smart sections is off turns on that section alone. Hiding the
+    /// last one turns Smart sections off.
     pub(crate) fn set_smart_section_shown(
         &mut self,
         section: SmartSection,
         shown: bool,
         cx: &mut Context<Self>,
     ) {
-        match section {
-            SmartSection::Unread => self.settings.all_sidebar_section_unread = shown,
-            SmartSection::Proactive => self.settings.all_sidebar_section_proactive = shown,
-            SmartSection::Idle => self.settings.all_sidebar_section_idle = shown,
-            SmartSection::Active => return,
+        if section == SmartSection::Active {
+            return;
         }
-        let on = shown || self.settings.all_sidebar_smart_sections;
-        self.set_all_sidebar_smart_sections(on, cx);
+        let settings = &mut self.settings;
+        if shown && !settings.all_sidebar_smart_sections {
+            settings.all_sidebar_section_unread = false;
+            settings.all_sidebar_section_proactive = false;
+            settings.all_sidebar_section_idle = false;
+            settings.all_sidebar_smart_sections = true;
+        }
+        match section {
+            SmartSection::Unread => settings.all_sidebar_section_unread = shown,
+            SmartSection::Proactive => settings.all_sidebar_section_proactive = shown,
+            SmartSection::Idle => settings.all_sidebar_section_idle = shown,
+            SmartSection::Active => {}
+        }
+        if !settings.all_sidebar_section_unread
+            && !settings.all_sidebar_section_proactive
+            && !settings.all_sidebar_section_idle
+        {
+            settings.all_sidebar_smart_sections = false;
+        }
+        self.sidebar_state.pinned_smart_section = None;
+        self.reset_list_order(cx);
+        self.share_and_save_settings(cx);
     }
 
     fn render_smart_sections_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = self.settings.all_sidebar_smart_sections;
+        let config = self.settings.all_sidebar_smart_sections_config();
         let mut card = v_flex()
             .gap_3()
             .p_4()
@@ -241,49 +270,44 @@ impl MultibotView {
                     .child(
                         Switch::new("all-sidebar-smart-sections")
                             .accessibility_label("Smart sections in All")
-                            .checked(enabled)
+                            .checked(config.enabled)
                             .on_click(cx.listener(|this, on: &bool, _, cx| {
                                 this.set_all_sidebar_smart_sections(*on, cx)
                             })),
                     ),
             );
-        if enabled {
-            for (id, label, section, shown) in [
-                (
-                    "all-sidebar-section-unread",
-                    "Unread section",
-                    SmartSection::Unread,
-                    self.settings.all_sidebar_section_unread,
-                ),
-                (
-                    "all-sidebar-section-proactive",
-                    "Proactive section",
-                    SmartSection::Proactive,
-                    self.settings.all_sidebar_section_proactive,
-                ),
-                (
-                    "all-sidebar-section-idle",
-                    "Idle section (24h+)",
-                    SmartSection::Idle,
-                    self.settings.all_sidebar_section_idle,
-                ),
-            ] {
-                card = card.child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_4()
-                        .child(div().text_sm().child(label))
-                        .child(
-                            Switch::new(id)
-                                .accessibility_label(label)
-                                .checked(shown)
-                                .on_click(cx.listener(move |this, shown: &bool, _, cx| {
-                                    this.set_smart_section_shown(section, *shown, cx)
-                                })),
-                        ),
-                );
-            }
+        for (id, label, section) in [
+            (
+                "all-sidebar-section-unread",
+                "Unread section",
+                SmartSection::Unread,
+            ),
+            (
+                "all-sidebar-section-proactive",
+                "Proactive section",
+                SmartSection::Proactive,
+            ),
+            (
+                "all-sidebar-section-idle",
+                "Idle section (24h+)",
+                SmartSection::Idle,
+            ),
+        ] {
+            card = card.child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(div().text_sm().child(label))
+                    .child(
+                        Switch::new(id)
+                            .accessibility_label(label)
+                            .checked(config.shows(section))
+                            .on_click(cx.listener(move |this, shown: &bool, _, cx| {
+                                this.set_smart_section_shown(section, *shown, cx)
+                            })),
+                    ),
+            );
         }
         card
     }
