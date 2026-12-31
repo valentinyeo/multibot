@@ -539,6 +539,14 @@ pub struct UnreadBoundary {
     pub manual_unread: Option<bool>,
 }
 
+impl UnreadBoundary {
+    /// Written by [`WorkspaceStore::seed_unseen_session_read_if_missing`], not by a visit:
+    /// every real read or unread mark sets `manual_unread`.
+    pub(crate) fn is_seed(&self) -> bool {
+        self.manual_unread.is_none() && self.last_read_ms > 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WaitingEntry {
@@ -660,6 +668,10 @@ pub struct WorkspaceStore {
     pub session_titles: HashMap<String, SessionTitleOverride>,
     #[serde(default)]
     pub unread_boundaries: HashMap<String, UnreadBoundary>,
+    /// Hosts whose first session list was already seeded. Saved, so a relaunch does not mark
+    /// chats read that arrived since.
+    #[serde(default)]
+    pub unread_seeded_hosts: HashSet<String>,
     #[serde(default)]
     pub waiting_sessions: HashMap<String, WaitingEntry>,
     #[serde(default)]
@@ -687,6 +699,7 @@ impl Default for WorkspaceStore {
             rooms_section_collapsed: false,
             session_titles: HashMap::new(),
             unread_boundaries: HashMap::new(),
+            unread_seeded_hosts: HashSet::new(),
             waiting_sessions: HashMap::new(),
             waiting_undo_stack: Vec::new(),
             inbox_excluded: HashSet::new(),
@@ -3796,6 +3809,48 @@ impl WorkspaceStore {
                 manual_unread: Some(false),
             },
         );
+    }
+
+    /// Treats a chat this account never opened as read up to its current tip. Returns `false`
+    /// when a boundary already exists or the chat waits on the user.
+    pub fn seed_unseen_session_read_if_missing(
+        &mut self,
+        session_key: &str,
+        summary: &SessionSummary,
+    ) -> bool {
+        if self.unread_boundaries.contains_key(session_key)
+            || summary.blocked_reason.is_some()
+            || summary.waiting_for_permission
+        {
+            return false;
+        }
+        self.unread_boundaries.insert(
+            session_key.to_string(),
+            UnreadBoundary {
+                last_read_assistant_id: summary.last_assistant_id.clone(),
+                last_read_ms: summary
+                    .last_assistant_ms
+                    .unwrap_or(summary.updated_at_ms)
+                    .max(summary.updated_at_ms),
+                manual_unread: None,
+            },
+        );
+        true
+    }
+
+    /// Clears the false unread dots of old chats on the first non-empty session list `host`
+    /// ever sends. Later lists change nothing, so chats that appear afterwards stay unread.
+    pub fn seed_host_history_read(&mut self, host: &str, sessions: &[SessionSummary]) {
+        if sessions.is_empty() || !self.unread_seeded_hosts.insert(host.to_string()) {
+            return;
+        }
+        for session in sessions {
+            let key = canonical_session_key(host, session.agent, &session.id);
+            // A working chat can finish without a newer reply id, so a seed would hide that.
+            if !session.working && self.is_session_unread(&key, session) {
+                self.seed_unseen_session_read_if_missing(&key, session);
+            }
+        }
     }
 
     pub fn mark_session_unread(&mut self, session_key: &str) {

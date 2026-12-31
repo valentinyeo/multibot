@@ -35,6 +35,19 @@ use multibot_core::workspaces::{
 };
 use multibot_proto::{AgentKind, ClientRequest, SessionSummary};
 
+/// Whether a row's title steps back so that open chats and chats that need the user stand out.
+pub(crate) fn should_recede_sidebar_row(
+    is_selected: bool,
+    is_unread: bool,
+    is_working: bool,
+    needs_permission_or_blocked: bool,
+) -> bool {
+    if is_selected || needs_permission_or_blocked || is_unread {
+        return false;
+    }
+    is_working || !is_unread
+}
+
 pub(crate) fn compute_sidebar_focus_scroll_y(
     item_top: f32,
     item_bottom: f32,

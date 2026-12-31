@@ -1591,3 +1591,157 @@ fn laptop_gets_no_peer_list_and_no_upgrade_notice(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// Whether `session` is unread in the window and in the store every window shares.
+fn assert_unread(
+    view: &Entity<MultibotView>,
+    session: &SessionSummary,
+    unread: bool,
+    context: &str,
+    cx: &mut TestAppContext,
+) {
+    let key = canonical_session_key("host-a", session.agent, &session.id);
+    cx.update(|cx| {
+        for store in [
+            &view.read(cx).sidebar_state.workspace_store,
+            &cx.global::<SharedAppStore>().workspace_store,
+        ] {
+            assert_eq!(store.is_session_unread(&key, session), unread, "{context}");
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn open_chat_stays_unread_until_the_window_is_focused(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    let rt = view.read_with(cx, |v, _| v.runtime.clone());
+    let (_rx, _shutdown) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let mut session = make_session("open", AgentKind::Claude, "Open", false);
+    session.needs_attention = true;
+    let send = |event: ServerEvent, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            assert!(MultibotView::apply_host_bridge_event_to_app(
+                "host-a",
+                1,
+                UiBridgeEvent::Server(event),
+                &rt,
+                cx,
+            ));
+        });
+        cx.run_until_parked();
+    };
+    let reply = |session: &mut SessionSummary, id: &str| {
+        session.updated_at_ms += 1_000;
+        session.last_assistant_id = Some(id.into());
+        session.last_assistant_ms = Some(session.updated_at_ms);
+        ServerEvent::SessionUpdated {
+            session: session.clone(),
+        }
+    };
+    let focus = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+    };
+    send(
+        ServerEvent::Sessions {
+            sessions: vec![session.clone()],
+        },
+        cx,
+    );
+    cx.update_window(handle, |_, window, cx| {
+        assert!(!window.is_window_active());
+        view.update(cx, |v, cx| {
+            v.open_session_on_host("host-a".into(), session.clone(), false, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_unread(&view, &session, false, "opening a chat reads it", cx);
+
+    send(reply(&mut session, "reply-1"), cx);
+    assert_unread(&view, &session, true, "reply in the background", cx);
+    focus(cx);
+    assert_unread(&view, &session, false, "focusing the window", cx);
+    send(reply(&mut session, "reply-2"), cx);
+    assert_unread(&view, &session, false, "reply while focused", cx);
+
+    gpui_kit::VisualTestContext::from_window(handle, cx).deactivate_window();
+    cx.run_until_parked();
+    send(reply(&mut session, "reply-3"), cx);
+    assert_unread(&view, &session, true, "reply after switching away", cx);
+    focus(cx);
+    assert_unread(&view, &session, false, "coming back", cx);
+
+    gpui_kit::VisualTestContext::from_window(handle, cx).deactivate_window();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        view.update(cx, |v, cx| {
+            let key = v.session_key_for(&session);
+            v.sidebar_state.workspace_store.mark_session_unread(&key);
+            v.sync_workspace_to_shared(cx);
+        });
+    });
+    focus(cx);
+    assert_unread(&view, &session, true, "a manual unread mark survives", cx);
+}
+
+#[gpui_kit::test]
+fn first_session_list_clears_old_dots_and_later_chats_stay_unread(cx: &mut TestAppContext) {
+    let (_handle, view) = open_test_view_with_entity(cx);
+    let rt = view.read_with(cx, |v, _| v.runtime.clone());
+    let (_rx, _shutdown) = cx.update(|cx| install_test_host(cx, "host-a"));
+    let finished = |id: &str, age_ms: i64| {
+        let mut session = make_session(id, AgentKind::Claude, id, false);
+        session.updated_at_ms -= age_ms;
+        session.needs_attention = true;
+        session.last_assistant_id = Some(format!("{id}-reply"));
+        session.last_assistant_ms = Some(session.updated_at_ms);
+        session
+    };
+    // The newest chat opens by itself, so the checks use the ones behind it.
+    let newest = finished("newest", 0);
+    let mut old = finished("old", 5_000);
+    let mut approval = finished("approval", 6_000);
+    approval.waiting_for_permission = true;
+    let later = finished("later", 1_000);
+    let send = |event: ServerEvent, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            assert!(MultibotView::apply_host_bridge_event_to_app(
+                "host-a",
+                1,
+                UiBridgeEvent::Server(event),
+                &rt,
+                cx,
+            ));
+        });
+        cx.run_until_parked();
+    };
+    send(
+        ServerEvent::Sessions {
+            sessions: vec![newest.clone(), old.clone(), approval.clone()],
+        },
+        cx,
+    );
+    assert_unread(&view, &old, false, "old chat never opened", cx);
+    assert_unread(&view, &approval, true, "open approval", cx);
+
+    send(
+        ServerEvent::Sessions {
+            sessions: vec![newest, later.clone(), old.clone(), approval],
+        },
+        cx,
+    );
+    assert_unread(&view, &later, true, "chat from a later list", cx);
+
+    old.updated_at_ms += 10_000;
+    old.last_assistant_id = Some("old-new-reply".into());
+    old.last_assistant_ms = Some(old.updated_at_ms);
+    send(
+        ServerEvent::SessionUpdated {
+            session: old.clone(),
+        },
+        cx,
+    );
+    assert_unread(&view, &old, true, "new reply in an old chat", cx);
+}

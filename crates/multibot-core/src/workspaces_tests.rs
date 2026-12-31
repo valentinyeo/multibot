@@ -5850,3 +5850,59 @@ fn reorder_with_hidden_groups_moves_through_the_flat_list_and_keeps_groups() {
         );
     }
 }
+
+#[test]
+fn seeding_an_unseen_chat_keeps_boundaries_and_alerts_and_lights_up_on_a_new_reply() {
+    let mut store = WorkspaceStore::new();
+    let mut session = make_session("old", AgentKind::Claude, "Old", 1000, true, false);
+    let key = canonical_session_key("h", session.agent, &session.id);
+    assert!(store.is_session_unread(&key, &session));
+    assert!(store.seed_unseen_session_read_if_missing(&key, &session));
+    assert!(!store.is_session_unread(&key, &session));
+    assert!(!store.seed_unseen_session_read_if_missing(&key, &session));
+
+    session.last_assistant_id = Some("new-reply".into());
+    session.last_assistant_ms = Some(2000);
+    session.updated_at_ms = 2000;
+    assert!(store.is_session_unread(&key, &session));
+    let before = store.unread_boundaries[&key].clone();
+    assert!(!store.seed_unseen_session_read_if_missing(&key, &session));
+    assert_eq!(store.unread_boundaries[&key], before);
+    assert!(store.is_session_unread(&key, &session));
+
+    for blocked in [true, false] {
+        let mut alert = make_session("alert", AgentKind::Claude, "Alert", 1000, true, false);
+        alert.waiting_for_permission = !blocked;
+        alert.blocked_reason = blocked.then(|| "Needs login".into());
+        let key = canonical_session_key("h", alert.agent, &alert.id);
+        assert!(!store.seed_unseen_session_read_if_missing(&key, &alert));
+        assert!(!store.unread_boundaries.contains_key(&key));
+        assert!(store.is_session_unread(&key, &alert));
+    }
+}
+
+#[test]
+fn only_a_hosts_first_session_list_is_seeded_even_after_a_relaunch() {
+    let old = make_session("old", AgentKind::Claude, "Old", 1000, true, false);
+    let busy = make_session("busy", AgentKind::Claude, "Busy", 1000, true, true);
+    let mut visited = make_session("visited", AgentKind::Claude, "Visited", 900, true, false);
+    let fresh = make_session("fresh", AgentKind::Claude, "Fresh", 2000, true, false);
+    let key = |s: &SessionSummary| canonical_session_key("h", s.agent, &s.id);
+
+    let mut store = WorkspaceStore::new();
+    store.mark_session_read(&key(&visited), &visited);
+    visited.last_assistant_id = Some("while-closed".into());
+    visited.last_assistant_ms = Some(1000);
+
+    store.seed_host_history_read("h", &[]);
+    store.seed_host_history_read("h", &[old.clone(), busy.clone(), visited.clone()]);
+    assert!(!store.is_session_unread(&key(&old), &old));
+    assert!(store.is_session_unread(&key(&busy), &busy));
+    assert!(store.is_session_unread(&key(&visited), &visited));
+
+    let saved = serde_json::to_string(&store).unwrap();
+    let mut relaunched: WorkspaceStore = serde_json::from_str(&saved).unwrap();
+    relaunched.seed_host_history_read("h", &[old.clone(), fresh.clone()]);
+    assert!(!relaunched.is_session_unread(&key(&old), &old));
+    assert!(relaunched.is_session_unread(&key(&fresh), &fresh));
+}

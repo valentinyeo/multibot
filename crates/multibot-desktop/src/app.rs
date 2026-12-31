@@ -139,6 +139,8 @@ pub struct MultibotView {
     pub(crate) slash_picker_state: SlashPickerState,
     pub(crate) mention_picker_state: crate::mention_picker::MentionPickerState,
     pub(crate) table_modal_state: TableModalState,
+    /// Whether this window has OS focus. Daemon events arrive without a `Window` to ask.
+    pub(crate) window_active: bool,
     /// Dark-mode flag last applied to the native Windows title bar (gpui seeds it from the OS).
     #[cfg(target_os = "windows")]
     pub(crate) native_title_bar_dark: Option<bool>,
@@ -459,6 +461,7 @@ impl MultibotView {
             }
         });
         let _window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_activation_changed(window.is_window_active(), cx);
             if !window.is_window_active() {
                 this.chat_state.stop_drag_selection();
                 gpui_kit::base::TextSelection::end(window, cx);
@@ -643,6 +646,7 @@ impl MultibotView {
             .merged_open_browser_sessions();
         let last_browser_close_all_seq = cx.global::<SharedAppStore>().browser_close_all_seq;
         let mut view = Self {
+            window_active: window.is_window_active(),
             #[cfg(target_os = "windows")]
             native_title_bar_dark,
             runtime,

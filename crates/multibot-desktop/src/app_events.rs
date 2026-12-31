@@ -95,6 +95,49 @@ impl MultibotView {
         true
     }
 
+    /// Marks the open chat read, then saves and syncs. Returns whether its boundary moved.
+    fn mark_open_session_read(
+        &mut self,
+        session: &SessionSummary,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = self.session_key_for(session);
+        let store = &mut self.sidebar_state.workspace_store;
+        let previous = store.unread_boundaries.get(&key).cloned();
+        store.mark_session_read(&key, session);
+        if store.unread_boundaries.get(&key) == previous.as_ref() {
+            return false;
+        }
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+        true
+    }
+
+    /// Records window focus. Replies that arrived while the window was in the background are
+    /// read once the user comes back to the open chat.
+    pub(crate) fn window_activation_changed(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.window_active = active;
+        if !active || self.main_surface != MainSurface::Chat {
+            return;
+        }
+        let Some(session) = self.selection.selected_session.clone() else {
+            return;
+        };
+        let key = self.session_key_for(&session);
+        let store = &self.sidebar_state.workspace_store;
+        // Returning to the window must not undo the user's own "mark unread".
+        let marked_unread = store
+            .unread_boundaries
+            .get(&key)
+            .is_some_and(|boundary| boundary.manual_unread == Some(true));
+        if !marked_unread
+            && store.is_session_unread(&key, &session)
+            && self.mark_open_session_read(&session, cx)
+        {
+            cx.notify();
+        }
+    }
+
     /// Handles daemon `ServerEvent`s fanned out from the App-scoped connection consumer (or from
     /// another `Ctrl+N` window in tests) uniformly across ALL open windows without spurious redraws.
     pub(crate) fn handle_daemon_server_event_with_hint(
@@ -329,28 +372,9 @@ impl MultibotView {
                         .as_ref()
                         .is_some_and(|s| s.id == session.id && s.agent == session.agent)
                     && self.main_surface == MainSurface::Chat
+                    && self.window_active
                 {
-                    let key = self.session_key_for(&session);
-                    let prev_boundary = self
-                        .sidebar_state
-                        .workspace_store
-                        .unread_boundaries
-                        .get(&key)
-                        .cloned();
-                    self.sidebar_state
-                        .workspace_store
-                        .mark_session_read(&key, &session);
-                    if self
-                        .sidebar_state
-                        .workspace_store
-                        .unread_boundaries
-                        .get(&key)
-                        != prev_boundary.as_ref()
-                    {
-                        self.persist_workspace_store_if_enabled();
-                        self.sync_workspace_to_shared(cx);
-                        changed = true;
-                    }
+                    changed |= self.mark_open_session_read(&session, cx);
                 }
             }
             ServerEvent::Harnesses {
