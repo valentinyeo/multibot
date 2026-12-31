@@ -159,7 +159,7 @@ impl MultibotView {
     }
 
     /// Opens the picker for the tab-context chat, or the selected one.
-    pub(super) fn open_proactive_picker(
+    pub(crate) fn open_proactive_picker(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,

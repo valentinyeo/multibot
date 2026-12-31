@@ -45,7 +45,7 @@ fn workspace_header_palette_filters_all_favorites_and_named_workspace(cx: &mut T
                 other => panic!("workspace submenu contains {other:?}"),
             })
             .collect();
-        assert_eq!(&names[..3], &["Frequent", "All", "Favorites"]);
+        assert_eq!(&names[..4], &["Frequent", "All", "Favorites", "Proactive"]);
         window.click("pal-ws-0", cx);
         window.render_frame(cx);
         assert_eq!(
@@ -67,7 +67,7 @@ fn workspace_header_palette_filters_all_favorites_and_named_workspace(cx: &mut T
         assert!(window.try_find("session-1").is_none());
         window.click("workspace-switcher", cx);
         window.render_frame(cx);
-        window.click("pal-ws-3", cx);
+        window.click("pal-ws-4", cx);
         window.render_frame(cx);
         assert_eq!(
             view.read(cx)

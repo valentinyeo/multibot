@@ -144,7 +144,7 @@ impl MultibotView {
                 ))
             });
 
-        // 1. Canonical Workspace Splits Row (Frequent, All, Favorites, per-workspace)
+        // 1. Canonical Workspace Splits Row (Frequent, All, Favorites, Proactive, per-workspace)
         let mut split_row = h_flex()
             .id("inbox-splits")
             .test_support()
@@ -166,6 +166,10 @@ impl MultibotView {
                 InboxSplit::Favorites => (
                     SharedString::from("inbox-split-favorites"),
                     format!("Favorites  {count}"),
+                ),
+                InboxSplit::Proactive => (
+                    SharedString::from("inbox-split-proactive"),
+                    format!("Proactive  {count}"),
                 ),
                 InboxSplit::Workspace(wid) => {
                     let idx = ws_split_counter;
@@ -636,6 +640,22 @@ impl MultibotView {
                                                     .text_xs()
                                                     .text_color(theme::text_secondary())
                                                     .child(workers.clone().test_text(workers)),
+                                            ),
+                                    )
+                                })
+                                .when_some(row.proactive.as_ref(), |el, proactive| {
+                                    let tooltip = crate::app::proactive_tooltip(proactive);
+                                    el.child(
+                                        div()
+                                            .id(format!("inbox-row-proactive-{idx}"))
+                                            .test_support()
+                                            .flex_shrink_0()
+                                            .tooltip(move |window, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
+                                                    .build(window, cx)
+                                            })
+                                            .child(
+                                                lucide_icon(icons::CLOCK, 13.0).text_color(theme::text_muted()),
                                             ),
                                     )
                                 })

@@ -591,6 +591,9 @@
         "general": {
           "type": "boolean"
         },
+        "proactive": {
+          "type": "boolean"
+        },
         "split_order": {
           "type": "array",
           "items": {

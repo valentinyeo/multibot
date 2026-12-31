@@ -860,6 +860,81 @@ fn sidebar_subworker_badges_only_show_for_live_workers(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn proactive_sidebar_rows_show_a_bare_clock_and_the_view_filters_to_them(cx: &mut TestAppContext) {
+    use multibot_core::workspaces::PROACTIVE_WORKSPACE_ID;
+    let (handle, view) = open_view(cx);
+    let keys = cx
+        .update_window(handle, |_, window, cx| {
+            let keys = view.update(cx, |v, cx| {
+                v.sidebar_state.workspace_store = WorkspaceStore::new();
+                v.connection.sessions = sample_sessions();
+                for (index, enabled) in [(0, true), (1, false)] {
+                    v.connection.sessions[index].proactive =
+                        Some(multibot_proto::ProactiveConfig {
+                            enabled,
+                            interval_mins: 60,
+                            goal: "Watch CI".into(),
+                            last_run_ms: None,
+                            next_run_ms: None,
+                        });
+                }
+                let keys = v
+                    .connection
+                    .sessions
+                    .iter()
+                    .map(|s| v.session_key_for(s))
+                    .collect::<Vec<_>>();
+                cx.notify();
+                keys
+            });
+            window.render_frame(cx);
+            let clock = window.find(format!("sidebar-proactive-{}", keys[0]));
+            assert!(clock.visible());
+            assert!(clock.bounds().size.width < px(16.0), "only the clock, no label");
+            let sidebar = gpui_kit::ElementId::from("sidebar-open");
+            assert!(
+                gpui_kit::base::test_support::texts(window)
+                    .iter()
+                    .filter(|text| text.path().contains(&sidebar))
+                    .all(|text| text.text() != "1h"),
+                "the cadence belongs in the chat header only"
+            );
+            for key in &keys[1..] {
+                assert!(window.try_find(format!("sidebar-proactive-{key}")).is_none());
+            }
+            keys
+        })
+        .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-k", cx);
+        window.input("Switch to Proactive view", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.sidebar_state.active_workspace_id, ALL_WORKSPACES_ID);
+        assert_eq!(v.sidebar_state.active_workspace_view, WorkspaceView::Proactive);
+        assert_eq!(v.active_ctrl_digit_order(), vec![keys[0].clone()]);
+        assert_eq!(
+            v.startup_view_target().workspace_id.as_deref(),
+            Some(PROACTIVE_WORKSPACE_ID)
+        );
+        assert!(window.find("session-0").visible());
+        assert!(window.try_find("session-1").is_none());
+
+        // Opening a listed chat keeps the view; opening any other chat leaves it.
+        view.update(cx, |v, _| {
+            v.follow_session_workspace(&keys[0]);
+            assert_eq!(v.sidebar_state.active_workspace_view, WorkspaceView::Proactive);
+            v.follow_session_workspace(&keys[1]);
+            assert_eq!(v.sidebar_state.active_workspace_view, WorkspaceView::All);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn sidebar_blue_dot_marks_unread_only(cx: &mut TestAppContext) {
     let (handle, view) = open_view(cx);
     cx.update_window(handle, |_, window, cx| {

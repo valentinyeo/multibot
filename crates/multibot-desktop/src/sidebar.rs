@@ -807,6 +807,7 @@ impl MultibotView {
                 WorkspaceView::All => "All",
                 WorkspaceView::Frequent => "Frequent",
                 WorkspaceView::Favorites => "Favorites",
+                WorkspaceView::Proactive => "Proactive",
             }
         } else if in_starred {
             "Favorites"
@@ -1205,6 +1206,8 @@ impl MultibotView {
                         "No unread sessions in this workspace."
                     } else if self.sidebar_state.active_workspace_view == WorkspaceView::Frequent {
                         "Open or message a session to see it here."
+                    } else if self.sidebar_state.active_workspace_view == WorkspaceView::Proactive {
+                        "Turn on proactive mode in a session to see it here."
                     } else if in_starred {
                         "Star a session with Alt+S to pin it into Starred."
                     } else {

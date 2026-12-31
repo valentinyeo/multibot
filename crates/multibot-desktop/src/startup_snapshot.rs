@@ -6,8 +6,8 @@ use gpui_kit::{App, Context};
 use multibot_core::cache::ChatCache;
 use multibot_core::startup_snapshot::{CachedHostSnapshot, StartupSnapshot};
 use multibot_core::workspaces::{
-    ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, STARRED_WORKSPACE_ID, WorkspaceView,
-    canonical_session_key, is_system_workspace_id, order_entry_sidebar_target,
+    ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, PROACTIVE_WORKSPACE_ID, STARRED_WORKSPACE_ID,
+    WorkspaceView, canonical_session_key, is_system_workspace_id, order_entry_sidebar_target,
 };
 use multibot_core::{DaemonTarget, MultibotSettings};
 
@@ -155,6 +155,7 @@ impl MultibotView {
                     match self.sidebar_state.active_workspace_view {
                         WorkspaceView::Frequent => FREQUENT_SPLIT_ID.into(),
                         WorkspaceView::Favorites => STARRED_WORKSPACE_ID.into(),
+                        WorkspaceView::Proactive => PROACTIVE_WORKSPACE_ID.into(),
                         WorkspaceView::All => ALL_WORKSPACES_ID.into(),
                     }
                 } else {

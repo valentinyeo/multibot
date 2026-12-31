@@ -853,6 +853,13 @@ impl ProactiveConfig {
     }
 }
 
+impl SessionSummary {
+    /// The proactive schedule, only while it is turned on.
+    pub fn active_proactive(&self) -> Option<&ProactiveConfig> {
+        self.proactive.as_ref().filter(|config| config.enabled)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: String,

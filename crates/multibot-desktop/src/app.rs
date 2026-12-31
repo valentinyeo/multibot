@@ -92,8 +92,8 @@ use multibot_core::{
 };
 use multibot_gpu::{GpuRuntimeReport, read_gpu_report_file};
 use multibot_proto::{
-    AgentKind, BoardPulse, ChatMessage, ClientRequest, GitHubRepoSummary, MessageRole, SearchHit,
-    ServerEvent, SessionSummary,
+    AgentKind, BoardPulse, ChatMessage, ClientRequest, GitHubRepoSummary, MessageRole,
+    ProactiveConfig, SearchHit, ServerEvent, SessionSummary,
 };
 use multibot_updater::{
     AtomicSwapper, CheckOutcome, DEFAULT_POLL_INTERVAL, DefaultFileSwapper, DefaultProcessLauncher,
@@ -222,6 +222,20 @@ fn board_pulse_loop_line(pulse: &BoardPulse) -> String {
     }
     line.push_str(" (armed)");
     line
+}
+
+/// Hover text for the proactive clock on Sidebar rows, Inbox rows and the chat header.
+pub(crate) fn proactive_tooltip(config: &ProactiveConfig) -> String {
+    let mut tooltip = match config.cadence_label().as_str() {
+        "Daily" => "Proactive · daily".to_string(),
+        label => format!("Proactive · every {label}"),
+    };
+    let goal = config.goal.trim();
+    if !goal.is_empty() {
+        tooltip.push_str("\nGoal: ");
+        tooltip.push_str(goal);
+    }
+    tooltip
 }
 
 /// Hover breakdown for the board-pulse pill.
@@ -821,6 +835,12 @@ impl MultibotView {
         } else {
             None
         };
+        let proactive = self
+            .selection
+            .selected_session
+            .as_ref()
+            .filter(|_| show_pills)
+            .and_then(SessionSummary::active_proactive);
         let worker_labels: Vec<String> = if show_pills {
             self.selection
                 .selected_session
@@ -959,6 +979,44 @@ impl MultibotView {
                                         )
                                         .child(
                                             Label::new(count.to_string())
+                                                .text_xs()
+                                                .text_color(theme::text_secondary()),
+                                        ),
+                                )
+                            })
+                            .when_some(proactive, |el, proactive| {
+                                let tooltip =
+                                    format!("{}\nClick to configure", proactive_tooltip(proactive));
+                                el.child(
+                                    h_flex()
+                                        .id("header-proactive")
+                                        .test_support()
+                                        .h(px(32.0))
+                                        .px_2p5()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_1()
+                                        .rounded(RADIUS_CHIP)
+                                        .bg(theme::bg_surface())
+                                        .border_1()
+                                        .border_color(theme::border_subtle())
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_hover()))
+                                        .tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                tooltip.clone(),
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_proactive_picker(Some(window), cx);
+                                        }))
+                                        .child(
+                                            lucide_icon(icons::CLOCK, 12.0)
+                                                .text_color(theme::text_muted()),
+                                        )
+                                        .child(
+                                            Label::new(proactive.cadence_label())
                                                 .text_xs()
                                                 .text_color(theme::text_secondary()),
                                         ),

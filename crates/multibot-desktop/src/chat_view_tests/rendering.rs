@@ -1,5 +1,7 @@
 use super::*;
-use crate::app::{board_pulse_is_warning, board_pulse_label, board_pulse_tooltip};
+use crate::app::{
+    board_pulse_is_warning, board_pulse_label, board_pulse_tooltip, proactive_tooltip,
+};
 // ------------------------------------------------------------------------
 // Pure Unit Tests
 // ------------------------------------------------------------------------
@@ -1406,6 +1408,85 @@ fn chat_header_renders_board_pulse_pill_beside_workers_and_hides_when_absent(
         });
         window.render_frame(cx);
         assert!(window.try_find("header-board-pulse").is_none());
+    })
+    .unwrap();
+}
+
+fn proactive_every(interval_mins: u32, goal: &str) -> multibot_proto::ProactiveConfig {
+    multibot_proto::ProactiveConfig {
+        enabled: true,
+        interval_mins,
+        goal: goal.into(),
+        last_run_ms: None,
+        next_run_ms: None,
+    }
+}
+
+#[test]
+fn proactive_tooltip_names_the_cadence_and_the_goal_when_there_is_one() {
+    for (config, expected) in [
+        (proactive_every(60, ""), "Proactive · every 1h"),
+        (proactive_every(1440, "  "), "Proactive · daily"),
+        (
+            proactive_every(30, " Watch CI "),
+            "Proactive · every 30m\nGoal: Watch CI",
+        ),
+    ] {
+        assert_eq!(proactive_tooltip(&config), expected);
+    }
+}
+
+#[gpui_kit::test]
+fn chat_header_shows_the_proactive_cadence_and_opens_the_picker(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let select = |proactive: Option<multibot_proto::ProactiveConfig>,
+                      cx: &mut gpui_kit::App| {
+            view.update(cx, |v, cx| {
+                let session = SessionSummary {
+                    id: "proactive-header".into(),
+                    title: "Proactive header".into(),
+                    agent: AgentKind::Claude,
+                    source_path: "/tmp/proactive-header.jsonl".into(),
+                    proactive,
+                    ..Default::default()
+                };
+                v.connection.sessions = vec![session.clone()];
+                v.selection.selected_session = Some(session);
+                cx.notify();
+            });
+        };
+        let off = multibot_proto::ProactiveConfig {
+            enabled: false,
+            ..proactive_every(60, "")
+        };
+        for hidden in [None, Some(off)] {
+            select(hidden, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("header-title-pill").is_some());
+            assert!(window.try_find("header-proactive").is_none());
+        }
+
+        select(Some(proactive_every(60, "Watch CI")), cx);
+        window.render_frame(cx);
+        let pill = window.find("header-proactive");
+        assert!(pill.visible());
+        assert!(pill.bounds().left() >= window.find("header-title-pill").bounds().right());
+        let pill_id = gpui_kit::ElementId::from("header-proactive");
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == "1h" && text.path().contains(&pill_id))
+        );
+
+        window.click("header-proactive", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.active_modal, crate::state::ActiveModal::Palette);
+        assert!(matches!(
+            v.palette_state.mode,
+            crate::palette::PaletteMode::ProactivePicker { .. }
+        ));
     })
     .unwrap();
 }

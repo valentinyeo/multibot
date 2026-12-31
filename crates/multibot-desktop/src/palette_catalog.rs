@@ -359,6 +359,19 @@ impl MultibotView {
                 global: true,
             },
             PaletteCommandSpec {
+                id: "pal-cmd-ws-proactive".into(),
+                label: "Switch to Proactive view".into(),
+                chord: String::new(),
+                category: PaletteCategory::WorkspacesAndWindows,
+                destructive: false,
+                aliases: ["proactive", "scheduled", "grokbot", "dots", "duet"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
                 id: "pal-cmd-ws-all".into(),
                 label: "Switch to All workspace".into(),
                 chord: "Alt+1".into(),

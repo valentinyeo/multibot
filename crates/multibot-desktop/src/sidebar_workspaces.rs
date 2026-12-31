@@ -280,14 +280,18 @@ impl MultibotView {
             .workspace_store
             .favorites
             .contains(session_key);
+        let proactive = self
+            .find_session_by_key(session_key)
+            .is_some_and(|session| session.active_proactive().is_some());
         let visible = match self.sidebar_state.active_workspace_id.as_str() {
-            // `All` and `Starred` are smart filters: their `Frequent` and `Favorites`
-            // views still show sessions from every workspace, so opening one keeps
+            // `All` and `Starred` are smart filters: their `Frequent`, `Favorites` and
+            // `Proactive` views still show sessions from every workspace, so opening one keeps
             // the sidebar where it is.
             ALL_WORKSPACES_ID => match self.sidebar_state.active_workspace_view {
                 WorkspaceView::All => true,
                 WorkspaceView::Frequent => in_frequent,
                 WorkspaceView::Favorites => starred,
+                WorkspaceView::Proactive => proactive,
             },
             STARRED_WORKSPACE_ID => starred,
             _ => {
@@ -296,6 +300,7 @@ impl MultibotView {
                         WorkspaceView::All => true,
                         WorkspaceView::Frequent => in_frequent,
                         WorkspaceView::Favorites => starred,
+                        WorkspaceView::Proactive => proactive,
                     }
             }
         };

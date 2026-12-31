@@ -672,6 +672,55 @@ fn inbox_wide_splits_run_to_scope_slot_and_rows_center_at_1240px(cx: &mut TestAp
     .unwrap();
 }
 
+fn hourly_proactive() -> multibot_proto::ProactiveConfig {
+    multibot_proto::ProactiveConfig {
+        enabled: true,
+        interval_mins: 60,
+        goal: String::new(),
+        last_run_ms: None,
+        next_run_ms: None,
+    }
+}
+
+#[gpui_kit::test]
+fn proactive_inbox_rows_show_a_bare_clock_and_the_split_filters_to_them(cx: &mut TestAppContext) {
+    let (handle, view) = render_inbox_rows(
+        cx,
+        &[("manual", "Manual", 0), ("watcher", "Watcher", 60_000)],
+        |v| v.connection.sessions[1].proactive = Some(hourly_proactive()),
+    );
+    cx.update_window(handle, |_, window, cx| {
+        let rows = view.read(cx).compute_inbox_rows(now_unix_ms());
+        assert_eq!(rows[1].session_id, "watcher");
+        assert!(window.try_find("inbox-row-proactive-0").is_none());
+        let clock = window.find("inbox-row-proactive-1");
+        assert!(clock.visible());
+        assert!(clock.bounds().size.width < px(16.0), "only the clock, no label");
+        let row_id = gpui_kit::ElementId::from("inbox-row-1");
+        assert!(
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .filter(|text| text.path().contains(&row_id))
+                .all(|text| text.text() != "1h"),
+            "the cadence belongs in the chat header only"
+        );
+
+        window.click("inbox-split-proactive", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.inbox_state.active_split, InboxSplit::Proactive);
+        let ids: Vec<_> = v
+            .compute_inbox_rows(now_unix_ms())
+            .into_iter()
+            .map(|row| row.session_id)
+            .collect();
+        assert_eq!(ids, ["watcher"]);
+        assert!(window.try_find("inbox-row-proactive-0").is_some());
+        assert!(window.try_find("inbox-row-1").is_none());
+    })
+    .unwrap();
+}
+
 /// Every title takes one fixed column so every inline preview starts on one straight
 /// gridline, and bookmarks, status dots and ages sit in fixed right-edge columns no
 /// matter which chips (Approval, worker count) a row carries.
@@ -708,6 +757,7 @@ fn inbox_titles_previews_and_right_columns_share_gridlines(cx: &mut TestAppConte
                 },
             ];
             v.connection.sessions[1].waiting_for_permission = true;
+            v.connection.sessions[4].proactive = Some(hourly_proactive());
             let fav = v.session_key_for(&v.connection.sessions[1]);
             v.sidebar_state.workspace_store.toggle_favorite(&fav);
             let unread_session = v.connection.sessions[2].clone();
@@ -765,6 +815,14 @@ fn inbox_titles_previews_and_right_columns_share_gridlines(cx: &mut TestAppConte
                 let title = window.find(format!("inbox-row-title-{idx}")).bounds();
                 assert!(title.right() <= preview.left());
                 assert!(preview.size.width > px(0.0), "row {idx} keeps a visible preview");
+                let clock = window.try_find(format!("inbox-row-proactive-{idx}"));
+                assert_eq!(clock.is_some(), row.proactive.is_some());
+                if let Some(clock) = clock {
+                    assert!(
+                        clock.bounds().right()
+                            <= window.find(format!("inbox-row-bookmark-{idx}")).bounds().left()
+                    );
+                }
                 let workers = window.try_find(format!("inbox-row-workers-{idx}"));
                 assert_eq!(workers.is_some(), row.subworker_count > 0);
                 if row.subworker_count > 0 {
