@@ -1,3 +1,4 @@
+use crate::smart_sections::AllSidebarSmartSectionsConfig;
 use anyhow::Result;
 use multibot_gpu::GpuPreference;
 use serde::{Deserialize, Serialize};
@@ -203,6 +204,15 @@ pub struct MultibotSettings {
     /// Off shows every workspace as one flat list. Stored groups stay on disk.
     #[serde(default = "default_true")]
     pub show_sidebar_groups: bool,
+    /// Splits the `All` sidebar into Unread, Active, Proactive and Idle sections.
+    #[serde(default)]
+    pub all_sidebar_smart_sections: bool,
+    #[serde(default = "default_true")]
+    pub all_sidebar_section_unread: bool,
+    #[serde(default = "default_true")]
+    pub all_sidebar_section_proactive: bool,
+    #[serde(default = "default_true")]
+    pub all_sidebar_section_idle: bool,
     /// Slash command and skill use counts, keyed by lowercase name without `/` or `$`.
     #[serde(default)]
     pub slash_command_usage: BTreeMap<String, SlashCommandUsage>,
@@ -232,6 +242,10 @@ impl Default for MultibotSettings {
             allow_agent_usage_limits: false,
             fold_old_background_updates: true,
             show_sidebar_groups: true,
+            all_sidebar_smart_sections: false,
+            all_sidebar_section_unread: true,
+            all_sidebar_section_proactive: true,
+            all_sidebar_section_idle: true,
             slash_command_usage: BTreeMap::new(),
         }
     }
@@ -263,6 +277,15 @@ fn shorten_home(dir: &str, home: Option<&Path>) -> String {
 }
 
 impl MultibotSettings {
+    pub fn all_sidebar_smart_sections_config(&self) -> AllSidebarSmartSectionsConfig {
+        AllSidebarSmartSectionsConfig {
+            enabled: self.all_sidebar_smart_sections,
+            unread: self.all_sidebar_section_unread,
+            proactive: self.all_sidebar_section_proactive,
+            idle: self.all_sidebar_section_idle,
+        }
+    }
+
     /// Where a new project called `name` lands on this PC, shortened with `~` for display.
     pub fn local_project_label(&self, name: &str) -> String {
         let root = match self.local_projects_dir.as_deref() {
@@ -686,6 +709,44 @@ mod tests {
             let json = serde_json::to_string(&settings).unwrap();
             let loaded: MultibotSettings = serde_json::from_str(&json).unwrap();
             assert_eq!(loaded.show_sidebar_groups, show);
+        }
+    }
+
+    #[test]
+    fn smart_sections_default_off_with_every_section_ready_and_roundtrip() {
+        let legacy: MultibotSettings = serde_json::from_str(r#"{"sidebar_mode":"open"}"#).unwrap();
+        for settings in [legacy, MultibotSettings::default()] {
+            assert_eq!(
+                settings.all_sidebar_smart_sections_config(),
+                AllSidebarSmartSectionsConfig {
+                    enabled: false,
+                    unread: true,
+                    proactive: true,
+                    idle: true,
+                }
+            );
+        }
+        // One field differs from the rest each time, so a swapped mapping cannot pass.
+        for on in 0..4 {
+            let settings = MultibotSettings {
+                all_sidebar_smart_sections: on == 0,
+                all_sidebar_section_unread: on == 1,
+                all_sidebar_section_proactive: on == 2,
+                all_sidebar_section_idle: on == 3,
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&settings).unwrap();
+            let loaded: MultibotSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded, settings);
+            assert_eq!(
+                loaded.all_sidebar_smart_sections_config(),
+                AllSidebarSmartSectionsConfig {
+                    enabled: on == 0,
+                    unread: on == 1,
+                    proactive: on == 2,
+                    idle: on == 3,
+                }
+            );
         }
     }
 

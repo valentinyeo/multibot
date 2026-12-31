@@ -31,9 +31,11 @@ use multibot_core::chat_scroll::UnreadVisit;
 use multibot_core::workspaces::{
     ALL_WORKSPACES_ID, MAX_SESSION_TITLE_CHARS, ReorderDirection, STARRED_WORKSPACE_ID,
     SessionInput, SidebarRow, WorkspaceStore, WorkspaceView, canonical_session_key,
-    is_room_session_key, now_unix_ms,
+    is_room_session_key, is_smart_section_id, now_unix_ms,
 };
 use multibot_proto::{AgentKind, ClientRequest, SessionSummary};
+
+pub(crate) const SLEEPING_ROW_OPACITY: f32 = 0.65;
 
 /// Whether a row's title steps back so that open chats and chats that need the user stand out.
 pub(crate) fn should_recede_sidebar_row(
@@ -46,6 +48,25 @@ pub(crate) fn should_recede_sidebar_row(
         return false;
     }
     is_working || !is_unread
+}
+
+/// Title color and content opacity of a sidebar row. A sleeping row looks like an unloaded
+/// browser tab, dimmer than a row that was only read.
+pub(crate) fn sidebar_row_tone(
+    is_selected: bool,
+    idle_sleeping: bool,
+    muted: bool,
+    recede: bool,
+) -> (Hsla, f32) {
+    if idle_sleeping && !is_selected {
+        (theme::text_muted(), SLEEPING_ROW_OPACITY)
+    } else if muted {
+        (theme::text_muted(), 1.0)
+    } else if recede {
+        (theme::text_secondary(), 1.0)
+    } else {
+        (theme::text_primary(), 1.0)
+    }
 }
 
 pub(crate) fn compute_sidebar_focus_scroll_y(
@@ -972,6 +993,7 @@ impl MultibotView {
         // 2. Collapsible Named Groups (Ctrl+G)
         for (g_idx, gv) in layout.groups.iter().enumerate() {
             let collapsed = gv.group.collapsed;
+            let is_smart = is_smart_section_id(&gv.group.id);
             let dot_color = gv.group.color.as_deref().and_then(parse_hex_color);
             let drop_group = gv.group.id.clone();
             let group_id = gv.group.id.clone();
@@ -995,6 +1017,10 @@ impl MultibotView {
                     .cursor_pointer()
                     // Clicks fire on mouse-up, so a drag (GPUI's >2px threshold) never toggles collapse.
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        if is_smart {
+                            this.toggle_smart_section(&group_id, cx);
+                            return;
+                        }
                         if this.sidebar_state.group_rename.is_some() {
                             return;
                         }
@@ -1026,22 +1052,28 @@ impl MultibotView {
                     .px_2()
                     .py_1()
                     .rounded(RADIUS_ROW)
-                    .when(!renaming, |el| {
+                    .when(!renaming && !is_smart, |el| {
                         el.on_drag(group_drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
                     })
-                    .drag_over::<SidebarGroupDrag>(move |style, drag, _, _| {
-                        crate::settings::workspaces::drop_line(style, drag.index, g_idx)
+                    .when(!is_smart, |el| {
+                        el.drag_over::<SidebarGroupDrag>(move |style, drag, _, _| {
+                            crate::settings::workspaces::drop_line(style, drag.index, g_idx)
+                        })
+                        .drag_over::<SidebarSessionDrag>(|style, _, _, _| {
+                            style.bg(theme::bg_hover())
+                        })
+                        .on_drop(cx.listener({
+                            let drop_group = drop_group.clone();
+                            move |this, drag: &SidebarGroupDrag, _, cx| {
+                                this.drop_sidebar_group(&drag.group_id, &drop_group, cx);
+                            }
+                        }))
+                        .on_drop(cx.listener(
+                            move |this, drag: &SidebarSessionDrag, _, cx| {
+                                this.drop_sidebar_session(&drag.session_key, Some(&drop_group), cx);
+                            },
+                        ))
                     })
-                    .drag_over::<SidebarSessionDrag>(|style, _, _, _| style.bg(theme::bg_hover()))
-                    .on_drop(cx.listener({
-                        let drop_group = drop_group.clone();
-                        move |this, drag: &SidebarGroupDrag, _, cx| {
-                            this.drop_sidebar_group(&drag.group_id, &drop_group, cx);
-                        }
-                    }))
-                    .on_drop(cx.listener(move |this, drag: &SidebarSessionDrag, _, cx| {
-                        this.drop_sidebar_session(&drag.session_key, Some(&drop_group), cx);
-                    }))
                     .child(
                         h_flex()
                             .items_center()

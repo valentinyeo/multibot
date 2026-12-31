@@ -18,6 +18,7 @@ use gpui_kit::{
     px,
 };
 use multibot_core::voice::VoiceProvider;
+use multibot_core::workspaces::SmartSection;
 use multibot_core::{MultibotSettings, SshHostConfig, ThemePreference};
 use multibot_gpu::GpuPreference;
 
@@ -187,6 +188,103 @@ impl MultibotView {
         self.settings.show_sidebar_groups = show;
         self.reset_list_order(cx);
         self.share_and_save_settings(cx);
+    }
+
+    pub(crate) fn set_all_sidebar_smart_sections(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.all_sidebar_smart_sections = on;
+        self.reset_list_order(cx);
+        self.share_and_save_settings(cx);
+    }
+
+    /// Showing a section also turns Smart sections on, or the choice would have no effect.
+    pub(crate) fn set_smart_section_shown(
+        &mut self,
+        section: SmartSection,
+        shown: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match section {
+            SmartSection::Unread => self.settings.all_sidebar_section_unread = shown,
+            SmartSection::Proactive => self.settings.all_sidebar_section_proactive = shown,
+            SmartSection::Idle => self.settings.all_sidebar_section_idle = shown,
+            SmartSection::Active => return,
+        }
+        let on = shown || self.settings.all_sidebar_smart_sections;
+        self.set_all_sidebar_smart_sections(on, cx);
+    }
+
+    fn render_smart_sections_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self.settings.all_sidebar_smart_sections;
+        let mut card = v_flex()
+            .gap_3()
+            .p_4()
+            .rounded(RADIUS_BUBBLE)
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_subtle())
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_sm().child("Smart sections in All"))
+                            .child(div().text_xs().text_color(theme::text_secondary()).child(
+                                "Split the All sidebar into collapsible Unread, Active, Proactive, and 24h Idle sections.",
+                            )),
+                    )
+                    .child(
+                        Switch::new("all-sidebar-smart-sections")
+                            .accessibility_label("Smart sections in All")
+                            .checked(enabled)
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.set_all_sidebar_smart_sections(*on, cx)
+                            })),
+                    ),
+            );
+        if enabled {
+            for (id, label, section, shown) in [
+                (
+                    "all-sidebar-section-unread",
+                    "Unread section",
+                    SmartSection::Unread,
+                    self.settings.all_sidebar_section_unread,
+                ),
+                (
+                    "all-sidebar-section-proactive",
+                    "Proactive section",
+                    SmartSection::Proactive,
+                    self.settings.all_sidebar_section_proactive,
+                ),
+                (
+                    "all-sidebar-section-idle",
+                    "Idle section (24h+)",
+                    SmartSection::Idle,
+                    self.settings.all_sidebar_section_idle,
+                ),
+            ] {
+                card = card.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_4()
+                        .child(div().text_sm().child(label))
+                        .child(
+                            Switch::new(id)
+                                .accessibility_label(label)
+                                .checked(shown)
+                                .on_click(cx.listener(move |this, shown: &bool, _, cx| {
+                                    this.set_smart_section_shown(section, *shown, cx)
+                                })),
+                        ),
+                );
+            }
+        }
+        card
     }
 
     pub(crate) fn add_ssh_host_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -599,7 +697,8 @@ impl MultibotView {
                         .child(Switch::new("show-sidebar-groups")
                             .accessibility_label("Show sidebar groups")
                             .checked(self.settings.show_sidebar_groups)
-                            .on_click(cx.listener(|this, show: &bool, _, cx| this.set_show_sidebar_groups(*show, cx)))));
+                            .on_click(cx.listener(|this, show: &bool, _, cx| this.set_show_sidebar_groups(*show, cx)))))
+                    .child(self.render_smart_sections_card(cx));
             }
             SettingsTab::Hosts => {
                 let local_active = self

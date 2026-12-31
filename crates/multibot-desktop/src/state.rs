@@ -177,6 +177,10 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         allow_agent_usage_limits: a_agent_usage,
         fold_old_background_updates: a_fold,
         show_sidebar_groups: a_groups,
+        all_sidebar_smart_sections: a_smart,
+        all_sidebar_section_unread: a_smart_unread,
+        all_sidebar_section_proactive: a_smart_proactive,
+        all_sidebar_section_idle: a_smart_idle,
         slash_command_usage: _,
     } = a;
     let MultibotSettings {
@@ -201,6 +205,10 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         allow_agent_usage_limits: b_agent_usage,
         fold_old_background_updates: b_fold,
         show_sidebar_groups: b_groups,
+        all_sidebar_smart_sections: b_smart,
+        all_sidebar_section_unread: b_smart_unread,
+        all_sidebar_section_proactive: b_smart_proactive,
+        all_sidebar_section_idle: b_smart_idle,
         slash_command_usage: _,
     } = b;
     a_split == b_split
@@ -223,6 +231,10 @@ pub(crate) fn settings_visible_eq(a: &MultibotSettings, b: &MultibotSettings) ->
         && a_agent_usage == b_agent_usage
         && a_fold == b_fold
         && a_groups == b_groups
+        && a_smart == b_smart
+        && a_smart_unread == b_smart_unread
+        && a_smart_proactive == b_smart_proactive
+        && a_smart_idle == b_smart_idle
 }
 
 /// Shared multi-window GPUI `Global` store synchronized across all OS windows (`Ctrl+N`).

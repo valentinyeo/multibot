@@ -5876,6 +5876,7 @@ fn hidden_groups_flatten_into_recents_and_come_back_untouched() {
                 None,
                 None,
                 show_groups,
+                AllSidebarSmartSectionsConfig::default(),
                 1_000,
             )
         };
@@ -5939,6 +5940,7 @@ fn reorder_with_hidden_groups_moves_through_the_flat_list_and_keeps_groups() {
         None,
         None,
         false,
+        AllSidebarSmartSectionsConfig::default(),
         1000,
     );
     assert_eq!(flat.flat_display_order, vec![key(1), key(0), key(2)]);
@@ -6004,4 +6006,262 @@ fn only_a_hosts_first_session_list_is_seeded_even_after_a_relaunch() {
     relaunched.seed_host_history_read("h", &[old.clone(), fresh.clone()]);
     assert!(!relaunched.is_session_unread(&key(&old), &old));
     assert!(relaunched.is_session_unread(&key(&fresh), &fresh));
+}
+
+const SMART_NOW: i64 = 1_800_000_000_000;
+const ALL_SMART: AllSidebarSmartSectionsConfig = AllSidebarSmartSectionsConfig {
+    enabled: true,
+    unread: true,
+    proactive: true,
+    idle: true,
+};
+
+/// Read chats touched an hour ago, except where the name says otherwise.
+fn smart_sessions() -> Vec<SessionSummary> {
+    let recent = SMART_NOW - 60 * 60 * 1_000;
+    let old = SMART_NOW - IDLE_SESSION_CUTOFF_MS;
+    let session = |id: &str, at: i64, unread: bool| {
+        make_session(id, AgentKind::Claude, id, at, unread, false)
+    };
+    let proactive = |mut summary: SessionSummary, enabled: bool| {
+        summary.proactive = Some(ProactiveConfig {
+            enabled,
+            interval_mins: 60,
+            goal: String::new(),
+            last_run_ms: None,
+            next_run_ms: None,
+        });
+        summary
+    };
+    let mut old_working = session("old-working", old, false);
+    old_working.working = true;
+    let mut old_blocked = session("old-blocked", old, false);
+    old_blocked.blocked_reason = Some("Needs login".into());
+    vec![
+        session("recent", recent, false),
+        old_working,
+        proactive(session("paused-proactive", recent - 1, false), false),
+        proactive(session("proactive", recent, false), true),
+        proactive(session("old-proactive", old, false), true),
+        proactive(session("unread-proactive", recent, true), true),
+        old_blocked,
+        session("old", old, false),
+    ]
+}
+
+fn smart_layout(
+    store: &WorkspaceStore,
+    sessions: &[SessionSummary],
+    scope: &str,
+    view: WorkspaceView,
+    unread_only: bool,
+    config: AllSidebarSmartSectionsConfig,
+) -> SidebarLayout {
+    let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
+    store.compute_sidebar_layout_in_scope(
+        scope,
+        view,
+        &inputs,
+        unread_only,
+        None,
+        None,
+        false,
+        config,
+        SMART_NOW,
+    )
+}
+
+fn all_smart_layout(
+    store: &WorkspaceStore,
+    sessions: &[SessionSummary],
+    config: AllSidebarSmartSectionsConfig,
+) -> SidebarLayout {
+    smart_layout(
+        store,
+        sessions,
+        ALL_WORKSPACES_ID,
+        WorkspaceView::All,
+        false,
+        config,
+    )
+}
+
+fn section_ids(layout: &SidebarLayout) -> Vec<(&str, Vec<&str>)> {
+    layout
+        .groups
+        .iter()
+        .map(|view| {
+            let ids = view.items.iter().map(|r| r.session_id.as_str()).collect();
+            (view.group.name.as_str(), ids)
+        })
+        .collect()
+}
+
+#[test]
+fn smart_sections_put_each_chat_in_exactly_one_section() {
+    let store = WorkspaceStore::new();
+    let sessions = smart_sessions();
+    let layout = all_smart_layout(&store, &sessions, ALL_SMART);
+    assert_eq!(
+        section_ids(&layout),
+        vec![
+            ("Unread", vec!["unread-proactive", "old-blocked"]),
+            ("Active", vec!["recent", "paused-proactive", "old-working"]),
+            ("Proactive", vec!["proactive", "old-proactive"]),
+            ("Idle", vec!["old"]),
+        ]
+    );
+    assert!(layout.recents.is_empty() && layout.pinned_tiles.is_empty());
+    assert_eq!(layout.flat_display_order.len(), sessions.len());
+    assert!(
+        layout
+            .groups
+            .iter()
+            .all(|view| is_smart_section_id(&view.group.id))
+    );
+    assert!(!is_smart_section_id(ALL_WORKSPACES_ID));
+
+    let layout = all_smart_layout(&store, &sessions[..1], ALL_SMART);
+    assert_eq!(section_ids(&layout), vec![("Active", vec!["recent"])]);
+    assert!(all_smart_layout(&store, &[], ALL_SMART).groups.is_empty());
+}
+
+#[test]
+fn turning_a_smart_section_off_moves_its_chats_to_the_remaining_ones() {
+    let store = WorkspaceStore::new();
+    let sessions = smart_sessions();
+    let section_of = |config, id: &str| {
+        let layout = all_smart_layout(&store, &sessions, config);
+        assert_eq!(layout.total_visible_sessions(), sessions.len());
+        layout
+            .groups
+            .iter()
+            .find(|view| view.items.iter().any(|row| row.session_id == id))
+            .map(|view| view.group.name.clone())
+            .unwrap()
+    };
+    let no_unread = AllSidebarSmartSectionsConfig {
+        unread: false,
+        ..ALL_SMART
+    };
+    assert_eq!(section_of(no_unread, "unread-proactive"), "Proactive");
+    assert_eq!(section_of(no_unread, "old-blocked"), "Active");
+    let no_proactive = AllSidebarSmartSectionsConfig {
+        proactive: false,
+        ..ALL_SMART
+    };
+    assert_eq!(section_of(no_proactive, "proactive"), "Active");
+    assert_eq!(section_of(no_proactive, "old-proactive"), "Idle");
+    let no_idle = AllSidebarSmartSectionsConfig {
+        idle: false,
+        ..ALL_SMART
+    };
+    assert_eq!(section_of(no_idle, "old"), "Active");
+}
+
+#[test]
+fn idle_starts_collapsed_and_ctrl_digits_follow_the_open_sections() {
+    let mut store = WorkspaceStore::new();
+    let sessions = smart_sessions();
+    let layout = all_smart_layout(&store, &sessions, ALL_SMART);
+    let collapsed = |layout: &SidebarLayout| -> Vec<bool> {
+        layout.groups.iter().map(|v| v.group.collapsed).collect()
+    };
+    assert_eq!(collapsed(&layout), vec![false, false, false, true]);
+    let total = layout.flat_display_order.len();
+    assert_eq!(
+        layout.ctrl_digit_order,
+        layout.flat_display_order[..total - 1]
+    );
+
+    assert_eq!(
+        store.toggle_smart_section_collapsed(SMART_SECTION_IDLE_ID),
+        Some(false)
+    );
+    assert_eq!(
+        store.toggle_smart_section_collapsed(SMART_SECTION_UNREAD_ID),
+        Some(true)
+    );
+    assert_eq!(store.toggle_smart_section_collapsed("team"), None);
+    let saved = serde_json::to_string(&store).unwrap();
+    let store: WorkspaceStore = serde_json::from_str(&saved).unwrap();
+    let layout = all_smart_layout(&store, &sessions, ALL_SMART);
+    assert_eq!(collapsed(&layout), vec![true, false, false, false]);
+    assert_eq!(layout.ctrl_digit_order, layout.flat_display_order[2..]);
+
+    let legacy: WorkspaceStore = serde_json::from_str("{}").unwrap();
+    assert!(legacy.is_smart_section_collapsed(SmartSection::Idle));
+    assert!(!legacy.is_smart_section_collapsed(SmartSection::Active));
+}
+
+#[test]
+fn a_chat_sleeps_after_24h_and_opening_or_a_reply_wakes_it() {
+    let mut store = WorkspaceStore::new();
+    let mut session = make_session("s", AgentKind::Claude, "S", 0, false, false);
+    let key = canonical_session_key("h", session.agent, &session.id);
+    let old = SMART_NOW - IDLE_SESSION_CUTOFF_MS;
+    session.updated_at_ms = old;
+    session.last_assistant_ms = Some(old);
+    assert!(store.is_session_idle_sleeping(&key, &session, SMART_NOW));
+    assert!(!store.is_session_idle_sleeping(&key, &session, SMART_NOW - 1));
+
+    let awake: [fn(&mut SessionSummary); 7] = [
+        |s| s.updated_at_ms += 1,
+        |s| s.last_assistant_ms = s.last_assistant_ms.map(|at| at + 1),
+        |s| s.last_human_input_ms = Some(s.updated_at_ms + 1),
+        |s| s.working = true,
+        |s| s.waiting_for_permission = true,
+        |s| s.blocked_reason = Some("Needs login".into()),
+        |s| s.needs_attention = true,
+    ];
+    for (case, change) in awake.into_iter().enumerate() {
+        let mut changed = session.clone();
+        change(&mut changed);
+        assert!(
+            !store.is_session_idle_sleeping(&key, &changed, SMART_NOW),
+            "case {case}"
+        );
+    }
+
+    let sessions = [session];
+    let section = |store: &WorkspaceStore| {
+        all_smart_layout(store, &sessions, ALL_SMART).groups[0]
+            .group
+            .id
+            .clone()
+    };
+    assert_eq!(section(&store), SMART_SECTION_IDLE_ID);
+    store.record_session_view(&key, SMART_NOW);
+    assert_eq!(section(&store), SMART_SECTION_ACTIVE_ID);
+}
+
+#[test]
+fn smart_sections_leave_every_other_list_and_manual_order_alone() {
+    let mut store = WorkspaceStore::new();
+    let sessions = smart_sessions();
+    let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
+    for input in &inputs {
+        store.toggle_favorite(&input.key);
+        store.record_session_view(&input.key, SMART_NOW - 60_000);
+    }
+    let off = AllSidebarSmartSectionsConfig {
+        enabled: false,
+        ..ALL_SMART
+    };
+    for (scope, view, unread_only) in [
+        (DEFAULT_WORKSPACE_ID, WorkspaceView::All, false),
+        (STARRED_WORKSPACE_ID, WorkspaceView::All, false),
+        (ALL_WORKSPACES_ID, WorkspaceView::Frequent, false),
+        (ALL_WORKSPACES_ID, WorkspaceView::Favorites, false),
+        (ALL_WORKSPACES_ID, WorkspaceView::Proactive, false),
+        (ALL_WORKSPACES_ID, WorkspaceView::All, true),
+    ] {
+        let layout = |config| smart_layout(&store, &sessions, scope, view, unread_only, config);
+        let plain = layout(off);
+        assert!(plain.total_visible_sessions() > 0, "{scope} {view:?}");
+        assert_eq!(layout(ALL_SMART), plain, "{scope} {view:?}");
+    }
+    let flat = all_smart_layout(&store, &sessions, off);
+    assert!(flat.groups.is_empty());
+    assert_eq!(flat.recents.len(), sessions.len());
 }

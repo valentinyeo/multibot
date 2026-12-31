@@ -440,6 +440,7 @@ impl MultibotView {
                 None,
                 None,
                 self.settings.show_sidebar_groups,
+                self.settings.all_sidebar_smart_sections_config(),
                 now_unix_ms(),
             )
             .ctrl_digit_order
@@ -588,6 +589,18 @@ impl MultibotView {
         group_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        // Smart sections follow live state, so a drop there must not touch saved groups or pins.
+        if self
+            .settings
+            .all_sidebar_smart_sections_config()
+            .applies_to(
+                &self.sidebar_state.active_workspace_id,
+                self.sidebar_state.active_workspace_view,
+                self.sidebar_state.unread_only,
+            )
+        {
+            return;
+        }
         self.reset_list_order(cx);
         if self.find_sidebar_item(session_key).is_none() {
             return;
@@ -664,6 +677,16 @@ impl MultibotView {
             return;
         }
         self.reset_list_order(cx);
+        self.persist_workspace_store_if_enabled();
+        self.sync_workspace_to_shared(cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_smart_section(&mut self, section_id: &str, cx: &mut Context<Self>) {
+        self.sidebar_state
+            .workspace_store
+            .toggle_smart_section_collapsed(section_id);
+        self.cleanup_unmounted_surface_state();
         self.persist_workspace_store_if_enabled();
         self.sync_workspace_to_shared(cx);
         cx.notify();

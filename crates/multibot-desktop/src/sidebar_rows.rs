@@ -185,6 +185,13 @@ impl MultibotView {
                 .as_ref()
                 .is_some_and(|s| s.waiting_for_permission || s.blocked_reason.is_some()),
         );
+        // A row being renamed stays readable.
+        let (title_color, content_opacity) = sidebar_row_tone(
+            is_selected,
+            row.idle_sleeping && !is_renaming,
+            row.muted,
+            recede,
+        );
         let room_members = self
             .room_sidebar_item(&row.session_key)
             .map(|item| item.member_count);
@@ -257,6 +264,7 @@ impl MultibotView {
                     .h_full()
                     .items_center()
                     .gap_2p5()
+                    .opacity(content_opacity)
                     .child(self.render_session_favicon(&row.session_key, row.agent, "sidebar"))
                     .child(v_flex().flex_1().min_w_0().child(
                         if let Some(draft_text) = rename_draft {
@@ -282,13 +290,7 @@ impl MultibotView {
                                 } else {
                                     FontWeight::NORMAL
                                 })
-                                .text_color(if row.muted {
-                                    theme::text_muted()
-                                } else if recede {
-                                    theme::text_secondary()
-                                } else {
-                                    theme::text_primary()
-                                })
+                                .text_color(title_color)
                                 .truncate()
                                 .child(row.title.clone())
                                 .test_text(row.title.clone())

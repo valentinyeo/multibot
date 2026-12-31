@@ -1,6 +1,6 @@
 use super::*;
 use crate::chat_view::MessageMenuAction;
-use multibot_core::workspaces::ReorderDirection;
+use multibot_core::workspaces::{ReorderDirection, SmartSection};
 
 impl MultibotView {
     pub(super) fn start_agent_session(
@@ -1406,6 +1406,34 @@ impl MultibotView {
                             if show { "on" } else { "off" }
                         ));
                         self.set_show_sidebar_groups(show, cx);
+                    }
+                    "pal-cmd-all-smart-sections" => {
+                        let on = !self.settings.all_sidebar_smart_sections;
+                        self.notice = Some(format!(
+                            "Smart sections in All is {}.",
+                            if on { "on" } else { "off" }
+                        ));
+                        self.set_all_sidebar_smart_sections(on, cx);
+                    }
+                    "pal-cmd-smart-section-unread"
+                    | "pal-cmd-smart-section-proactive"
+                    | "pal-cmd-smart-section-idle" => {
+                        let section = match id.as_str() {
+                            "pal-cmd-smart-section-unread" => SmartSection::Unread,
+                            "pal-cmd-smart-section-proactive" => SmartSection::Proactive,
+                            _ => SmartSection::Idle,
+                        };
+                        // While Smart sections is off every section is hidden, so this shows it.
+                        let shown = !self
+                            .settings
+                            .all_sidebar_smart_sections_config()
+                            .shows(section);
+                        self.notice = Some(format!(
+                            "Smart section {} is {}.",
+                            section.label(),
+                            if shown { "on" } else { "off" }
+                        ));
+                        self.set_smart_section_shown(section, shown, cx);
                     }
                     "pal-cmd-quit" => {
                         crate::tray_policy::quit_app(cx);

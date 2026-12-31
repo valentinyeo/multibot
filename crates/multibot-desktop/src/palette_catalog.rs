@@ -754,6 +754,51 @@ impl MultibotView {
                 global: true,
             },
             PaletteCommandSpec {
+                id: "pal-cmd-all-smart-sections".into(),
+                label: if self.settings.all_sidebar_smart_sections {
+                    "Smart sections in All: On"
+                } else {
+                    "Smart sections in All: Off"
+                }
+                .into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: vec!["auto sections".into(), "split all sidebar".into()],
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-smart-section-unread".into(),
+                label: "Smart section: Unread".into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: vec!["unread section".into()],
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-smart-section-proactive".into(),
+                label: "Smart section: Proactive".into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: vec!["proactive section".into()],
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
+                id: "pal-cmd-smart-section-idle".into(),
+                label: "Smart section: Idle (24h+)".into(),
+                chord: String::new(),
+                category: PaletteCategory::LookAndSettings,
+                destructive: false,
+                aliases: vec!["idle section".into(), "sleeping chats".into()],
+                tab_context: false,
+                global: true,
+            },
+            PaletteCommandSpec {
                 id: "pal-cmd-quit".into(),
                 label: "Quit Multibot".into(),
                 chord: String::new(),
