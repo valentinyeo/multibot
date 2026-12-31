@@ -6261,9 +6261,15 @@ fn smart_sections_leave_every_other_list_and_manual_order_alone() {
         assert!(plain.total_visible_sessions() > 0, "{scope} {view:?}");
         assert_eq!(layout(ALL_SMART), plain, "{scope} {view:?}");
     }
-    let flat = all_smart_layout(&store, &sessions, off);
-    assert!(flat.groups.is_empty());
-    assert_eq!(flat.recents.len(), sessions.len());
+    let no_section_on = AllSidebarSmartSectionsConfig {
+        enabled: true,
+        ..AllSidebarSmartSectionsConfig::default()
+    };
+    for config in [off, no_section_on] {
+        let flat = all_smart_layout(&store, &sessions, config);
+        assert!(flat.groups.is_empty(), "{config:?}");
+        assert_eq!(flat.recents.len(), sessions.len(), "{config:?}");
+    }
 }
 
 #[test]

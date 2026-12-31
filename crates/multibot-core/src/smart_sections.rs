@@ -67,9 +67,11 @@ pub struct AllSidebarSmartSectionsConfig {
 }
 
 impl AllSidebarSmartSectionsConfig {
-    /// Smart sections only split the plain `All` list. The unread-only filter stays flat.
+    /// Smart sections only split the plain `All` list. The unread-only filter stays flat, and
+    /// so does a config with no section on, which would leave a lone `Active` header.
     pub fn applies_to(self, workspace_id: &str, view: WorkspaceView, unread_only: bool) -> bool {
         self.enabled
+            && (self.unread || self.proactive || self.idle)
             && workspace_id == ALL_WORKSPACES_ID
             && view == WorkspaceView::All
             && !unread_only

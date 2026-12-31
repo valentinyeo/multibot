@@ -21,7 +21,7 @@ Multibot Desktop updates itself from the published GitHub Release and keeps its 
 - Add a workspace with `Ctrl+N`, close the app, reopen it, and the workspace is still listed.
 - Turn on Keep running in tray in Settings, General, or from `Ctrl+K`. Close the window, then click the tray icon to bring it back, or right-click it to quit.
 - Turn off Show sidebar groups in Settings, General, or from `Ctrl+K`. `Ctrl+K` Switch to All workspace opens the list of every session.
-- Turn on Smart sections in All in Settings, General, or from `Ctrl+K`, then press `Alt+1`. Click a section header to collapse or expand it. Right-click a chat there and choose Pin / unpin session to top: it moves to Pinned above every section and stays there whatever its state.
+- Turn on Smart sections in All in Settings, General, or from `Ctrl+K`, then press `Alt+1`. Click a section header to collapse or expand it. With it off, turning on one section (Unread, Proactive or Idle) shows only that one plus Active, and turning off the last one returns the flat list. Right-click a chat there and choose Pin / unpin session to top: it moves to Pinned above every section and stays there whatever its state.
 - Open the changelog from the app menu to read the notes embedded at build time.
 - The legacy `multiprompt` app keeps its own `%APPDATA%\ZigShell` profile and must look exactly as it did before.
 
