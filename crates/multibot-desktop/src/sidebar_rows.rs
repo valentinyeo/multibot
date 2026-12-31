@@ -177,6 +177,14 @@ impl MultibotView {
             None
         };
         let session = self.find_session_by_key(&row.session_key);
+        let recede = should_recede_sidebar_row(
+            is_selected,
+            row.unread,
+            session.as_ref().is_some_and(|s| s.working),
+            session
+                .as_ref()
+                .is_some_and(|s| s.waiting_for_permission || s.blocked_reason.is_some()),
+        );
         let room_members = self
             .room_sidebar_item(&row.session_key)
             .map(|item| item.member_count);
@@ -276,6 +284,8 @@ impl MultibotView {
                                 })
                                 .text_color(if row.muted {
                                     theme::text_muted()
+                                } else if recede {
+                                    theme::text_secondary()
                                 } else {
                                     theme::text_primary()
                                 })

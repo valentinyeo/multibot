@@ -509,6 +509,10 @@ pub fn export_sidebar_metadata(
             store
                 .unread_boundaries
                 .iter()
+                // A local seed is not a visit, so it must not outvote another device's boundary.
+                .filter(|(id, boundary)| {
+                    !boundary.is_seed() || previous.unread_boundaries.contains_key(*id)
+                })
                 .map(|(id, boundary)| (id.clone(), boundary.clone()))
                 .collect(),
             &previous.unread_boundaries,

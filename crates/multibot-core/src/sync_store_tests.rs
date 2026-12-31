@@ -1627,3 +1627,34 @@ fn manual_move_to_general_sticks_through_sync_and_repair() {
         assert_eq!(meta.last_used_ms, 300);
     }
 }
+
+#[test]
+fn a_seeded_read_boundary_never_outvotes_another_devices_visit() {
+    let key = "VPS:claude:chat";
+    let session = multibot_proto::SessionSummary {
+        id: "chat".into(),
+        updated_at_ms: 200,
+        last_assistant_id: Some("message-2".into()),
+        last_assistant_ms: Some(200),
+        needs_attention: true,
+        ..Default::default()
+    };
+    let visit = UnreadBoundary {
+        last_read_assistant_id: Some("message-1".into()),
+        last_read_ms: 100,
+        manual_unread: Some(false),
+    };
+    let mut visited = fixture();
+    visited.unread_boundaries.insert(key.into(), visit.clone());
+    let remote = export_sidebar_metadata(&visited, &[], &Default::default(), 100);
+
+    let mut seeded = fixture();
+    assert!(seeded.seed_unseen_session_read_if_missing(key, &session));
+    let local = export_sidebar_metadata(&seeded, &[], &Default::default(), 900);
+    assert!(!local.unread_boundaries.contains_key(key));
+
+    let merged = merge_sidebar_state(&local, &remote);
+    apply_sidebar_state(&merged, &mut seeded, &mut Vec::new()).unwrap();
+    assert_eq!(seeded.unread_boundaries[key], visit);
+    assert!(seeded.is_session_unread(key, &session));
+}

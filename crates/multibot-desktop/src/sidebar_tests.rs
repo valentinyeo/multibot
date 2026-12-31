@@ -3330,3 +3330,23 @@ fn all_workspaces_shows_recents_even_when_sections_are_collapsed(cx: &mut TestAp
     })
     .unwrap();
 }
+
+#[test]
+fn read_and_working_rows_recede_unless_open_unread_or_blocked() {
+    for (selected, unread, working, blocked, recede) in [
+        (false, false, false, false, true),
+        (false, false, true, false, true),
+        (true, false, false, false, false),
+        (true, false, true, false, false),
+        (false, true, false, false, false),
+        (false, true, true, false, false),
+        (false, false, false, true, false),
+        (false, false, true, true, false),
+    ] {
+        assert_eq!(
+            should_recede_sidebar_row(selected, unread, working, blocked),
+            recede,
+            "selected={selected} unread={unread} working={working} blocked={blocked}"
+        );
+    }
+}

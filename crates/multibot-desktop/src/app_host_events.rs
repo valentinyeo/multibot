@@ -507,6 +507,9 @@ impl MultibotView {
                                 .iter()
                                 .map(|(host, summary)| (host.as_str(), summary)),
                         );
+                        store
+                            .workspace_store
+                            .seed_host_history_read(host_label, sessions);
                         store.reconcile_room_workspaces();
                         if store.persist_to_disk {
                             let _ = crate::workspace_persistence::save(&store.workspace_store);

@@ -111,4 +111,5 @@ Preconditions:
 - The chain is bounded. A message beyond the depth limit is refused rather than delivered, so do not use a deep reply chain as evidence of first-hop delivery.
 - Never use `sessions send` to reach a client, another operator's chat, or a session you were not given. Post the proof from a session you own.
 - The Windows harness launches `multibot.exe`, so it needs an interactive Windows desktop, not a headless service session.
+- The open chat keeps its blue dot while the Multibot window is in the background. Focus the window to clear it.
 - A blue dot alone is not delivery proof and a delivery line alone is not unread proof. Capture both when the change touches either side.
