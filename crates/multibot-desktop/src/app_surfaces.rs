@@ -220,6 +220,7 @@ impl MultibotView {
             self.inbox_state.close_search();
         }
         if next == MainSurface::Inbox {
+            self.sidebar_state.pinned_smart_section = None;
             // Never open the Inbox on a split that is hidden because it holds 0 sessions
             let splits = self.inbox_visible_splits(now_unix_ms());
             self.inbox_state.normalize_active_split(&splits);

@@ -30,7 +30,7 @@ use multibot_core::SidebarMode;
 use multibot_core::chat_scroll::UnreadVisit;
 use multibot_core::workspaces::{
     ALL_WORKSPACES_ID, MAX_SESSION_TITLE_CHARS, ReorderDirection, STARRED_WORKSPACE_ID,
-    SessionInput, SidebarRow, WorkspaceStore, WorkspaceView, canonical_session_key,
+    SessionInput, SidebarRow, SmartSection, WorkspaceStore, WorkspaceView, canonical_session_key,
     is_room_session_key, is_smart_section_id, now_unix_ms,
 };
 use multibot_proto::{AgentKind, ClientRequest, SessionSummary};
@@ -317,6 +317,9 @@ pub(crate) struct SidebarState {
     pub last_selected_session_by_workspace: std::collections::HashMap<String, String>,
     /// Ranked `Frequent` order captured on entry, so a click cannot re-sort rows.
     pub frozen_frequent_order: Option<Vec<String>>,
+    /// Smart section the open chat was opened from. The row stays there until the user
+    /// switches away, so reading or waking a chat cannot move it out from under the cursor.
+    pub pinned_smart_section: Option<(String, SmartSection)>,
     /// One-shot dwell timer that records a `Frequent` visit after the user stays
     /// `FREQUENT_DWELL_MS` on a session. Dropping it cancels the pending visit.
     pub frequent_dwell_timer: Option<gpui_kit::Task<()>>,
@@ -353,6 +356,7 @@ impl Default for SidebarState {
             focus_handle: None,
             last_selected_session_by_workspace: Default::default(),
             frozen_frequent_order: None,
+            pinned_smart_section: None,
             frequent_dwell_timer: None,
         }
     }

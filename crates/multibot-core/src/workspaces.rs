@@ -3227,6 +3227,7 @@ impl WorkspaceStore {
             None,
             true,
             AllSidebarSmartSectionsConfig::default(),
+            None,
             now_ms,
         )
     }
@@ -3236,7 +3237,8 @@ impl WorkspaceStore {
     /// cannot re-sort the row out from under the cursor. Keys that no longer
     /// qualify drop out, and newly qualifying keys append at the end.
     /// `show_groups == false` lists grouped sessions in `recents` without touching the
-    /// stored groups. `smart_sections` splits the plain `All` list into synthetic `groups`.
+    /// stored groups. `smart_sections` splits the plain `All` list into synthetic `groups`,
+    /// and `pinned_smart_section` holds the active session in the section it was opened from.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_sidebar_layout_in_scope(
         &self,
@@ -3248,6 +3250,7 @@ impl WorkspaceStore {
         frozen_order: Option<&[String]>,
         show_groups: bool,
         smart_sections: AllSidebarSmartSectionsConfig,
+        pinned_smart_section: Option<(&str, SmartSection)>,
         now_ms: i64,
     ) -> SidebarLayout {
         let in_starred = workspace_id == STARRED_WORKSPACE_ID;
@@ -3393,11 +3396,20 @@ impl WorkspaceStore {
 
             let idle_sleeping = self.is_session_idle_sleeping(&input.key, input.summary, now_ms);
             // `unread` already covers chats that are blocked or waiting for permission.
-            let smart_section = smart_sections.section_for(
+            let natural_section = smart_sections.section_for(
                 unread,
                 input.summary.active_proactive().is_some(),
                 idle_sleeping,
             );
+            // A fresh alert still moves a held chat up to `Unread`.
+            let smart_section = pinned_smart_section
+                .filter(|&(key, pinned)| {
+                    key == input.key
+                        && active_session_key == Some(key)
+                        && natural_section != SmartSection::Unread
+                        && smart_sections.shows(pinned)
+                })
+                .map_or(natural_section, |(_, pinned)| pinned);
             let row = SidebarRow {
                 session_key: input.key.clone(),
                 session_id: input.summary.id.clone(),
@@ -3642,6 +3654,7 @@ impl WorkspaceStore {
             None,
             show_groups,
             AllSidebarSmartSectionsConfig::default(),
+            None,
             now_ms,
         )
     }
