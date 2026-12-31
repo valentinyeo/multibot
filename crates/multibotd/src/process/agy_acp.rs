@@ -869,7 +869,12 @@ impl ProcessManager {
                             }
                             self.finish_room_turn(sid, pid, failure.is_none()
                                 && !matches!(stop.as_deref(), Some("cancelled" | "refusal")));
-                            self.finish_acp_turn(sid, pid, failure.map(|failure| failure.detail));
+                            self.finish_acp_turn(
+                                sid,
+                                pid,
+                                failure.map(|failure| failure.detail),
+                                acc.has_background_work(),
+                            );
                         }
                         Incoming::Request { id, method, params } => {
                             if link.answer(&id, &method, &params).await.is_err() {
@@ -916,7 +921,7 @@ impl ProcessManager {
                             if in_flight.is_some() {
                                 cancel_by = Some(Instant::now() + CANCEL_GRACE);
                             } else {
-                                self.finish_acp_turn(sid, pid, None);
+                                self.finish_acp_turn(sid, pid, None, acc.has_background_work());
                             }
                         }
                         // With no turn open, the one Force Send meant already ended and the
@@ -1019,10 +1024,17 @@ impl ProcessManager {
     }
 
     /// A `session/prompt` answered: the chat is idle and its next queued prompt goes out live
-    /// over the same process, even while background work keeps running.
+    /// over the same process, even while background work keeps running. Such work also keeps the
+    /// host loaded, because stopping the host would stop it.
     #[cold]
     #[inline(never)]
-    fn finish_acp_turn(self: &Arc<Self>, session_id: &str, pid: u32, failure: Option<String>) {
+    fn finish_acp_turn(
+        self: &Arc<Self>,
+        session_id: &str,
+        pid: u32,
+        failure: Option<String>,
+        background_work: bool,
+    ) {
         self.finish_room_turn(session_id, pid, failure.is_none());
         let ended = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1035,7 +1047,7 @@ impl ProcessManager {
                 Some(p) if p.pid == pid && !p.interrupted => {
                     p.busy = false;
                     p.cancelling = None;
-                    p.idle_since = Some(Instant::now());
+                    p.idle_since = (!background_work).then(Instant::now);
                     Some(p.source_path.clone())
                 }
                 _ => None,
@@ -1208,7 +1220,8 @@ impl ProcessManager {
                 let Some(login) = state.agy_logins.get(&p.pid) else {
                     return true;
                 };
-                if state.background_turns.contains(&p.pid)
+                if p.idle_since.is_none()
+                    || state.background_turns.contains(&p.pid)
                     || state.queues.get(sid).is_some_and(|queue| !queue.is_empty())
                     || !due(sid, p, *login)
                 {

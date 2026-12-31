@@ -90,8 +90,8 @@ struct ActiveProcess {
     /// Force Send asked this ACP host to cancel its turn in process. The token tells one steer's
     /// fallback timer from a later one on the same warm host.
     cancelling: Option<u64>,
-    /// When this host finished its last turn, `None` while it works. Only `agy acp` hosts are
-    /// unloaded by it.
+    /// When this host ran out of work: `None` during a turn, and after one that left a tool call
+    /// running. Only `agy acp` hosts are unloaded by it.
     idle_since: Option<tokio::time::Instant>,
     /// The agent has taken this turn's prompt: it came in argv, reached a stdin the agent reads
     /// from boot, or the host answered after reading it. Stopping the turn earlier loses it.
@@ -162,6 +162,8 @@ enum PreparedDispatch {
         pid: u32,
         cwd: Option<String>,
         agent: AgentKind,
+        /// The host's idle clock, put back when the prompt never reaches it.
+        idle_since: Option<tokio::time::Instant>,
     },
 }
 
@@ -770,7 +772,7 @@ impl ProcessManager {
                         return None;
                     }
                     p.busy = true;
-                    p.idle_since = None;
+                    let idle_since = p.idle_since.take();
                     p.prompt_delivered = false;
                     // A new turn on the same pid: a steer aimed at the last one is stale.
                     state.deferred_steers.remove(session_id);
@@ -788,6 +790,7 @@ impl ProcessManager {
                         pid: p.pid,
                         cwd: p.cwd.clone(),
                         agent,
+                        idle_since,
                     });
                 }
                 // An option change replaces a live host even mid-turn so the next turn uses
@@ -948,7 +951,9 @@ impl ProcessManager {
                     {
                         state.active.remove(session_id);
                     }
-                    PreparedDispatch::Live { pid, .. } => {
+                    PreparedDispatch::Live {
+                        pid, idle_since, ..
+                    } => {
                         if let Some(p) = state
                             .active
                             .get_mut(session_id)
@@ -957,7 +962,7 @@ impl ProcessManager {
                         {
                             p.busy = false;
                             p.awaiting_result = false;
-                            p.idle_since = Some(tokio::time::Instant::now());
+                            p.idle_since = *idle_since;
                             idle_pid = Some(*pid);
                         }
                     }
@@ -982,6 +987,7 @@ impl ProcessManager {
                 pid,
                 cwd: proc_cwd,
                 agent: live_agent,
+                ..
             } => {
                 let wire = serde_json::to_string(
                     &json!({"event":"user", "message":{"role":"user", "content":text}}),

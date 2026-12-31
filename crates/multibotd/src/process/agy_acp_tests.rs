@@ -693,6 +693,12 @@ done
         assert_eq!(reap(), Some(pid), "open turn");
         set_busy(false);
 
+        fx.mgr.finish_acp_turn(sid, pid, None, true);
+        assert_eq!(reap(), Some(pid), "a tool call its turn left open");
+        fx.mgr.unload_idle_agy_acp_host(sid);
+        assert_eq!(fx.idle_acp_pid(sid), Some(pid), "Done spares it too");
+        fx.mgr.finish_acp_turn(sid, pid, None, false);
+
         fx.mgr.state.lock().unwrap().background_turns.insert(pid);
         assert_eq!(reap(), Some(pid), "background work");
         fx.mgr.state.lock().unwrap().background_turns.remove(&pid);

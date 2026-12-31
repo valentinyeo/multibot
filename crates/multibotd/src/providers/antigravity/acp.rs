@@ -7,6 +7,8 @@ const MAX_OPEN_ACP_TOOLS: usize = 256;
 struct AcpToolDraft {
     input_detail: String,
     diff: Option<DiffBlock>,
+    /// The turn was cancelled while this call was open, so it may never report an end.
+    cancelled: bool,
 }
 
 /// Turns `agy acp` `session/update` notifications into the `AgyStreamOutput` events the
@@ -55,6 +57,11 @@ impl AgyAcpAccumulator {
         !self.open_tools.is_empty()
     }
 
+    /// Whether a tool call may still be running after its turn ended.
+    pub fn has_background_work(&self) -> bool {
+        self.open_tools.values().any(|tool| !tool.cancelled)
+    }
+
     /// The reply text buffered so far, as one assistant message.
     pub fn flush(&mut self, timestamp_ms: Option<i64>) -> Option<AgyStreamOutput> {
         let raw = std::mem::take(&mut self.text);
@@ -89,6 +96,11 @@ impl AgyAcpAccumulator {
         timestamp_ms: Option<i64>,
     ) -> Vec<AgyStreamOutput> {
         let mut events: Vec<_> = self.flush(timestamp_ms).into_iter().collect();
+        if stop_reason == Some("cancelled") {
+            for tool in self.open_tools.values_mut() {
+                tool.cancelled = true;
+            }
+        }
         let status = match stop_reason {
             None => "failed",
             Some("cancelled") => "interrupted",
@@ -140,6 +152,7 @@ impl AgyAcpAccumulator {
                 AcpToolDraft {
                     input_detail: input_detail.clone(),
                     diff: diff.clone(),
+                    cancelled: false,
                 },
             );
             events.push(AgyStreamOutput::ToolStarted {
@@ -245,6 +258,7 @@ mod tests {
         assert!(
             matches!(&ended[1], AgyStreamOutput::TurnEnded { status, .. } if status == "completed")
         );
+        assert!(acc.has_background_work());
         let finished = acc.feed_update(&update(TOOL_DONE), Some(4));
         let [
             AgyStreamOutput::ToolFinished {
@@ -263,6 +277,17 @@ mod tests {
         assert_eq!(*status, ToolStatus::Completed);
         assert!(output.contains("bgdone"));
         assert!(detail.contains("sleep 25"), "{detail}");
+    }
+
+    #[test]
+    fn a_cancelled_tool_is_not_background_work_but_a_later_one_is() {
+        let mut acc = AgyAcpAccumulator::new();
+        acc.feed_update(&update(TOOL_CALL), Some(1));
+        acc.finish_turn(Some("cancelled"), Some(2));
+        assert!(!acc.has_background_work());
+        acc.feed_update(&update(&TOOL_CALL.replace("call_1", "call_2")), Some(3));
+        acc.finish_turn(Some("end_turn"), Some(4));
+        assert!(acc.has_background_work());
     }
 
     #[test]
