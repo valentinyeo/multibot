@@ -3285,14 +3285,15 @@ fn palette_workspaces_mode_lists_only_visible_workspaces_and_virtual_views() {
         })
         .collect();
     assert_eq!(
-        &choices[..3],
+        &choices[..4],
         &[
             (ALL_WORKSPACES_ID, WorkspaceView::Frequent, "Frequent"),
             (ALL_WORKSPACES_ID, WorkspaceView::All, "All"),
             (ALL_WORKSPACES_ID, WorkspaceView::Favorites, "Favorites"),
+            (ALL_WORKSPACES_ID, WorkspaceView::Proactive, "Proactive"),
         ]
     );
-    let ids: Vec<_> = choices[3..].iter().map(|c| c.0).collect();
+    let ids: Vec<_> = choices[4..].iter().map(|c| c.0).collect();
     assert_eq!(ids, vec![active.id.as_str(), DEFAULT_WORKSPACE_ID]);
     assert!(
         matches!(&rank("pRoDuCt")[..], [PaletteRow::Workspace { workspace_id, view: WorkspaceView::All, .. }] if workspace_id == &active.id)
@@ -5006,6 +5007,7 @@ fn switcher_ids(store: &WorkspaceStore, now: i64) -> Vec<String> {
         } => match (workspace_id.as_str(), view) {
             (ALL_WORKSPACES_ID, WorkspaceView::Frequent) => FREQUENT_SPLIT_ID.to_string(),
             (ALL_WORKSPACES_ID, WorkspaceView::Favorites) => STARRED_WORKSPACE_ID.to_string(),
+            (ALL_WORKSPACES_ID, WorkspaceView::Proactive) => PROACTIVE_WORKSPACE_ID.to_string(),
             _ => workspace_id.clone(),
         },
         other => panic!("unexpected switcher row {other:?}"),
@@ -5021,6 +5023,7 @@ fn split_ids(store: &WorkspaceStore, now: i64) -> Vec<String> {
             InboxSplit::Frequent => FREQUENT_SPLIT_ID.to_string(),
             InboxSplit::All => ALL_WORKSPACES_ID.to_string(),
             InboxSplit::Favorites => STARRED_WORKSPACE_ID.to_string(),
+            InboxSplit::Proactive => PROACTIVE_WORKSPACE_ID.to_string(),
             InboxSplit::Workspace(id) => id,
         })
         .collect()
@@ -5036,6 +5039,7 @@ fn unified_order_defaults_to_system_views_then_workspaces_then_general() {
         FREQUENT_SPLIT_ID.to_string(),
         ALL_WORKSPACES_ID.to_string(),
         STARRED_WORKSPACE_ID.to_string(),
+        PROACTIVE_WORKSPACE_ID.to_string(),
         alpha.id.clone(),
         beta.id.clone(),
         DEFAULT_WORKSPACE_ID.to_string(),
@@ -5047,16 +5051,21 @@ fn unified_order_defaults_to_system_views_then_workspaces_then_general() {
     let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(
         names,
-        vec!["Frequent", "All", "Favorites", "Alpha", "Beta", "General"]
+        vec!["Frequent", "All", "Favorites", "Proactive", "Alpha", "Beta", "General"]
     );
     let system: Vec<_> = entries.iter().map(|e| e.system).collect();
-    assert_eq!(system, vec![true, true, true, false, false, true]);
+    assert_eq!(system, vec![true, true, true, true, false, false, true]);
     assert!(entries.iter().all(|e| e.enabled));
 
     store.inbox_settings.frequent_first = false;
     assert_eq!(
-        order_ids(&store, now, true)[..3],
-        [ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, STARRED_WORKSPACE_ID]
+        order_ids(&store, now, true)[..4],
+        [
+            ALL_WORKSPACES_ID,
+            FREQUENT_SPLIT_ID,
+            STARRED_WORKSPACE_ID,
+            PROACTIVE_WORKSPACE_ID
+        ]
     );
 }
 
@@ -5069,11 +5078,12 @@ fn reordering_any_entry_drives_inbox_splits_switcher_and_alt_digits_alike() {
 
     // All first, General up between the workspaces, Favorites in the middle.
     assert!(store.move_ordered_workspace_to(ALL_WORKSPACES_ID, 0, now));
-    assert!(store.move_ordered_workspace_to(DEFAULT_WORKSPACE_ID, 3, now));
-    assert!(store.move_ordered_workspace_to(STARRED_WORKSPACE_ID, 4, now));
+    assert!(store.move_ordered_workspace_to(DEFAULT_WORKSPACE_ID, 4, now));
+    assert!(store.move_ordered_workspace_to(STARRED_WORKSPACE_ID, 5, now));
     let expected = vec![
         ALL_WORKSPACES_ID.to_string(),
         FREQUENT_SPLIT_ID.to_string(),
+        PROACTIVE_WORKSPACE_ID.to_string(),
         DEFAULT_WORKSPACE_ID.to_string(),
         alpha.id.clone(),
         STARRED_WORKSPACE_ID.to_string(),
@@ -5100,6 +5110,7 @@ fn reordering_any_entry_drives_inbox_splits_switcher_and_alt_digits_alike() {
         vec![
             FREQUENT_SPLIT_ID.to_string(),
             ALL_WORKSPACES_ID.to_string(),
+            PROACTIVE_WORKSPACE_ID.to_string(),
             DEFAULT_WORKSPACE_ID.to_string(),
             alpha.id.clone(),
             beta.id.clone(),
@@ -5117,6 +5128,7 @@ fn reordering_any_entry_drives_inbox_splits_switcher_and_alt_digits_alike() {
         vec![
             FREQUENT_SPLIT_ID.to_string(),
             ALL_WORKSPACES_ID.to_string(),
+            PROACTIVE_WORKSPACE_ID.to_string(),
             DEFAULT_WORKSPACE_ID.to_string(),
             beta.id.clone(),
             gamma.id.clone(),
@@ -5127,7 +5139,7 @@ fn reordering_any_entry_drives_inbox_splits_switcher_and_alt_digits_alike() {
     // The older real-workspace-only moves keep the saved order in step.
     assert_eq!(store.move_workspace(&gamma.id, -1), Ok(true));
     assert_eq!(
-        order_ids(&store, now, true)[3..5],
+        order_ids(&store, now, true)[4..6],
         [gamma.id.clone(), beta.id.clone()]
     );
 }
@@ -5141,7 +5153,7 @@ fn new_workspace_lands_before_a_trailing_general() {
     assert!(store.move_ordered_workspace(&beta.id, -1, now));
     let gamma = store.create_workspace("Gamma", None).unwrap();
     assert_eq!(
-        order_ids(&store, now, true)[3..],
+        order_ids(&store, now, true)[4..],
         [
             beta.id.clone(),
             alpha.id.clone(),
@@ -5232,10 +5244,89 @@ fn turning_off_a_system_view_hides_it_from_splits_and_the_switcher() {
 }
 
 #[test]
+fn proactive_view_lists_only_chats_with_proactive_mode_on() {
+    let now = 10_000_000_i64;
+    let mut store = WorkspaceStore::new();
+    let work = store.create_workspace("Work", None).unwrap();
+    let config = |enabled| ProactiveConfig {
+        enabled,
+        interval_mins: 60,
+        goal: "Watch CI".into(),
+        last_run_ms: None,
+        next_run_ms: None,
+    };
+    let mut on = make_session("on", AgentKind::Claude, "On", now - 10, false, false);
+    on.proactive = Some(config(true));
+    let mut off = make_session("off", AgentKind::Claude, "Off", now - 20, false, false);
+    off.proactive = Some(config(false));
+    let never = make_session("never", AgentKind::Claude, "Never", now - 30, false, false);
+    let all = [on, off, never];
+    let inputs: Vec<_> = all.iter().map(|s| make_input("h", s)).collect();
+    store.assign_session_workspace(&inputs[0].key, &work.id);
+
+    let sidebar_ids = |scope: &str| -> Vec<String> {
+        store
+            .compute_sidebar_layout_with_options(
+                scope,
+                WorkspaceView::Proactive,
+                &inputs,
+                false,
+                None,
+                now,
+            )
+            .flat_display_order
+    };
+    assert_eq!(sidebar_ids(ALL_WORKSPACES_ID), vec![inputs[0].key.clone()]);
+    assert_eq!(sidebar_ids(&work.id), vec![inputs[0].key.clone()]);
+    assert!(sidebar_ids(DEFAULT_WORKSPACE_ID).is_empty());
+
+    let rows = store.query_inbox(&InboxSplit::Proactive, &inputs, false, "", now);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].session_id, "on");
+    assert_eq!(rows[0].proactive, Some(config(true)));
+    assert!(
+        store
+            .query_inbox(&InboxSplit::All, &inputs, false, "", now)
+            .iter()
+            .all(|row| row.proactive.is_some() == (row.session_id == "on"))
+    );
+    assert!(
+        store
+            .inbox_splits_with_sessions(&inputs, false, "", now)
+            .contains(&InboxSplit::Proactive)
+    );
+    assert!(
+        !store
+            .inbox_splits_with_sessions(&inputs[1..], false, "", now)
+            .contains(&InboxSplit::Proactive),
+        "an empty Proactive split stays out of the Inbox bar, like Favorites"
+    );
+
+    // The view never takes an Alt+digit, on or off.
+    let digits = |store: &WorkspaceStore| -> Vec<_> {
+        (1..=9).map(|digit| store.resolve_alt_digit(digit, now)).collect()
+    };
+    let before = digits(&store);
+    assert_eq!(before[0].as_deref(), Some(ALL_WORKSPACES_ID));
+    assert!(!before.contains(&Some(PROACTIVE_WORKSPACE_ID.to_string())));
+    assert!(store.set_system_workspace_enabled(PROACTIVE_WORKSPACE_ID, false, now));
+    assert!(!store.inbox_settings.proactive);
+    assert!(!split_ids(&store, now).contains(&PROACTIVE_WORKSPACE_ID.to_string()));
+    assert!(!switcher_ids(&store, now).contains(&PROACTIVE_WORKSPACE_ID.to_string()));
+    assert!(order_ids(&store, now, true).contains(&PROACTIVE_WORKSPACE_ID.to_string()));
+    assert_eq!(digits(&store), before);
+}
+
+#[test]
 fn the_last_view_that_is_on_cannot_be_turned_off() {
     let now = 1_000;
     let mut store = WorkspaceStore::new();
-    for id in [FREQUENT_SPLIT_ID, STARRED_WORKSPACE_ID, DEFAULT_WORKSPACE_ID] {
+    for id in [
+        FREQUENT_SPLIT_ID,
+        STARRED_WORKSPACE_ID,
+        PROACTIVE_WORKSPACE_ID,
+        DEFAULT_WORKSPACE_ID,
+    ] {
         assert!(store.set_system_workspace_enabled(id, false, now));
     }
     assert!(store.is_last_enabled_workspace_entry(ALL_WORKSPACES_ID, now));
@@ -5252,7 +5343,13 @@ fn the_last_view_that_is_on_cannot_be_turned_off() {
 #[test]
 fn system_views_stay_protected_from_rename_archive_and_delete() {
     let mut store = WorkspaceStore::new();
-    for id in [FREQUENT_SPLIT_ID, ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID, DEFAULT_WORKSPACE_ID] {
+    for id in [
+        FREQUENT_SPLIT_ID,
+        ALL_WORKSPACES_ID,
+        STARRED_WORKSPACE_ID,
+        PROACTIVE_WORKSPACE_ID,
+        DEFAULT_WORKSPACE_ID,
+    ] {
         assert!(is_system_workspace_id(id));
         assert!(store.rename_workspace(id, "Renamed").is_err());
         assert!(store.archive_workspace(id).is_err());
@@ -5273,6 +5370,7 @@ fn inbox_split_settings_round_trip_and_read_older_json() {
     assert!(!older.frequent);
     assert!(!older.frequent_first);
     assert!(older.general);
+    assert!(older.proactive);
     assert!(older.split_order.is_empty());
 
     // Defaults stay off the wire so an older sync server still accepts the payload.
@@ -5284,6 +5382,7 @@ fn inbox_split_settings_round_trip_and_read_older_json() {
 
     let custom = InboxSplitSettings {
         general: false,
+        proactive: false,
         split_order: vec![ALL_WORKSPACES_ID.into(), DEFAULT_WORKSPACE_ID.into()],
         ..InboxSplitSettings::default()
     };

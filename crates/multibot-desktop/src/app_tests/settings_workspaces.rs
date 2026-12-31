@@ -5,7 +5,8 @@ use crate::settings::workspaces::{WORKSPACE_MENU_MAX_HEIGHT, should_open_workspa
 use crate::state::MainSurface;
 use multibot_core::browser_pane::BrowserProfileSpec;
 use multibot_core::workspaces::{
-    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, FREQUENT_SPLIT_ID, InboxSplit, STARRED_WORKSPACE_ID,
+    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, FREQUENT_SPLIT_ID, InboxSplit, PROACTIVE_WORKSPACE_ID,
+    STARRED_WORKSPACE_ID,
     Workspace, WorkspaceAssignmentSource, WorkspaceView,
 };
 
@@ -173,6 +174,7 @@ fn split_id(split: &InboxSplit) -> String {
         InboxSplit::Frequent => FREQUENT_SPLIT_ID.to_string(),
         InboxSplit::All => ALL_WORKSPACES_ID.to_string(),
         InboxSplit::Favorites => STARRED_WORKSPACE_ID.to_string(),
+        InboxSplit::Proactive => PROACTIVE_WORKSPACE_ID.to_string(),
         InboxSplit::Workspace(id) => id.clone(),
     }
 }
@@ -195,6 +197,7 @@ fn switcher_order(
             } => match (workspace_id.as_str(), view) {
                 (ALL_WORKSPACES_ID, WorkspaceView::Frequent) => FREQUENT_SPLIT_ID.to_string(),
                 (ALL_WORKSPACES_ID, WorkspaceView::Favorites) => STARRED_WORKSPACE_ID.to_string(),
+                (ALL_WORKSPACES_ID, WorkspaceView::Proactive) => PROACTIVE_WORKSPACE_ID.to_string(),
                 _ => workspace_id.clone(),
             },
             other => panic!("workspace switcher contains {other:?}"),
@@ -227,14 +230,14 @@ fn settings_workspaces_reorder_every_entry_by_drag_and_alt_arrows(cx: &mut TestA
             cx.notify();
         });
         open_settings_workspaces(window, cx);
-        for id in [FREQUENT_SPLIT_ID, ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID, DEFAULT_WORKSPACE_ID] {
+        for id in [FREQUENT_SPLIT_ID, ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID, PROACTIVE_WORKSPACE_ID, DEFAULT_WORKSPACE_ID] {
             assert!(window.try_find(row(id)).is_some(), "{id} has a row");
             assert!(window.try_find(format!("settings-ws-more-{id}")).is_none());
         }
         let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
         assert_eq!(
             order(&view, cx),
-            ids(&[FREQUENT_SPLIT_ID, ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID, alpha.as_str(), beta.as_str(), gamma.as_str(), DEFAULT_WORKSPACE_ID])
+            ids(&[FREQUENT_SPLIT_ID, ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID, PROACTIVE_WORKSPACE_ID, alpha.as_str(), beta.as_str(), gamma.as_str(), DEFAULT_WORKSPACE_ID])
         );
 
         // Dropping a row on another takes that row's slot.
@@ -256,7 +259,7 @@ fn settings_workspaces_reorder_every_entry_by_drag_and_alt_arrows(cx: &mut TestA
         window.render_frame(cx);
         window.drag_to(row(DEFAULT_WORKSPACE_ID), row(&beta), cx);
         window.render_frame(cx);
-        let dragged = ids(&[ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, STARRED_WORKSPACE_ID, DEFAULT_WORKSPACE_ID, beta.as_str(), gamma.as_str(), alpha.as_str()]);
+        let dragged = ids(&[ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, STARRED_WORKSPACE_ID, PROACTIVE_WORKSPACE_ID, DEFAULT_WORKSPACE_ID, beta.as_str(), gamma.as_str(), alpha.as_str()]);
         assert_eq!(order(&view, cx), dragged);
 
         // Alt+Up / Alt+Down move the selected row and stop at the edges.
@@ -266,7 +269,7 @@ fn settings_workspaces_reorder_every_entry_by_drag_and_alt_arrows(cx: &mut TestA
             window.press("alt-up", cx);
             window.render_frame(cx);
         }
-        let expected = ids(&[STARRED_WORKSPACE_ID, ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, DEFAULT_WORKSPACE_ID, beta.as_str(), gamma.as_str(), alpha.as_str()]);
+        let expected = ids(&[STARRED_WORKSPACE_ID, ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, PROACTIVE_WORKSPACE_ID, DEFAULT_WORKSPACE_ID, beta.as_str(), gamma.as_str(), alpha.as_str()]);
         assert_eq!(order(&view, cx), expected);
         window.click(row(&gamma), cx);
         window.render_frame(cx);
@@ -274,7 +277,7 @@ fn settings_workspaces_reorder_every_entry_by_drag_and_alt_arrows(cx: &mut TestA
         window.render_frame(cx);
         window.press("alt-down", cx);
         window.render_frame(cx);
-        let expected = ids(&[STARRED_WORKSPACE_ID, ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, DEFAULT_WORKSPACE_ID, beta.as_str(), alpha.as_str(), gamma.as_str()]);
+        let expected = ids(&[STARRED_WORKSPACE_ID, ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, PROACTIVE_WORKSPACE_ID, DEFAULT_WORKSPACE_ID, beta.as_str(), alpha.as_str(), gamma.as_str()]);
         assert_eq!(order(&view, cx), expected);
 
         // The Inbox split bar and the Sidebar workspace switcher follow the same order.

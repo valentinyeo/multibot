@@ -1591,6 +1591,14 @@ impl MultibotView {
                         );
                         return;
                     }
+                    "pal-cmd-ws-proactive" => {
+                        self.switch_to_workspace_and_select(
+                            multibot_core::workspaces::ALL_WORKSPACES_ID.to_string(),
+                            WorkspaceView::Proactive,
+                            cx,
+                        );
+                        return;
+                    }
                     "pal-cmd-ws-all" => {
                         self.switch_to_workspace_and_select(
                             multibot_core::workspaces::ALL_WORKSPACES_ID.to_string(),

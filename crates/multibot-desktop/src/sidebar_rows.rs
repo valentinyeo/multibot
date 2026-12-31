@@ -366,6 +366,25 @@ impl MultibotView {
                                     )
                                 },
                             )
+                            .when_some(
+                                session.as_ref().and_then(SessionSummary::active_proactive),
+                                |el, proactive| {
+                                    let tooltip = crate::app::proactive_tooltip(proactive);
+                                    el.child(
+                                        div()
+                                            .id(format!("sidebar-proactive-{}", row.session_key))
+                                            .test_support()
+                                            .flex_shrink_0()
+                                            .tooltip(move |window, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
+                                                    .build(window, cx)
+                                            })
+                                            .child(
+                                                lucide_icon(icons::CLOCK, 13.0).text_color(theme::text_muted()),
+                                            ),
+                                    )
+                                },
+                            )
                             .when(
                                 session.as_ref().is_some_and(|s| s.waiting_for_permission),
                                 |el| {

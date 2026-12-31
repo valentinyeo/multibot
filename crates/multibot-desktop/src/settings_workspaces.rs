@@ -25,8 +25,8 @@ use gpui_kit::{
 };
 use multibot_core::workspaces::{
     ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, FREQUENT_SPLIT_ID, OrderedWorkspaceEntry,
-    STARRED_WORKSPACE_ID, SessionLifecycle, Workspace, is_system_workspace_id, now_unix_ms,
-    order_entry_sidebar_target,
+    PROACTIVE_WORKSPACE_ID, STARRED_WORKSPACE_ID, SessionLifecycle, Workspace,
+    is_system_workspace_id, now_unix_ms, order_entry_sidebar_target,
 };
 use multibot_core::browser_pane::BrowserProfileSpec;
 use std::collections::HashMap;
@@ -509,7 +509,7 @@ impl MultibotView {
         true
     }
 
-    /// `Turn off` / `Turn on` for `Frequent`, `All`, `Favorites` or `General`.
+    /// `Turn off` / `Turn on` for a system view.
     pub(crate) fn toggle_settings_system_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
         let now = now_unix_ms();
         let store = &mut self.sidebar_state.workspace_store;
@@ -599,6 +599,7 @@ impl MultibotView {
             FREQUENT_SPLIT_ID => icons::ACTIVITY,
             ALL_WORKSPACES_ID => icons::INBOX,
             STARRED_WORKSPACE_ID => icons::BOOKMARK,
+            PROACTIVE_WORKSPACE_ID => icons::CLOCK,
             DEFAULT_WORKSPACE_ID => icons::FOLDER,
             id => {
                 if let Some(ws) = self.sidebar_state.workspace_store.workspace_by_id(id) {
@@ -708,7 +709,7 @@ impl MultibotView {
             );
         let count_for = |id: &str| counts.get(id).copied().unwrap_or(0);
         for (index, entry) in entries.iter().enumerate() {
-            // `Frequent`, `All` and `Favorites` overlap the workspaces, so they show no count.
+            // Every system view but `General` overlaps the workspaces, so it shows no count.
             let count = (!entry.system || entry.id == DEFAULT_WORKSPACE_ID)
                 .then(|| count_for(&entry.id));
             list = list.child(self.render_settings_workspace_row(
@@ -1121,7 +1122,7 @@ impl MultibotView {
             .child(self.render_settings_workspace_actions(&ws.id, cx))
     }
 
-    /// `Frequent`, `All`, `Favorites` or `General`: what the view shows, `Open`, and
+    /// A system view such as `Frequent` or `Proactive`: what the view shows, `Open`, and
     /// `Turn off` / `Turn on`. The last view still on cannot be turned off.
     fn render_settings_system_workspace_card(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
         let store = &self.sidebar_state.workspace_store;
@@ -1138,6 +1139,7 @@ impl MultibotView {
             FREQUENT_SPLIT_ID => "Chats you visit most often.",
             ALL_WORKSPACES_ID => "Every active chat across workspaces.",
             STARRED_WORKSPACE_ID => "Chats you starred with Alt+S.",
+            PROACTIVE_WORKSPACE_ID => "Chats with proactive mode on.",
             _ => "The catch-all for chats no workspace claims.",
         };
         let state = if entry.enabled {

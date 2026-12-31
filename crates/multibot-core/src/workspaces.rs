@@ -1,6 +1,6 @@
 use crate::settings::MultibotSettings;
 use anyhow::{Context, Result};
-use multibot_proto::{AgentKind, EscalationSignal, SessionSummary, TurnOrigin};
+use multibot_proto::{AgentKind, EscalationSignal, ProactiveConfig, SessionSummary, TurnOrigin};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -13,6 +13,8 @@ pub const STARRED_WORKSPACE_ID: &str = "__starred__";
 pub const ALL_WORKSPACES_ID: &str = "__all__";
 /// Order and visibility key for the `Frequent` view. It is never a stored workspace.
 pub const FREQUENT_SPLIT_ID: &str = "__frequent__";
+/// Order and visibility key for the `Proactive` view. It is never a stored workspace.
+pub const PROACTIVE_WORKSPACE_ID: &str = "__proactive__";
 pub const DEFAULT_WORKSPACE_ID: &str = "general";
 pub const DEFAULT_WORKSPACE_NAME: &str = "General";
 pub const RESERVED_OTHER_NAME: &str = "Other";
@@ -58,12 +60,16 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
-/// `Frequent`, `All`, `Favorites` and `General`: views the user can reorder and turn off,
-/// but never rename, archive, dissolve or delete.
+/// `Frequent`, `All`, `Favorites`, `Proactive` and `General`: views the user can reorder and
+/// turn off, but never rename, archive, dissolve or delete.
 pub fn is_system_workspace_id(id: &str) -> bool {
     matches!(
         id,
-        FREQUENT_SPLIT_ID | ALL_WORKSPACES_ID | STARRED_WORKSPACE_ID | DEFAULT_WORKSPACE_ID
+        FREQUENT_SPLIT_ID
+            | ALL_WORKSPACES_ID
+            | STARRED_WORKSPACE_ID
+            | PROACTIVE_WORKSPACE_ID
+            | DEFAULT_WORKSPACE_ID
     )
 }
 
@@ -73,6 +79,7 @@ pub fn order_entry_sidebar_target(id: &str) -> (&str, WorkspaceView) {
         FREQUENT_SPLIT_ID => (ALL_WORKSPACES_ID, WorkspaceView::Frequent),
         ALL_WORKSPACES_ID => (ALL_WORKSPACES_ID, WorkspaceView::All),
         STARRED_WORKSPACE_ID => (ALL_WORKSPACES_ID, WorkspaceView::Favorites),
+        PROACTIVE_WORKSPACE_ID => (ALL_WORKSPACES_ID, WorkspaceView::Proactive),
         id => (id, WorkspaceView::All),
     }
 }
@@ -299,6 +306,7 @@ pub enum WorkspaceView {
     All,
     Frequent,
     Favorites,
+    Proactive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -594,6 +602,9 @@ pub struct InboxSplitSettings {
     /// Omitted while on, so a sync server that predates it still accepts the snapshot.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub general: bool,
+    /// Omitted while on, for the same reason as `general`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub proactive: bool,
     /// The user's unified order of system views and workspace ids. Empty means the
     /// default order; see [`WorkspaceStore::ordered_workspace_entries`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -608,6 +619,7 @@ impl Default for InboxSplitSettings {
             all: true,
             frequent_first: true,
             general: true,
+            proactive: true,
             split_order: Vec::new(),
         }
     }
@@ -619,7 +631,7 @@ impl Default for InboxSplitSettings {
 pub struct OrderedWorkspaceEntry {
     pub id: String,
     pub name: String,
-    /// `Frequent`, `All`, `Favorites` or `General`.
+    /// `Frequent`, `All`, `Favorites`, `Proactive` or `General`.
     pub system: bool,
     /// System views can be turned off; workspaces are always on.
     pub enabled: bool,
@@ -631,6 +643,7 @@ impl OrderedWorkspaceEntry {
             FREQUENT_SPLIT_ID => InboxSplit::Frequent,
             ALL_WORKSPACES_ID => InboxSplit::All,
             STARRED_WORKSPACE_ID => InboxSplit::Favorites,
+            PROACTIVE_WORKSPACE_ID => InboxSplit::Proactive,
             id => InboxSplit::Workspace(id.to_string()),
         }
     }
@@ -826,6 +839,7 @@ pub enum InboxSplit {
     #[default]
     All,
     Favorites,
+    Proactive,
     Workspace(String),
 }
 
@@ -857,6 +871,8 @@ pub struct InboxRow {
     pub working: bool,
     /// Live subworkers the agent started; the Inbox shows the bare count.
     pub subworker_count: usize,
+    /// The schedule while proactive mode is on; the Inbox shows a bare clock.
+    pub proactive: Option<ProactiveConfig>,
     pub waiting_for_permission: bool,
     pub favorite: bool,
     pub last_activity_ms: i64,
@@ -2171,13 +2187,23 @@ impl WorkspaceStore {
             .collect()
     }
 
-    /// System views (`Frequent`/`All` per `frequent_first`, then `Favorites`), then the
-    /// workspaces by position, then `General` last.
+    /// System views (`Frequent`/`All` per `frequent_first`, then `Favorites` and
+    /// `Proactive`), then the workspaces by position, then `General` last.
     fn default_workspace_order(&self, now_ms: i64) -> Vec<String> {
         let system = if self.inbox_settings.frequent_first {
-            [FREQUENT_SPLIT_ID, ALL_WORKSPACES_ID, STARRED_WORKSPACE_ID]
+            [
+                FREQUENT_SPLIT_ID,
+                ALL_WORKSPACES_ID,
+                STARRED_WORKSPACE_ID,
+                PROACTIVE_WORKSPACE_ID,
+            ]
         } else {
-            [ALL_WORKSPACES_ID, FREQUENT_SPLIT_ID, STARRED_WORKSPACE_ID]
+            [
+                ALL_WORKSPACES_ID,
+                FREQUENT_SPLIT_ID,
+                STARRED_WORKSPACE_ID,
+                PROACTIVE_WORKSPACE_ID,
+            ]
         };
         let workspaces = self.orderable_workspaces(now_ms);
         let mut order: Vec<String> = system.into_iter().map(String::from).collect();
@@ -2223,8 +2249,8 @@ impl WorkspaceStore {
         order
     }
 
-    /// The unified order of `Frequent`, `All`, `Favorites`, `General` and the active
-    /// workspaces. The Inbox split bar, the Sidebar workspace switcher and Settings ->
+    /// The unified order of `Frequent`, `All`, `Favorites`, `Proactive`, `General` and the
+    /// active workspaces. The Inbox split bar, the Sidebar workspace switcher and Settings ->
     /// Workspaces all read it. `include_disabled` keeps system views the user turned off.
     pub fn ordered_workspace_entries(
         &self,
@@ -2239,6 +2265,7 @@ impl WorkspaceStore {
                     FREQUENT_SPLIT_ID => ("Frequent".to_string(), true, flags.frequent),
                     ALL_WORKSPACES_ID => ("All".to_string(), true, flags.all),
                     STARRED_WORKSPACE_ID => ("Favorites".to_string(), true, flags.favorites),
+                    PROACTIVE_WORKSPACE_ID => ("Proactive".to_string(), true, flags.proactive),
                     DEFAULT_WORKSPACE_ID => {
                         (DEFAULT_WORKSPACE_NAME.to_string(), true, flags.general)
                     }
@@ -2298,7 +2325,10 @@ impl WorkspaceStore {
             .filter(|id| {
                 !matches!(
                     id.as_str(),
-                    FREQUENT_SPLIT_ID | ALL_WORKSPACES_ID | STARRED_WORKSPACE_ID
+                    FREQUENT_SPLIT_ID
+                        | ALL_WORKSPACES_ID
+                        | STARRED_WORKSPACE_ID
+                        | PROACTIVE_WORKSPACE_ID
                 )
             })
             .collect();
@@ -2330,7 +2360,7 @@ impl WorkspaceStore {
             .all(|entry| entry.id == id)
     }
 
-    /// Turns a system view (`Frequent`, `All`, `Favorites` or `General`) on or off in the
+    /// Turns a system view (see [`is_system_workspace_id`]) on or off in the
     /// Inbox split bar and the Sidebar workspace switcher. Refuses to turn off the last
     /// entry still on. Returns whether the setting changed.
     pub fn set_system_workspace_enabled(&mut self, id: &str, enabled: bool, now_ms: i64) -> bool {
@@ -2342,6 +2372,7 @@ impl WorkspaceStore {
             FREQUENT_SPLIT_ID => &mut flags.frequent,
             ALL_WORKSPACES_ID => &mut flags.all,
             STARRED_WORKSPACE_ID => &mut flags.favorites,
+            PROACTIVE_WORKSPACE_ID => &mut flags.proactive,
             DEFAULT_WORKSPACE_ID => &mut flags.general,
             _ => return false,
         };
@@ -3271,6 +3302,11 @@ impl WorkspaceStore {
                         continue;
                     }
                 }
+                WorkspaceView::Proactive => {
+                    if input.summary.active_proactive().is_none() {
+                        continue;
+                    }
+                }
             }
 
             let unread = self.is_session_unread(&input.key, input.summary);
@@ -4193,6 +4229,7 @@ impl WorkspaceStore {
                 InboxSplit::Frequent => qualifies_for_frequent(visits, effective_input, now_ms),
                 InboxSplit::All => true,
                 InboxSplit::Favorites => self.favorites.contains(&input.key),
+                InboxSplit::Proactive => input.summary.active_proactive().is_some(),
                 InboxSplit::Workspace(wid) => eff_ws_id == *wid,
             };
             if !matches_split {
@@ -4271,6 +4308,7 @@ impl WorkspaceStore {
                 unread,
                 working: input.summary.working || !input.summary.subworkers.is_empty(),
                 subworker_count: input.summary.subworkers.len(),
+                proactive: input.summary.active_proactive().cloned(),
                 waiting_for_permission: input.summary.waiting_for_permission,
                 favorite: self.favorites.contains(&input.key),
                 last_activity_ms,
