@@ -203,6 +203,7 @@ impl MultibotView {
             settings.all_sidebar_section_proactive = true;
             settings.all_sidebar_section_idle = true;
         }
+        self.sidebar_state.pinned_smart_section = None;
         self.reset_list_order(cx);
         self.share_and_save_settings(cx);
     }
@@ -237,6 +238,7 @@ impl MultibotView {
         {
             settings.all_sidebar_smart_sections = false;
         }
+        self.sidebar_state.pinned_smart_section = None;
         self.reset_list_order(cx);
         self.share_and_save_settings(cx);
     }

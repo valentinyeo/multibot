@@ -141,6 +141,7 @@ impl MultibotView {
         cx: &mut Context<Self>,
     ) {
         let next_key = canonical_session_key(&host, session.agent, &session.id);
+        self.capture_smart_section_for_selection(&next_key, &session);
         let unread_visit = self.track_sidebar_open(&next_key, &session);
 
         if !from_inbox {
@@ -156,6 +157,45 @@ impl MultibotView {
                 .scroll
                 .history_loaded(&self.history.messages, true);
         }
+    }
+
+    /// Remembers the smart section `session_key` is shown in, so its row stays there while it is
+    /// open. Call it before anything marks the chat read or viewed. Calling it again for the
+    /// same open chat keeps the section it was opened from.
+    pub(crate) fn capture_smart_section_for_selection(
+        &mut self,
+        session_key: &str,
+        summary: &SessionSummary,
+    ) {
+        let config = self.settings.all_sidebar_smart_sections_config();
+        let state = &mut self.sidebar_state;
+        if !config.applies_to(
+            &state.active_workspace_id,
+            state.active_workspace_view,
+            state.unread_only,
+        ) {
+            state.pinned_smart_section = None;
+            return;
+        }
+        let store = &state.workspace_store;
+        let section = config.section_for(
+            store.is_session_unread(session_key, summary),
+            summary.active_proactive().is_some(),
+            store.is_session_idle_sleeping(session_key, summary, now_unix_ms()),
+        );
+        // A chat that turned unread again already moved up, so it is held there instead.
+        if section != SmartSection::Unread
+            && state
+                .pinned_smart_section
+                .as_ref()
+                .is_some_and(|(key, _)| key == session_key)
+        {
+            return;
+        }
+        // Holding a chat inside a collapsed section would hide the chat the user just opened.
+        let hold = matches!(section, SmartSection::Unread | SmartSection::Idle)
+            && !store.is_smart_section_collapsed(section);
+        state.pinned_smart_section = hold.then(|| (session_key.to_string(), section));
     }
 
     /// Remembers the chat or room on screen as `previous_session_key`, the row Ctrl+K
@@ -420,6 +460,7 @@ impl MultibotView {
     pub(crate) fn toggle_unread_only(&mut self, cx: &mut Context<Self>) {
         self.reset_list_order(cx);
         self.sidebar_state.unread_only = !self.sidebar_state.unread_only;
+        self.sidebar_state.pinned_smart_section = None;
         self.sidebar_state.rename = None;
         self.inbox_state.rename = None;
         self.sync_workspace_to_shared(cx);
@@ -441,6 +482,7 @@ impl MultibotView {
                 None,
                 self.settings.show_sidebar_groups,
                 self.settings.all_sidebar_smart_sections_config(),
+                None,
                 now_unix_ms(),
             )
             .ctrl_digit_order
@@ -458,6 +500,7 @@ impl MultibotView {
         self.reset_list_order(cx);
         self.sidebar_state.active_workspace_id = ws_id.clone();
         self.sidebar_state.active_workspace_view = view;
+        self.sidebar_state.pinned_smart_section = None;
         self.sidebar_state.rename = None;
         self.sidebar_state.new_workspace_draft = None;
         self.sidebar_state.frozen_frequent_order = if view == WorkspaceView::Frequent {
@@ -532,6 +575,7 @@ impl MultibotView {
     pub(crate) fn set_workspace_view(&mut self, view: WorkspaceView, cx: &mut Context<Self>) {
         self.reset_list_order(cx);
         self.sidebar_state.active_workspace_view = view;
+        self.sidebar_state.pinned_smart_section = None;
         self.sidebar_state.rename = None;
         self.sidebar_state.frozen_frequent_order = if view == WorkspaceView::Frequent {
             Some(self.frequent_ranked_order())

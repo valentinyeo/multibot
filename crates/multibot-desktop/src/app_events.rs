@@ -130,10 +130,11 @@ impl MultibotView {
             .unread_boundaries
             .get(&key)
             .is_some_and(|boundary| boundary.manual_unread == Some(true));
-        if !marked_unread
-            && store.is_session_unread(&key, &session)
-            && self.mark_open_session_read(&session, cx)
-        {
+        if marked_unread || !store.is_session_unread(&key, &session) {
+            return;
+        }
+        self.capture_smart_section_for_selection(&key, &session);
+        if self.mark_open_session_read(&session, cx) {
             cx.notify();
         }
     }
