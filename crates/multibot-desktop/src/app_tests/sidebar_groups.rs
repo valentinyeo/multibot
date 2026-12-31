@@ -1,7 +1,7 @@
 use super::*;
 use multibot_core::workspaces::{
     ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, IDLE_SESSION_CUTOFF_MS, ReorderDirection,
-    STARRED_WORKSPACE_ID,
+    SMART_SECTION_IDLE_ID, STARRED_WORKSPACE_ID,
 };
 
 /// General workspace with `grouped` in a "Team" section and `loose` outside it.
@@ -390,8 +390,13 @@ fn smart_headers_toggle_but_never_rename_or_take_drops(cx: &mut TestAppContext) 
         window.render_frame(cx);
         assert_eq!(stored_group(&view, &recent, cx), Some(group));
 
-        // Opening the sleeping chat wakes it, which empties Idle.
+        // The sleeping chat stays in Idle while it is open, then wakes into Active.
         window.click("sidebar-group-1-item-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_sidebar_item_key(), Some(old.clone()));
+        assert!(window.find("sidebar-group-1-item-0").visible());
+        assert_eq!(shown_in(&view, &old, cx), ("Idle".into(), false));
+        window.click("sidebar-group-0-item-0", cx);
         window.render_frame(cx);
         assert!(window.try_find("sidebar-group-1").is_none());
         let mut order = view.read(cx).active_ctrl_digit_order();
@@ -399,6 +404,124 @@ fn smart_headers_toggle_but_never_rename_or_take_drops(cx: &mut TestAppContext) 
         let mut both = vec![recent, old];
         both.sort();
         assert_eq!(order, both);
+    })
+    .unwrap();
+}
+
+/// The section a chat's row is in, and whether the row shows its blue dot.
+fn shown_in(view: &Entity<MultibotView>, key: &str, cx: &App) -> (String, bool) {
+    view.read(cx)
+        .sidebar_layout(now_unix_ms())
+        .groups
+        .iter()
+        .find_map(|group| {
+            let row = group.items.iter().find(|row| row.session_key == key)?;
+            Some((group.group.name.clone(), row.unread))
+        })
+        .unwrap()
+}
+
+/// A new reply lands in session `index`, also when that chat is open.
+fn receive_reply(view: &Entity<MultibotView>, index: usize, id: &str, cx: &mut App) {
+    view.update(cx, |v, cx| {
+        let session = &mut v.connection.sessions[index];
+        session.needs_attention = true;
+        session.last_assistant_id = Some(id.into());
+        session.last_assistant_ms = Some(now_unix_ms());
+        let session = session.clone();
+        if let Some(open) = v.selection.selected_session.as_mut()
+            && open.id == session.id
+        {
+            *open = session;
+        }
+        v.sync_sessions_to_shared(cx);
+        cx.notify();
+    });
+}
+
+fn open_chat(view: &Entity<MultibotView>, key: &str, cx: &mut App) {
+    view.update(cx, |v, cx| v.open_session_key_with_tracking(key, false, cx));
+}
+
+#[gpui_kit::test]
+fn an_opened_unread_chat_stays_in_unread_until_another_chat_opens(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let (recent, old) = seed_all(&view, cx);
+        view.update(cx, |v, cx| v.set_all_sidebar_smart_sections(true, cx));
+        for way in ["click", "ctrl-1"] {
+            open_chat(&view, &old, cx);
+            receive_reply(&view, 0, way, cx);
+            window.render_frame(cx);
+            assert_eq!(shown_in(&view, &recent, cx), ("Unread".into(), true));
+
+            if way == "click" {
+                window.click("sidebar-group-0-item-0", cx);
+            } else {
+                window.press(way, cx);
+            }
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).active_sidebar_item_key(),
+                Some(recent.clone()),
+                "{way}"
+            );
+            assert_eq!(
+                shown_in(&view, &recent, cx),
+                ("Unread".into(), false),
+                "{way}"
+            );
+
+            open_chat(&view, &old, cx);
+            assert_eq!(
+                shown_in(&view, &recent, cx),
+                ("Active".into(), false),
+                "{way}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_chat_opened_from_collapsed_idle_shows_up_in_active(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _, cx| {
+        let (_, old) = seed_all(&view, cx);
+        view.update(cx, |v, cx| v.set_all_sidebar_smart_sections(true, cx));
+        assert_eq!(shown_in(&view, &old, cx), ("Idle".into(), false));
+        open_chat(&view, &old, cx);
+        assert_eq!(shown_in(&view, &old, cx), ("Active".into(), false));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn focusing_the_window_reads_the_open_chat_without_moving_it(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_view_with_entity(cx);
+    cx.update_window(handle, |_, _, cx| {
+        let (recent, old) = seed_all(&view, cx);
+        view.update(cx, |v, cx| {
+            v.set_all_sidebar_smart_sections(true, cx);
+            v.sidebar_state
+                .workspace_store
+                .toggle_smart_section_collapsed(SMART_SECTION_IDLE_ID);
+            v.sync_workspace_to_shared(cx);
+        });
+        for (index, open, other, section) in
+            [(1, &old, &recent, "Idle"), (0, &recent, &old, "Active")]
+        {
+            open_chat(&view, open, cx);
+            assert_eq!(shown_in(&view, open, cx), (section.into(), false));
+            view.update(cx, |v, cx| v.window_activation_changed(false, cx));
+            receive_reply(&view, index, "while-away", cx);
+            assert_eq!(shown_in(&view, open, cx), ("Unread".into(), true));
+
+            view.update(cx, |v, cx| v.window_activation_changed(true, cx));
+            assert_eq!(shown_in(&view, open, cx), ("Unread".into(), false));
+            open_chat(&view, other, cx);
+            assert_eq!(shown_in(&view, open, cx), ("Active".into(), false));
+        }
     })
     .unwrap();
 }

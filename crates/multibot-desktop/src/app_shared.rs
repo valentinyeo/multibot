@@ -258,6 +258,7 @@ impl MultibotView {
                     != next_settings.all_sidebar_smart_sections_config();
             self.settings = next_settings;
             if sections_changed {
+                self.sidebar_state.pinned_smart_section = None;
                 self.reset_list_order(cx);
             }
             self.slash_picker_state.usage = self.settings.slash_command_usage.clone();

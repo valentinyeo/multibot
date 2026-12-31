@@ -5877,6 +5877,7 @@ fn hidden_groups_flatten_into_recents_and_come_back_untouched() {
                 None,
                 show_groups,
                 AllSidebarSmartSectionsConfig::default(),
+                None,
                 1_000,
             )
         };
@@ -5941,6 +5942,7 @@ fn reorder_with_hidden_groups_moves_through_the_flat_list_and_keeps_groups() {
         None,
         false,
         AllSidebarSmartSectionsConfig::default(),
+        None,
         1000,
     );
     assert_eq!(flat.flat_display_order, vec![key(1), key(0), key(2)]);
@@ -6067,6 +6069,7 @@ fn smart_layout(
         None,
         false,
         config,
+        None,
         SMART_NOW,
     )
 }
@@ -6264,4 +6267,88 @@ fn smart_sections_leave_every_other_list_and_manual_order_alone() {
     let flat = all_smart_layout(&store, &sessions, off);
     assert!(flat.groups.is_empty());
     assert_eq!(flat.recents.len(), sessions.len());
+}
+
+fn layout_with_open_chat(
+    store: &WorkspaceStore,
+    sessions: &[SessionSummary],
+    open: &str,
+    pin: Option<(&str, SmartSection)>,
+    config: AllSidebarSmartSectionsConfig,
+) -> SidebarLayout {
+    let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
+    store.compute_sidebar_layout_in_scope(
+        ALL_WORKSPACES_ID,
+        WorkspaceView::All,
+        &inputs,
+        false,
+        Some(open),
+        None,
+        false,
+        config,
+        pin,
+        SMART_NOW,
+    )
+}
+
+#[test]
+fn the_open_chat_stays_in_its_smart_section_until_another_one_opens() {
+    let mut store = WorkspaceStore::new();
+    let mut sessions = smart_sessions();
+    let key = |id: &str| canonical_session_key("h", AgentKind::Claude, id);
+    let find = |layout: &SidebarLayout, id: &str| {
+        layout
+            .groups
+            .iter()
+            .find_map(|view| {
+                let row = view.items.iter().find(|row| row.session_id == id)?;
+                Some((SmartSection::from_id(&view.group.id).unwrap(), row.unread))
+            })
+            .unwrap()
+    };
+
+    let other = key("recent");
+    for (id, held, released) in [
+        (
+            "unread-proactive",
+            SmartSection::Unread,
+            SmartSection::Proactive,
+        ),
+        ("old", SmartSection::Idle, SmartSection::Active),
+    ] {
+        let open = key(id);
+        let summary = sessions.iter().find(|s| s.id == id).unwrap().clone();
+        let before = layout_with_open_chat(&store, &sessions, &other, None, ALL_SMART);
+        assert_eq!(find(&before, id).0, held, "{id}");
+        store.record_session_view(&open, SMART_NOW);
+        store.mark_session_read(&open, &summary);
+
+        let pin = Some((open.as_str(), held));
+        let opened = layout_with_open_chat(&store, &sessions, &open, pin, ALL_SMART);
+        assert_eq!(find(&opened, id), (held, false), "{id}");
+        assert_eq!(
+            opened.flat_display_order, before.flat_display_order,
+            "{id}: opening a chat must not move any row"
+        );
+        let left = layout_with_open_chat(&store, &sessions, &other, pin, ALL_SMART);
+        assert_eq!(find(&left, id), (released, false), "{id}");
+    }
+
+    // A section that was switched off cannot hold a chat.
+    let old = key("old");
+    let pin = Some((old.as_str(), SmartSection::Idle));
+    let no_idle = AllSidebarSmartSectionsConfig {
+        idle: false,
+        ..ALL_SMART
+    };
+    let hidden = layout_with_open_chat(&store, &sessions, &old, pin, no_idle);
+    assert_eq!(find(&hidden, "old").0, SmartSection::Active);
+
+    // A fresh alert still wins over the hold.
+    let reply = sessions.iter_mut().find(|s| s.id == "old").unwrap();
+    reply.needs_attention = true;
+    reply.last_assistant_id = Some("new-reply".into());
+    reply.last_assistant_ms = Some(SMART_NOW);
+    let alerted = layout_with_open_chat(&store, &sessions, &old, pin, ALL_SMART);
+    assert_eq!(find(&alerted, "old"), (SmartSection::Unread, true));
 }

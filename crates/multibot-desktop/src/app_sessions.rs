@@ -285,6 +285,7 @@ impl MultibotView {
     pub(crate) fn clear_active_session_view(&mut self, cx: &mut Context<Self>) {
         self.cancel_frequent_dwell();
         self.close_room();
+        self.sidebar_state.pinned_smart_section = None;
         self.switch_session_draft(None, cx);
         self.chat_state.busy_dots = None;
         self.chat_state.busy_timer_key = None;
@@ -330,6 +331,7 @@ impl MultibotView {
         self.cancel_frequent_dwell();
         let next_key = canonical_session_key(&host, session.agent, &session.id);
         self.remember_departed_item(Some(&next_key));
+        self.capture_smart_section_for_selection(&next_key, &session);
         let unread_visit = self.unread_visit_for(&next_key, &session);
         self.close_room();
         self.chat_state.draft_session = None;

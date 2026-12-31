@@ -192,6 +192,7 @@ impl MultibotView {
 
     pub(crate) fn set_all_sidebar_smart_sections(&mut self, on: bool, cx: &mut Context<Self>) {
         self.settings.all_sidebar_smart_sections = on;
+        self.sidebar_state.pinned_smart_section = None;
         self.reset_list_order(cx);
         self.share_and_save_settings(cx);
     }
