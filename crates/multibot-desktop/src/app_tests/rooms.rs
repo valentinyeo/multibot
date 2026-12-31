@@ -1,5 +1,7 @@
 use super::*;
-use multibot_core::workspaces::{ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, room_session_key};
+use multibot_core::workspaces::{
+    ALL_WORKSPACES_ID, DEFAULT_WORKSPACE_ID, PinScope, room_session_key,
+};
 use multibot_proto::{RoomMember, RoomMessage, RoomSenderKind, RoomSummary};
 
 const HOST: &str = "vps";
@@ -389,7 +391,9 @@ fn rooms_drag_into_sections_pin_star_and_move_like_chats(cx: &mut TestAppContext
 
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
-            v.sidebar_state.workspace_store.toggle_pin(&key, false);
+            v.sidebar_state
+                .workspace_store
+                .toggle_pin(&key, PinScope::Workspace);
             cx.notify();
         });
         window.render_frame(cx);
@@ -465,7 +469,9 @@ fn section_header_clicks_hide_rows_persist_and_sync_across_windows(cx: &mut Test
             v.sidebar_state.active_workspace_id = DEFAULT_WORKSPACE_ID.into();
             let pin = v.session_key_for(&v.connection.sessions[0]);
             let grouped = v.session_key_for(&v.connection.sessions[1]);
-            v.sidebar_state.workspace_store.toggle_pin(&pin, false);
+            v.sidebar_state
+                .workspace_store
+                .toggle_pin(&pin, PinScope::Workspace);
             v.sidebar_state.workspace_store.toggle_group_for_session(
                 &grouped,
                 DEFAULT_WORKSPACE_ID,

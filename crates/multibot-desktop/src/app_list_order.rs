@@ -183,11 +183,11 @@ impl MultibotView {
             }
             hold(&mut layout.recents);
         }
+        // Same order as the live layout, or `defer_list_resort` always sees a change.
         layout.flat_display_order = layout
-            .groups
+            .pinned_tiles
             .iter()
-            .flat_map(|g| &g.items)
-            .chain(&layout.pinned_tiles)
+            .chain(layout.groups.iter().flat_map(|g| &g.items))
             .chain(&layout.recents)
             .map(|r| r.session_key.clone())
             .collect();

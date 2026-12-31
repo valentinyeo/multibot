@@ -1,7 +1,7 @@
 use super::*;
 use crate::state::SharedAppStore;
 use gpui_kit::AppContext;
-use multibot_core::workspaces::{DEFAULT_WORKSPACE_ID, WorkspaceError};
+use multibot_core::workspaces::{DEFAULT_WORKSPACE_ID, PinScope, WorkspaceError};
 
 impl MultibotView {
     /// Loads persisted `workspaces.json` and `palette-stats.json` (called by M6 startup wiring).
@@ -649,6 +649,22 @@ impl MultibotView {
         if self.find_sidebar_item(session_key).is_none() {
             return;
         }
+        // Dragging a pin out of `All` only unpins it there; its workspace group and pin stay.
+        if self.sidebar_state.active_workspace_id == ALL_WORKSPACES_ID
+            && self
+                .sidebar_state
+                .workspace_store
+                .is_pinned(session_key, PinScope::All)
+        {
+            self.sidebar_state
+                .workspace_store
+                .toggle_pin(session_key, PinScope::All);
+            self.cleanup_unmounted_surface_state();
+            self.persist_workspace_store_if_enabled();
+            self.sync_workspace_to_shared(cx);
+            cx.notify();
+            return;
+        }
         let ws_id = if self.sidebar_state.active_workspace_id == ALL_WORKSPACES_ID {
             self.sidebar_state
                 .workspace_store
@@ -673,7 +689,8 @@ impl MultibotView {
             }
         });
         let in_starred = ws_id == STARRED_WORKSPACE_ID;
-        let pinned = store.is_pinned(session_key, in_starred);
+        let scope = PinScope::for_workspace_id(&ws_id);
+        let pinned = store.is_pinned(session_key, scope);
         if current_group == group_id && !pinned {
             return;
         }
@@ -682,7 +699,7 @@ impl MultibotView {
             if !pinned {
                 return;
             }
-            store.toggle_pin(session_key, in_starred);
+            store.toggle_pin(session_key, scope);
         } else if in_starred {
             // Starred membership has a separate toggle command and must not alter normal groups.
             if current_group != group_id {
@@ -693,8 +710,8 @@ impl MultibotView {
                     store.toggle_group_for_session(session_key, &ws_id, Some(gid), "");
                 }
             }
-            if store.is_pinned(session_key, true) {
-                store.toggle_pin(session_key, true);
+            if pinned {
+                store.toggle_pin(session_key, scope);
             }
         } else if !store.assign_session_group(session_key, group_id) {
             return;

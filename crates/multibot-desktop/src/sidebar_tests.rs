@@ -1,7 +1,7 @@
 use super::*;
 use gpui_kit::{AppContext, Entity, Focusable, TestAppContext, WindowOptions, test::TestWindowExt};
-use multibot_core::workspaces::DEFAULT_WORKSPACE_ID;
 use multibot_core::workspaces::canonicalize_session_title;
+use multibot_core::workspaces::{DEFAULT_WORKSPACE_ID, PinScope};
 use multibot_proto::AgentKind;
 use std::sync::Arc;
 use std::time::Duration;
@@ -220,7 +220,7 @@ fn sidebar_drag_adds_moves_and_ungroups_via_headers_and_member_rows(cx: &mut Tes
             view.update(cx, |v, cx| {
                 v.sidebar_state
                     .workspace_store
-                    .toggle_pin(&keys[0], scope == STARRED_WORKSPACE_ID);
+                    .toggle_pin(&keys[0], PinScope::for_workspace_id(scope));
                 cx.notify();
             });
             window.render_frame(cx);
@@ -231,7 +231,7 @@ fn sidebar_drag_adds_moves_and_ungroups_via_headers_and_member_rows(cx: &mut Tes
                     .read(cx)
                     .sidebar_state
                     .workspace_store
-                    .is_pinned(&keys[0], scope == STARRED_WORKSPACE_ID)
+                    .is_pinned(&keys[0], PinScope::for_workspace_id(scope))
             );
             window.drag_to("sidebar-group-0-item-0", "sidebar-recents-header", cx);
             assert_eq!(membership(cx), None);
@@ -590,7 +590,9 @@ fn sidebar_sessions_are_single_line_with_bare_icons(cx: &mut TestAppContext) {
                 .iter()
                 .map(|session| v.session_key_for(session))
                 .collect::<Vec<_>>();
-            v.sidebar_state.workspace_store.toggle_pin(&keys[0], false);
+            v.sidebar_state
+                .workspace_store
+                .toggle_pin(&keys[0], PinScope::Workspace);
             // Persisted icon choices must not affect the new row geometry.
             let meta = v
                 .sidebar_state
@@ -644,7 +646,9 @@ fn sidebar_sessions_are_single_line_with_bare_icons(cx: &mut TestAppContext) {
             );
         }
         view.update(cx, |v, cx| {
-            v.sidebar_state.workspace_store.toggle_pin(&keys[1], false);
+            v.sidebar_state
+                .workspace_store
+                .toggle_pin(&keys[1], PinScope::Workspace);
             v.start_sidebar_rename_with_window(keys[0].clone(), window, cx);
             cx.notify();
         });
@@ -752,7 +756,9 @@ fn sidebar_ctrl_jump_badges_use_white_text_in_dark_outlined_bubbles(cx: &mut Tes
         assert_dark_bubble(window, "session-0-jump-badge", theme::bg_surface());
 
         view.update(cx, |v, cx| {
-            v.sidebar_state.workspace_store.toggle_pin(&k0, false);
+            v.sidebar_state
+                .workspace_store
+                .toggle_pin(&k0, PinScope::Workspace);
             cx.notify();
         });
         window.render_frame(cx);
@@ -832,7 +838,9 @@ fn sidebar_subworker_badges_only_show_for_live_workers(cx: &mut TestAppContext) 
             }
         }
         view.update(cx, |v, cx| {
-            v.sidebar_state.workspace_store.toggle_pin(&keys[0], false);
+            v.sidebar_state
+                .workspace_store
+                .toggle_pin(&keys[0], PinScope::Workspace);
             cx.notify();
         });
         window.render_frame(cx);
@@ -1176,7 +1184,9 @@ fn renders_pinned_groups_recents_and_cycles_three_modes(cx: &mut TestAppContext)
             v.connection.sessions = sample_sessions();
             let k1 = v.session_key_for(&v.connection.sessions[0]);
             let k2 = v.session_key_for(&v.connection.sessions[1]);
-            v.sidebar_state.workspace_store.toggle_pin(&k1, false);
+            v.sidebar_state
+                .workspace_store
+                .toggle_pin(&k1, PinScope::Workspace);
             v.sidebar_state.workspace_store.toggle_favorite(&k1);
             v.sidebar_state.workspace_store.toggle_group_for_session(
                 &k2,
@@ -1241,7 +1251,9 @@ fn section_headers_show_names_and_clicks_toggle_session_visibility(cx: &mut Test
                 v.connection.sessions = sample_sessions();
                 let pin = v.session_key_for(&v.connection.sessions[0]);
                 let grouped = v.session_key_for(&v.connection.sessions[1]);
-                v.sidebar_state.workspace_store.toggle_pin(&pin, false);
+                v.sidebar_state
+                    .workspace_store
+                    .toggle_pin(&pin, PinScope::Workspace);
                 let group =
                     v.sidebar_state
                         .workspace_store
@@ -1310,7 +1322,9 @@ fn right_click_scopes_shared_commands_to_pinned_grouped_recent_and_rail_sessions
         let keys = view.update(cx, |v, cx| {
             v.connection.sessions = sample_sessions();
             let keys: Vec<_> = v.connection.sessions.iter().map(|s| v.session_key_for(s)).collect();
-            v.sidebar_state.workspace_store.toggle_pin(&keys[0], false);
+            v.sidebar_state
+                .workspace_store
+                .toggle_pin(&keys[0], PinScope::Workspace);
             v.sidebar_state.workspace_store.toggle_group_for_session(&keys[1], DEFAULT_WORKSPACE_ID, None, "Backend");
             v.select_session(v.connection.sessions[0].clone(), cx);
             cx.notify();
@@ -1439,7 +1453,7 @@ fn sidebar_group_activity_order_survives_selection_and_palette_pin_round_trip(
             assert!(window.find("sidebar-group-0-item-2").visible());
             view.read_with(cx, |v, _| {
                 let store = &v.sidebar_state.workspace_store;
-                assert!(!store.is_pinned(&keys[0], workspace_id == STARRED_WORKSPACE_ID));
+                assert!(!store.is_pinned(&keys[0], PinScope::for_workspace_id(workspace_id)));
                 let layout = store.compute_sidebar_layout(
                     workspace_id,
                     &v.session_inputs(),
@@ -1975,7 +1989,9 @@ fn every_sidebar_agent_reveals_cli_and_directory_only_on_hover(cx: &mut TestAppC
                     }];
                     let key = v.session_key_for(&v.connection.sessions[0]);
                     if pinned {
-                        v.sidebar_state.workspace_store.toggle_pin(&key, false);
+                        v.sidebar_state
+                            .workspace_store
+                            .toggle_pin(&key, PinScope::Workspace);
                     }
                     cx.notify();
                     key
@@ -2497,7 +2513,9 @@ fn sidebar_recents_sync_pinned_collapse_and_modal_precedence(cx: &mut TestAppCon
         view.update(cx, |v, cx| {
             v.connection.sessions = sample_sessions();
             let k1 = v.session_key_for(&v.connection.sessions[0]);
-            v.sidebar_state.workspace_store.toggle_pin(&k1, false);
+            v.sidebar_state
+                .workspace_store
+                .toggle_pin(&k1, PinScope::Workspace);
             cx.notify();
         });
         window.render_frame(cx);

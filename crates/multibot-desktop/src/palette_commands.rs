@@ -1,6 +1,6 @@
 use super::*;
 use crate::chat_view::MessageMenuAction;
-use multibot_core::workspaces::{ReorderDirection, SmartSection};
+use multibot_core::workspaces::{PinScope, ReorderDirection, SmartSection};
 
 impl MultibotView {
     pub(super) fn start_agent_session(
@@ -1814,11 +1814,9 @@ impl MultibotView {
                     "pal-cmd-pin" => {
                         self.reset_list_order(cx);
                         if let Some(ref key) = target_key {
-                            let in_starred =
-                                self.sidebar_state.active_workspace_id == STARRED_WORKSPACE_ID;
-                            self.sidebar_state
-                                .workspace_store
-                                .toggle_pin(key, in_starred);
+                            let scope =
+                                PinScope::for_workspace_id(&self.sidebar_state.active_workspace_id);
+                            self.sidebar_state.workspace_store.toggle_pin(key, scope);
                             self.cleanup_unmounted_surface_state();
                             self.persist_workspace_store_if_enabled();
                         }

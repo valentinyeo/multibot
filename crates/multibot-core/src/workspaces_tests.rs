@@ -881,7 +881,7 @@ fn all_workspaces_is_flat_recent_order_including_pinned_grouped_and_muted() {
         make_input("host", &archived),
     ];
     store.assign_session_workspace(&inputs[0].key, &work.id);
-    store.toggle_pin(&inputs[0].key, false);
+    store.toggle_pin(&inputs[0].key, PinScope::Workspace);
     store.toggle_favorite(&inputs[0].key);
     store.toggle_group_for_session(&inputs[1].key, DEFAULT_WORKSPACE_ID, None, "Group");
     store.session_meta.get_mut(&inputs[1].key).unwrap().muted = true;
@@ -1937,8 +1937,8 @@ fn sidebar_sections_use_message_activity_and_restore_unpinned_group_members() {
             store.toggle_group_for_session(key, workspace_id, Some(&group.id), "");
         }
         store.toggle_session_muted(&keys[2]);
-        let in_starred = workspace_id == STARRED_WORKSPACE_ID;
-        assert!(store.toggle_pin(&keys[0], in_starred));
+        let pin_scope = PinScope::for_workspace_id(workspace_id);
+        assert!(store.toggle_pin(&keys[0], pin_scope));
         let pinned = store.compute_sidebar_layout(workspace_id, &inputs, false, 1000);
         assert_eq!(
             pinned
@@ -1961,11 +1961,11 @@ fn sidebar_sections_use_message_activity_and_restore_unpinned_group_members() {
             pinned.flat_display_order,
             vec![keys[0].clone(), keys[2].clone(), keys[1].clone()]
         );
-        assert!(!store.toggle_pin(&keys[0], in_starred));
+        assert!(!store.toggle_pin(&keys[0], pin_scope));
         store.record_session_view(&keys[0], 9000);
         let store: WorkspaceStore =
             serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
-        assert!(!store.is_pinned(&keys[0], in_starred));
+        assert!(!store.is_pinned(&keys[0], pin_scope));
         let unpinned = store.compute_sidebar_layout(workspace_id, &inputs, false, 10000);
         assert!(unpinned.pinned_tiles.is_empty());
         assert_eq!(
@@ -2008,14 +2008,14 @@ fn ungrouped_pin_choices_and_activity_order_survive_save_and_reload() {
         for input in &inputs {
             store.favorites.insert(input.key.clone());
         }
-        let in_starred = workspace_id == STARRED_WORKSPACE_ID;
+        let pin_scope = PinScope::for_workspace_id(workspace_id);
         for index in [0, 2] {
-            assert!(store.toggle_pin(&inputs[index].key, in_starred));
+            assert!(store.toggle_pin(&inputs[index].key, pin_scope));
             store.save_to(&path).unwrap();
             store = WorkspaceStore::load_from(&path).unwrap();
             let pinned = store.compute_sidebar_layout(workspace_id, &inputs, false, 1000);
             assert_eq!(pinned.pinned_tiles[0].session_key, inputs[index].key);
-            assert!(!store.toggle_pin(&inputs[index].key, in_starred));
+            assert!(!store.toggle_pin(&inputs[index].key, pin_scope));
             store.save_to(&path).unwrap();
             store = WorkspaceStore::load_from(&path).unwrap();
             let unpinned = store.compute_sidebar_layout(workspace_id, &inputs, false, 1000);
@@ -2060,15 +2060,15 @@ fn reconciliation_cannot_restore_explicitly_unpinned_sessions() {
         },
     );
     store.reconcile_live_session_keys(std::slice::from_ref(&live));
-    assert!(store.is_pinned(&live, false));
-    assert!(store.is_pinned(&live, true));
-    assert!(!store.toggle_pin(&live, false));
-    assert!(!store.toggle_pin(&live, true));
+    assert!(store.is_pinned(&live, PinScope::Workspace));
+    assert!(store.is_pinned(&live, PinScope::Starred));
+    assert!(!store.toggle_pin(&live, PinScope::Workspace));
+    assert!(!store.toggle_pin(&live, PinScope::Starred));
     let mut store: WorkspaceStore =
         serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
     store.reconcile_live_session_keys(std::slice::from_ref(&live));
-    assert!(!store.is_pinned(&live, false));
-    assert!(!store.is_pinned(&live, true));
+    assert!(!store.is_pinned(&live, PinScope::Workspace));
+    assert!(!store.is_pinned(&live, PinScope::Starred));
 }
 
 #[test]
@@ -2097,11 +2097,11 @@ fn sidebar_pins_precede_groups_and_recents_follow_message_activity() {
     let grp = store.create_group(DEFAULT_WORKSPACE_ID, "Core", None);
     store.toggle_group_for_session(&k(0), DEFAULT_WORKSPACE_ID, Some(&grp.id), "");
     store.toggle_group_for_session(&k(1), DEFAULT_WORKSPACE_ID, Some(&grp.id), "");
-    store.toggle_pin(&k(1), false); // A grouped pin moves to the shared Pinned area.
+    store.toggle_pin(&k(1), PinScope::Workspace); // A grouped pin moves to the shared Pinned area.
 
     // Ungrouped pinned in manual order (pin_b=0, pin_a=1)
-    store.toggle_pin(&k(2), false);
-    store.toggle_pin(&k(3), false);
+    store.toggle_pin(&k(2), PinScope::Workspace);
+    store.toggle_pin(&k(3), PinScope::Workspace);
     store.session_meta.get_mut(&k(3)).unwrap().manual_order = Some(0);
     store.session_meta.get_mut(&k(2)).unwrap().manual_order = Some(1);
 
@@ -2142,14 +2142,14 @@ fn sidebar_pins_precede_groups_and_recents_follow_message_activity() {
     // Starred workspace uses independent starred_pinned & starred_group_id
     store.toggle_favorite(&k(5));
     store.toggle_favorite(&k(6));
-    store.toggle_pin(&k(5), true); // pinned ONLY in Starred
+    store.toggle_pin(&k(5), PinScope::Starred); // pinned ONLY in Starred
     let star_layout = store.compute_sidebar_layout(STARRED_WORKSPACE_ID, &inputs, false, 1000);
     assert_eq!(star_layout.pinned_tiles.len(), 1);
     assert_eq!(star_layout.pinned_tiles[0].session_id, "rold");
     assert_eq!(star_layout.recents.len(), 1);
     assert_eq!(star_layout.recents[0].session_id, "rnew");
     // Normal workspace pin unchanged
-    assert!(!store.is_pinned(&k(5), false));
+    assert!(!store.is_pinned(&k(5), PinScope::Workspace));
 }
 
 #[test]
@@ -2167,7 +2167,7 @@ fn sidebar_manual_reorder_materializes_and_respects_boundaries() {
     let grp = store.create_group(DEFAULT_WORKSPACE_ID, "G", None);
     store.toggle_group_for_session(&k(0), DEFAULT_WORKSPACE_ID, Some(&grp.id), "");
     store.toggle_group_for_session(&k(1), DEFAULT_WORKSPACE_ID, Some(&grp.id), "");
-    store.toggle_pin(&k(2), false);
+    store.toggle_pin(&k(2), PinScope::Workspace);
 
     assert!(store.auto_sort);
     // Move g2 up inside group -> materializes order and disables auto_sort
@@ -2254,7 +2254,7 @@ fn ctrl_digit_resolution_pinned_first_and_unread_only() {
 
     let grp = store.create_group(DEFAULT_WORKSPACE_ID, "Grp", None);
     store.toggle_group_for_session(&k(0), DEFAULT_WORKSPACE_ID, Some(&grp.id), "");
-    store.toggle_pin(&k(1), false);
+    store.toggle_pin(&k(1), PinScope::Workspace);
 
     // Open group: pinned first (1), then group (2), then recents (3, 4)
     let layout = store.compute_sidebar_layout(DEFAULT_WORKSPACE_ID, &inputs, false, 1000);
@@ -2391,7 +2391,7 @@ fn sidebar_frequent_decays_stale_visit_counts_below_fresh_work() {
         for index in 1..=3_i64 {
             store.record_frequent_visit(&k(2), now - index * minute);
         }
-        store.toggle_pin(&k(0), false);
+        store.toggle_pin(&k(0), PinScope::Workspace);
         store.toggle_group_for_session(&k(2), DEFAULT_WORKSPACE_ID, None, "Group");
         store.session_meta.get_mut(&k(0)).unwrap().manual_order = Some(0);
         store.recents_section_collapsed = true;
@@ -3938,7 +3938,7 @@ fn ctrl_digit_order_skips_collapsed_sections_and_palette_matches_non_alnum_word_
     let s2 = make_session("s2", AgentKind::Claude, "Recent", 200, false, false);
     let all = [s1, s2];
     let inputs: Vec<_> = all.iter().map(|s| make_input("h", s)).collect();
-    store.toggle_pin(&inputs[0].key, false);
+    store.toggle_pin(&inputs[0].key, PinScope::Workspace);
 
     store.pinned_section_collapsed = true;
     let layout1 = store.compute_sidebar_layout(DEFAULT_WORKSPACE_ID, &inputs, false, 1000);
@@ -5839,11 +5839,11 @@ fn copying_a_workspace_files_the_new_chat_and_leaves_the_old_one_alone() {
     assert!(!store.session_meta.contains_key("fork"));
 
     store.assign_session_workspace("source", &workspace);
-    store.toggle_pin("source", false);
+    store.toggle_pin("source", PinScope::Workspace);
     let source = store.session_meta["source"].clone();
     store.copy_session_workspace("source", "fork");
     assert_eq!(store.effective_workspace_id("fork"), workspace);
-    assert!(!store.is_pinned("fork", false));
+    assert!(!store.is_pinned("fork", PinScope::Workspace));
     assert_eq!(store.session_meta["source"], source);
 }
 
@@ -5901,7 +5901,7 @@ fn hidden_groups_flatten_into_recents_and_come_back_untouched() {
         assert!(grouped.ctrl_digit_order.is_empty());
 
         // A pin brings the Recents header back, so its collapse applies again.
-        store.toggle_pin(&key(2), scope == STARRED_WORKSPACE_ID);
+        store.toggle_pin(&key(2), PinScope::for_workspace_id(scope));
         let pinned = layout(&store, false);
         assert!(pinned.has_recents_header);
         assert_eq!(pinned.recents.len(), 2);
@@ -6273,6 +6273,129 @@ fn smart_sections_leave_every_other_list_and_manual_order_alone() {
         assert!(flat.groups.is_empty(), "{config:?}");
         assert_eq!(flat.recents.len(), sessions.len(), "{config:?}");
     }
+}
+
+#[test]
+fn pins_in_all_stay_on_top_whatever_the_chat_is_doing() {
+    let mut store = WorkspaceStore::new();
+    let sessions = smart_sessions();
+    let key = |id: &str| canonical_session_key("h", AgentKind::Claude, id);
+    // One chat from each section, pinned in this order.
+    let pins = ["old", "proactive", "unread-proactive", "recent"];
+    for id in pins {
+        assert!(store.toggle_pin(&key(id), PinScope::All));
+    }
+
+    let layout = all_smart_layout(&store, &sessions, ALL_SMART);
+    let ids: Vec<_> = layout.pinned_tiles.iter().map(|r| &*r.session_id).collect();
+    assert_eq!(ids, pins);
+    assert!(
+        layout
+            .pinned_tiles
+            .iter()
+            .all(|r| r.pinned && !r.idle_sleeping)
+    );
+    assert_eq!(
+        section_ids(&layout),
+        vec![
+            ("Unread", vec!["old-blocked"]),
+            ("Active", vec!["paused-proactive", "old-working"]),
+            ("Proactive", vec!["old-proactive"]),
+        ]
+    );
+    assert!(!layout.has_recents_header);
+    let expected: Vec<_> = pins
+        .into_iter()
+        .chain([
+            "old-blocked",
+            "paused-proactive",
+            "old-working",
+            "old-proactive",
+        ])
+        .map(key)
+        .collect();
+    assert_eq!(layout.flat_display_order, expected);
+    assert_eq!(layout.ctrl_digit_order, expected);
+
+    // Without Smart sections a Recents header divides the pins from the rest.
+    let flat = all_smart_layout(&store, &sessions, AllSidebarSmartSectionsConfig::default());
+    assert_eq!(flat.pinned_tiles, layout.pinned_tiles);
+    assert_eq!(flat.recents.len(), sessions.len() - pins.len());
+    assert!(flat.has_recents_header);
+
+    assert!(!store.toggle_pin(&key("old"), PinScope::All));
+    assert_eq!(store.session_meta[&key("old")].all_manual_order, None);
+    let layout = all_smart_layout(&store, &sessions, ALL_SMART);
+    assert_eq!(layout.pinned_tiles.len(), pins.len() - 1);
+    assert_eq!(section_ids(&layout).last(), Some(&("Idle", vec!["old"])));
+}
+
+#[test]
+fn pins_in_all_workspaces_and_starred_are_independent_and_survive_a_reload() {
+    let sessions = smart_sessions();
+    let key = canonical_session_key("h", AgentKind::Claude, "recent");
+    let scopes = [
+        DEFAULT_WORKSPACE_ID,
+        STARRED_WORKSPACE_ID,
+        ALL_WORKSPACES_ID,
+    ];
+    for pinned_in in scopes {
+        let mut store = WorkspaceStore::new();
+        store.toggle_favorite(&key);
+        store.toggle_pin(&key, PinScope::for_workspace_id(pinned_in));
+        let saved = serde_json::to_string(&store).unwrap();
+        let store: WorkspaceStore = serde_json::from_str(&saved).unwrap();
+        for scope in scopes {
+            let layout = smart_layout(
+                &store,
+                &sessions,
+                scope,
+                WorkspaceView::All,
+                false,
+                ALL_SMART,
+            );
+            assert_eq!(
+                layout.pinned_tiles.len(),
+                usize::from(scope == pinned_in),
+                "pinned in {pinned_in}, shown in {scope}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reordering_pins_in_all_leaves_named_workspaces_alone() {
+    let mut store = WorkspaceStore::new();
+    let sessions = smart_sessions();
+    let inputs: Vec<_> = sessions.iter().map(|s| make_input("h", s)).collect();
+    let key = |id: &str| canonical_session_key("h", AgentKind::Claude, id);
+    for id in ["recent", "old", "proactive"] {
+        store.toggle_pin(&key(id), PinScope::All);
+    }
+    let mut reorder = |id: &str, direction| {
+        store.reorder_session(
+            ALL_WORKSPACES_ID,
+            &key(id),
+            direction,
+            &inputs,
+            true,
+            SMART_NOW,
+        )
+    };
+    assert!(reorder("proactive", ReorderDirection::Up));
+    assert!(!reorder("recent", ReorderDirection::Up));
+    assert!(!reorder("old-working", ReorderDirection::Up));
+
+    let layout = all_smart_layout(&store, &sessions, ALL_SMART);
+    let ids: Vec<_> = layout.pinned_tiles.iter().map(|r| &*r.session_id).collect();
+    assert_eq!(ids, ["recent", "proactive", "old"]);
+    assert!(store.auto_sort);
+    assert!(
+        store
+            .session_meta
+            .values()
+            .all(|m| m.manual_order.is_none())
+    );
 }
 
 fn layout_with_open_chat(

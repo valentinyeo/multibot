@@ -1658,3 +1658,28 @@ fn a_seeded_read_boundary_never_outvotes_another_devices_visit() {
     assert_eq!(seeded.unread_boundaries[key], visit);
     assert!(seeded.is_session_unread(key, &session));
 }
+
+#[test]
+fn pins_in_all_never_leave_the_device_and_survive_a_remote_edit() {
+    use crate::workspaces::PinScope;
+    let key = "VPS:claude:chat";
+    let mut store = fixture();
+    store.toggle_pin(key, PinScope::Workspace);
+    let baseline = export_sidebar_metadata(&store, &[], &Default::default(), 100);
+
+    store.toggle_pin(key, PinScope::All);
+    let exported = export_sidebar_metadata(&store, &[], &baseline, 200);
+    assert_eq!(exported, baseline);
+    let json = serde_json::to_string(&exported).unwrap();
+    assert!(!json.contains("all_pinned") && !json.contains("all_manual_order"));
+
+    let mut other = fixture();
+    apply_sidebar_state(&baseline, &mut other, &mut Vec::new()).unwrap();
+    other.toggle_pin(key, PinScope::Workspace);
+    let remote = export_sidebar_metadata(&other, &[], &baseline, 300);
+    let merged = merge_sidebar_state(&exported, &remote);
+    apply_sidebar_state(&merged, &mut store, &mut Vec::new()).unwrap();
+    assert!(!store.is_pinned(key, PinScope::Workspace));
+    assert!(store.is_pinned(key, PinScope::All));
+    assert_eq!(store.session_meta[key].all_manual_order, Some(0));
+}

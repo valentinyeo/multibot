@@ -1111,6 +1111,7 @@ fn dedup_hosts(hosts: Vec<SshHostConfig>) -> Vec<SshHostConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspaces::PinScope;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static IMPORT_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1998,23 +1999,23 @@ mod tests {
         let mut store = WorkspaceStore::new();
         store.record_session_view(key, 100);
         merge_zigshel_bundle(&mut store, &bundle);
-        assert!(store.is_pinned(key, false));
-        assert!(store.is_pinned(key, true));
-        assert!(!store.toggle_pin(key, false));
+        assert!(store.is_pinned(key, PinScope::Workspace));
+        assert!(store.is_pinned(key, PinScope::Starred));
+        assert!(!store.toggle_pin(key, PinScope::Workspace));
         let mut store: WorkspaceStore =
             serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
         merge_zigshel_bundle(&mut store, &bundle);
-        assert!(!store.is_pinned(key, false));
-        assert!(store.is_pinned(key, true));
-        assert!(!store.toggle_pin(key, true));
+        assert!(!store.is_pinned(key, PinScope::Workspace));
+        assert!(store.is_pinned(key, PinScope::Starred));
+        assert!(!store.toggle_pin(key, PinScope::Starred));
         merge_zigshel_bundle(&mut store, &bundle);
-        assert!(!store.is_pinned(key, false));
-        assert!(!store.is_pinned(key, true));
-        assert!(store.toggle_pin(key, false));
-        assert!(store.toggle_pin(key, true));
+        assert!(!store.is_pinned(key, PinScope::Workspace));
+        assert!(!store.is_pinned(key, PinScope::Starred));
+        assert!(store.toggle_pin(key, PinScope::Workspace));
+        assert!(store.toggle_pin(key, PinScope::Starred));
         merge_zigshel_bundle(&mut store, &bundle);
-        assert!(store.is_pinned(key, false));
-        assert!(store.is_pinned(key, true));
+        assert!(store.is_pinned(key, PinScope::Workspace));
+        assert!(store.is_pinned(key, PinScope::Starred));
     }
 
     #[test]
