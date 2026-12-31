@@ -303,6 +303,7 @@ async fn agy_stale_stdin_fallback_does_not_duplicate_user_history_row() {
                 interrupted: false,
                 acp: false,
                 cancelling: None,
+                idle_since: None,
                 prompt_delivered: true,
             }),
         );
@@ -451,6 +452,7 @@ async fn send_prompt_queues_behind_busy_chat_and_enforces_queue_limit() {
             interrupted: false,
             acp: false,
             cancelling: None,
+            idle_since: None,
             prompt_delivered: true,
         }),
     );
@@ -648,6 +650,7 @@ async fn queued_prompts_survive_daemon_restart() {
             interrupted: false,
             acp: false,
             cancelling: None,
+            idle_since: None,
             prompt_delivered: true,
         }),
     );
@@ -844,6 +847,7 @@ async fn cross_session_send_queues_on_busy_antigravity_host_and_keeps_options() 
             interrupted: false,
             acp: false,
             cancelling: None,
+            idle_since: None,
             prompt_delivered: true,
         }),
     );
@@ -1226,6 +1230,7 @@ async fn busy_force_send_is_not_queued_or_stopped_and_drains_after_pending_inter
                     interrupted: already_interrupted,
                     acp: false,
                     cancelling: None,
+                    idle_since: None,
                     prompt_delivered: true,
                 }),
             );
@@ -1369,6 +1374,7 @@ async fn draining_publishes_waiting_snapshot_before_dispatch_status_or_turn_end(
                 interrupted: false,
                 acp: false,
                 cancelling: None,
+                idle_since: None,
                 prompt_delivered: true,
             }),
         );

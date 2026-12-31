@@ -90,6 +90,9 @@ struct ActiveProcess {
     /// Force Send asked this ACP host to cancel its turn in process. The token tells one steer's
     /// fallback timer from a later one on the same warm host.
     cancelling: Option<u64>,
+    /// When this host ran out of work: `None` during a turn, and after one that left a tool call
+    /// running. Only `agy acp` hosts are unloaded by it.
+    idle_since: Option<tokio::time::Instant>,
     /// The agent has taken this turn's prompt: it came in argv, reached a stdin the agent reads
     /// from boot, or the host answered after reading it. Stopping the turn earlier loses it.
     prompt_delivered: bool,
@@ -159,6 +162,8 @@ enum PreparedDispatch {
         pid: u32,
         cwd: Option<String>,
         agent: AgentKind,
+        /// The host's idle clock, put back when the prompt never reaches it.
+        idle_since: Option<tokio::time::Instant>,
     },
 }
 
@@ -194,6 +199,9 @@ struct ProcessState {
     background_turns: HashSet<u32>,
     /// The Antigravity login each running `agy acp` host started with, by pid.
     agy_logins: HashMap<u32, Option<agy_acp::LoginStamp>>,
+    /// What each unloaded `agy acp` host ran with, by chat, so a prompt that names no options
+    /// starts the next host on the same model.
+    agy_unloaded_options: HashMap<String, SessionOptions>,
     watchdogs: HashMap<String, watchdog::AuthQuotaWatchdog>,
     pub(crate) cached_telemetry: HashMap<
         String,
@@ -228,6 +236,9 @@ pub struct ProcessManager {
     /// `Some` shortens how long a Force Send waits for `agy acp` to cancel its turn.
     #[cfg(test)]
     test_steer_cancel_grace: Mutex<Option<Duration>>,
+    /// `Some` shortens how long an idle `agy acp` host stays loaded.
+    #[cfg(test)]
+    test_agy_acp_idle_ttl: Mutex<Option<Duration>>,
 }
 
 impl ProcessManager {
@@ -249,6 +260,7 @@ impl ProcessManager {
                 room_turns: HashMap::new(),
                 background_turns: HashSet::new(),
                 agy_logins: HashMap::new(),
+                agy_unloaded_options: HashMap::new(),
                 watchdogs: HashMap::new(),
                 cached_telemetry: HashMap::new(),
             })),
@@ -275,6 +287,8 @@ impl ProcessManager {
             test_codex_app_server: Mutex::new(None),
             #[cfg(test)]
             test_steer_cancel_grace: Mutex::new(None),
+            #[cfg(test)]
+            test_agy_acp_idle_ttl: Mutex::new(None),
         })
     }
 
@@ -758,6 +772,7 @@ impl ProcessManager {
                         return None;
                     }
                     p.busy = true;
+                    let idle_since = p.idle_since.take();
                     p.prompt_delivered = false;
                     // A new turn on the same pid: a steer aimed at the last one is stale.
                     state.deferred_steers.remove(session_id);
@@ -775,6 +790,7 @@ impl ProcessManager {
                         pid: p.pid,
                         cwd: p.cwd.clone(),
                         agent,
+                        idle_since,
                     });
                 }
                 // An option change replaces a live host even mid-turn so the next turn uses
@@ -927,6 +943,7 @@ impl ProcessManager {
         let refreshed = match refreshed {
             Ok(prompt) => prompt,
             Err(error) => {
+                let mut idle_pid = None;
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.room_turns.remove(session_id);
                 match &prepared {
@@ -934,7 +951,9 @@ impl ProcessManager {
                     {
                         state.active.remove(session_id);
                     }
-                    PreparedDispatch::Live { pid, .. } => {
+                    PreparedDispatch::Live {
+                        pid, idle_since, ..
+                    } => {
                         if let Some(p) = state
                             .active
                             .get_mut(session_id)
@@ -943,6 +962,8 @@ impl ProcessManager {
                         {
                             p.busy = false;
                             p.awaiting_result = false;
+                            p.idle_since = *idle_since;
+                            idle_pid = Some(*pid);
                         }
                     }
                     _ => {}
@@ -950,6 +971,9 @@ impl ProcessManager {
                 drop(state);
                 if drain_on_error {
                     self.drain_next_queued(session_id);
+                }
+                if let Some(pid) = idle_pid {
+                    self.arm_agy_acp_idle_unload(session_id, pid);
                 }
                 return Err(error);
             }
@@ -963,6 +987,7 @@ impl ProcessManager {
                 pid,
                 cwd: proc_cwd,
                 agent: live_agent,
+                ..
             } => {
                 let wire = serde_json::to_string(
                     &json!({"event":"user", "message":{"role":"user", "content":text}}),
@@ -1009,8 +1034,14 @@ impl ProcessManager {
                 (token, previous)
             }
         };
+        let unloaded_options = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .agy_unloaded_options
+            .remove(session_id);
         let inherited_options = (agent == AgentKind::Antigravity)
-            .then(|| previous.as_ref().map(|p| p.options.clone()))
+            .then(|| previous.as_ref().map(|p| p.options.clone()).or(unloaded_options))
             .flatten();
         let options = options.or(inherited_options.as_ref());
         let was_working = previous.as_ref().is_some_and(|p| p.busy);
@@ -1169,6 +1200,7 @@ impl ProcessManager {
                 interrupted: false,
                 acp: false,
                 cancelling: None,
+                idle_since: None,
                 // One-shot agents take their prompt in argv.
                 prompt_delivered: true,
             },

@@ -79,6 +79,7 @@ async fn done_keeps_process_alive_and_dissolve_stops_it_without_touching_history
                 interrupted: false,
                 acp: false,
                 cancelling: None,
+                idle_since: None,
                 prompt_delivered: true,
             }),
         );
@@ -429,6 +430,7 @@ async fn interrupted_process_closes_stdin_and_force_prompt_resumes_first() {
                 interrupted: false,
                 acp: false,
                 cancelling: None,
+                idle_since: None,
                 prompt_delivered: true,
             }),
         );
@@ -588,6 +590,7 @@ async fn session_shutdown_terminates_only_owned_idle_hosts() {
                 interrupted: false,
                 acp: false,
                 cancelling: None,
+                idle_since: None,
                 prompt_delivered: true,
             }),
         );

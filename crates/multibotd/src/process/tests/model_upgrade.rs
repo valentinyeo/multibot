@@ -331,6 +331,7 @@ fn an_upgrade_waits_for_background_work_on_an_acp_host() {
             interrupted: false,
             acp: true,
             cancelling: None,
+            idle_since: None,
             prompt_delivered: true,
         }),
     );

@@ -1038,6 +1038,8 @@ impl ProcessManager {
             if agent == AgentKind::Claude {
                 self.stop_external_claude_processes(&session_id).await;
             }
+        } else {
+            self.unload_idle_agy_acp_host(&session_id);
         }
         let _ = reply.send(ServerEvent::SessionArchived {
             session_id,

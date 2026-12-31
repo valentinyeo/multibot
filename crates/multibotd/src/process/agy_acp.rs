@@ -39,6 +39,19 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a cancelled turn may take to answer before its process is stopped.
 const CANCEL_GRACE: Duration = Duration::from_secs(15);
+/// Seconds an idle host stays loaded. `0` never unloads one for being idle.
+const IDLE_TTL_ENV: &str = "MULTIBOT_AGY_ACP_IDLE_SECS";
+const DEFAULT_IDLE_TTL_SECS: u64 = 30 * 60;
+
+/// How long an idle host stays loaded, or `None` when time-based unloading is off.
+#[cold]
+#[inline(never)]
+fn parse_idle_ttl(raw: Option<&str>) -> Option<Duration> {
+    let secs = raw
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(DEFAULT_IDLE_TTL_SECS);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
 
 #[cold]
 #[inline(never)]
@@ -668,6 +681,7 @@ impl ProcessManager {
                 interrupted: false,
                 acp: true,
                 cancelling: None,
+                idle_since: None,
                 prompt_delivered: false,
             },
             child,
@@ -855,7 +869,12 @@ impl ProcessManager {
                             }
                             self.finish_room_turn(sid, pid, failure.is_none()
                                 && !matches!(stop.as_deref(), Some("cancelled" | "refusal")));
-                            self.finish_acp_turn(sid, pid, failure.map(|failure| failure.detail));
+                            self.finish_acp_turn(
+                                sid,
+                                pid,
+                                failure.map(|failure| failure.detail),
+                                acc.has_background_work(),
+                            );
                         }
                         Incoming::Request { id, method, params } => {
                             if link.answer(&id, &method, &params).await.is_err() {
@@ -902,7 +921,7 @@ impl ProcessManager {
                             if in_flight.is_some() {
                                 cancel_by = Some(Instant::now() + CANCEL_GRACE);
                             } else {
-                                self.finish_acp_turn(sid, pid, None);
+                                self.finish_acp_turn(sid, pid, None, acc.has_background_work());
                             }
                         }
                         // With no turn open, the one Force Send meant already ended and the
@@ -1005,10 +1024,17 @@ impl ProcessManager {
     }
 
     /// A `session/prompt` answered: the chat is idle and its next queued prompt goes out live
-    /// over the same process, even while background work keeps running.
+    /// over the same process, even while background work keeps running. Such work also keeps the
+    /// host loaded, because stopping the host would stop it.
     #[cold]
     #[inline(never)]
-    fn finish_acp_turn(self: &Arc<Self>, session_id: &str, pid: u32, failure: Option<String>) {
+    fn finish_acp_turn(
+        self: &Arc<Self>,
+        session_id: &str,
+        pid: u32,
+        failure: Option<String>,
+        background_work: bool,
+    ) {
         self.finish_room_turn(session_id, pid, failure.is_none());
         let ended = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1021,6 +1047,7 @@ impl ProcessManager {
                 Some(p) if p.pid == pid && !p.interrupted => {
                     p.busy = false;
                     p.cancelling = None;
+                    p.idle_since = (!background_work).then(Instant::now);
                     Some(p.source_path.clone())
                 }
                 _ => None,
@@ -1049,6 +1076,7 @@ impl ProcessManager {
         self.drain_next_queued(session_id);
         // A login that changed during this turn: the drain replaced the host if a prompt waited.
         self.recycle_stale_agy_acp_hosts();
+        self.arm_agy_acp_idle_unload(session_id, pid);
     }
 
     /// Writes a failed turn's error into the chat, so it is still there after a chat switch or
@@ -1134,41 +1162,139 @@ impl ProcessManager {
     }
 
     /// Stops idle `agy acp` hosts that started with another login. `agy` reads the login once,
-    /// so they would answer on the old account; the next prompt starts a fresh host. A host with
-    /// an open turn or background work is left alone until that ends.
+    /// so they would answer on the old account; the next prompt starts a fresh host.
     #[cold]
     #[inline(never)]
     pub(crate) fn recycle_stale_agy_acp_hosts(&self) {
-        let stale: Vec<u32> = {
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .agy_logins
+            .is_empty()
+        {
+            return;
+        }
+        if let Some(current) = login_stamp(&self.home) {
+            self.unload_idle_agy_acp_hosts(|_, _, launched| launched != Some(current));
+        }
+    }
+
+    /// Stops `agy acp` hosts that sat idle for `ttl`, to give their memory back.
+    #[cold]
+    #[inline(never)]
+    fn reap_idle_agy_acp_hosts(&self, ttl: Duration) {
+        self.unload_idle_agy_acp_hosts(|_, p, _| {
+            p.idle_since.is_some_and(|since| since.elapsed() >= ttl)
+        });
+    }
+
+    /// Stops this chat's `agy acp` host if it is idle. An open turn keeps running.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unload_idle_agy_acp_host(&self, session_id: &str) {
+        self.unload_idle_agy_acp_hosts(|sid, _, _| sid == session_id);
+    }
+
+    /// Stops every idle `agy acp` host that is `due`, given its chat, process and launch login.
+    /// The chat stays, and its next prompt resumes the conversation on a fresh host. A host with
+    /// an open turn, background work or a waiting prompt is never stopped.
+    #[cold]
+    #[inline(never)]
+    fn unload_idle_agy_acp_hosts(
+        &self,
+        due: impl Fn(&str, &ActiveProcess, Option<LoginStamp>) -> bool,
+    ) {
+        let mut pids = Vec::new();
+        {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let state = &mut *guard;
-            if state.agy_logins.is_empty() {
-                return;
-            }
-            let Some(current) = login_stamp(&self.home) else {
-                return;
-            };
-            let mut stale = Vec::new();
-            state.active.retain(|_, slot| {
-                let retire = slot.running().is_some_and(|p| {
-                    p.acp
-                        && !slot.busy()
-                        && !state.background_turns.contains(&p.pid)
-                        && state
-                            .agy_logins
-                            .get(&p.pid)
-                            .is_some_and(|launched| *launched != Some(current))
-                });
-                if retire {
-                    stale.extend(slot.running().map(|p| p.pid));
+            state.active.retain(|sid, slot| {
+                if slot.busy() {
+                    return true;
                 }
-                !retire
+                let Some(p) = slot.running() else {
+                    return true;
+                };
+                // `p.acp` is also true for `codex app-server`; only `agy` hosts have a login here.
+                let Some(login) = state.agy_logins.get(&p.pid) else {
+                    return true;
+                };
+                if p.idle_since.is_none()
+                    || state.background_turns.contains(&p.pid)
+                    || state.queues.get(sid).is_some_and(|queue| !queue.is_empty())
+                    || !due(sid, p, *login)
+                {
+                    return true;
+                }
+                state
+                    .agy_unloaded_options
+                    .insert(sid.clone(), p.options.clone());
+                pids.push(p.pid);
+                false
             });
-            stale
-        };
-        for pid in stale {
+            for pid in &pids {
+                state.agy_logins.remove(pid);
+            }
+        }
+        // The slot is gone, so the exit reads as a stop on purpose and fails no prompt.
+        for pid in pids {
             terminate(pid);
         }
+    }
+
+    /// Since when `pid` is this chat's idle `agy acp` host.
+    #[cold]
+    #[inline(never)]
+    fn agy_acp_idle_since(&self, session_id: &str, pid: u32) -> Option<Instant> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .active
+            .get(session_id)
+            .and_then(ActiveSlot::running)
+            .filter(|p| p.pid == pid && state.agy_logins.contains_key(&pid))
+            .and_then(|p| p.idle_since)
+    }
+
+    /// Wakes once when a host that just went idle is due for unloading, so nothing runs while no
+    /// host is idle. A host kept only for a waiting prompt is checked again one `ttl` later.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn arm_agy_acp_idle_unload(self: &Arc<Self>, session_id: &str, pid: u32) {
+        let Some(ttl) = self.agy_acp_idle_ttl() else {
+            return;
+        };
+        let Some(since) = self.agy_acp_idle_since(session_id, pid) else {
+            return;
+        };
+        let mgr = Arc::downgrade(self);
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(ttl).await;
+                let Some(mgr) = mgr.upgrade() else {
+                    return;
+                };
+                mgr.reap_idle_agy_acp_hosts(ttl);
+                if mgr.agy_acp_idle_since(&sid, pid) != Some(since) {
+                    return;
+                }
+            }
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn agy_acp_idle_ttl(&self) -> Option<Duration> {
+        #[cfg(test)]
+        if let Some(ttl) = *self
+            .test_agy_acp_idle_ttl
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return Some(ttl);
+        }
+        parse_idle_ttl(std::env::var(IDLE_TTL_ENV).ok().as_deref())
     }
 
     /// Takes a failed prompt off this host and puts it first in the queue, so the next drain

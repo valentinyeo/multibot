@@ -33,6 +33,7 @@ async fn stuck_chat(signals: &str, expected_signal: i32) {
             interrupted: false,
             acp: false,
             cancelling: None,
+            idle_since: None,
             prompt_delivered: true,
         }),
     );
@@ -194,6 +195,7 @@ async fn first_stop_leaves_workers_and_repeat_stop_kills_them() {
             interrupted: false,
             acp: false,
             cancelling: None,
+            idle_since: None,
             prompt_delivered: true,
         }),
     );

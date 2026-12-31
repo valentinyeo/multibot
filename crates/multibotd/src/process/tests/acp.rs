@@ -613,6 +613,7 @@ async fn acp_steer_after_turn_ended_sends_no_cancel() {
                 interrupted: false,
                 acp: true,
                 cancelling: None,
+                idle_since: None,
                 prompt_delivered: true,
             }),
         );
@@ -860,6 +861,7 @@ async fn stream_json_background_wait_explains_why_prompts_queue() {
             interrupted: false,
             acp: false,
             cancelling: None,
+            idle_since: None,
             prompt_delivered: true,
         }),
     );
