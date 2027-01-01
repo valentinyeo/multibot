@@ -3,6 +3,7 @@ use gpui_kit::{
     App, AppContext, Entity, ImageCache, ImageCacheError, ImageCacheItem, ImageFormat, RenderImage,
     Resource,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub(crate) const MAX_CACHED_IMAGES: usize = 16;
@@ -708,14 +709,81 @@ impl MultibotView {
                 paths.extend(ext.paths().iter().cloned());
             }
         }
-        if paths.is_empty() {
-            return item
-                .text()
-                .is_some_and(|text| self.hold_pasted_secrets(&text, window, cx));
+        if !paths.is_empty() {
+            self.stage_dropped_paths(&paths, window, cx);
+            return true;
         }
-        self.stage_dropped_paths(&paths, window, cx);
-        true
+        // Excel and Word add a preview bitmap to copied text, so text wins over an image.
+        if let Some(text) = item.text() {
+            return self.hold_pasted_secrets(&text, window, cx);
+        }
+        let mut found_image = false;
+        for entry in item.entries() {
+            let ClipboardEntry::Image(image) = entry else {
+                continue;
+            };
+            found_image = true;
+            match save_pasted_image(image, cx) {
+                Ok(path) => paths.push(path),
+                Err(err) => {
+                    self.notice = Some(format!("Could not paste image: {err}"));
+                    cx.notify();
+                }
+            }
+        }
+        if !paths.is_empty() {
+            self.stage_dropped_paths(&paths, window, cx);
+        }
+        found_image
     }
+}
+
+/// Saves a copied image where the composer can attach it. Agents only read PNG, JPEG, GIF and
+/// WebP, so any other format becomes a PNG.
+fn save_pasted_image(image: &gpui_kit::Image, cx: &App) -> anyhow::Result<PathBuf> {
+    let (bytes, format) = match image_format_from_magic(image.bytes()) {
+        Some(
+            format @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::Webp),
+        ) => (Cow::Borrowed(image.bytes()), format),
+        _ => {
+            let decoded = image.to_image_data(cx.svg_renderer())?;
+            (Cow::Owned(encode_png(&decoded)?), ImageFormat::Png)
+        }
+    };
+    let hash = sha256_hex(&bytes);
+    let path = std::env::temp_dir()
+        .join("multibot-clipboard")
+        .join(format!("pasted-{}.{}", &hash[..16], format.extension()));
+    // The name is the content, and Windows cannot replace a file that is being read.
+    let saved = std::fs::metadata(&path).is_ok_and(|meta| meta.len() == bytes.len() as u64);
+    if !saved {
+        write_image_cache_atomically(&path, &bytes)?;
+    }
+    Ok(path)
+}
+
+/// Encodes the first frame, which GPUI keeps as BGRA. Opaque images drop the alpha channel.
+fn encode_png(image: &RenderImage) -> anyhow::Result<Vec<u8>> {
+    let size = image.size(0);
+    let bgra = image
+        .as_bytes(0)
+        .ok_or_else(|| anyhow::anyhow!("The image is empty"))?
+        .as_chunks::<4>()
+        .0;
+    let opaque = bgra.iter().all(|pixel| pixel[3] == u8::MAX);
+    let (color, pixels): (_, Vec<u8>) = if opaque {
+        let rgb = bgra.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
+        (png::ColorType::Rgb, rgb)
+    } else {
+        let rgba = bgra.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]);
+        (png::ColorType::Rgba, rgba.collect())
+    };
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, size.width.0 as u32, size.height.0 as u32);
+    encoder.set_color(color);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(&pixels)?;
+    Ok(out)
 }
 
 pub(crate) const MAX_REMOTE_IMAGE_BYTES: u64 = 10 * 1024 * 1024;

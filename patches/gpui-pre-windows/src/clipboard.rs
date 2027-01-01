@@ -5,6 +5,7 @@ use collections::FxHashMap;
 use itertools::Itertools;
 use windows::Win32::{
     Foundation::{HANDLE, HGLOBAL},
+    Graphics::Gdi::{BI_BITFIELDS, BI_RGB},
     System::{
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
@@ -12,7 +13,7 @@ use windows::Win32::{
             SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
+        Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
     },
     UI::Shell::{DragQueryFileW, HDROP},
 };
@@ -94,7 +95,7 @@ pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
 
     let mut entries = Vec::new();
     let mut have_text = false;
-    let mut have_image = false;
+    let mut image_formats = Vec::new();
     let mut have_files = false;
 
     let count = unsafe { CountClipboardFormats() };
@@ -107,11 +108,8 @@ pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
                 entries.push(entry);
                 have_text = true;
             }
-        } else if !have_image && is_image_format(format) {
-            if let Some(entry) = read_image(format) {
-                entries.push(entry);
-                have_image = true;
-            }
+        } else if let Some(rank) = image_format_rank(format) {
+            image_formats.push((rank, format));
         } else if !have_files && format == CF_HDROP.0 as u32 {
             if let Some(entry) = read_files() {
                 entries.push(entry);
@@ -119,6 +117,19 @@ pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
             }
         }
     }
+
+    // Excel and Word put a preview bitmap next to copied text. Nobody pastes that bitmap, so do
+    // not spend a PNG encode on it.
+    let have_nonempty_text = entries
+        .iter()
+        .any(|entry| matches!(entry, ClipboardEntry::String(string) if !string.text.is_empty()));
+    image_formats.retain(|&(_, format)| !(have_nonempty_text && is_dib_format(format)));
+    image_formats.sort_by_key(|&(rank, _)| rank);
+    entries.extend(
+        image_formats
+            .into_iter()
+            .find_map(|(_, format)| read_image(format)),
+    );
 
     if entries.is_empty() {
         log_unsupported_clipboard_formats();
@@ -173,8 +184,20 @@ fn get_clipboard_string(format: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&slice[..actual_len]))
 }
 
-fn is_image_format(format: u32) -> bool {
-    IMAGE_FORMATS_MAP.contains_key(&format) || format == CF_DIB.0 as u32
+fn is_dib_format(format: u32) -> bool {
+    format == CF_DIB.0 as u32 || format == CF_DIBV5.0 as u32
+}
+
+/// Read order for image formats, lowest first; `None` for anything else. Apps list them in any
+/// order, and a DIB is the large copy that has usually lost its transparency.
+fn image_format_rank(format: u32) -> Option<u8> {
+    match IMAGE_FORMATS_MAP.get(&format) {
+        Some(ImageFormat::Svg) => Some(1),
+        Some(_) => Some(0),
+        None if format == CF_DIB.0 as u32 => Some(2),
+        None if format == CF_DIBV5.0 as u32 => Some(3),
+        None => None,
+    }
 }
 
 fn write_string(item: &ClipboardString) -> Result<()> {
@@ -246,7 +269,7 @@ fn decode_image(bytes: &[u8], format: ImageFormat) -> Option<image::DynamicImage
 /// Encodes a 24-bit `CF_DIB`: a BMP without its 14-byte BITMAPFILEHEADER.
 ///
 /// Transparency is blended onto white. A 32-bit BMP would get a BITMAPV4HEADER with bit masks,
-/// which many apps and `convert_dib_to_bmp` misread.
+/// which many apps misread.
 fn convert_to_dib(image: &image::DynamicImage) -> Option<Vec<u8>> {
     const BITMAP_FILE_HEADER_LEN: usize = 14;
     let rgba = image.to_rgba8();
@@ -294,8 +317,8 @@ fn read_clipboard_metadata(text: &str) -> Option<String> {
 
 fn read_image(format: u32) -> Option<ClipboardEntry> {
     let locked = get_clipboard_data(format)?;
-    let (bytes, image_format) = if format == CF_DIB.0 as u32 {
-        (convert_dib_to_bmp(locked.as_bytes())?, ImageFormat::Bmp)
+    let (bytes, image_format) = if is_dib_format(format) {
+        convert_dib_to_image(locked.as_bytes())?
     } else {
         let image_format = *IMAGE_FORMATS_MAP.get(&format)?;
         (locked.as_bytes().to_vec(), image_format)
@@ -318,13 +341,35 @@ fn read_files() -> Option<ClipboardEntry> {
     )))
 }
 
+/// Turns a DIB into a compact PNG, or into a BMP when the image crate cannot convert it.
+fn convert_dib_to_image(dib: &[u8]) -> Option<(Vec<u8>, ImageFormat)> {
+    let bmp = convert_dib_to_bmp(dib)?;
+    let png = decode_image(&bmp, ImageFormat::Bmp).and_then(|image| {
+        // In a 32-bit BI_RGB DIB the fourth byte is padding, not alpha.
+        let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+        if compression == BI_RGB.0 {
+            convert_to_png(&image.to_rgb8().into())
+        } else {
+            convert_to_png(&image)
+        }
+    });
+    Some(match png {
+        Some(png) => (png, ImageFormat::Png),
+        None => (bmp, ImageFormat::Bmp),
+    })
+}
+
 /// DIB is BMP without the 14-byte BITMAPFILEHEADER. Prepend one.
 fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
-    if dib.len() < 40 {
+    const INFO_HEADER_LEN: u32 = 40;
+    if dib.len() < INFO_HEADER_LEN as usize {
         return None;
     }
 
     let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?);
+    if header_size < INFO_HEADER_LEN {
+        return None;
+    }
     let bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
     let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
 
@@ -334,15 +379,20 @@ fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
             1u32 << bit_count
         } else {
             colors_used
-        }) * 4
-    } else if compression == 3 {
-        12 // BI_BITFIELDS
+        })
+        .checked_mul(4)?
+    } else if compression == BI_BITFIELDS.0 && header_size == INFO_HEADER_LEN {
+        12 // Larger headers already contain the masks.
     } else {
         0
     };
 
-    let pixel_offset = 14 + header_size + color_table_size;
-    let file_size = 14 + dib.len() as u32;
+    let pixel_start = header_size.checked_add(color_table_size)?;
+    if pixel_start as usize > dib.len() {
+        return None;
+    }
+    let pixel_offset = pixel_start.checked_add(14)?;
+    let file_size = u32::try_from(dib.len()).ok()?.checked_add(14)?;
 
     let mut bmp = Vec::with_capacity(file_size as usize);
     bmp.extend_from_slice(b"BM");
@@ -441,4 +491,117 @@ impl Drop for LockedGlobal {
 pub(crate) fn read_raw_clipboard_text() -> Option<String> {
     let _clip = ClipboardGuard::open()?;
     get_clipboard_string(CF_UNICODETEXT.0 as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Top row red, green; bottom row blue, white.
+    const PIXELS: [[u8; 3]; 4] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+
+    /// A 2x2 bottom-up DIB whose fourth byte per 32-bit pixel is `fourth`.
+    fn dib(header_size: u32, bit_count: u16, compression: u32, fourth: u8) -> Vec<u8> {
+        let mut dib = vec![0u8; header_size as usize];
+        dib[0..4].copy_from_slice(&header_size.to_le_bytes());
+        dib[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&2i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&bit_count.to_le_bytes());
+        dib[16..20].copy_from_slice(&compression.to_le_bytes());
+        if compression == BI_BITFIELDS.0 {
+            let masks = [0x00ff_0000u32, 0x0000_ff00, 0x0000_00ff].map(u32::to_le_bytes);
+            if header_size == 40 {
+                dib.extend_from_slice(masks.as_flattened());
+            } else {
+                dib[40..52].copy_from_slice(masks.as_flattened());
+                dib[52..56].copy_from_slice(&0xff00_0000u32.to_le_bytes());
+            }
+        }
+        for row in [&PIXELS[2..], &PIXELS[..2]] {
+            for &[r, g, b] in row {
+                dib.extend_from_slice(&[b, g, r]);
+                if bit_count == 32 {
+                    dib.push(fourth);
+                }
+            }
+            if bit_count == 24 {
+                dib.extend_from_slice(&[0; 2]); // rows are padded to four bytes
+            }
+        }
+        dib
+    }
+
+    #[test]
+    fn clipboard_dib_to_bmp_points_at_the_pixels() {
+        for (header_size, bit_count, compression, pixel_offset) in [
+            (40, 32, BI_RGB.0, 54u32),
+            (40, 24, BI_RGB.0, 54),
+            (40, 32, BI_BITFIELDS.0, 66),
+            (124, 32, BI_RGB.0, 138),
+            (124, 32, BI_BITFIELDS.0, 138),
+        ] {
+            let dib = dib(header_size, bit_count, compression, 0xff);
+            let bmp = convert_dib_to_bmp(&dib).unwrap();
+            let case = format!("{header_size} {bit_count} {compression}");
+            assert!(bmp.starts_with(b"BM"), "{case}");
+            assert_eq!(bmp[2..6], (bmp.len() as u32).to_le_bytes(), "{case}");
+            assert_eq!(bmp[10..14], pixel_offset.to_le_bytes(), "{case}");
+            assert_eq!(bmp[14..], dib, "{case}");
+            let image = decode_image(&bmp, ImageFormat::Bmp).unwrap().to_rgb8();
+            assert_eq!(image.as_raw(), PIXELS.as_flattened(), "{case}");
+        }
+    }
+
+    #[test]
+    fn clipboard_dib_with_zero_padding_becomes_an_opaque_png() {
+        for header_size in [40, 124] {
+            let (png, format) = convert_dib_to_image(&dib(header_size, 32, BI_RGB.0, 0)).unwrap();
+            assert_eq!(format, ImageFormat::Png);
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            let image = decode_image(&png, ImageFormat::Png).unwrap().to_rgba8();
+            let opaque: Vec<u8> = PIXELS
+                .iter()
+                .flat_map(|&[r, g, b]| [r, g, b, 255])
+                .collect();
+            assert_eq!(image.dimensions(), (2, 2));
+            assert_eq!(image.into_raw(), opaque);
+        }
+    }
+
+    #[test]
+    fn clipboard_rejects_malformed_dibs() {
+        let valid = dib(40, 32, BI_RGB.0, 0);
+        assert!(convert_dib_to_bmp(&valid[..39]).is_none());
+        for header_size in [12, 1_000, u32::MAX] {
+            let mut dib = valid.clone();
+            dib[0..4].copy_from_slice(&header_size.to_le_bytes());
+            assert!(convert_dib_to_bmp(&dib).is_none(), "{header_size}");
+        }
+        let mut palette = valid;
+        palette[14..16].copy_from_slice(&8u16.to_le_bytes());
+        palette[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(convert_dib_to_bmp(&palette).is_none());
+    }
+
+    #[test]
+    fn clipboard_prefers_encoded_images_over_dibs() {
+        let mut formats = [
+            CF_DIBV5.0 as u32,
+            CF_DIB.0 as u32,
+            *CLIPBOARD_SVG_FORMAT,
+            *CLIPBOARD_PNG_FORMAT,
+        ];
+        formats.sort_by_key(|&format| image_format_rank(format));
+        assert_eq!(
+            formats,
+            [
+                *CLIPBOARD_PNG_FORMAT,
+                *CLIPBOARD_SVG_FORMAT,
+                CF_DIB.0 as u32,
+                CF_DIBV5.0 as u32,
+            ]
+        );
+        assert_eq!(image_format_rank(CF_UNICODETEXT.0 as u32), None);
+    }
 }
