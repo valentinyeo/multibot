@@ -202,6 +202,10 @@ jobs:
       - name: Clippy non-GPUI crates on Windows (warnings as errors)
         run: cargo clippy --no-deps --all-targets -p multibot-proto -p multibot-gpu -p multibot-keys -p multibot-updater -p multibot-core -p multibotd -- -D warnings
 
+      # The patched crate is outside the workspace, so the steps above never compile its tests.
+      - name: Test the patched GPUI clipboard on Windows
+        run: cargo test -p gpui-pre-windows --lib clipboard::tests
+
       - name: Build release multibotd.exe on Windows
         env:
           MULTIBOT_BUILD_VERSION: ${{ needs.prepare.outputs.version }}

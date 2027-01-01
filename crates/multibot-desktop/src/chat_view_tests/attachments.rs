@@ -1161,3 +1161,142 @@ fn composer_attach_button_opens_native_picker_and_stages_pdf_and_png(cx: &mut Te
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+/// Selects an agent chat, puts `entries` on the clipboard and presses Ctrl+V in the composer.
+fn paste_into_composer(
+    view: &gpui_kit::Entity<MultibotView>,
+    entries: Vec<ClipboardEntry>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    view.update(cx, |v, cx| {
+        v.selection.selected_session = Some(SessionSummary {
+            id: "clipboard-image".into(),
+            agent: AgentKind::Claude,
+            ..Default::default()
+        });
+        v.inputs
+            .prompt_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    });
+    window.render_frame(cx);
+    cx.write_to_clipboard(ClipboardItem { entries });
+    window.press("ctrl-v", cx);
+    window.render_frame(cx);
+}
+
+fn clipboard_image(format: gpui_kit::ImageFormat, bytes: Vec<u8>) -> ClipboardEntry {
+    ClipboardEntry::Image(gpui_kit::Image::from_bytes(format, bytes))
+}
+
+fn rgb_png(pixel: [u8; 3]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&pixel)
+        .unwrap();
+    bytes
+}
+
+/// A 2x2 BMP laid out as Postbox copies it: 40-byte header, 32 bits, zero padding bytes.
+/// Top row red, green; bottom row blue, white.
+fn postbox_bmp() -> Vec<u8> {
+    let mut bmp = b"BM".to_vec();
+    bmp.extend(70u32.to_le_bytes());
+    bmp.extend(0u32.to_le_bytes());
+    bmp.extend(54u32.to_le_bytes());
+    bmp.extend(40u32.to_le_bytes());
+    bmp.extend(2i32.to_le_bytes());
+    bmp.extend(2i32.to_le_bytes());
+    bmp.extend(1u16.to_le_bytes());
+    bmp.extend(32u16.to_le_bytes());
+    bmp.extend([0; 24]);
+    bmp.extend([255, 0, 0, 0, 255, 255, 255, 0]);
+    bmp.extend([0, 0, 255, 0, 0, 255, 0, 0]);
+    bmp
+}
+
+#[gpui_kit::test]
+fn ctrl_v_stages_a_copied_png(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    let png = rgb_png([6, 2, 9]);
+    cx.update_window(handle, |_, window, cx| {
+        let entry = clipboard_image(gpui_kit::ImageFormat::Png, png.clone());
+        paste_into_composer(&view, vec![entry], window, cx);
+        assert!(window.find("staged-att-0").visible());
+        let staged = &view.read(cx).chat_state.pending_attachments;
+        assert_eq!(staged.len(), 1);
+        assert!(staged[0].is_image);
+        assert_eq!(staged[0].path.extension().unwrap(), "png");
+        assert_eq!(std::fs::read(&staged[0].path).unwrap(), png);
+        let _ = std::fs::remove_file(&staged[0].path);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_v_stages_a_copied_windows_bitmap_as_an_opaque_png(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let entry = clipboard_image(gpui_kit::ImageFormat::Bmp, postbox_bmp());
+        paste_into_composer(&view, vec![entry], window, cx);
+        assert!(window.find("staged-att-0").visible());
+        let staged = &view.read(cx).chat_state.pending_attachments;
+        assert_eq!(staged.len(), 1);
+        assert!(staged[0].is_image);
+        assert_eq!(staged[0].path.extension().unwrap(), "png");
+
+        let bytes = std::fs::read(&staged[0].path).unwrap();
+        assert!(has_image_magic(&bytes));
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!((info.width, info.height), (2, 2));
+        assert_eq!(info.color_type, png::ColorType::Rgb, "no alpha channel");
+        assert_eq!(pixels, [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        let _ = std::fs::remove_file(&staged[0].path);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_v_pastes_text_when_the_clipboard_also_has_an_image(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let text = ClipboardItem::new_string("Q1 revenue".into());
+        let mut entries = vec![clipboard_image(
+            gpui_kit::ImageFormat::Png,
+            rgb_png([1, 2, 3]),
+        )];
+        entries.extend(text.into_entries());
+        paste_into_composer(&view, entries, window, cx);
+        let view = view.read(cx);
+        assert!(view.chat_state.pending_attachments.is_empty());
+        assert_eq!(
+            view.inputs.prompt_input.read(cx).value().as_ref(),
+            "Q1 revenue"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_v_reports_an_image_it_cannot_read(cx: &mut TestAppContext) {
+    let (handle, view) = open_test_chat_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let entry = clipboard_image(gpui_kit::ImageFormat::Bmp, b"BM broken".to_vec());
+        paste_into_composer(&view, vec![entry], window, cx);
+        let view = view.read(cx);
+        assert!(view.chat_state.pending_attachments.is_empty());
+        let notice = view.notice.as_deref().unwrap_or_default();
+        assert!(notice.starts_with("Could not paste image"), "{notice}");
+    })
+    .unwrap();
+}
