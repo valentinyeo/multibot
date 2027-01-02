@@ -84,6 +84,10 @@ fn composer_text(view: &View, cx: &App) -> String {
     input.value().to_string()
 }
 
+fn composer_selected_range(view: &View, cx: &App) -> std::ops::Range<usize> {
+    view.read(cx).inputs.prompt_input.read(cx).selected_range()
+}
+
 fn assert_in_composer(view: &View, window: &Window, cx: &App) {
     assert_eq!(selection(view, cx), (None, None));
     let input = view.read(cx).inputs.prompt_input.read(cx);
@@ -142,13 +146,20 @@ fn up_without_a_queue_still_selects_the_last_message(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn enter_moves_the_selected_row_into_the_composer(cx: &mut TestAppContext) {
-    let (handle, view, mut rx) = open_queue(cx, &["server one"], &["local one"]);
+    let (handle, view, mut rx) = open_queue(cx, &["server — one"], &["local — one"]);
     cx.update_window(handle, |_, window, cx| {
         press(window, "up", cx);
         press(window, "enter", cx);
-        assert_eq!(composer_text(&view, cx), "local one");
+        assert_eq!(composer_text(&view, cx), "local — one");
+        assert_eq!(
+            composer_selected_range(&view, cx),
+            "local — one".len().."local — one".len()
+        );
         assert!(local_texts(&view, cx).is_empty());
         assert_in_composer(&view, window, cx);
+        window.input(" more", cx);
+        window.render_frame(cx);
+        assert_eq!(composer_text(&view, cx), "local — one more");
         assert!(rx.try_recv().is_err(), "editing must not send");
 
         view.update(cx, |v, cx| {
@@ -159,11 +170,18 @@ fn enter_moves_the_selected_row_into_the_composer(cx: &mut TestAppContext) {
         press(window, "up", cx);
         assert_eq!(selection(&view, cx), (Some(0), None));
         press(window, "enter", cx);
-        assert_eq!(composer_text(&view, cx), "server one");
+        assert_eq!(composer_text(&view, cx), "server — one");
+        assert_eq!(
+            composer_selected_range(&view, cx),
+            "server — one".len().."server — one".len()
+        );
         assert!(matches!(rx.try_recv(),
             Ok(ClientRequest::CancelQueuedPrompt { message_id, .. }) if message_id == "s-0"));
         assert!(window.try_find("queued-messages-bar").is_none());
         assert_in_composer(&view, window, cx);
+        window.input("!", cx);
+        window.render_frame(cx);
+        assert_eq!(composer_text(&view, cx), "server — one!");
     })
     .unwrap();
 }

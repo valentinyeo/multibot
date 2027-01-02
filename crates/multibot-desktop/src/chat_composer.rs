@@ -887,6 +887,8 @@ impl MultibotView {
             }
             self.inputs.prompt_input.update(cx, |input, cx| {
                 input.set_value(text, window, cx);
+                let end = input.value().len();
+                input.set_selected_range(end..end, cx);
                 input.focus(window, cx);
             });
         }
